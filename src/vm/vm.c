@@ -74,12 +74,26 @@ static int execute(ClassFile *cf, const MethodInfo *m, int trace) {
             case 0x1a: case 0x1b: case 0x1c: case 0x1d:
                 stack[sp++] = locals[op - 0x1a];
                 break;
+            case 0x15: {
+                if (pc + 1 > n) return -1;
+                uint16_t index = code[pc++];
+                if (index >= LOCALS_CAP) return -1;
+                stack[sp++] = locals[index];
+                break;
+            }
             case 0x2a:
                 stack[sp++] = 0;
                 break;
             case 0x3b: case 0x3c: case 0x3d: case 0x3e:
                 locals[op - 0x3b] = stack[--sp];
                 break;
+            case 0x36: {
+                if (pc + 1 > n) return -1;
+                uint16_t index = code[pc++];
+                if (index >= LOCALS_CAP || sp < 1) return -1;
+                locals[index] = stack[--sp];
+                break;
+            }
             case 0x60: {
                 int32_t b = stack[--sp], a = stack[--sp];
                 stack[sp++] = a + b;
@@ -93,6 +107,33 @@ static int execute(ClassFile *cf, const MethodInfo *m, int trace) {
             case 0x68: {
                 int32_t b = stack[--sp], a = stack[--sp];
                 stack[sp++] = a * b;
+                break;
+            }
+            case 0x6c: {
+                if (sp < 2) return -1;
+                int32_t b = stack[--sp], a = stack[--sp];
+                if (b == 0) {
+                    fprintf(stderr, "csgv: arithmetic exception: / by zero\n");
+                    return -1;
+                }
+                int32_t r = (a == INT32_MIN && b == -1) ? INT32_MIN : a / b;
+                stack[sp++] = r;
+                break;
+            }
+            case 0x70: {
+                if (sp < 2) return -1;
+                int32_t b = stack[--sp], a = stack[--sp];
+                if (b == 0) {
+                    fprintf(stderr, "csgv: arithmetic exception: / by zero\n");
+                    return -1;
+                }
+                int32_t r = (a == INT32_MIN && b == -1) ? 0 : a % b;
+                stack[sp++] = r;
+                break;
+            }
+            case 0x74: {
+                if (sp < 1) return -1;
+                stack[sp - 1] = (int32_t)(0u - (uint32_t)stack[sp - 1]);
                 break;
             }
             case 0xb2: {

@@ -1,9 +1,10 @@
 #include "classfile.h"
+#include "codegen.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define CP_MAX 64
+#define CP_MAX 256
 
 const char *cf_utf8(const ClassFile *cf, uint16_t index) {
     if (!cf || !cf->cp || index == 0 || index >= cf->cp_count) return NULL;
@@ -101,6 +102,11 @@ static void emit_int_push(CpItem *cp, int *n, Buffer *code, int32_t v) {
     }
 }
 
+static void push_int_cb(void *ctx, int32_t value, Buffer *code) {
+    struct { CpItem *cp; int *n; } *c = ctx;
+    emit_int_push(c->cp, c->n, code, value);
+}
+
 int cf_write_program(const IrProgram *p, Buffer *out) {
     CpItem cp[CP_MAX];
     int n = 1;
@@ -125,28 +131,43 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     uint16_t field_ref = 0;
     uint16_t println_ref = 0;
     int saw_return = 0;
+    int max_stack = 0;
+    struct { CpItem *cp; int *n; } emit_ctx = { cp, &n };
 
     for (int i = 0; i < p->method.stmt_count; i++) {
-        IrStmt s = p->method.stmts[i];
-        if (s.kind == IR_STMT_PRINT_INT) {
+        const IrStmt *s = &p->method.stmts[i];
+        int depth = cg_expr_stack(s->expr);
+        if (s->kind == ST_PRINT) depth += 1;
+        if (depth > max_stack) max_stack = depth;
+
+        if (s->kind == ST_PRINT) {
             if (!field_ref) {
                 field_ref = cp_fieldref(cp, &n, "java/lang/System", "out", "Ljava/io/PrintStream;");
                 println_ref = cp_methodref(cp, &n, "java/io/PrintStream", "println", "(I)V");
             }
             buf_u1(&code, 0xb2);
             buf_u2(&code, field_ref);
-            emit_int_push(cp, &n, &code, s.value);
+            cg_emit_expr(s->expr, &code, push_int_cb, &emit_ctx);
             buf_u1(&code, 0xb6);
             buf_u2(&code, println_ref);
-        } else {
-            emit_int_push(cp, &n, &code, s.value);
+        } else if (s->kind == ST_RETURN) {
+            cg_emit_expr(s->expr, &code, push_int_cb, &emit_ctx);
             buf_u1(&code, 0xac);
             saw_return = 1;
+        } else {
+            cg_emit_expr(s->expr, &code, push_int_cb, &emit_ctx);
+            if (s->slot >= 0 && s->slot <= 3) {
+                buf_u1(&code, (uint8_t)(0x3b + s->slot));
+            } else {
+                buf_u1(&code, 0x36);
+                buf_u1(&code, (uint8_t)s->slot);
+            }
         }
     }
     if (p->method.returns_int && !saw_return) {
         emit_int_push(cp, &n, &code, 0);
         buf_u1(&code, 0xac);
+        if (max_stack < 1) max_stack = 1;
     }
     if (!p->method.returns_int) buf_u1(&code, 0xb1);
 
@@ -192,8 +213,9 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     uint8_t init_code[5] = {0x2a, 0xb7, (uint8_t)(init_ref >> 8), (uint8_t)init_ref, 0xb1};
     emit_method(out, ACC_PUBLIC, init_name, void_desc, code_attr, 1, 1,
                 init_code, (uint16_t)sizeof(init_code));
-    emit_method(out, ACC_PUBLIC | ACC_STATIC, main_name, main_desc, code_attr, 2,
-                (uint16_t)(p->method.has_string_args ? 1 : 0),
+    uint16_t max_locals = (uint16_t)(p->method.locals.base + p->method.locals.count);
+    emit_method(out, ACC_PUBLIC | ACC_STATIC, main_name, main_desc, code_attr,
+                (uint16_t)max_stack, max_locals,
                 code.data, (uint16_t)code.len);
 
     buf_u2(out, 0);

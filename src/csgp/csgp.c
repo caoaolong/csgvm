@@ -97,11 +97,13 @@ static const char *opcode_name(uint8_t op) {
         case 0x10: return "bipush";
         case 0x11: return "sipush";
         case 0x12: return "ldc";
+        case 0x15: return "iload";
         case 0x1a: return "iload_0";
         case 0x1b: return "iload_1";
         case 0x1c: return "iload_2";
         case 0x1d: return "iload_3";
         case 0x2a: return "aload_0";
+        case 0x36: return "istore";
         case 0x3b: return "istore_0";
         case 0x3c: return "istore_1";
         case 0x3d: return "istore_2";
@@ -109,6 +111,9 @@ static const char *opcode_name(uint8_t op) {
         case 0x60: return "iadd";
         case 0x64: return "isub";
         case 0x68: return "imul";
+        case 0x6c: return "idiv";
+        case 0x70: return "irem";
+        case 0x74: return "ineg";
         case 0xac: return "ireturn";
         case 0xb1: return "return";
         case 0xb2: return "getstatic";
@@ -120,7 +125,7 @@ static const char *opcode_name(uint8_t op) {
 
 static int operand_len(uint8_t op) {
     switch (op) {
-        case 0x10: case 0x12: return 1;
+        case 0x10: case 0x12: case 0x15: case 0x36: return 1;
         case 0x11: case 0xb2: case 0xb6: case 0xb7: return 2;
         default: return 0;
     }

@@ -5,8 +5,8 @@ LDFLAGS ?=
 BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj
 
-COMMON_SRC := src/common/util.c src/classfile/classfile.c
-CSGC_SRC := src/compiler/compiler.c src/compiler/main.c
+COMMON_SRC := src/common/util.c src/classfile/classfile.c src/compiler/codegen.c
+CSGC_SRC := src/compiler/compiler.c src/compiler/parser.c src/compiler/main.c
 CSGV_SRC := src/vm/vm.c src/vm/main.c
 CSGP_SRC := src/csgp/csgp.c src/csgp/main.c
 
@@ -43,6 +43,11 @@ test: all
 	./$(BUILD_DIR)/csgc tests/Main.java -o $(BUILD_DIR)/Main.class
 	./$(BUILD_DIR)/csgv $(BUILD_DIR)/Main.class
 	./$(BUILD_DIR)/csgp $(BUILD_DIR)/Main.class
+	./$(BUILD_DIR)/csgc tests/expr.java -o $(BUILD_DIR)/Expr.class
+	@./$(BUILD_DIR)/csgv $(BUILD_DIR)/Expr.class > $(BUILD_DIR)/expr.out
+	@printf '9\n8\n' > $(BUILD_DIR)/expr.expected
+	@diff -u $(BUILD_DIR)/expr.expected $(BUILD_DIR)/expr.out
+	./$(BUILD_DIR)/csgp $(BUILD_DIR)/Expr.class -c
 
 clean:
 	rm -rf $(BUILD_DIR)
