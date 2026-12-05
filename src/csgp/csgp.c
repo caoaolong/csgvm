@@ -1,0 +1,222 @@
+#include "csgp.h"
+#include "classfile.h"
+#include "csg.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char *flags_string(uint16_t flags, int is_class) {
+    static char buf[160];
+    buf[0] = 0;
+    struct { uint16_t bit; const char *name; } table[] = {
+        {0x0001, "public"},
+        {0x0002, "private"},
+        {0x0004, "protected"},
+        {0x0008, "static"},
+        {0x0010, "final"},
+        {0x0020, is_class ? "super" : "synchronized"},
+        {0x0100, is_class ? NULL : "native"},
+        {0x0200, is_class ? "interface" : NULL},
+        {0x0400, "abstract"}
+    };
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        if (!table[i].name || !(flags & table[i].bit)) continue;
+        if (buf[0] && strlen(buf) + strlen(table[i].name) + 2 < sizeof(buf)) strcat(buf, " ");
+        if (strlen(buf) + strlen(table[i].name) + 1 < sizeof(buf)) strcat(buf, table[i].name);
+    }
+    if (!buf[0]) strcpy(buf, "(default)");
+    return buf;
+}
+
+static void print_type(const char **p) {
+    int arrays = 0;
+    while (**p == '[') {
+        arrays++;
+        (*p)++;
+    }
+    if (**p == 'L') {
+        (*p)++;
+        const char *start = *p;
+        while (**p && **p != ';') (*p)++;
+        for (const char *q = start; q < *p; q++) putchar(*q == '/' ? '.' : *q);
+        if (**p == ';') (*p)++;
+    } else {
+        switch (**p) {
+            case 'I': printf("int"); break;
+            case 'J': printf("long"); break;
+            case 'Z': printf("boolean"); break;
+            case 'B': printf("byte"); break;
+            case 'C': printf("char"); break;
+            case 'S': printf("short"); break;
+            case 'F': printf("float"); break;
+            case 'D': printf("double"); break;
+            case 'V': printf("void"); break;
+            default: putchar(**p); break;
+        }
+        (*p)++;
+    }
+    while (arrays-- > 0) printf("[]");
+}
+
+static void print_params(const char *desc) {
+    if (!desc || *desc != '(') {
+        printf("()");
+        return;
+    }
+    const char *p = desc + 1;
+    printf("(");
+    int first = 1;
+    while (*p && *p != ')') {
+        if (!first) printf(", ");
+        first = 0;
+        print_type(&p);
+    }
+    printf(")");
+}
+
+static void print_return_type(const char *desc) {
+    if (!desc) {
+        printf("?");
+        return;
+    }
+    const char *p = strchr(desc, ')');
+    const char *ret = p ? p + 1 : desc;
+    print_type(&ret);
+}
+
+static const char *opcode_name(uint8_t op) {
+    switch (op) {
+        case 0x00: return "nop";
+        case 0x02: return "iconst_m1";
+        case 0x03: return "iconst_0";
+        case 0x04: return "iconst_1";
+        case 0x05: return "iconst_2";
+        case 0x06: return "iconst_3";
+        case 0x07: return "iconst_4";
+        case 0x08: return "iconst_5";
+        case 0x10: return "bipush";
+        case 0x11: return "sipush";
+        case 0x12: return "ldc";
+        case 0x1a: return "iload_0";
+        case 0x1b: return "iload_1";
+        case 0x1c: return "iload_2";
+        case 0x1d: return "iload_3";
+        case 0x2a: return "aload_0";
+        case 0x3b: return "istore_0";
+        case 0x3c: return "istore_1";
+        case 0x3d: return "istore_2";
+        case 0x3e: return "istore_3";
+        case 0x60: return "iadd";
+        case 0x64: return "isub";
+        case 0x68: return "imul";
+        case 0xac: return "ireturn";
+        case 0xb1: return "return";
+        case 0xb2: return "getstatic";
+        case 0xb6: return "invokevirtual";
+        case 0xb7: return "invokespecial";
+        default: return NULL;
+    }
+}
+
+static int operand_len(uint8_t op) {
+    switch (op) {
+        case 0x10: case 0x12: return 1;
+        case 0x11: case 0xb2: case 0xb6: case 0xb7: return 2;
+        default: return 0;
+    }
+}
+
+static void print_code(const MethodInfo *m) {
+    printf("    Code: max_stack=%u max_locals=%u\n", m->max_stack, m->max_locals);
+    uint32_t i = 0;
+    while (i < m->code_len) {
+        uint8_t op = m->code[i];
+        int n = operand_len(op);
+        if (i + 1u + (unsigned)n > m->code_len) n = 0;
+        printf("      %04u: %02x", i, op);
+        const char *name = opcode_name(op);
+        if (name) printf(" %s", name);
+        for (int j = 1; j <= n; j++) printf(" %02x", m->code[i + j]);
+        putchar('\n');
+        i += 1u + (unsigned)n;
+    }
+}
+
+static void print_cp(const ClassFile *cf) {
+    printf("  Constant pool:\n");
+    for (uint16_t i = 1; i < cf->cp_count; i++) {
+        CpEntry *e = &cf->cp[i];
+        switch (e->tag) {
+            case 1:
+                printf("    #%-2u Utf8 %s\n", i, e->u.utf8.bytes);
+                break;
+            case 3:
+                printf("    #%-2u Integer %d\n", i,
+                       (int32_t)(((uint32_t)e->u.integer.hi << 16) | e->u.integer.lo));
+                break;
+            case 7: case 8: case 16: case 19: case 20:
+                printf("    #%-2u tag=%u name=#%u\n", i, e->tag, e->u.class_ref.name_index);
+                break;
+            case 9: case 10: case 11: case 12: case 17: case 18:
+                printf("    #%-2u tag=%u #%u,#%u\n", i, e->tag,
+                       e->u.ref.class_index, e->u.ref.name_and_type_index);
+                break;
+            case 0:
+                break;
+            default:
+                printf("    #%-2u tag=%u\n", i, e->tag);
+                break;
+        }
+    }
+}
+
+static const char *class_name(const ClassFile *cf, uint16_t index) {
+    if (index == 0 || index >= cf->cp_count || cf->cp[index].tag != 7) return "<unknown>";
+    const char *name = cf_utf8(cf, cf->cp[index].u.class_ref.name_index);
+    return name ? name : "<unknown>";
+}
+
+int csgp_dump(const char *class_path, int show_code, int show_verbose) {
+    size_t len = 0;
+    uint8_t *data = read_file(class_path, &len);
+    if (!data) return -1;
+
+    ClassFile cf;
+    if (cf_read(data, len, &cf) != 0) {
+        fprintf(stderr, "csgp: invalid class file: %s\n", class_path);
+        free(data);
+        return -1;
+    }
+
+    printf("Classfile %s\n", class_path);
+    printf("  minor version: %u\n", cf.minor);
+    printf("  major version: %u\n", cf.major);
+    printf("  flags: %s\n", flags_string(cf.access_flags, 1));
+    printf("  this class: %s\n", class_name(&cf, cf.this_class));
+    printf("  super class: %s\n", class_name(&cf, cf.super_class));
+
+    if (show_verbose) print_cp(&cf);
+
+    printf("{\n");
+    for (uint16_t i = 0; i < cf.methods_count; i++) {
+        MethodInfo *m = &cf.methods[i];
+        const char *desc = cf_utf8(&cf, m->desc_index);
+        const char *mname = cf_utf8(&cf, m->name_index);
+        int is_ctor = mname && strcmp(mname, "<init>") == 0;
+        if (is_ctor) mname = class_name(&cf, cf.this_class);
+        printf("  %s ", flags_string(m->access_flags, 0));
+        if (!is_ctor) {
+            print_return_type(desc);
+            printf(" ");
+        }
+        printf("%s", mname ? mname : "<unknown>");
+        print_params(desc);
+        printf(";\n");
+        if (show_code && m->code) print_code(m);
+    }
+    printf("}\n");
+
+    cf_free(&cf);
+    free(data);
+    return 0;
+}
