@@ -98,22 +98,41 @@ static const char *opcode_name(uint8_t op) {
         case 0x11: return "sipush";
         case 0x12: return "ldc";
         case 0x15: return "iload";
+        case 0x19: return "aload";
         case 0x1a: return "iload_0";
         case 0x1b: return "iload_1";
         case 0x1c: return "iload_2";
         case 0x1d: return "iload_3";
         case 0x2a: return "aload_0";
+        case 0x2b: return "aload_1";
+        case 0x2c: return "aload_2";
+        case 0x2d: return "aload_3";
         case 0x36: return "istore";
+        case 0x3a: return "astore";
         case 0x3b: return "istore_0";
         case 0x3c: return "istore_1";
         case 0x3d: return "istore_2";
         case 0x3e: return "istore_3";
+        case 0x4b: return "astore_0";
+        case 0x4c: return "astore_1";
+        case 0x4d: return "astore_2";
+        case 0x4e: return "astore_3";
         case 0x60: return "iadd";
         case 0x64: return "isub";
         case 0x68: return "imul";
         case 0x6c: return "idiv";
         case 0x70: return "irem";
         case 0x74: return "ineg";
+        case 0x99: return "ifeq";
+        case 0x9a: return "ifne";
+        case 0x9f: return "if_icmpeq";
+        case 0xa0: return "if_icmpne";
+        case 0xa1: return "if_icmplt";
+        case 0xa2: return "if_icmpge";
+        case 0xa3: return "if_icmpgt";
+        case 0xa4: return "if_icmple";
+        case 0xa7: return "goto";
+        case 0xb8: return "invokestatic";
         case 0xac: return "ireturn";
         case 0xb1: return "return";
         case 0xb2: return "getstatic";
@@ -125,13 +144,21 @@ static const char *opcode_name(uint8_t op) {
 
 static int operand_len(uint8_t op) {
     switch (op) {
-        case 0x10: case 0x12: case 0x15: case 0x36: return 1;
-        case 0x11: case 0xb2: case 0xb6: case 0xb7: return 2;
+        case 0x10: case 0x12: case 0x15: case 0x19:
+        case 0x36: case 0x3a: return 1;
+        case 0x11: case 0x99: case 0x9a:
+        case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
+        case 0xa7: case 0xb2: case 0xb6: case 0xb7: case 0xb8: return 2;
         default: return 0;
     }
 }
 
-static void print_code(const MethodInfo *m) {
+static int is_branch(uint8_t op) {
+    return op == 0x99 || op == 0x9a ||
+           (op >= 0x9f && op <= 0xa4) || op == 0xa7;
+}
+
+static void print_code(const ClassFile *cf, const MethodInfo *m) {
     printf("    Code: max_stack=%u max_locals=%u\n", m->max_stack, m->max_locals);
     uint32_t i = 0;
     while (i < m->code_len) {
@@ -142,6 +169,21 @@ static void print_code(const MethodInfo *m) {
         const char *name = opcode_name(op);
         if (name) printf(" %s", name);
         for (int j = 1; j <= n; j++) printf(" %02x", m->code[i + j]);
+        if (n == 2 && is_branch(op)) {
+            int16_t offset = (int16_t)rd_u2(m->code + i + 1);
+            printf(" -> %d", (int)((int32_t)i + offset));
+        }
+        if (op == 0x12 && n == 1 && cf) {
+            uint16_t idx = m->code[i + 1];
+            if (idx < cf->cp_count && cf->cp[idx].tag == 8) {
+                const char *s = cf_utf8(cf, cf->cp[idx].u.class_ref.name_index);
+                printf(" ; String \"%s\"", s ? s : "?");
+            } else if (idx < cf->cp_count && cf->cp[idx].tag == 3) {
+                printf(" ; Integer %d",
+                       (int32_t)(((uint32_t)cf->cp[idx].u.integer.hi << 16) |
+                                 cf->cp[idx].u.integer.lo));
+            }
+        }
         putchar('\n');
         i += 1u + (unsigned)n;
     }
@@ -159,7 +201,11 @@ static void print_cp(const ClassFile *cf) {
                 printf("    #%-2u Integer %d\n", i,
                        (int32_t)(((uint32_t)e->u.integer.hi << 16) | e->u.integer.lo));
                 break;
-            case 7: case 8: case 16: case 19: case 20:
+            case 8:
+                printf("    #%-2u String \"%s\"\n", i,
+                       cf_utf8(cf, e->u.class_ref.name_index));
+                break;
+            case 7: case 16: case 19: case 20:
                 printf("    #%-2u tag=%u name=#%u\n", i, e->tag, e->u.class_ref.name_index);
                 break;
             case 9: case 10: case 11: case 12: case 17: case 18:
@@ -217,7 +263,7 @@ int csgp_dump(const char *class_path, int show_code, int show_verbose) {
         printf("%s", mname ? mname : "<unknown>");
         print_params(desc);
         printf(";\n");
-        if (show_code && m->code) print_code(m);
+        if (show_code && m->code) print_code(&cf, m);
     }
     printf("}\n");
 

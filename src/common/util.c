@@ -34,6 +34,12 @@ void buf_u2(Buffer *b, uint16_t v) {
     buf_put(b, (uint8_t)v);
 }
 
+void buf_patch_u2(Buffer *b, size_t pos, uint16_t v) {
+    if (pos + 2 > b->len) return;
+    b->data[pos] = (uint8_t)(v >> 8);
+    b->data[pos + 1] = (uint8_t)v;
+}
+
 void buf_u4(Buffer *b, uint32_t v) {
     buf_put(b, (uint8_t)(v >> 24));
     buf_put(b, (uint8_t)(v >> 16));

@@ -69,6 +69,37 @@ static uint16_t cp_methodref(CpItem *cp, int *n, const char *cls, const char *na
     return cp_add(cp, n, 10, ci, ni, NULL);
 }
 
+static uint16_t cp_string(CpItem *cp, int *n, const char *text) {
+    uint16_t si = cp_utf8(cp, n, text);
+    return cp_add(cp, n, 8, si, 0, NULL);
+}
+
+static const char *type_descriptor(IrType type) {
+    switch (type) {
+        case TY_INT: return "I";
+        case TY_BOOL: return "Z";
+        case TY_STRING: return "Ljava/lang/String;";
+        case TY_STRING_ARRAY: return "[Ljava/lang/String;";
+        default: return "V";
+    }
+}
+
+static void build_descriptor(const IrMethod *m, char *buf, size_t cap) {
+    size_t at = 0;
+    int n = snprintf(buf, cap, "(");
+    if (n > 0) at = (size_t)n;
+    for (int i = 0; i < m->param_count && at < cap; i++) {
+        n = snprintf(buf + at, cap - at, "%s", type_descriptor(m->params[i].type));
+        if (n <= 0) break;
+        at += (size_t)n;
+    }
+    if (at < cap) {
+        n = snprintf(buf + at, cap - at, ")%s", type_descriptor(m->return_type));
+        if (n > 0) at += (size_t)n;
+    }
+    (void)at;
+}
+
 static void emit_method(Buffer *b, uint16_t access, uint16_t name, uint16_t desc,
                         uint16_t code_attr, uint16_t max_stack, uint16_t max_locals,
                         const uint8_t *code, uint16_t code_len) {
@@ -102,9 +133,66 @@ static void emit_int_push(CpItem *cp, int *n, Buffer *code, int32_t v) {
     }
 }
 
+typedef struct {
+    CpItem *cp;
+    int *n;
+    const char *class_name;
+    uint16_t field_ref;
+    uint16_t println_int_ref;
+    uint16_t println_string_ref;
+    uint16_t println_bool_ref;
+} CgCtx;
+
 static void push_int_cb(void *ctx, int32_t value, Buffer *code) {
-    struct { CpItem *cp; int *n; } *c = ctx;
+    CgCtx *c = ctx;
     emit_int_push(c->cp, c->n, code, value);
+}
+
+static void push_string_cb(void *ctx, const char *text, Buffer *code) {
+    CgCtx *c = ctx;
+    uint16_t idx = cp_string(c->cp, c->n, text);
+    if (!idx || idx > 255) {
+        fprintf(stderr, "csgc: string constant pool index out of range\n");
+        return;
+    }
+    buf_u1(code, 0x12);
+    buf_u1(code, (uint8_t)idx);
+}
+
+static void ensure_print_refs(CgCtx *c) {
+    if (!c->field_ref) {
+        c->field_ref = cp_fieldref(c->cp, c->n, "java/lang/System", "out", "Ljava/io/PrintStream;");
+        c->println_int_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(I)V");
+        c->println_string_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println",
+                                             "(Ljava/lang/String;)V");
+        c->println_bool_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(Z)V");
+    }
+}
+
+static void getstatic_out_cb(void *ctx, Buffer *code) {
+    CgCtx *c = ctx;
+    ensure_print_refs(c);
+    buf_u1(code, 0xb2);
+    buf_u2(code, c->field_ref);
+}
+
+static void invoke_println_cb(void *ctx, Buffer *code, IrType type) {
+    CgCtx *c = ctx;
+    ensure_print_refs(c);
+    uint16_t ref = c->println_int_ref;
+    if (type == TY_STRING) ref = c->println_string_ref;
+    else if (type == TY_BOOL) ref = c->println_bool_ref;
+    buf_u1(code, 0xb6);
+    buf_u2(code, ref);
+}
+
+static void invoke_static_cb(void *ctx, Buffer *code, const IrMethod *method) {
+    CgCtx *c = ctx;
+    char desc[128];
+    build_descriptor(method, desc, sizeof(desc));
+    uint16_t ref = cp_methodref(c->cp, c->n, c->class_name, method->name, desc);
+    buf_u1(code, 0xb8);
+    buf_u2(code, ref);
 }
 
 int cf_write_program(const IrProgram *p, Buffer *out) {
@@ -118,62 +206,65 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     uint16_t init_name = cp_utf8(cp, &n, "<init>");
     uint16_t void_desc = cp_utf8(cp, &n, "()V");
     uint16_t init_ref = cp_methodref(cp, &n, "java/lang/Object", "<init>", "()V");
-    uint16_t main_name = cp_utf8(cp, &n, p->method.method_name);
 
-    char desc[128];
-    snprintf(desc, sizeof(desc), "(%s)%s",
-             p->method.has_string_args ? "[Ljava/lang/String;" : "",
-             p->method.returns_int ? "I" : "V");
-    uint16_t main_desc = cp_utf8(cp, &n, desc);
+    uint16_t mname[IR_MAX_METHODS];
+    uint16_t mdesc[IR_MAX_METHODS];
+    uint16_t mstack[IR_MAX_METHODS];
+    uint16_t mlocals[IR_MAX_METHODS];
+    Buffer codes[IR_MAX_METHODS];
+    for (int i = 0; i < IR_MAX_METHODS; i++) buf_init(&codes[i]);
 
-    Buffer code;
-    buf_init(&code);
-    uint16_t field_ref = 0;
-    uint16_t println_ref = 0;
-    int saw_return = 0;
-    int max_stack = 0;
-    struct { CpItem *cp; int *n; } emit_ctx = { cp, &n };
+    CgCtx cctx;
+    cctx.cp = cp;
+    cctx.n = &n;
+    cctx.class_name = p->class_name;
+    cctx.field_ref = 0;
+    cctx.println_int_ref = 0;
+    cctx.println_string_ref = 0;
+    cctx.println_bool_ref = 0;
 
-    for (int i = 0; i < p->method.stmt_count; i++) {
-        const IrStmt *s = &p->method.stmts[i];
-        int depth = cg_expr_stack(s->expr);
-        if (s->kind == ST_PRINT) depth += 1;
-        if (depth > max_stack) max_stack = depth;
+    cg_reset_error();
 
-        if (s->kind == ST_PRINT) {
-            if (!field_ref) {
-                field_ref = cp_fieldref(cp, &n, "java/lang/System", "out", "Ljava/io/PrintStream;");
-                println_ref = cp_methodref(cp, &n, "java/io/PrintStream", "println", "(I)V");
-            }
-            buf_u1(&code, 0xb2);
-            buf_u2(&code, field_ref);
-            cg_emit_expr(s->expr, &code, push_int_cb, &emit_ctx);
-            buf_u1(&code, 0xb6);
-            buf_u2(&code, println_ref);
-        } else if (s->kind == ST_RETURN) {
-            cg_emit_expr(s->expr, &code, push_int_cb, &emit_ctx);
-            buf_u1(&code, 0xac);
-            saw_return = 1;
-        } else {
-            cg_emit_expr(s->expr, &code, push_int_cb, &emit_ctx);
-            if (s->slot >= 0 && s->slot <= 3) {
-                buf_u1(&code, (uint8_t)(0x3b + s->slot));
-            } else {
-                buf_u1(&code, 0x36);
-                buf_u1(&code, (uint8_t)s->slot);
-            }
+    CgEnv env;
+    env.opaque = &cctx;
+    env.program = p;
+    env.push_int = push_int_cb;
+    env.push_string = push_string_cb;
+    env.getstatic_out = getstatic_out_cb;
+    env.invoke_println = invoke_println_cb;
+    env.invoke_static = invoke_static_cb;
+
+    for (int i = 0; i < p->method_count; i++) {
+        const IrMethod *m = &p->methods[i];
+        char desc[128];
+        build_descriptor(m, desc, sizeof(desc));
+        mname[i] = cp_utf8(cp, &n, m->name);
+        mdesc[i] = cp_utf8(cp, &n, desc);
+
+        cg_emit_stmts(m, &codes[i], &env);
+        int stack = cg_stmts_stack(m->stmts, m->stmt_count);
+        if (m->return_type == TY_INT &&
+            !cg_stmts_have_return(m->stmts, m->stmt_count)) {
+            emit_int_push(cp, &n, &codes[i], 0);
+            buf_u1(&codes[i], 0xac);
+            if (stack < 1) stack = 1;
         }
+        if (m->return_type == TY_VOID) buf_u1(&codes[i], 0xb1);
+        mstack[i] = (uint16_t)stack;
+        mlocals[i] = (uint16_t)(m->locals.base + m->locals.count);
     }
-    if (p->method.returns_int && !saw_return) {
-        emit_int_push(cp, &n, &code, 0);
-        buf_u1(&code, 0xac);
-        if (max_stack < 1) max_stack = 1;
+
+    if (cg_had_error()) {
+        for (int i = 0; i < IR_MAX_METHODS; i++) buf_free(&codes[i]);
+        for (int i = 1; i < n; i++) free(cp[i].text);
+        return -1;
     }
-    if (!p->method.returns_int) buf_u1(&code, 0xb1);
 
     buf_u4(out, 0xCAFEBABEu);
     buf_u2(out, 0);
-    buf_u2(out, 52);
+    /* 临时降级到 Java 5：带分支的方法在 major>=50 时需要 StackMapTable，
+       等实现该属性后再恢复为 52。Java 17 仍能加载并执行 major 49。 */
+    buf_u2(out, 49);
     buf_u2(out, (uint16_t)n);
     for (int i = 1; i < n; i++) {
         CpItem *e = &cp[i];
@@ -208,19 +299,20 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     buf_u2(out, super_class);
     buf_u2(out, 0);
     buf_u2(out, 0);
-    buf_u2(out, 2);
+    buf_u2(out, (uint16_t)(1 + p->method_count));
 
     uint8_t init_code[5] = {0x2a, 0xb7, (uint8_t)(init_ref >> 8), (uint8_t)init_ref, 0xb1};
     emit_method(out, ACC_PUBLIC, init_name, void_desc, code_attr, 1, 1,
                 init_code, (uint16_t)sizeof(init_code));
-    uint16_t max_locals = (uint16_t)(p->method.locals.base + p->method.locals.count);
-    emit_method(out, ACC_PUBLIC | ACC_STATIC, main_name, main_desc, code_attr,
-                (uint16_t)max_stack, max_locals,
-                code.data, (uint16_t)code.len);
+
+    for (int i = 0; i < p->method_count; i++) {
+        emit_method(out, ACC_PUBLIC | ACC_STATIC, mname[i], mdesc[i], code_attr,
+                    mstack[i], mlocals[i], codes[i].data, (uint16_t)codes[i].len);
+    }
 
     buf_u2(out, 0);
 
-    buf_free(&code);
+    for (int i = 0; i < IR_MAX_METHODS; i++) buf_free(&codes[i]);
     for (int i = 1; i < n; i++) free(cp[i].text);
     (void)code_attr;
     return 0;
