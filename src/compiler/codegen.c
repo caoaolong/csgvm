@@ -3,13 +3,29 @@
 #include <string.h>
 
 static int g_error;
+static const char *g_src = "<input>";
+static int g_line = 0;
+static int g_col = 0;
 
 void cg_reset_error(void) { g_error = 0; }
 int cg_had_error(void) { return g_error; }
+void cg_set_source(const char *src_name) {
+    g_src = src_name ? src_name : "<input>";
+}
 
 static void type_error(const char *msg) {
-    fprintf(stderr, "csgc: %s\n", msg);
+    fprintf(stderr, "%s:%d:%d: error: %s\n", g_src, g_line, g_col, msg);
     g_error = 1;
+}
+
+void cg_error_at(int line, int col, const char *msg) {
+    int saved_line = g_line;
+    int saved_col = g_col;
+    g_line = line;
+    g_col = col;
+    type_error(msg);
+    g_line = saved_line;
+    g_col = saved_col;
 }
 
 const IrMethod *cg_find_method(const IrProgram *program, const char *name) {
@@ -29,6 +45,7 @@ static int is_int_type(IrType type) {
 }
 
 IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *method) {
+    (void)method;
     if (!e) return TY_VOID;
     switch (e->kind) {
         case EX_INT:
@@ -43,11 +60,7 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
         case EX_STRING:
             return TY_STRING;
         case EX_LOCAL:
-            if (method && e->u.slot >= method->locals.base) {
-                int idx = e->u.slot - method->locals.base;
-                if (idx >= 0 && idx < method->locals.count) return method->locals.types[idx];
-            }
-            return TY_INT;
+            return e->local_type;   /* 解析期已确定 */
         case EX_CALL: {
             const IrMethod *callee = cg_find_method(program, e->u.call.name);
             return callee ? callee->return_type : TY_INT;
@@ -116,14 +129,29 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
     return max;
 }
 
-int cg_stmts_have_return(const IrStmt *stmts, int count) {
+static int stmt_always_returns(const IrStmt *s) {
+    switch (s->kind) {
+        case ST_RETURN:
+            return 1;
+        case ST_IF:
+            if (s->then_block.count == 0 || s->else_block.count == 0) return 0;
+            return cg_stmts_always_return(s->then_block.items, s->then_block.count) &&
+                   cg_stmts_always_return(s->else_block.items, s->else_block.count);
+        case ST_BLOCK:
+            return cg_stmts_always_return(s->then_block.items, s->then_block.count);
+        case ST_WHILE:
+            /* 语言目前没有 break/continue，字面 true 的循环不会走到块末尾。
+               等实现 break 后，这里必须重新判定。 */
+            if (s->expr && s->expr->kind == EX_BOOL && s->expr->u.int_value == 1) return 1;
+            return 0;
+        default:
+            return 0;
+    }
+}
+
+int cg_stmts_always_return(const IrStmt *stmts, int count) {
     for (int i = 0; i < count; i++) {
-        const IrStmt *s = &stmts[i];
-        if (s->kind == ST_RETURN) return 1;
-        if (s->kind == ST_IF || s->kind == ST_WHILE || s->kind == ST_BLOCK) {
-            if (cg_stmts_have_return(s->then_block.items, s->then_block.count)) return 1;
-            if (cg_stmts_have_return(s->else_block.items, s->else_block.count)) return 1;
-        }
+        if (stmt_always_returns(&stmts[i])) return 1;
     }
     return 0;
 }
@@ -324,6 +352,8 @@ static void emit_stmts(const IrStmt *stmts, int count, Buffer *code,
 
 static void emit_stmt(const IrStmt *s, Buffer *code,
                       const CgEnv *env, const IrMethod *method) {
+    g_line = s->line;
+    g_col = s->col;
     switch (s->kind) {
         case ST_PRINT: {
             IrType type = cg_expr_type(s->expr, env->program, method);
@@ -342,11 +372,7 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             break;
         case ST_DECL:
         case ST_ASSIGN: {
-            IrType want = TY_INT;
-            if (method) {
-                int idx = s->slot - method->locals.base;
-                if (idx >= 0 && idx < method->locals.count) want = method->locals.types[idx];
-            }
+            IrType want = s->type;
             IrType got = cg_expr_type(s->expr, env->program, method);
             if (want == got || (is_int_type(want) && is_int_type(got))) {
                 emit_expr(s->expr, code, env, method);

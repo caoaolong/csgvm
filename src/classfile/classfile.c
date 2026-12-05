@@ -84,20 +84,30 @@ static const char *type_descriptor(IrType type) {
     }
 }
 
-static void build_descriptor(const IrMethod *m, char *buf, size_t cap) {
+static char *build_descriptor(const IrMethod *m) {
+    size_t need = 3; /* '(' ')' '\0' */
+    for (int i = 0; i < m->param_count; i++) {
+        need += strlen(type_descriptor(m->params[i].type));
+    }
+    need += strlen(type_descriptor(m->return_type));
+
+    char *buf = malloc(need);
+    if (!buf) return NULL;
     size_t at = 0;
-    int n = snprintf(buf, cap, "(");
-    if (n > 0) at = (size_t)n;
-    for (int i = 0; i < m->param_count && at < cap; i++) {
-        n = snprintf(buf + at, cap - at, "%s", type_descriptor(m->params[i].type));
-        if (n <= 0) break;
-        at += (size_t)n;
+    buf[at++] = '(';
+    for (int i = 0; i < m->param_count; i++) {
+        const char *d = type_descriptor(m->params[i].type);
+        size_t len = strlen(d);
+        memcpy(buf + at, d, len);
+        at += len;
     }
-    if (at < cap) {
-        n = snprintf(buf + at, cap - at, ")%s", type_descriptor(m->return_type));
-        if (n > 0) at += (size_t)n;
-    }
-    (void)at;
+    buf[at++] = ')';
+    const char *ret = type_descriptor(m->return_type);
+    size_t rlen = strlen(ret);
+    memcpy(buf + at, ret, rlen);
+    at += rlen;
+    buf[at] = 0;
+    return buf;
 }
 
 static void emit_method(Buffer *b, uint16_t access, uint16_t name, uint16_t desc,
@@ -188,9 +198,10 @@ static void invoke_println_cb(void *ctx, Buffer *code, IrType type) {
 
 static void invoke_static_cb(void *ctx, Buffer *code, const IrMethod *method) {
     CgCtx *c = ctx;
-    char desc[128];
-    build_descriptor(method, desc, sizeof(desc));
+    char *desc = build_descriptor(method);
+    if (!desc) return;
     uint16_t ref = cp_methodref(c->cp, c->n, c->class_name, method->name, desc);
+    free(desc);
     buf_u1(code, 0xb8);
     buf_u2(code, ref);
 }
@@ -207,12 +218,18 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     uint16_t void_desc = cp_utf8(cp, &n, "()V");
     uint16_t init_ref = cp_methodref(cp, &n, "java/lang/Object", "<init>", "()V");
 
-    uint16_t mname[IR_MAX_METHODS];
-    uint16_t mdesc[IR_MAX_METHODS];
-    uint16_t mstack[IR_MAX_METHODS];
-    uint16_t mlocals[IR_MAX_METHODS];
-    Buffer codes[IR_MAX_METHODS];
-    for (int i = 0; i < IR_MAX_METHODS; i++) buf_init(&codes[i]);
+    int count = p->method_count;
+    uint16_t *mname = calloc((size_t)count + 1, sizeof(*mname));
+    uint16_t *mdesc = calloc((size_t)count + 1, sizeof(*mdesc));
+    uint16_t *mstack = calloc((size_t)count + 1, sizeof(*mstack));
+    uint16_t *mlocals = calloc((size_t)count + 1, sizeof(*mlocals));
+    Buffer *codes = calloc((size_t)count + 1, sizeof(*codes));
+    if (!mname || !mdesc || !mstack || !mlocals || !codes) {
+        free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
+        for (int i = 1; i < n; i++) free(cp[i].text);
+        return -1;
+    }
+    for (int i = 0; i < count; i++) buf_init(&codes[i]);
 
     CgCtx cctx;
     cctx.cp = cp;
@@ -224,6 +241,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     cctx.println_bool_ref = 0;
 
     cg_reset_error();
+    cg_set_source(p->src_name);
 
     CgEnv env;
     env.opaque = &cctx;
@@ -236,27 +254,37 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
 
     for (int i = 0; i < p->method_count; i++) {
         const IrMethod *m = &p->methods[i];
-        char desc[128];
-        build_descriptor(m, desc, sizeof(desc));
+        char *desc = build_descriptor(m);
+        if (!desc) {
+            cg_error_at(m->line, m->col, "out of memory");
+            break;
+        }
         mname[i] = cp_utf8(cp, &n, m->name);
         mdesc[i] = cp_utf8(cp, &n, desc);
+        free(desc);
 
         cg_emit_stmts(m, &codes[i], &env);
         int stack = cg_stmts_stack(m->stmts, m->stmt_count);
-        if (m->return_type == TY_INT &&
-            !cg_stmts_have_return(m->stmts, m->stmt_count)) {
+        if (m->return_type != TY_VOID &&
+            !cg_stmts_always_return(m->stmts, m->stmt_count)) {
+            cg_error_at(m->line, m->col, "missing return statement");
+            /* 报错后仍补一个 return，避免生成的字节码越界（文件不会写出） */
             emit_int_push(cp, &n, &codes[i], 0);
             buf_u1(&codes[i], 0xac);
             if (stack < 1) stack = 1;
         }
         if (m->return_type == TY_VOID) buf_u1(&codes[i], 0xb1);
         mstack[i] = (uint16_t)stack;
-        mlocals[i] = (uint16_t)(m->locals.base + m->locals.count);
+        mlocals[i] = (uint16_t)(m->locals.base +
+                                (m->locals.max_count > m->locals.count
+                                     ? m->locals.max_count
+                                     : m->locals.count));
     }
 
     if (cg_had_error()) {
-        for (int i = 0; i < IR_MAX_METHODS; i++) buf_free(&codes[i]);
+        for (int i = 0; i < count; i++) buf_free(&codes[i]);
         for (int i = 1; i < n; i++) free(cp[i].text);
+        free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
         return -1;
     }
 
@@ -312,7 +340,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
 
     buf_u2(out, 0);
 
-    for (int i = 0; i < IR_MAX_METHODS; i++) buf_free(&codes[i]);
+    for (int i = 0; i < count; i++) buf_free(&codes[i]);
+    free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
     for (int i = 1; i < n; i++) free(cp[i].text);
     (void)code_attr;
     return 0;

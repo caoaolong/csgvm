@@ -16,11 +16,14 @@ typedef struct {
 
 void cg_reset_error(void);
 int cg_had_error(void);
+void cg_set_source(const char *src_name);
+void cg_error_at(int line, int col, const char *msg);
 const IrMethod *cg_find_method(const IrProgram *program, const char *name);
 IrType cg_expr_type(const IrExpr *expr, const IrProgram *program, const IrMethod *method);
 void cg_emit_stmts(const IrMethod *method, Buffer *code, const CgEnv *env);
 int cg_expr_stack(const IrExpr *expr);
 int cg_stmts_stack(const IrStmt *stmts, int count);
-int cg_stmts_have_return(const IrStmt *stmts, int count);
+/* 该语句块是否在所有执行路径上都 return（不会走到块末尾） */
+int cg_stmts_always_return(const IrStmt *stmts, int count);
 
 #endif

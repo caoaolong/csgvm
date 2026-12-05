@@ -3,14 +3,6 @@
 
 #include <stdint.h>
 
-#define IR_MAX_STMTS 64
-#define IR_MAX_LOCALS 64
-#define IR_MAX_NAME 64
-#define IR_MAX_TEXT 128
-#define IR_MAX_EXPR_NODES 512
-#define IR_MAX_METHODS 16
-#define IR_MAX_PARAMS 8
-
 typedef enum {
     EX_INT,
     EX_STRING,
@@ -54,18 +46,20 @@ typedef enum {
     TY_BOOL
 } IrType;
 
+/* 字符串字段由 IR 拥有，ir_free 统一释放 */
 typedef struct IrExpr IrExpr;
 struct IrExpr {
     IrExprKind kind;
+    IrType local_type;   /* EX_LOCAL 的静态类型，解析期已确定 */
     union {
         int32_t int_value;
-        char string[IR_MAX_TEXT];
+        char *string;
         int slot;
         struct { IrBinOp op; IrExpr *lhs, *rhs; } bin;
         struct { IrCmpOp op; IrExpr *lhs, *rhs; } cmp;
         struct { IrLogicOp op; IrExpr *lhs, *rhs; } logic;
         IrExpr *operand;
-        struct { char name[IR_MAX_NAME]; IrExpr **args; int arg_count; } call;
+        struct { char *name; IrExpr **args; int arg_count; } call;
     } u;
 };
 
@@ -89,37 +83,50 @@ typedef struct {
 struct IrStmt {
     IrStmtKind kind;
     int slot;
+    IrType type;      /* 声明/赋值的目标类型 */
+    int line;
+    int col;
     IrExpr *expr;
     IrBlock then_block;
     IrBlock else_block;
 };
 
 typedef struct {
-    char names[IR_MAX_LOCALS][IR_MAX_NAME];
-    IrType types[IR_MAX_LOCALS];
-    int count;
+    char **names;
+    IrType *types;
+    int count;        /* 当前作用域链可见的变量数 */
+    int max_count;    /* 历史峰值，用于 max_locals */
+    int cap;
     int base;
 } IrLocals;
 
 typedef struct {
-    char name[IR_MAX_NAME];
+    char *name;
     IrType type;
 } IrParam;
 
 typedef struct {
-    char name[IR_MAX_NAME];
+    char *name;
+    int line;
+    int col;
     IrType return_type;
-    IrParam params[IR_MAX_PARAMS];
+    IrParam *params;
     int param_count;
     IrLocals locals;
-    IrStmt stmts[IR_MAX_STMTS];
+    IrStmt *stmts;
     int stmt_count;
 } IrMethod;
 
 typedef struct {
-    char class_name[128];
-    IrMethod methods[IR_MAX_METHODS];
+    char *class_name;
+    const char *src_name;
+    IrMethod *methods;
     int method_count;
 } IrProgram;
+
+/* 表达式统一由 IR 分配 */
+IrExpr *ir_alloc_expr(void);
+/* 深释放整棵程序树，传 NULL 安全 */
+void ir_free(IrProgram *program);
 
 #endif

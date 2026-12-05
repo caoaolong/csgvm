@@ -1,0 +1,82 @@
+#include "ir.h"
+#include <stdlib.h>
+#include <string.h>
+
+static IrExpr **g_exprs;
+static int g_expr_count;
+static int g_expr_cap;
+
+IrExpr *ir_alloc_expr(void) {
+    if (g_expr_count >= g_expr_cap) {
+        int cap = g_expr_cap ? g_expr_cap * 2 : 256;
+        IrExpr **tmp = realloc(g_exprs, (size_t)cap * sizeof(*tmp));
+        if (!tmp) return NULL;
+        g_exprs = tmp;
+        g_expr_cap = cap;
+    }
+    IrExpr *e = calloc(1, sizeof(*e));
+    if (!e) return NULL;
+    g_exprs[g_expr_count++] = e;
+    return e;
+}
+
+static void free_expr(IrExpr *e) {
+    if (!e) return;
+    switch (e->kind) {
+        case EX_STRING:
+            free(e->u.string);
+            break;
+        case EX_CALL:
+            free(e->u.call.name);
+            free(e->u.call.args);
+            break;
+        default:
+            break;
+    }
+}
+
+static void free_block(IrBlock *b) {
+    if (!b) return;
+    for (int i = 0; i < b->count; i++) {
+        free_block(&b->items[i].then_block);
+        free_block(&b->items[i].else_block);
+    }
+    free(b->items);
+    b->items = NULL;
+    b->count = 0;
+}
+
+static void free_method(IrMethod *m) {
+    if (!m) return;
+    free(m->name);
+    for (int i = 0; i < m->param_count; i++) free(m->params[i].name);
+    free(m->params);
+    for (int i = 0; i < m->locals.max_count && m->locals.names; i++) {
+        free(m->locals.names[i]);
+    }
+    free(m->locals.names);
+    free(m->locals.types);
+    for (int i = 0; i < m->stmt_count; i++) {
+        free_block(&m->stmts[i].then_block);
+        free_block(&m->stmts[i].else_block);
+    }
+    free(m->stmts);
+}
+
+void ir_free(IrProgram *program) {
+    if (!program) return;
+    for (int i = 0; i < g_expr_count; i++) free_expr(g_exprs[i]);
+    free(g_exprs);
+    g_exprs = NULL;
+    g_expr_count = 0;
+    g_expr_cap = 0;
+
+    if (program->methods) {
+        for (int i = 0; i < program->method_count; i++) free_method(&program->methods[i]);
+        free(program->methods);
+    }
+    free(program->class_name);
+    program->class_name = NULL;
+    program->methods = NULL;
+    program->method_count = 0;
+}

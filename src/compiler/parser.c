@@ -3,23 +3,31 @@
 #include <stdlib.h>
 #include <string.h>
 
-static IrExpr g_nodes[IR_MAX_EXPR_NODES];
-static int g_used;
-
 static IrExpr *new_node(IrExprKind kind) {
-    if (g_used >= IR_MAX_EXPR_NODES) return NULL;
-    IrExpr *e = &g_nodes[g_used++];
-    memset(e, 0, sizeof(*e));
+    IrExpr *e = ir_alloc_expr();
+    if (!e) return NULL;
     e->kind = kind;
     return e;
+}
+
+static char *dup_text(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
 }
 
 typedef struct {
     const Token *t;
     int n;
     int pos;
+    const char *src_name;
     IrProgram *p;
     IrMethod *method;
+    int *marks;      /* locals.count at each enclosing block entry */
+    int mark_count;
+    int mark_cap;
     int failed;
 } Parser;
 
@@ -51,14 +59,28 @@ static int accept2(Parser *ps, const char *a, const char *b) {
     return 1;
 }
 
-static void fail(Parser *ps, const char *msg) {
+static const Token *cur_tok(const Parser *ps) {
+    int i = ps->pos < ps->n ? ps->pos : ps->n - 1;
+    if (i < 0) i = 0;
+    return &ps->t[i];
+}
+
+static void fail_at(Parser *ps, int line, int col, const char *msg) {
     if (ps->failed) return;
-    fprintf(stderr, "csgc: parse error at token %d: %s\n", ps->pos, msg);
+    fprintf(stderr, "%s:%d:%d: error: %s\n", ps->src_name, line, col, msg);
     ps->failed = 1;
 }
 
+static void fail(Parser *ps, const char *msg) {
+    const Token *t = cur_tok(ps);
+    fail_at(ps, t->line, t->col, msg);
+}
+
 static void expect(Parser *ps, const char *s) {
-    if (!accept(ps, s)) fail(ps, s);
+    if (accept(ps, s)) return;
+    char msg[96];
+    snprintf(msg, sizeof(msg), "expected '%s'", s);
+    fail(ps, msg);
 }
 
 static int find_tok(const Token *t, int n, const char *s, int from) {
@@ -69,29 +91,76 @@ static int find_tok(const Token *t, int n, const char *s, int from) {
     return -1;
 }
 
+/* 反向扫描：内层作用域的同名变量优先，实现遮蔽语义 */
 static int locals_find(IrLocals *l, const char *name) {
-    for (int i = 0; i < l->count; i++) {
+    for (int i = l->count - 1; i >= 0; i--) {
         if (strcmp(l->names[i], name) == 0) return l->base + i;
     }
     return -1;
 }
 
-static int locals_add(Parser *ps, const char *name, IrType type) {
-    IrLocals *l = &ps->method->locals;
-    int existing = locals_find(l, name);
-    if (existing >= 0) return existing;
-    if (l->count >= IR_MAX_LOCALS || strlen(name) >= IR_MAX_NAME) {
-        fail(ps, "too many locals");
-        return -1;
-    }
-    snprintf(l->names[l->count], IR_MAX_NAME, "%s", name);
-    l->types[l->count] = type;
-    return l->base + l->count++;
+/* 当前作用域的起始下标：由作用域栈顶给出 */
+static int scope_start(const Parser *ps) {
+    int m = ps->mark_count;
+    return m > 0 ? ps->marks[m - 1] : 0;
 }
 
-static void decode_string(const char *tok, char *out, size_t cap) {
+static int scope_push(Parser *ps, int mark) {
+    if (ps->mark_count >= ps->mark_cap) {
+        int cap = ps->mark_cap ? ps->mark_cap * 2 : 16;
+        int *tmp = realloc(ps->marks, (size_t)cap * sizeof(*tmp));
+        if (!tmp) return -1;
+        ps->marks = tmp;
+        ps->mark_cap = cap;
+    }
+    ps->marks[ps->mark_count++] = mark;
+    return 0;
+}
+
+static void scope_pop(Parser *ps) {
+    if (ps->mark_count <= 0) return;
+    ps->method->locals.count = ps->marks[--ps->mark_count];
+}
+
+static int locals_add(Parser *ps, const char *name, IrType type) {
+    IrLocals *l = &ps->method->locals;
+    int from = scope_start(ps);
+    for (int i = from; i < l->count; i++) {
+        if (strcmp(l->names[i], name) == 0) {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "variable '%s' is already defined in this scope", name);
+            fail(ps, msg);
+            return -1;
+        }
+    }
+    if (l->count >= l->cap) {
+        int cap = l->cap ? l->cap * 2 : 8;
+        char **names = realloc(l->names, (size_t)cap * sizeof(*names));
+        if (!names) { fail(ps, "out of memory"); return -1; }
+        l->names = names;
+        IrType *types = realloc(l->types, (size_t)cap * sizeof(*types));
+        if (!types) { fail(ps, "out of memory"); return -1; }
+        l->types = types;
+        for (int i = l->cap; i < cap; i++) l->names[i] = NULL;
+        l->cap = cap;
+    }
+    free(l->names[l->count]);
+    l->names[l->count] = dup_text(name);
+    if (!l->names[l->count]) { fail(ps, "out of memory"); return -1; }
+    l->types[l->count] = type;
+    l->count++;
+    if (l->count > l->max_count) l->max_count = l->count;
+    return l->base + l->count - 1;
+}
+
+static char *decode_string(const char *tok) {
     const char *p = tok;
+    if (!p) return NULL;
     if (*p == '"') p++;
+    size_t cap = strlen(p) + 1;
+    char *out = malloc(cap);
+    if (!out) return NULL;
     size_t k = 0;
     while (*p && k + 1 < cap) {
         if (*p == '"') break;
@@ -101,6 +170,7 @@ static void decode_string(const char *tok, char *out, size_t cap) {
                 case 'n': out[k++] = '\n'; break;
                 case 't': out[k++] = '\t'; break;
                 case 'r': out[k++] = '\r'; break;
+                case '0': out[k++] = '\0'; break;
                 default: out[k++] = *p; break;
             }
             p++;
@@ -109,6 +179,7 @@ static void decode_string(const char *tok, char *out, size_t cap) {
         }
     }
     out[k] = 0;
+    return out;
 }
 
 static IrExpr *make_bin(IrBinOp op, IrExpr *lhs, IrExpr *rhs) {
@@ -140,34 +211,35 @@ static IrExpr *parse_primary(Parser *ps) {
     if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_LITERAL &&
         ps->t[ps->pos].text[0] == '"') {
         IrExpr *e = new_node(EX_STRING);
-        if (!e) { fail(ps, "too many AST nodes"); return NULL; }
-        decode_string(ps->t[ps->pos].text, e->u.string, IR_MAX_TEXT);
+        if (!e) { fail(ps, "out of memory"); return NULL; }
+        e->u.string = decode_string(ps->t[ps->pos].text);
+        if (!e->u.string) { fail(ps, "out of memory"); return NULL; }
         ps->pos++;
         return e;
     }
     if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_NUMBER) {
         IrExpr *e = new_node(EX_INT);
-        if (!e) { fail(ps, "too many AST nodes"); return NULL; }
+        if (!e) { fail(ps, "out of memory"); return NULL; }
         e->u.int_value = (int32_t)strtol(ps->t[ps->pos].text, NULL, 10);
         ps->pos++;
         return e;
     }
     if (cur_is(ps, "true") || cur_is(ps, "false")) {
         IrExpr *e = new_node(EX_BOOL);
-        if (!e) { fail(ps, "too many AST nodes"); return NULL; }
+        if (!e) { fail(ps, "out of memory"); return NULL; }
         e->u.int_value = cur_is(ps, "true") ? 1 : 0;
         ps->pos++;
         return e;
     }
     if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
-        char name[IR_MAX_NAME];
-        snprintf(name, sizeof(name), "%s", ps->t[ps->pos].text);
+        const char *name = ps->t[ps->pos].text;
 
         if (tok_is(ps, ps->pos + 1, "(")) {
             ps->pos += 2;
             IrExpr *e = new_node(EX_CALL);
-            if (!e) { fail(ps, "too many AST nodes"); return NULL; }
-            snprintf(e->u.call.name, IR_MAX_NAME, "%s", name);
+            if (!e) { fail(ps, "out of memory"); return NULL; }
+            e->u.call.name = dup_text(name);
+            if (!e->u.call.name) { fail(ps, "out of memory"); return NULL; }
             e->u.call.args = NULL;
             e->u.call.arg_count = 0;
             int cap = 0;
@@ -193,8 +265,12 @@ static IrExpr *parse_primary(Parser *ps) {
             return NULL;
         }
         IrExpr *e = new_node(EX_LOCAL);
-        if (!e) { fail(ps, "too many AST nodes"); return NULL; }
+        if (!e) { fail(ps, "out of memory"); return NULL; }
         e->u.slot = slot;
+        int idx = slot - ps->method->locals.base;
+        e->local_type = (idx >= 0 && idx < ps->method->locals.count)
+                            ? ps->method->locals.types[idx]
+                            : TY_INT;
         ps->pos++;
         return e;
     }
@@ -208,7 +284,7 @@ static IrExpr *parse_unary(Parser *ps) {
         IrExpr *operand = parse_unary(ps);
         if (!operand) return NULL;
         IrExpr *e = new_node(EX_NEG);
-        if (!e) { fail(ps, "too many AST nodes"); return NULL; }
+        if (!e) { fail(ps, "out of memory"); return NULL; }
         e->u.operand = operand;
         return e;
     }
@@ -216,7 +292,7 @@ static IrExpr *parse_unary(Parser *ps) {
         IrExpr *operand = parse_unary(ps);
         if (!operand) return NULL;
         IrExpr *e = new_node(EX_NOT);
-        if (!e) { fail(ps, "too many AST nodes"); return NULL; }
+        if (!e) { fail(ps, "out of memory"); return NULL; }
         e->u.operand = operand;
         return e;
     }
@@ -235,7 +311,7 @@ static IrExpr *parse_mul(Parser *ps) {
         IrExpr *rhs = parse_unary(ps);
         if (!rhs) return NULL;
         e = make_bin(op, e, rhs);
-        if (!e) { fail(ps, "too many AST nodes"); return NULL; }
+        if (!e) { fail(ps, "out of memory"); return NULL; }
     }
     return e;
 }
@@ -250,7 +326,7 @@ static IrExpr *parse_add(Parser *ps) {
         IrExpr *rhs = parse_mul(ps);
         if (!rhs) return NULL;
         e = make_bin(op, e, rhs);
-        if (!e) { fail(ps, "too many AST nodes"); return NULL; }
+        if (!e) { fail(ps, "out of memory"); return NULL; }
     }
     return e;
 }
@@ -269,7 +345,7 @@ static IrExpr *parse_cmp(Parser *ps) {
         IrExpr *rhs = parse_add(ps);
         if (!rhs) return NULL;
         e = make_cmp(op, e, rhs);
-        if (!e) { fail(ps, "too many AST nodes"); return NULL; }
+        if (!e) { fail(ps, "out of memory"); return NULL; }
     }
     return e;
 }
@@ -283,7 +359,7 @@ static IrExpr *parse_logic_and(Parser *ps) {
         IrExpr *rhs = parse_cmp(ps);
         if (!rhs) return NULL;
         IrExpr *n = new_node(EX_LOGIC);
-        if (!n) { fail(ps, "too many AST nodes"); return NULL; }
+        if (!n) { fail(ps, "out of memory"); return NULL; }
         n->u.logic.op = op;
         n->u.logic.lhs = e;
         n->u.logic.rhs = rhs;
@@ -301,7 +377,7 @@ static IrExpr *parse_logic_or(Parser *ps) {
         IrExpr *rhs = parse_logic_and(ps);
         if (!rhs) return NULL;
         IrExpr *n = new_node(EX_LOGIC);
-        if (!n) { fail(ps, "too many AST nodes"); return NULL; }
+        if (!n) { fail(ps, "out of memory"); return NULL; }
         n->u.logic.op = op;
         n->u.logic.lhs = e;
         n->u.logic.rhs = rhs;
@@ -323,6 +399,18 @@ static int at_println(Parser *ps) {
 static void parse_stmt(Parser *ps, IrStmt *out) {
     memset(out, 0, sizeof(*out));
     out->slot = -1;
+    const Token *t = cur_tok(ps);
+    out->line = t->line;
+    out->col = t->col;
+
+    if (t->kind == TK_EOF) {
+        fail(ps, "unexpected end of file");
+        return;
+    }
+    if (cur_is(ps, "}")) {
+        fail(ps, "unexpected '}'");
+        return;
+    }
 
     if (at_println(ps)) {
         ps->pos += 6;
@@ -397,8 +485,7 @@ static void parse_stmt(Parser *ps, IrStmt *out) {
             fail(ps, "expected variable name");
             return;
         }
-        char name[IR_MAX_NAME];
-        snprintf(name, sizeof(name), "%s", ps->t[ps->pos].text);
+        const char *name = ps->t[ps->pos].text;
         ps->pos++;
         if (!accept(ps, "=")) { fail(ps, "expected '=' in declaration"); return; }
         IrExpr *e = parse_expr(ps);
@@ -408,6 +495,7 @@ static void parse_stmt(Parser *ps, IrStmt *out) {
         if (ps->failed) return;
         out->kind = ST_DECL;
         out->slot = slot;
+        out->type = TY_BOOL;
         out->expr = e;
         return;
     }
@@ -432,8 +520,7 @@ static void parse_stmt(Parser *ps, IrStmt *out) {
             fail(ps, "expected variable name");
             return;
         }
-        char name[IR_MAX_NAME];
-        snprintf(name, sizeof(name), "%s", ps->t[ps->pos].text);
+        const char *name = ps->t[ps->pos].text;
         ps->pos++;
         if (!accept(ps, "=")) {
             fail(ps, "expected '=' in declaration");
@@ -446,30 +533,40 @@ static void parse_stmt(Parser *ps, IrStmt *out) {
         if (ps->failed) return;
         out->kind = ST_DECL;
         out->slot = slot;
+        out->type = type;
         out->expr = e;
         return;
     }
 
     if (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
         tok_is(ps, ps->pos + 1, "=")) {
-        char name[IR_MAX_NAME];
-        snprintf(name, sizeof(name), "%s", ps->t[ps->pos].text);
-        ps->pos += 2;
-        IrExpr *e = parse_expr(ps);
-        if (ps->failed) return;
-        accept(ps, ";");
+        const char *name = ps->t[ps->pos].text;
         int slot = locals_find(&ps->method->locals, name);
         if (slot < 0) {
             fail(ps, "assignment to undeclared variable");
             return;
         }
+        ps->pos += 2;
+        IrExpr *e = parse_expr(ps);
+        if (ps->failed) return;
+        accept(ps, ";");
         out->kind = ST_ASSIGN;
         out->slot = slot;
+        out->type = ps->method->locals.types[slot - ps->method->locals.base];
         out->expr = e;
         return;
     }
 
-    fail(ps, "unsupported statement");
+    {
+        char msg[96];
+        const Token *cur = cur_tok(ps);
+        if (cur->kind == TK_IDENT || cur->kind == TK_NUMBER)
+            snprintf(msg, sizeof(msg), "unsupported statement near '%s'", cur->text);
+        else
+            snprintf(msg, sizeof(msg), "unsupported statement near '%s'",
+                     cur->text[0] ? cur->text : lex_kind_name(cur->kind));
+        fail(ps, msg);
+    }
 }
 
 static void block_append(IrBlock *b, IrStmt *s) {
@@ -482,6 +579,14 @@ static void block_append(IrBlock *b, IrStmt *s) {
 static void parse_for(Parser *ps, IrStmt *out) {
     ps->pos++;                 /* for */
     expect(ps, "(");
+    if (ps->failed) return;
+
+    /* for 自带一层作用域：循环变量在循环结束后不可见 */
+    int mark = ps->method->locals.count;
+    if (scope_push(ps, mark) != 0) {
+        fail(ps, "out of memory");
+        return;
+    }
 
     IrBlock pre = {0};
     IrStmt init_stmt;
@@ -528,6 +633,8 @@ static void parse_for(Parser *ps, IrStmt *out) {
     loop.then_block = body;
 
     block_append(&pre, &loop);
+    if (update.items) free(update.items);
+    scope_pop(ps);
     out->kind = ST_BLOCK;
     out->expr = NULL;
     out->then_block = pre;
@@ -541,6 +648,12 @@ static IrBlock parse_block(Parser *ps) {
 
     if (!accept(ps, "{")) {
         fail(ps, "expected '{'");
+        return b;
+    }
+
+    int mark = ps->method->locals.count;
+    if (scope_push(ps, mark) != 0) {
+        fail(ps, "out of memory");
         return b;
     }
 
@@ -566,6 +679,7 @@ static IrBlock parse_block(Parser *ps) {
         b.items[b.count++] = s;
     }
     expect(ps, "}");
+    scope_pop(ps);
     return b;
 }
 
@@ -605,12 +719,15 @@ static void parse_params(Parser *ps, IrMethod *m) {
             return;
         }
         if (type == TY_VOID) { fail(ps, "void parameter"); return; }
-        if (m->param_count >= IR_MAX_PARAMS) { fail(ps, "too many parameters"); return; }
         if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
             fail(ps, "expected parameter name");
             return;
         }
-        snprintf(m->params[m->param_count].name, IR_MAX_NAME, "%s", ps->t[ps->pos].text);
+        IrParam *params = realloc(m->params, (size_t)(m->param_count + 1) * sizeof(*params));
+        if (!params) { fail(ps, "out of memory"); return; }
+        m->params = params;
+        m->params[m->param_count].name = dup_text(ps->t[ps->pos].text);
+        if (!m->params[m->param_count].name) { fail(ps, "out of memory"); return; }
         m->params[m->param_count].type = type;
         m->param_count++;
         ps->pos++;
@@ -619,27 +736,34 @@ static void parse_params(Parser *ps, IrMethod *m) {
     expect(ps, ")");
 }
 
-int parse_program(const Token *t, int n, IrProgram *p) {
-    g_used = 0;
+int parse_program(const Token *t, int n, const char *src_name, IrProgram *p) {
     memset(p, 0, sizeof(*p));
+    p->src_name = src_name ? src_name : "<input>";
     Parser ps;
     ps.t = t;
     ps.n = n;
     ps.pos = 0;
+    ps.src_name = p->src_name;
     ps.p = p;
     ps.method = NULL;
+    ps.marks = NULL;
+    ps.mark_count = 0;
+    ps.mark_cap = 0;
     ps.failed = 0;
 
     int ci = find_tok(t, n, "class", 0);
     if (ci < 0 || ci + 1 >= n || t[ci + 1].kind != TK_IDENT) {
-        fprintf(stderr, "csgc: parse error: missing class name\n");
+        int line = ci >= 0 && ci < n ? t[ci].line : (n > 0 ? t[n - 1].line : 1);
+        int col = ci >= 0 && ci < n ? t[ci].col : 1;
+        fail_at(&ps, line, col, "missing class declaration");
         return -1;
     }
-    snprintf(p->class_name, sizeof(p->class_name), "%s", t[ci + 1].text);
+    p->class_name = dup_text(t[ci + 1].text);
+    if (!p->class_name) return -1;
 
     int cb = find_tok(t, n, "{", ci + 2);
     if (cb < 0) {
-        fprintf(stderr, "csgc: parse error: missing class body\n");
+        fail_at(&ps, t[ci].line, t[ci].col, "missing class body");
         return -1;
     }
     ps.pos = cb + 1;
@@ -658,17 +782,27 @@ int parse_program(const Token *t, int n, IrProgram *p) {
             continue;
         }
 
-        char name[IR_MAX_NAME];
-        snprintf(name, sizeof(name), "%s", ps.t[ps.pos].text);
+        const char *name = ps.t[ps.pos].text;
+        int name_line = ps.t[ps.pos].line;
+        int name_col = ps.t[ps.pos].col;
         ps.pos++;
 
-        if (p->method_count >= IR_MAX_METHODS) {
-            fail(&ps, "too many methods");
+        IrMethod *methods = realloc(p->methods,
+                                    (size_t)(p->method_count + 1) * sizeof(*methods));
+        if (!methods) {
+            fail(&ps, "out of memory");
             break;
         }
+        p->methods = methods;
         IrMethod *m = &p->methods[p->method_count++];
         memset(m, 0, sizeof(*m));
-        snprintf(m->name, IR_MAX_NAME, "%s", name);
+        m->name = dup_text(name);
+        if (!m->name) {
+            fail(&ps, "out of memory");
+            break;
+        }
+        m->line = name_line;
+        m->col = name_col;
         m->return_type = ret;
 
         parse_params(&ps, m);
@@ -676,24 +810,32 @@ int parse_program(const Token *t, int n, IrProgram *p) {
 
         m->locals.base = 0;
         m->locals.count = m->param_count;
-        for (int i = 0; i < m->param_count; i++) {
-            snprintf(m->locals.names[i], IR_MAX_NAME, "%s", m->params[i].name);
-            m->locals.types[i] = m->params[i].type;
+        m->locals.max_count = m->param_count;
+        m->locals.cap = m->param_count;
+        if (m->param_count > 0) {
+            m->locals.names = calloc((size_t)m->param_count, sizeof(char *));
+            m->locals.types = calloc((size_t)m->param_count, sizeof(IrType));
+            if (!m->locals.names || !m->locals.types) {
+                fail(&ps, "out of memory");
+                break;
+            }
+            for (int i = 0; i < m->param_count; i++) {
+                m->locals.names[i] = dup_text(m->params[i].name);
+                m->locals.types[i] = m->params[i].type;
+            }
         }
 
         ps.method = m;
         IrBlock body = parse_block(&ps);
-        if (!ps.failed) {
-            if (body.count > IR_MAX_STMTS) {
-                fail(&ps, "too many statements");
-            } else if (body.count > 0) {
-                memcpy(m->stmts, body.items, (size_t)body.count * sizeof(IrStmt));
-                m->stmt_count = body.count;
-            }
+        if (!ps.failed && body.count > 0) {
+            m->stmts = body.items;   /* 直接接管所有权，避免逐字节拷贝 */
+            m->stmt_count = body.count;
+            body.items = NULL;
         }
         free(body.items);
     }
 
     if (!ps.failed) expect(&ps, "}");
+    free(ps.marks);
     return ps.failed ? -1 : 0;
 }
