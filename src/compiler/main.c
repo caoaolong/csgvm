@@ -3,12 +3,16 @@
 #include <string.h>
 
 static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s <source.java> [-o output.class]\n", prog);
+    fprintf(stderr,
+            "usage: %s <source.java> [-o output.class] [--ir]\n"
+            "  --ir  同时导出 IR 树的 JSON（与 .class 同名，后缀改为 .json）\n",
+            prog);
 }
 
 int main(int argc, char **argv) {
     const char *src = NULL;
     const char *out = NULL;
+    int dump_ir = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -20,6 +24,8 @@ int main(int argc, char **argv) {
                 return 1;
             }
             out = argv[++i];
+        } else if (strcmp(argv[i], "--ir") == 0) {
+            dump_ir = 1;
         } else if (!src) {
             src = argv[i];
         } else {
@@ -32,5 +38,5 @@ int main(int argc, char **argv) {
         usage(argv[0]);
         return 1;
     }
-    return compile_source_to_class(src, out) == 0 ? 0 : 1;
+    return compile_source_to_class(src, out, dump_ir) == 0 ? 0 : 1;
 }

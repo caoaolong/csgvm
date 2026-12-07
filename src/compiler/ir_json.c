@@ -1,0 +1,278 @@
+/* IR 树 -> JSON。
+   第三方库：cJSON v1.7.18（third_party/cJSON，MIT 许可证）。
+   枚举一律输出可读名称，运算符直接输出符号，便于阅读与 diff。 */
+#include "ir_json.h"
+#include "cJSON.h"
+
+static const char *safe(const char *s) { return s ? s : ""; }
+
+static const char *type_name(IrType t) {
+    switch (t) {
+        case TY_VOID:         return "void";
+        case TY_INT:          return "int";
+        case TY_STRING:       return "String";
+        case TY_STRING_ARRAY: return "String[]";
+        case TY_INT_ARRAY:    return "int[]";
+        case TY_BOOL:         return "boolean";
+        default:              return "unknown";
+    }
+}
+
+static const char *expr_kind_name(IrExprKind k) {
+    switch (k) {
+        case EX_INT:          return "EX_INT";
+        case EX_STRING:       return "EX_STRING";
+        case EX_LOCAL:        return "EX_LOCAL";
+        case EX_BIN:          return "EX_BIN";
+        case EX_NEG:          return "EX_NEG";
+        case EX_CMP:          return "EX_CMP";
+        case EX_CALL:         return "EX_CALL";
+        case EX_BOOL:         return "EX_BOOL";
+        case EX_NOT:          return "EX_NOT";
+        case EX_LOGIC:        return "EX_LOGIC";
+        case EX_NEW_ARRAY:    return "EX_NEW_ARRAY";
+        case EX_ARRAY_LOAD:   return "EX_ARRAY_LOAD";
+        case EX_ARRAY_LENGTH: return "EX_ARRAY_LENGTH";
+        default:              return "UNKNOWN";
+    }
+}
+
+static const char *stmt_kind_name(IrStmtKind k) {
+    switch (k) {
+        case ST_RETURN:      return "ST_RETURN";
+        case ST_PRINT:       return "ST_PRINT";
+        case ST_DECL:        return "ST_DECL";
+        case ST_ASSIGN:      return "ST_ASSIGN";
+        case ST_IF:          return "ST_IF";
+        case ST_WHILE:       return "ST_WHILE";
+        case ST_BLOCK:       return "ST_BLOCK";
+        case ST_EXPR:        return "ST_EXPR";
+        case ST_ARRAY_STORE: return "ST_ARRAY_STORE";
+        default:             return "UNKNOWN";
+    }
+}
+
+static const char *bin_op_name(IrBinOp op) {
+    switch (op) {
+        case OP_ADD: return "+";
+        case OP_SUB: return "-";
+        case OP_MUL: return "*";
+        case OP_DIV: return "/";
+        case OP_REM: return "%";
+        default:     return "?";
+    }
+}
+
+static const char *cmp_op_name(IrCmpOp op) {
+    switch (op) {
+        case CMP_LT: return "<";
+        case CMP_LE: return "<=";
+        case CMP_GT: return ">";
+        case CMP_GE: return ">=";
+        case CMP_EQ: return "==";
+        case CMP_NE: return "!=";
+        default:     return "?";
+    }
+}
+
+static const char *logic_op_name(IrLogicOp op) {
+    switch (op) {
+        case LOGI_AND: return "&&";
+        case LOGI_OR:  return "||";
+        default:       return "?";
+    }
+}
+
+static cJSON *expr_to_json(const IrExpr *e);
+static cJSON *stmt_to_json(const IrStmt *s);
+static cJSON *block_to_json(const IrBlock *b);
+
+static void add_item(cJSON *o, const char *key, cJSON *j) {
+    cJSON_AddItemToObject(o, key, j ? j : cJSON_CreateNull());
+}
+
+static void push_item(cJSON *arr, cJSON *j) {
+    cJSON_AddItemToArray(arr, j ? j : cJSON_CreateNull());
+}
+
+static void add_expr(cJSON *o, const char *key, const IrExpr *e) {
+    add_item(o, key, e ? expr_to_json(e) : NULL);
+}
+
+static cJSON *expr_to_json(const IrExpr *e) {
+    cJSON *o = cJSON_CreateObject();
+    if (!o) return NULL;
+    cJSON_AddStringToObject(o, "kind", expr_kind_name(e->kind));
+    switch (e->kind) {
+        case EX_INT:
+            cJSON_AddNumberToObject(o, "value", (double)e->u.int_value);
+            break;
+        case EX_BOOL:
+            cJSON_AddBoolToObject(o, "value", e->u.int_value != 0);
+            break;
+        case EX_STRING:
+            cJSON_AddStringToObject(o, "value", safe(e->u.string));
+            break;
+        case EX_LOCAL:
+            cJSON_AddNumberToObject(o, "slot", e->u.slot);
+            cJSON_AddStringToObject(o, "type", type_name(e->local_type));
+            break;
+        case EX_BIN:
+            cJSON_AddStringToObject(o, "op", bin_op_name(e->u.bin.op));
+            add_expr(o, "lhs", e->u.bin.lhs);
+            add_expr(o, "rhs", e->u.bin.rhs);
+            break;
+        case EX_CMP:
+            cJSON_AddStringToObject(o, "op", cmp_op_name(e->u.cmp.op));
+            add_expr(o, "lhs", e->u.cmp.lhs);
+            add_expr(o, "rhs", e->u.cmp.rhs);
+            break;
+        case EX_LOGIC:
+            cJSON_AddStringToObject(o, "op", logic_op_name(e->u.logic.op));
+            add_expr(o, "lhs", e->u.logic.lhs);
+            add_expr(o, "rhs", e->u.logic.rhs);
+            break;
+        case EX_NEG:
+        case EX_NOT:
+        case EX_ARRAY_LENGTH:
+            add_expr(o, "operand", e->u.operand);
+            break;
+        case EX_CALL: {
+            cJSON_AddStringToObject(o, "name", safe(e->u.call.name));
+            cJSON *args = cJSON_CreateArray();
+            for (int i = 0; i < e->u.call.arg_count; i++) {
+                IrExpr *arg = e->u.call.args ? e->u.call.args[i] : NULL;
+                push_item(args, arg ? expr_to_json(arg) : NULL);
+            }
+            cJSON_AddItemToObject(o, "args", args);
+            break;
+        }
+        case EX_NEW_ARRAY:
+            cJSON_AddStringToObject(o, "elem_type",
+                                    type_name(e->u.new_array.elem_type));
+            add_expr(o, "size", e->u.new_array.size);
+            break;
+        case EX_ARRAY_LOAD:
+            add_expr(o, "array", e->u.at.array);
+            add_expr(o, "index", e->u.at.index);
+            break;
+        default:
+            break;
+    }
+    return o;
+}
+
+static cJSON *block_to_json(const IrBlock *b) {
+    cJSON *arr = cJSON_CreateArray();
+    if (!arr || !b) return arr;
+    for (int i = 0; i < b->count && b->items; i++) {
+        push_item(arr, stmt_to_json(&b->items[i]));
+    }
+    return arr;
+}
+
+static cJSON *stmt_to_json(const IrStmt *s) {
+    cJSON *o = cJSON_CreateObject();
+    if (!o) return NULL;
+    cJSON_AddStringToObject(o, "kind", stmt_kind_name(s->kind));
+    cJSON_AddNumberToObject(o, "line", s->line);
+    cJSON_AddNumberToObject(o, "col", s->col);
+    switch (s->kind) {
+        case ST_PRINT:
+        case ST_RETURN:
+        case ST_EXPR:
+            add_expr(o, "expr", s->expr);
+            break;
+        case ST_DECL:
+        case ST_ASSIGN:
+            cJSON_AddNumberToObject(o, "slot", s->slot);
+            cJSON_AddStringToObject(o, "type", type_name(s->type));
+            add_expr(o, "expr", s->expr);
+            break;
+        case ST_IF:
+            add_expr(o, "cond", s->expr);
+            add_item(o, "then", block_to_json(&s->then_block));
+            add_item(o, "else", block_to_json(&s->else_block));
+            break;
+        case ST_WHILE:
+            add_expr(o, "cond", s->expr);
+            add_item(o, "body", block_to_json(&s->then_block));
+            break;
+        case ST_BLOCK:
+            add_item(o, "body", block_to_json(&s->then_block));
+            break;
+        case ST_ARRAY_STORE:
+            cJSON_AddStringToObject(o, "type", type_name(s->type));
+            add_expr(o, "array", s->array);
+            add_expr(o, "index", s->index);
+            add_expr(o, "value", s->expr);
+            break;
+        default:
+            break;
+    }
+    return o;
+}
+
+static cJSON *method_to_json(const IrMethod *m) {
+    cJSON *o = cJSON_CreateObject();
+    if (!o) return NULL;
+    cJSON_AddStringToObject(o, "name", safe(m->name));
+    cJSON_AddNumberToObject(o, "line", m->line);
+    cJSON_AddNumberToObject(o, "col", m->col);
+    cJSON_AddStringToObject(o, "return_type", type_name(m->return_type));
+
+    cJSON *params = cJSON_CreateArray();
+    for (int i = 0; i < m->param_count && m->params; i++) {
+        cJSON *p = cJSON_CreateObject();
+        cJSON_AddNumberToObject(p, "slot", m->locals.base + i);
+        cJSON_AddStringToObject(p, "name", safe(m->params[i].name));
+        cJSON_AddStringToObject(p, "type", type_name(m->params[i].type));
+        push_item(params, p);
+    }
+    cJSON_AddItemToObject(o, "params", params);
+
+    cJSON *locals = cJSON_CreateObject();
+    cJSON_AddNumberToObject(locals, "base", m->locals.base);
+    cJSON_AddNumberToObject(locals, "count", m->locals.count);
+    cJSON_AddNumberToObject(locals, "max_count", m->locals.max_count);
+    cJSON *vars = cJSON_CreateArray();
+    for (int i = 0; i < m->locals.max_count; i++) {
+        if (!m->locals.names || !m->locals.names[i]) continue;
+        cJSON *v = cJSON_CreateObject();
+        cJSON_AddNumberToObject(v, "slot", m->locals.base + i);
+        cJSON_AddStringToObject(v, "name", m->locals.names[i]);
+        cJSON_AddStringToObject(v, "type",
+                                type_name(m->locals.types ? m->locals.types[i] : TY_VOID));
+        push_item(vars, v);
+    }
+    cJSON_AddItemToObject(locals, "vars", vars);
+    cJSON_AddItemToObject(o, "locals", locals);
+
+    cJSON *stmts = cJSON_CreateArray();
+    for (int i = 0; i < m->stmt_count && m->stmts; i++) {
+        push_item(stmts, stmt_to_json(&m->stmts[i]));
+    }
+    cJSON_AddItemToObject(o, "stmts", stmts);
+    return o;
+}
+
+char *ir_to_json(const IrProgram *program) {
+    if (!program) return NULL;
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return NULL;
+    cJSON_AddStringToObject(root, "class_name", safe(program->class_name));
+    cJSON_AddStringToObject(root, "src_name", safe(program->src_name));
+    cJSON_AddNumberToObject(root, "method_count", program->method_count);
+    cJSON *methods = cJSON_CreateArray();
+    for (int i = 0; i < program->method_count && program->methods; i++) {
+        push_item(methods, method_to_json(&program->methods[i]));
+    }
+    cJSON_AddItemToObject(root, "methods", methods);
+    char *text = cJSON_Print(root);
+    cJSON_Delete(root);
+    return text;
+}
+
+void ir_json_free(char *text) {
+    if (text) cJSON_free(text);
+}
