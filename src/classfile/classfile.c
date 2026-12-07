@@ -80,6 +80,7 @@ static const char *type_descriptor(IrType type) {
         case TY_BOOL: return "Z";
         case TY_STRING: return "Ljava/lang/String;";
         case TY_STRING_ARRAY: return "[Ljava/lang/String;";
+        case TY_INT_ARRAY: return "[I";
         default: return "V";
     }
 }
@@ -206,6 +207,18 @@ static void invoke_static_cb(void *ctx, Buffer *code, const IrMethod *method) {
     buf_u2(code, ref);
 }
 
+static void new_array_cb(void *ctx, Buffer *code, IrType elem_type) {
+    CgCtx *c = ctx;
+    if (elem_type == TY_INT) {
+        buf_u1(code, 0xbc);            /* newarray */
+        buf_u1(code, 10);              /* atype = T_INT */
+    } else {
+        uint16_t cls = cp_class(c->cp, c->n, "java/lang/String");
+        buf_u1(code, 0xbd);            /* anewarray */
+        buf_u2(code, cls);
+    }
+}
+
 int cf_write_program(const IrProgram *p, Buffer *out) {
     CpItem cp[CP_MAX];
     int n = 1;
@@ -251,6 +264,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     env.getstatic_out = getstatic_out_cb;
     env.invoke_println = invoke_println_cb;
     env.invoke_static = invoke_static_cb;
+    env.new_array = new_array_cb;
 
     for (int i = 0; i < p->method_count; i++) {
         const IrMethod *m = &p->methods[i];

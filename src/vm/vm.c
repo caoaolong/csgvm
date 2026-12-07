@@ -8,7 +8,7 @@
 #define STACK_CAP 256
 #define LOCALS_CAP 256
 #define FRAME_CAP 64
-#define STRING_CAP 128
+#define HEAP_CAP 512
 
 typedef enum {
     VAL_INT = 0,
@@ -52,17 +52,60 @@ typedef struct {
     uint32_t pc;
 } Frame;
 
+/* 统一堆：字符串与数组共用一套句柄，句柄是 heap 下标。
+   字符串的文本指向常量池，不由堆拥有；数组的缓冲区由堆拥有。 */
+typedef enum {
+    OBJ_FREE = 0,
+    OBJ_STRING,
+    OBJ_INT_ARRAY,
+    OBJ_STRING_ARRAY
+} ObjKind;
+
+typedef struct {
+    uint8_t kind;
+    uint16_t cp_index;    /* OBJ_STRING 的常量池下标，用于去重 */
+    const char *text;     /* OBJ_STRING 的文本 */
+    int32_t length;       /* 数组长度 */
+    int32_t *ints;        /* OBJ_INT_ARRAY 的元素 */
+    int32_t *refs;        /* OBJ_STRING_ARRAY 的元素：字符串句柄，-1 表示 null */
+} Obj;
+
 typedef struct {
     ClassFile *cf;
     Frame frames[FRAME_CAP];
     int frame_count;
     int trace;
-    struct {
-        uint16_t cp_index;
-        const char *text;
-    } strings[STRING_CAP];
-    int string_count;
+    Obj heap[HEAP_CAP];
+    int heap_count;
 } Vm;
+
+static Obj *heap_get(Vm *vm, int handle) {
+    if (handle < 0 || handle >= vm->heap_count) return NULL;
+    Obj *o = &vm->heap[handle];
+    return o->kind == OBJ_FREE ? NULL : o;
+}
+
+static int heap_alloc(Vm *vm, ObjKind kind) {
+    if (vm->heap_count >= HEAP_CAP) {
+        fprintf(stderr, "csgv: heap exhausted\n");
+        return -1;
+    }
+    int handle = vm->heap_count++;
+    Obj *o = &vm->heap[handle];
+    memset(o, 0, sizeof(*o));
+    o->kind = (uint8_t)kind;
+    return handle;
+}
+
+static void heap_release(Vm *vm) {
+    for (int i = 0; i < vm->heap_count; i++) {
+        free(vm->heap[i].ints);
+        free(vm->heap[i].refs);
+        vm->heap[i].ints = NULL;
+        vm->heap[i].refs = NULL;
+    }
+    vm->heap_count = 0;
+}
 
 static int value_as_int(const Value *v, int32_t *out) {
     if (v->kind != VAL_INT) {
@@ -76,27 +119,46 @@ static int value_as_int(const Value *v, int32_t *out) {
 
 static const char *value_as_string(Vm *vm, const Value *v) {
     if (v->kind == VAL_NULL) return "null";
-    if (v->kind == VAL_REF && v->data >= 0 && v->data < vm->string_count) {
-        return vm->strings[v->data].text;
+    if (v->kind == VAL_REF) {
+        Obj *o = heap_get(vm, v->data);
+        if (o && o->kind == OBJ_STRING) return o->text ? o->text : "";
     }
     fprintf(stderr, "csgv: invalid reference value\n");
     return NULL;
 }
 
 static int intern_string(Vm *vm, uint16_t cp_index) {
-    for (int i = 0; i < vm->string_count; i++) {
-        if (vm->strings[i].cp_index == cp_index) return i;
+    for (int i = 0; i < vm->heap_count; i++) {
+        if (vm->heap[i].kind == OBJ_STRING && vm->heap[i].cp_index == cp_index) return i;
     }
-    if (vm->string_count >= STRING_CAP) return -1;
     if (cp_index == 0 || cp_index >= vm->cf->cp_count) return -1;
     CpEntry *e = &vm->cf->cp[cp_index];
     if (e->tag != 8) return -1;
     const char *text = cf_utf8(vm->cf, e->u.class_ref.name_index);
     if (!text) return -1;
-    int handle = vm->string_count++;
-    vm->strings[handle].cp_index = cp_index;
-    vm->strings[handle].text = text;
+    int handle = heap_alloc(vm, OBJ_STRING);
+    if (handle < 0) return -1;
+    vm->heap[handle].cp_index = cp_index;
+    vm->heap[handle].text = text;
     return handle;
+}
+
+/* 取数组对象并校验类型：null、非数组、元素类型不符分别报错 */
+static Obj *array_of(Vm *vm, const Value *v, ObjKind want, const char *what) {
+    if (v->kind == VAL_NULL) {
+        fprintf(stderr, "csgv: null array reference in %s\n", what);
+        return NULL;
+    }
+    Obj *o = heap_get(vm, v->data);
+    if (!o) {
+        fprintf(stderr, "csgv: invalid reference value in %s\n", what);
+        return NULL;
+    }
+    if (o->kind != want) {
+        fprintf(stderr, "csgv: array type mismatch in %s\n", what);
+        return NULL;
+    }
+    return o;
 }
 
 static const char *ref_full(ClassFile *cf, uint16_t index, const char **desc_out) {
@@ -273,6 +335,135 @@ static int execute(Vm *vm) {
                 f->stack[f->sp - 1] = v_int((int32_t)(0u - (uint32_t)x));
                 break;
             }
+            case 0xbc: {   /* newarray：只支持 int 元素（atype 10） */
+                if (f->pc + 1 > f->code_len || f->sp < 1) return -1;
+                uint8_t atype = f->code[f->pc++];
+                int32_t len;
+                if (value_as_int(&f->stack[f->sp - 1], &len)) return -1;
+                if (atype != 10) {
+                    fprintf(stderr, "csgv: unsupported array element type %u\n", atype);
+                    return -1;
+                }
+                if (len < 0) {
+                    fprintf(stderr, "csgv: negative array size: %d\n", len);
+                    return -1;
+                }
+                int h = heap_alloc(vm, OBJ_INT_ARRAY);
+                if (h < 0) return -1;
+                vm->heap[h].length = len;
+                vm->heap[h].ints = calloc((size_t)(len > 0 ? len : 1), sizeof(int32_t));
+                if (!vm->heap[h].ints) {
+                    fprintf(stderr, "csgv: out of memory\n");
+                    return -1;
+                }
+                f->sp--;
+                f->stack[f->sp++] = v_ref(h);
+                break;
+            }
+            case 0xbd: {   /* anewarray：只支持 String 元素 */
+                if (f->pc + 2 > f->code_len || f->sp < 1) return -1;
+                uint16_t cls = rd_u2(f->code + f->pc);
+                f->pc += 2;
+                const char *cls_name = NULL;
+                if (cls > 0 && cls < vm->cf->cp_count && vm->cf->cp[cls].tag == 7) {
+                    cls_name = cf_utf8(vm->cf, vm->cf->cp[cls].u.class_ref.name_index);
+                }
+                if (!cls_name || strcmp(cls_name, "java/lang/String") != 0) {
+                    fprintf(stderr, "csgv: unsupported array class %s\n",
+                            cls_name ? cls_name : "?");
+                    return -1;
+                }
+                int32_t len;
+                if (value_as_int(&f->stack[f->sp - 1], &len)) return -1;
+                if (len < 0) {
+                    fprintf(stderr, "csgv: negative array size: %d\n", len);
+                    return -1;
+                }
+                int h = heap_alloc(vm, OBJ_STRING_ARRAY);
+                if (h < 0) return -1;
+                vm->heap[h].length = len;
+                vm->heap[h].refs = malloc((size_t)(len > 0 ? len : 1) * sizeof(int32_t));
+                if (!vm->heap[h].refs) {
+                    fprintf(stderr, "csgv: out of memory\n");
+                    return -1;
+                }
+                for (int32_t i = 0; i < len; i++) vm->heap[h].refs[i] = -1;
+                f->sp--;
+                f->stack[f->sp++] = v_ref(h);
+                break;
+            }
+            case 0xbe: {   /* arraylength */
+                if (f->sp < 1) return -1;
+                Value av = f->stack[f->sp - 1];
+                if (av.kind == VAL_NULL) {
+                    fprintf(stderr, "csgv: null array reference in arraylength\n");
+                    return -1;
+                }
+                Obj *o = heap_get(vm, av.data);
+                if (!o || (o->kind != OBJ_INT_ARRAY && o->kind != OBJ_STRING_ARRAY)) {
+                    fprintf(stderr, "csgv: arraylength on non-array value\n");
+                    return -1;
+                }
+                f->stack[f->sp - 1] = v_int(o->length);
+                break;
+            }
+            case 0x2e:     /* iaload */
+            case 0x32: {   /* aaload */
+                if (f->sp < 2) return -1;
+                Value iv = f->stack[--f->sp];
+                Value av = f->stack[--f->sp];
+                int32_t index;
+                if (value_as_int(&iv, &index)) return -1;
+                int want_int = (op == 0x2e);
+                Obj *o = array_of(vm, &av, want_int ? OBJ_INT_ARRAY : OBJ_STRING_ARRAY,
+                                  want_int ? "iaload" : "aaload");
+                if (!o) return -1;
+                if (index < 0 || index >= o->length) {
+                    fprintf(stderr, "csgv: array index out of bounds: %d (length %d)\n",
+                            index, o->length);
+                    return -1;
+                }
+                if (want_int) {
+                    f->stack[f->sp++] = v_int(o->ints[index]);
+                } else {
+                    int32_t handle = o->refs[index];
+                    f->stack[f->sp++] = handle < 0 ? v_null() : v_ref(handle);
+                }
+                break;
+            }
+            case 0x4f:     /* iastore */
+            case 0x53: {   /* aastore */
+                if (f->sp < 3) return -1;
+                Value val = f->stack[--f->sp];
+                Value iv = f->stack[--f->sp];
+                Value av = f->stack[--f->sp];
+                int32_t index;
+                if (value_as_int(&iv, &index)) return -1;
+                int want_int = (op == 0x4f);
+                Obj *o = array_of(vm, &av, want_int ? OBJ_INT_ARRAY : OBJ_STRING_ARRAY,
+                                  want_int ? "iastore" : "aastore");
+                if (!o) return -1;
+                if (index < 0 || index >= o->length) {
+                    fprintf(stderr, "csgv: array index out of bounds: %d (length %d)\n",
+                            index, o->length);
+                    return -1;
+                }
+                if (want_int) {
+                    int32_t x;
+                    if (value_as_int(&val, &x)) return -1;
+                    o->ints[index] = x;
+                } else if (val.kind == VAL_NULL) {
+                    o->refs[index] = -1;
+                } else {
+                    Obj *so = heap_get(vm, val.data);
+                    if (!so || so->kind != OBJ_STRING) {
+                        fprintf(stderr, "csgv: aastore requires a String element\n");
+                        return -1;
+                    }
+                    o->refs[index] = val.data;
+                }
+                break;
+            }
             case 0x99: case 0x9a: {
                 if (f->pc + 2 > f->code_len) return -1;
                 int16_t offset = (int16_t)rd_u2(f->code + f->pc);
@@ -404,6 +595,28 @@ static int execute(Vm *vm) {
     }
 }
 
+/* 入口帧的参数没有调用者传值：引用型参数置 null，数值型置 0。
+   这样 main(String[] args) 里 args 就是 null，和真实 JVM 一致。 */
+static void init_root_params(Frame *f, const MethodInfo *m, ClassFile *cf) {
+    const char *desc = cf_utf8(cf, m->desc_index);
+    const char *p = desc ? strchr(desc, '(') : NULL;
+    if (!p) return;
+    p++;
+    int slot = 0;
+    while (*p && *p != ')' && slot < LOCALS_CAP) {
+        int is_ref = 0;
+        while (*p == '[') { p++; is_ref = 1; }
+        if (*p == 'L') {
+            is_ref = 1;
+            while (*p && *p != ';') p++;
+            if (*p == ';') p++;
+        } else if (*p) {
+            p++;
+        }
+        f->locals[slot++] = is_ref ? v_null() : v_int(0);
+    }
+}
+
 int vm_run_class(const char *class_path, int trace) {
     size_t len = 0;
     uint8_t *data = read_file(class_path, &len);
@@ -435,8 +648,10 @@ int vm_run_class(const char *class_path, int trace) {
     root->pc = 0;
     root->sp = 0;
     vm.frame_count = 1;
+    init_root_params(root, m, &cf);
 
     int rc = execute(&vm);
+    heap_release(&vm);
     cf_free(&cf);
     free(data);
     return rc;

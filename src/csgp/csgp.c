@@ -107,6 +107,8 @@ static const char *opcode_name(uint8_t op) {
         case 0x2b: return "aload_1";
         case 0x2c: return "aload_2";
         case 0x2d: return "aload_3";
+        case 0x2e: return "iaload";
+        case 0x32: return "aaload";
         case 0x36: return "istore";
         case 0x3a: return "astore";
         case 0x3b: return "istore_0";
@@ -117,6 +119,8 @@ static const char *opcode_name(uint8_t op) {
         case 0x4c: return "astore_1";
         case 0x4d: return "astore_2";
         case 0x4e: return "astore_3";
+        case 0x4f: return "iastore";
+        case 0x53: return "aastore";
         case 0x60: return "iadd";
         case 0x64: return "isub";
         case 0x68: return "imul";
@@ -133,6 +137,9 @@ static const char *opcode_name(uint8_t op) {
         case 0xa4: return "if_icmple";
         case 0xa7: return "goto";
         case 0xb8: return "invokestatic";
+        case 0xbc: return "newarray";
+        case 0xbd: return "anewarray";
+        case 0xbe: return "arraylength";
         case 0xac: return "ireturn";
         case 0xb1: return "return";
         case 0xb2: return "getstatic";
@@ -145,10 +152,10 @@ static const char *opcode_name(uint8_t op) {
 static int operand_len(uint8_t op) {
     switch (op) {
         case 0x10: case 0x12: case 0x15: case 0x19:
-        case 0x36: case 0x3a: return 1;
+        case 0x36: case 0x3a: case 0xbc: return 1;
         case 0x11: case 0x99: case 0x9a:
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
-        case 0xa7: case 0xb2: case 0xb6: case 0xb7: case 0xb8: return 2;
+        case 0xa7: case 0xb2: case 0xb6: case 0xb7: case 0xb8: case 0xbd: return 2;
         default: return 0;
     }
 }
@@ -183,6 +190,19 @@ static void print_code(const ClassFile *cf, const MethodInfo *m) {
                        (int32_t)(((uint32_t)cf->cp[idx].u.integer.hi << 16) |
                                  cf->cp[idx].u.integer.lo));
             }
+        }
+        if (op == 0xbc && n == 1) {
+            uint8_t atype = m->code[i + 1];
+            if (atype == 10) printf(" ; atype int");
+            else printf(" ; atype %u", atype);
+        }
+        if (op == 0xbd && n == 2 && cf) {
+            uint16_t idx = rd_u2(m->code + i + 1);
+            const char *name2 = NULL;
+            if (idx > 0 && idx < cf->cp_count && cf->cp[idx].tag == 7) {
+                name2 = cf_utf8(cf, cf->cp[idx].u.class_ref.name_index);
+            }
+            printf(" ; class %s", name2 ? name2 : "?");
         }
         putchar('\n');
         i += 1u + (unsigned)n;

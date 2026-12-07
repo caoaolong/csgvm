@@ -202,6 +202,32 @@ static IrExpr *make_cmp(IrCmpOp op, IrExpr *lhs, IrExpr *rhs) {
 
 static IrExpr *parse_primary(Parser *ps) {
     if (ps->failed) return NULL;
+    if (cur_is(ps, "new")) {
+        ps->pos++;
+        /* 这里只认元素类型（不带 []），数组的 [] 由下面的创建语法消费 */
+        IrType elem = TY_VOID;
+        if (accept(ps, "int")) elem = TY_INT;
+        else if (accept(ps, "String")) elem = TY_STRING;
+        else {
+            fail(ps, "array element type must be int or String");
+            return NULL;
+        }
+        if (!accept(ps, "[")) {
+            fail(ps, "expected '[' in array creation");
+            return NULL;
+        }
+        IrExpr *size = parse_expr(ps);
+        if (ps->failed) return NULL;
+        if (!accept(ps, "]")) {
+            fail(ps, "expected ']' after array size");
+            return NULL;
+        }
+        IrExpr *e = new_node(EX_NEW_ARRAY);
+        if (!e) { fail(ps, "out of memory"); return NULL; }
+        e->u.new_array.elem_type = elem;
+        e->u.new_array.size = size;
+        return e;
+    }
     if (accept(ps, "(")) {
         IrExpr *e = parse_expr(ps);
         if (ps->failed) return NULL;
@@ -278,6 +304,36 @@ static IrExpr *parse_primary(Parser *ps) {
     return NULL;
 }
 
+/* 后缀：a[i] 取元素、a.length 取长度，可叠加（a[i] 的结果不能再取下标，
+   类型检查留给 codegen） */
+static IrExpr *parse_postfix(Parser *ps) {
+    IrExpr *e = parse_primary(ps);
+    while (!ps->failed && e) {
+        if (accept(ps, "[")) {
+            IrExpr *index = parse_expr(ps);
+            if (ps->failed) return NULL;
+            if (!accept(ps, "]")) {
+                fail(ps, "expected ']'");
+                return NULL;
+            }
+            IrExpr *n = new_node(EX_ARRAY_LOAD);
+            if (!n) { fail(ps, "out of memory"); return NULL; }
+            n->u.at.array = e;
+            n->u.at.index = index;
+            e = n;
+        } else if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "length")) {
+            ps->pos += 2;
+            IrExpr *n = new_node(EX_ARRAY_LENGTH);
+            if (!n) { fail(ps, "out of memory"); return NULL; }
+            n->u.operand = e;
+            e = n;
+        } else {
+            break;
+        }
+    }
+    return e;
+}
+
 static IrExpr *parse_unary(Parser *ps) {
     if (ps->failed) return NULL;
     if (accept(ps, "-")) {
@@ -297,7 +353,7 @@ static IrExpr *parse_unary(Parser *ps) {
         return e;
     }
     if (accept(ps, "+")) return parse_unary(ps);
-    return parse_primary(ps);
+    return parse_postfix(ps);
 }
 
 static IrExpr *parse_mul(Parser *ps) {
@@ -479,27 +535,6 @@ static void parse_stmt(Parser *ps, IrStmt *out) {
         return;
     }
 
-    if (cur_is(ps, "boolean")) {
-        ps->pos++;
-        if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
-            fail(ps, "expected variable name");
-            return;
-        }
-        const char *name = ps->t[ps->pos].text;
-        ps->pos++;
-        if (!accept(ps, "=")) { fail(ps, "expected '=' in declaration"); return; }
-        IrExpr *e = parse_expr(ps);
-        if (ps->failed) return;
-        accept(ps, ";");
-        int slot = locals_add(ps, name, TY_BOOL);
-        if (ps->failed) return;
-        out->kind = ST_DECL;
-        out->slot = slot;
-        out->type = TY_BOOL;
-        out->expr = e;
-        return;
-    }
-
     if (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
         tok_is(ps, ps->pos + 1, "(")) {
         IrExpr *e = parse_expr(ps);
@@ -510,7 +545,7 @@ static void parse_stmt(Parser *ps, IrStmt *out) {
         return;
     }
 
-    if (cur_is(ps, "int") || (cur_is(ps, "String") && !tok_is(ps, ps->pos + 1, "["))) {
+    if (cur_is(ps, "int") || cur_is(ps, "boolean") || cur_is(ps, "String")) {
         IrType type;
         if (!parse_type(ps, &type)) {
             fail(ps, "expected variable type");
@@ -535,6 +570,46 @@ static void parse_stmt(Parser *ps, IrStmt *out) {
         out->slot = slot;
         out->type = type;
         out->expr = e;
+        return;
+    }
+
+    /* a[i] = v：先把数组变量取成 EX_LOCAL，再带上下标与右值 */
+    if (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+        tok_is(ps, ps->pos + 1, "[")) {
+        const char *name = ps->t[ps->pos].text;
+        int slot = locals_find(&ps->method->locals, name);
+        if (slot < 0) {
+            fail(ps, "assignment to undeclared variable");
+            return;
+        }
+        int idx = slot - ps->method->locals.base;
+        IrType arr_type = (idx >= 0 && idx < ps->method->locals.count)
+                              ? ps->method->locals.types[idx]
+                              : TY_INT;
+        if (!ir_is_array(arr_type)) {
+            fail(ps, "subscripted value is not an array");
+            return;
+        }
+        IrExpr *arr = new_node(EX_LOCAL);
+        if (!arr) { fail(ps, "out of memory"); return; }
+        arr->u.slot = slot;
+        arr->local_type = arr_type;
+
+        ps->pos += 2;              /* 标识符 + '[' */
+        IrExpr *index = parse_expr(ps);
+        if (ps->failed) return;
+        if (!accept(ps, "]")) { fail(ps, "expected ']'"); return; }
+        if (!accept(ps, "=")) { fail(ps, "expected '=' in array assignment"); return; }
+        IrExpr *value = parse_expr(ps);
+        if (ps->failed) return;
+        accept(ps, ";");
+
+        out->kind = ST_ARRAY_STORE;
+        out->slot = slot;
+        out->type = ir_element_type(arr_type);
+        out->array = arr;
+        out->index = index;
+        out->expr = value;
         return;
     }
 
@@ -696,7 +771,15 @@ static int skip_modifiers(Parser *ps) {
 }
 
 static int parse_type(Parser *ps, IrType *out) {
-    if (accept(ps, "int")) { *out = TY_INT; return 1; }
+    if (accept(ps, "int")) {
+        if (accept(ps, "[")) {
+            if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
+            *out = TY_INT_ARRAY;
+        } else {
+            *out = TY_INT;
+        }
+        return 1;
+    }
     if (accept(ps, "boolean")) { *out = TY_BOOL; return 1; }
     if (accept(ps, "void")) { *out = TY_VOID; return 1; }
     if (accept(ps, "String")) {

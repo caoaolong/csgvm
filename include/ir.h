@@ -13,7 +13,10 @@ typedef enum {
     EX_CALL,
     EX_BOOL,
     EX_NOT,
-    EX_LOGIC
+    EX_LOGIC,
+    EX_NEW_ARRAY,     /* u.new_array：elem_type + size */
+    EX_ARRAY_LOAD,    /* u.at：array[index] */
+    EX_ARRAY_LENGTH   /* u.operand：array，结果为 int */
 } IrExprKind;
 
 typedef enum {
@@ -43,8 +46,20 @@ typedef enum {
     TY_INT,
     TY_STRING,
     TY_STRING_ARRAY,
+    TY_INT_ARRAY,
     TY_BOOL
 } IrType;
+
+/* 数组的元素类型；非数组返回 TY_VOID */
+static inline IrType ir_element_type(IrType type) {
+    if (type == TY_INT_ARRAY) return TY_INT;
+    if (type == TY_STRING_ARRAY) return TY_STRING;
+    return TY_VOID;
+}
+
+static inline int ir_is_array(IrType type) {
+    return type == TY_INT_ARRAY || type == TY_STRING_ARRAY;
+}
 
 /* 字符串字段由 IR 拥有，ir_free 统一释放 */
 typedef struct IrExpr IrExpr;
@@ -60,6 +75,8 @@ struct IrExpr {
         struct { IrLogicOp op; IrExpr *lhs, *rhs; } logic;
         IrExpr *operand;
         struct { char *name; IrExpr **args; int arg_count; } call;
+        struct { IrType elem_type; IrExpr *size; } new_array;
+        struct { IrExpr *array; IrExpr *index; } at;
     } u;
 };
 
@@ -71,7 +88,8 @@ typedef enum {
     ST_IF,
     ST_WHILE,
     ST_BLOCK,
-    ST_EXPR
+    ST_EXPR,
+    ST_ARRAY_STORE    /* array[index] = expr */
 } IrStmtKind;
 
 typedef struct IrStmt IrStmt;
@@ -87,6 +105,8 @@ struct IrStmt {
     int line;
     int col;
     IrExpr *expr;
+    IrExpr *array;    /* ST_ARRAY_STORE：被写入的数组 */
+    IrExpr *index;    /* ST_ARRAY_STORE：下标 */
     IrBlock then_block;
     IrBlock else_block;
 };

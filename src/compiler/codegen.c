@@ -37,7 +37,7 @@ const IrMethod *cg_find_method(const IrProgram *program, const char *name) {
 }
 
 static int is_ref_type(IrType type) {
-    return type == TY_STRING || type == TY_STRING_ARRAY;
+    return type == TY_STRING || ir_is_array(type);
 }
 
 static int is_int_type(IrType type) {
@@ -45,7 +45,6 @@ static int is_int_type(IrType type) {
 }
 
 IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *method) {
-    (void)method;
     if (!e) return TY_VOID;
     switch (e->kind) {
         case EX_INT:
@@ -61,6 +60,13 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
             return TY_STRING;
         case EX_LOCAL:
             return e->local_type;   /* 解析期已确定 */
+        case EX_NEW_ARRAY:
+            return e->u.new_array.elem_type == TY_INT ? TY_INT_ARRAY : TY_STRING_ARRAY;
+        case EX_ARRAY_LOAD:
+            /* 非数组时返回 TY_VOID，由生成阶段报错 */
+            return ir_element_type(cg_expr_type(e->u.at.array, program, method));
+        case EX_ARRAY_LENGTH:
+            return TY_INT;
         case EX_CALL: {
             const IrMethod *callee = cg_find_method(program, e->u.call.name);
             return callee ? callee->return_type : TY_INT;
@@ -107,6 +113,16 @@ int cg_expr_stack(const IrExpr *e) {
             }
             return max > 0 ? max : 1;
         }
+        case EX_NEW_ARRAY:
+            return cg_expr_stack(e->u.new_array.size);
+        case EX_ARRAY_LOAD: {
+            int base = cg_expr_stack(e->u.at.array);
+            int nested = base + cg_expr_stack(e->u.at.index);
+            if (nested > 255) nested = 255;
+            return base > nested ? base : nested;
+        }
+        case EX_ARRAY_LENGTH:
+            return cg_expr_stack(e->u.operand);
         default:
             return 0;
     }
@@ -118,6 +134,13 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
         const IrStmt *s = &stmts[i];
         int depth = cg_expr_stack(s->expr);
         if (s->kind == ST_PRINT && depth < 255) depth++;
+        if (s->kind == ST_ARRAY_STORE) {
+            int base = cg_expr_stack(s->array);
+            int with_index = base + cg_expr_stack(s->index);
+            int with_value = with_index + cg_expr_stack(s->expr);
+            if (with_index > depth) depth = with_index;
+            if (with_value > depth) depth = with_value;
+        }
         if (s->kind == ST_IF || s->kind == ST_WHILE || s->kind == ST_BLOCK) {
             int body = cg_stmts_stack(s->then_block.items, s->then_block.count);
             int alt = cg_stmts_stack(s->else_block.items, s->else_block.count);
@@ -315,6 +338,39 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             env->invoke_static(env->opaque, code, callee);
             break;
         }
+        case EX_NEW_ARRAY: {
+            if (cg_expr_type(e->u.new_array.size, env->program, method) != TY_INT) {
+                type_error("array size must be int");
+                break;
+            }
+            emit_expr(e->u.new_array.size, code, env, method);
+            env->new_array(env->opaque, code, e->u.new_array.elem_type);
+            break;
+        }
+        case EX_ARRAY_LOAD: {
+            IrType arr = cg_expr_type(e->u.at.array, env->program, method);
+            if (!ir_is_array(arr)) {
+                type_error("subscripted value is not an array");
+                break;
+            }
+            if (cg_expr_type(e->u.at.index, env->program, method) != TY_INT) {
+                type_error("array index must be int");
+                break;
+            }
+            emit_expr(e->u.at.array, code, env, method);
+            emit_expr(e->u.at.index, code, env, method);
+            buf_u1(code, arr == TY_INT_ARRAY ? 0x2e : 0x32);   /* iaload / aaload */
+            break;
+        }
+        case EX_ARRAY_LENGTH: {
+            if (!ir_is_array(cg_expr_type(e->u.operand, env->program, method))) {
+                type_error(".length requires an array");
+                break;
+            }
+            emit_expr(e->u.operand, code, env, method);
+            buf_u1(code, 0xbe);                                /* arraylength */
+            break;
+        }
         default:
             break;
     }
@@ -406,6 +462,26 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
         case ST_BLOCK:
             emit_stmts(s->then_block.items, s->then_block.count, code, env, method);
             break;
+        case ST_ARRAY_STORE: {
+            IrType arr = cg_expr_type(s->array, env->program, method);
+            if (!ir_is_array(arr)) {
+                type_error("subscripted value is not an array");
+                break;
+            }
+            if (cg_expr_type(s->index, env->program, method) != TY_INT) {
+                type_error("array index must be int");
+                break;
+            }
+            if (cg_expr_type(s->expr, env->program, method) != s->type) {
+                type_error("array element type mismatch");
+                break;
+            }
+            emit_expr(s->array, code, env, method);
+            emit_expr(s->index, code, env, method);
+            emit_expr(s->expr, code, env, method);
+            buf_u1(code, arr == TY_INT_ARRAY ? 0x4f : 0x53);    /* iastore / aastore */
+            break;
+        }
         case ST_EXPR: {
             emit_expr(s->expr, code, env, method);
             if (cg_expr_type(s->expr, env->program, method) != TY_VOID) buf_u1(code, 0x57);
