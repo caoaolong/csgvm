@@ -7,15 +7,16 @@
       "request": "launch",
       "program": "${workspaceFolder}/build/csgc",
       "args": [
-        "tests/Main.java",
+        "tests/cases/main.java",
         "-o",
-        "build/Main.class"
+        "build/main.class"
       ],
       "stopAtEntry": false,
       "cwd": "${workspaceFolder}",
       "environment": [],
-      "externalConsole": false,
-      "MIMode": "lldb"
+      "externalConsole": true,
+      "avoidWindowsConsoleRedirection": true,
+      "MIMode": "gdb"
     },
     {
       "name": "csgv Debug",
@@ -30,7 +31,8 @@
       "cwd": "${workspaceFolder}",
       "environment": [],
       "externalConsole": false,
-      "MIMode": "lldb"
+      "avoidWindowsConsoleRedirection": true,
+      "MIMode": "gdb"
     },
     {
       "name": "csgp Debug",
@@ -46,7 +48,8 @@
       "cwd": "${workspaceFolder}",
       "environment": [],
       "externalConsole": false,
-      "MIMode": "lldb"
+      "avoidWindowsConsoleRedirection": true,
+      "MIMode": "gdb"
     }
   ]
 }

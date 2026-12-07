@@ -683,6 +683,7 @@ static IrBlock parse_block(Parser *ps) {
     return b;
 }
 
+/* 跳过访问、静态修饰符 */
 static int skip_modifiers(Parser *ps) {
     int any = 0;
     while (cur_is(ps, "public") || cur_is(ps, "private") ||
