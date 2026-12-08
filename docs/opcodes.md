@@ -43,6 +43,7 @@
 | `0xa7` | goto | 待补 |
 | `0xb1` | return | 已写 |
 | `0xb2` | getstatic | 已写 |
+| `0xb3` | putstatic | 已写 |
 | `0xb6` | invokevirtual | 已写 |
 | `0xb7` | invokespecial | 待补 |
 | `0xb8` | invokestatic | 待补 |
@@ -75,7 +76,15 @@
 - 助记符：`getstatic`
 - 操作数：`u2` 常量池 Fieldref 下标
 - 作用：读取静态字段并压栈
-- 与 JVM 区别：仅识别 `System.out`，压占位 null，不加载真实类/字段
+- 与 JVM 区别：`System.out` 仍压占位 null；本类用户静态字段走 LoadedClass 槽位，并触发 `<clinit>`
+
+## putstatic
+
+- Opcode：`0xb3`
+- 助记符：`putstatic`
+- 操作数：`u2` 常量池 Fieldref 下标
+- 作用：弹出栈顶写入静态字段
+- 与 JVM 区别：仅支持本项目用户类静态字段；写入前 ensure 类初始化
 
 ## invokevirtual
 

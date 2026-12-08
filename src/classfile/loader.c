@@ -104,6 +104,7 @@ void cl_free(ClassLoader *cl) {
         free(cl->classes[i].name);
         cf_free(&cl->classes[i].cf);
         free(cl->classes[i].bytes);
+        free(cl->classes[i].statics);
     }
     free(cl->classes);
     free_roots(cl);

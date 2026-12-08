@@ -26,7 +26,7 @@ static void free_expr(AstExpr *e) {
             free(e->u.string);
             break;
         case AST_EX_NAME:
-            free(e->u.name);
+            free(e->u.name.name);
             break;
         case AST_EX_CALL:
             free(e->u.call.owner);
@@ -86,12 +86,21 @@ void ast_free(AstProgram *program) {
     g_expr_count = 0;
     g_expr_cap = 0;
 
+    if (program->fields) {
+        for (int i = 0; i < program->field_count; i++) {
+            free(program->fields[i].name);
+            /* init 表达式由 g_exprs 统一释放 */
+        }
+        free(program->fields);
+    }
     if (program->methods) {
         for (int i = 0; i < program->method_count; i++) free_method(&program->methods[i]);
         free(program->methods);
     }
     free(program->class_name);
     program->class_name = NULL;
+    program->fields = NULL;
+    program->field_count = 0;
     program->methods = NULL;
     program->method_count = 0;
 }

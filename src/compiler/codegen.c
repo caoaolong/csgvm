@@ -80,8 +80,19 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
             const IrMethod *callee = cg_find_method(program, e->u.call.name);
             return callee ? callee->return_type : TY_INT;
         }
+        case EX_STATIC:
+            return e->u.field.type;
         default:
             return TY_VOID;
+    }
+}
+
+static const char *field_desc(IrType type) {
+    switch (type) {
+        case TY_INT: return "I";
+        case TY_BOOL: return "Z";
+        case TY_STRING: return "Ljava/lang/String;";
+        default: return "I";
     }
 }
 
@@ -122,6 +133,8 @@ int cg_expr_stack(const IrExpr *e) {
             }
             return max > 0 ? max : 1;
         }
+        case EX_STATIC:
+            return 1;
         case EX_NEW_ARRAY:
             return cg_expr_stack(e->u.new_array.size);
         case EX_ARRAY_LOAD: {
@@ -353,6 +366,12 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             buf_u1(code, 0xbe);                                /* arraylength */
             break;
         }
+        case EX_STATIC:
+            if (env->getstatic_field && e->u.field.name) {
+                env->getstatic_field(env->opaque, code, env->program->class_name,
+                                     e->u.field.name, field_desc(e->u.field.type));
+            }
+            break;
         default:
             break;
     }
@@ -409,6 +428,14 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             /* 赋值类型已由 sema 核定 */
             emit_expr(s->expr, code, env, method);
             emit_store(code, s->slot, s->type);
+            break;
+        }
+        case ST_STATIC_STORE: {
+            emit_expr(s->expr, code, env, method);
+            if (env->putstatic_field && s->field_name) {
+                env->putstatic_field(env->opaque, code, env->program->class_name,
+                                     s->field_name, field_desc(s->type));
+            }
             break;
         }
         case ST_IF: {

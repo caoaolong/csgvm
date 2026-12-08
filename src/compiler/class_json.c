@@ -77,6 +77,7 @@ static const char *opcode_name(uint8_t op) {
         case 0xac: return "ireturn";
         case 0xb1: return "return";
         case 0xb2: return "getstatic";
+        case 0xb3: return "putstatic";
         case 0xb6: return "invokevirtual";
         case 0xb7: return "invokespecial";
         case 0xb8: return "invokestatic";
@@ -94,7 +95,7 @@ static int operand_len(uint8_t op) {
             return 1;
         case 0x11: case 0x99: case 0x9a:
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
-        case 0xa7: case 0xb2: case 0xb6: case 0xb7: case 0xb8: case 0xbd:
+        case 0xa7: case 0xb2: case 0xb3: case 0xb6: case 0xb7: case 0xb8: case 0xbd:
             return 2;
         default:
             return 0;
@@ -221,6 +222,16 @@ char *class_to_json(const ClassFile *cf) {
         }
         cJSON_AddStringToObject(root, "super_class", safe(super_name));
     }
+
+    cJSON *fields = cJSON_CreateArray();
+    for (uint16_t i = 0; i < cf->fields_count; i++) {
+        cJSON *fo = cJSON_CreateObject();
+        cJSON_AddNumberToObject(fo, "access_flags", cf->fields[i].access_flags);
+        cJSON_AddStringToObject(fo, "name", safe(cf_utf8(cf, cf->fields[i].name_index)));
+        cJSON_AddStringToObject(fo, "desc", safe(cf_utf8(cf, cf->fields[i].desc_index)));
+        push_item(fields, fo);
+    }
+    cJSON_AddItemToObject(root, "fields", fields);
 
     cJSON *cp = cJSON_CreateArray();
     for (uint16_t i = 1; i < cf->cp_count; i++) {

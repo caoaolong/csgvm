@@ -3,10 +3,24 @@
 
 #include "classfile.h"
 
+/* 静态字段槽（与 ClassFile.fields 下标对齐） */
+typedef struct {
+    uint8_t kind;     /* 0=int, 1=ref, 2=null */
+    int32_t data;
+} ClValue;
+
+enum {
+    CL_INIT_NONE = 0,
+    CL_INIT_BUSY = 1,
+    CL_INIT_DONE = 2
+};
+
 typedef struct {
     char *name;       /* 二进制名，如 Util */
     ClassFile cf;
     uint8_t *bytes;   /* 原始文件缓冲，随 LoadedClass 释放 */
+    int init_state;   /* CL_INIT_* */
+    ClValue *statics; /* 长度 = cf.fields_count；未初始化时为 NULL */
 } LoadedClass;
 
 typedef struct ClassLoader ClassLoader;

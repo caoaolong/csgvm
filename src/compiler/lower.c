@@ -133,7 +133,18 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
         }
         case AST_EX_NAME: {
             /* 名字合法性由 sema resolve 保证 */
-            int slot = locals_find(&L->method->locals, e->u.name);
+            if (e->u.name.is_field) {
+                IrExpr *n = new_ir(EX_STATIC);
+                if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+                n->u.field.name = dup_text(e->u.name.name);
+                n->u.field.type = map_type(e->ty);
+                if (!n->u.field.name) {
+                    fail_at(L, e->line, e->col, "out of memory");
+                    return NULL;
+                }
+                return n;
+            }
+            int slot = locals_find(&L->method->locals, e->u.name.name);
             if (slot < 0) {
                 fail_at(L, e->line, e->col, "internal error: unresolved name");
                 return NULL;
@@ -417,13 +428,24 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             return 0;
         }
         case AST_ST_ASSIGN: {
+            IrExpr *e = lower_expr(L, s->expr);
+            if (!e) return -1;
+            if (s->name_is_field) {
+                out->kind = ST_STATIC_STORE;
+                out->field_name = dup_text(s->name);
+                out->type = map_type(s->type);
+                out->expr = e;
+                if (!out->field_name) {
+                    fail_at(L, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                return 0;
+            }
             int slot = locals_find(&L->method->locals, s->name);
             if (slot < 0) {
                 fail_at(L, s->line, s->col, "internal error: unresolved name");
                 return -1;
             }
-            IrExpr *e = lower_expr(L, s->expr);
-            if (!e) return -1;
             out->kind = ST_ASSIGN;
             out->slot = slot;
             out->type = L->method->locals.types[slot - L->method->locals.base];
@@ -569,22 +591,91 @@ int lower_program(const AstProgram *ast, IrProgram *out) {
     out->class_name = dup_text(ast->class_name);
     if (!out->class_name) return -1;
 
-    if (ast->method_count > 0) {
-        out->methods = calloc((size_t)ast->method_count, sizeof(IrMethod));
-        if (!out->methods) {
+    if (ast->field_count > 0) {
+        out->fields = calloc((size_t)ast->field_count, sizeof(IrField));
+        if (!out->fields) {
             free(out->class_name);
             out->class_name = NULL;
             return -1;
         }
-        for (int i = 0; i < ast->method_count; i++) {
-            if (lower_method(&L, &ast->methods[i], &out->methods[i]) != 0) {
+        for (int i = 0; i < ast->field_count; i++) {
+            out->fields[i].name = dup_text(ast->fields[i].name);
+            out->fields[i].type = map_type(ast->fields[i].type);
+            if (!out->fields[i].name) {
+                out->field_count = i;
                 free(L.marks);
-                /* 已产出的方法留给 ir_free；调用方应在失败时 ir_free */
-                out->method_count = i + 1;
                 return -1;
             }
-            out->method_count++;
+            out->field_count++;
         }
+    }
+
+    /* 有初值的字段 → 合成 <clinit> */
+    int clinit_needed = 0;
+    for (int i = 0; i < ast->field_count; i++) {
+        if (ast->fields[i].init) {
+            clinit_needed = 1;
+            break;
+        }
+    }
+    int method_cap = ast->method_count + (clinit_needed ? 1 : 0);
+    if (method_cap > 0) {
+        out->methods = calloc((size_t)method_cap, sizeof(IrMethod));
+        if (!out->methods) {
+            free(L.marks);
+            return -1;
+        }
+    }
+
+    if (clinit_needed) {
+        IrMethod *cm = &out->methods[out->method_count++];
+        memset(cm, 0, sizeof(*cm));
+        cm->name = dup_text("<clinit>");
+        cm->return_type = TY_VOID;
+        if (!cm->name) {
+            free(L.marks);
+            return -1;
+        }
+        L.method = cm;
+        IrStmt *stmts = calloc((size_t)ast->field_count, sizeof(IrStmt));
+        if (!stmts) {
+            free(L.marks);
+            return -1;
+        }
+        int nstmt = 0;
+        for (int i = 0; i < ast->field_count; i++) {
+            if (!ast->fields[i].init) continue;
+            IrExpr *e = lower_expr(&L, ast->fields[i].init);
+            if (!e) {
+                free(stmts);
+                free(L.marks);
+                return -1;
+            }
+            stmts[nstmt].kind = ST_STATIC_STORE;
+            stmts[nstmt].field_name = dup_text(ast->fields[i].name);
+            stmts[nstmt].type = map_type(ast->fields[i].type);
+            stmts[nstmt].expr = e;
+            stmts[nstmt].line = ast->fields[i].line;
+            stmts[nstmt].col = ast->fields[i].col;
+            if (!stmts[nstmt].field_name) {
+                free(stmts);
+                free(L.marks);
+                return -1;
+            }
+            nstmt++;
+        }
+        cm->stmts = stmts;
+        cm->stmt_count = nstmt;
+        /* void 方法末尾 0xb1 由 cf_write_program 追加 */
+    }
+
+    for (int i = 0; i < ast->method_count; i++) {
+        if (lower_method(&L, &ast->methods[i], &out->methods[out->method_count]) != 0) {
+            free(L.marks);
+            out->method_count++;
+            return -1;
+        }
+        out->method_count++;
     }
 
     free(L.marks);

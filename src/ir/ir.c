@@ -32,6 +32,9 @@ static void free_expr(IrExpr *e) {
             free(e->u.call.desc);
             free(e->u.call.args);
             break;
+        case EX_STATIC:
+            free(e->u.field.name);
+            break;
         default:
             break;
     }
@@ -40,6 +43,8 @@ static void free_expr(IrExpr *e) {
 static void free_block(IrBlock *b) {
     if (!b) return;
     for (int i = 0; i < b->count; i++) {
+        free(b->items[i].field_name);
+        b->items[i].field_name = NULL;
         free_block(&b->items[i].then_block);
         free_block(&b->items[i].else_block);
     }
@@ -59,6 +64,8 @@ static void free_method(IrMethod *m) {
     free(m->locals.names);
     free(m->locals.types);
     for (int i = 0; i < m->stmt_count; i++) {
+        free(m->stmts[i].field_name);
+        m->stmts[i].field_name = NULL;
         free_block(&m->stmts[i].then_block);
         free_block(&m->stmts[i].else_block);
     }
@@ -73,6 +80,10 @@ void ir_free(IrProgram *program) {
     g_expr_count = 0;
     g_expr_cap = 0;
 
+    if (program->fields) {
+        for (int i = 0; i < program->field_count; i++) free(program->fields[i].name);
+        free(program->fields);
+    }
     if (program->methods) {
         for (int i = 0; i < program->method_count; i++) free_method(&program->methods[i]);
         free(program->methods);

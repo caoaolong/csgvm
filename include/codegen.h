@@ -15,6 +15,10 @@ typedef struct {
                           const char *name, const char *desc);
     /* 分配数组：int 元素用 newarray，String 元素需要常量池 class 引用 */
     void (*new_array)(void *ctx, Buffer *code, IrType elem_type);
+    void (*getstatic_field)(void *ctx, Buffer *code, const char *owner,
+                            const char *name, const char *desc);
+    void (*putstatic_field)(void *ctx, Buffer *code, const char *owner,
+                            const char *name, const char *desc);
 } CgEnv;
 
 void cg_reset_error(void);

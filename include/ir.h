@@ -16,7 +16,8 @@ typedef enum {
     EX_LOGIC,
     EX_NEW_ARRAY,     /* u.new_array：elem_type + size */
     EX_ARRAY_LOAD,    /* u.at：array[index] */
-    EX_ARRAY_LENGTH   /* u.operand：array，结果为 int */
+    EX_ARRAY_LENGTH,  /* u.operand：array，结果为 int */
+    EX_STATIC         /* 本类静态字段读取：u.field */
 } IrExprKind;
 
 typedef enum {
@@ -83,6 +84,7 @@ struct IrExpr {
         } call;
         struct { IrType elem_type; IrExpr *size; } new_array;
         struct { IrExpr *array; IrExpr *index; } at;
+        struct { char *name; IrType type; } field; /* EX_STATIC */
     } u;
 };
 
@@ -95,7 +97,8 @@ typedef enum {
     ST_WHILE,
     ST_BLOCK,
     ST_EXPR,
-    ST_ARRAY_STORE    /* array[index] = expr */
+    ST_ARRAY_STORE,   /* array[index] = expr */
+    ST_STATIC_STORE   /* 本类静态字段写入：field_name + expr */
 } IrStmtKind;
 
 typedef struct IrStmt IrStmt;
@@ -110,6 +113,7 @@ struct IrStmt {
     IrType type;      /* 声明/赋值的目标类型 */
     int line;
     int col;
+    char *field_name; /* ST_STATIC_STORE：字段名 */
     IrExpr *expr;
     IrExpr *array;    /* ST_ARRAY_STORE：被写入的数组 */
     IrExpr *index;    /* ST_ARRAY_STORE：下标 */
@@ -144,8 +148,15 @@ typedef struct {
 } IrMethod;
 
 typedef struct {
+    char *name;
+    IrType type;
+} IrField;
+
+typedef struct {
     char *class_name;
     const char *src_name;
+    IrField *fields;
+    int field_count;
     IrMethod *methods;
     int method_count;
 } IrProgram;

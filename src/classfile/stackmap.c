@@ -266,7 +266,7 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
             return 2;
         case 0x11: case 0x99: case 0x9a:
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
-        case 0xa7: case 0xb2: case 0xb6: case 0xb7: case 0xb8: case 0xbd:
+        case 0xa7: case 0xb2: case 0xb3: case 0xb6: case 0xb7: case 0xb8: case 0xbd:
             return 3;
         default:
             return -1;
@@ -464,6 +464,20 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             VType ft;
             if (parse_field_type(cp, &p, &ft) != 0) return -1;
             return push(fr, ft);
+        }
+        case 0xb3: {
+            uint16_t idx = rd16(code + pc + 1);
+            const char *desc = cp_ref_desc(cp, idx);
+            if (!desc) return -1;
+            const char *p = desc;
+            VType ft;
+            if (parse_field_type(cp, &p, &ft) != 0) return -1;
+            if (ft.tag == VT_INT) {
+                if (pop_expect(fr, VT_INT) != 0) return -1;
+            } else {
+                if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            }
+            return 0;
         }
         case 0xb6: case 0xb7: case 0xb8: {
             uint16_t idx = rd16(code + pc + 1);

@@ -265,6 +265,24 @@ static void new_array_cb(void *ctx, Buffer *code, IrType elem_type) {
     }
 }
 
+static void getstatic_field_cb(void *ctx, Buffer *code, const char *owner,
+                               const char *name, const char *desc) {
+    CgCtx *c = ctx;
+    if (!owner || !name || !desc) return;
+    uint16_t ref = cp_fieldref(c->cp, c->n, owner, name, desc);
+    buf_u1(code, 0xb2);
+    buf_u2(code, ref);
+}
+
+static void putstatic_field_cb(void *ctx, Buffer *code, const char *owner,
+                               const char *name, const char *desc) {
+    CgCtx *c = ctx;
+    if (!owner || !name || !desc) return;
+    uint16_t ref = cp_fieldref(c->cp, c->n, owner, name, desc);
+    buf_u1(code, 0xb3);
+    buf_u2(code, ref);
+}
+
 int cf_write_program(const IrProgram *p, Buffer *out) {
     CpItem cp[CP_MAX];
     int n = 1;
@@ -315,6 +333,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     env.invoke_println = invoke_println_cb;
     env.invoke_static = invoke_static_cb;
     env.new_array = new_array_cb;
+    env.getstatic_field = getstatic_field_cb;
+    env.putstatic_field = putstatic_field_cb;
 
     for (int i = 0; i < p->method_count; i++) {
         const IrMethod *m = &p->methods[i];
@@ -394,6 +414,28 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         free(entry);
     }
 
+    uint16_t *fname = NULL;
+    uint16_t *fdesc = NULL;
+    if (p->field_count > 0) {
+        fname = calloc((size_t)p->field_count, sizeof(*fname));
+        fdesc = calloc((size_t)p->field_count, sizeof(*fdesc));
+        if (!fname || !fdesc) {
+            free(fname); free(fdesc);
+            for (int i = 0; i < count; i++) {
+                buf_free(&codes[i]);
+                free(smts[i]);
+            }
+            for (int i = 1; i < n; i++) free(cp[i].text);
+            free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
+            free(smts); free(smt_lens);
+            return -1;
+        }
+        for (int i = 0; i < p->field_count; i++) {
+            fname[i] = cp_utf8(cp, &n, p->fields[i].name);
+            fdesc[i] = cp_utf8(cp, &n, type_descriptor(p->fields[i].type));
+        }
+    }
+
     buf_u4(out, 0xCAFEBABEu);
     buf_u2(out, 0);
     buf_u2(out, 52); /* Java 8：带分支的方法已附带 StackMapTable */
@@ -429,8 +471,18 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     buf_u2(out, ACC_PUBLIC | ACC_SUPER);
     buf_u2(out, this_class);
     buf_u2(out, super_class);
-    buf_u2(out, 0);
-    buf_u2(out, 0);
+    buf_u2(out, 0); /* interfaces_count */
+
+    buf_u2(out, (uint16_t)p->field_count);
+    for (int i = 0; i < p->field_count; i++) {
+        buf_u2(out, ACC_PUBLIC | ACC_STATIC);
+        buf_u2(out, fname[i]);
+        buf_u2(out, fdesc[i]);
+        buf_u2(out, 0); /* attributes_count */
+    }
+    free(fname);
+    free(fdesc);
+
     buf_u2(out, (uint16_t)(1 + p->method_count));
 
     uint8_t init_code[5] = {0x2a, 0xb7, (uint8_t)(init_ref >> 8), (uint8_t)init_ref, 0xb1};
@@ -438,12 +490,16 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                 init_code, (uint16_t)sizeof(init_code), smt_attr, NULL, 0);
 
     for (int i = 0; i < p->method_count; i++) {
-        emit_method(out, ACC_PUBLIC | ACC_STATIC, mname[i], mdesc[i], code_attr,
+        uint16_t acc = ACC_PUBLIC | ACC_STATIC;
+        if (p->methods[i].name && strcmp(p->methods[i].name, "<clinit>") == 0) {
+            acc = ACC_STATIC;
+        }
+        emit_method(out, acc, mname[i], mdesc[i], code_attr,
                     mstack[i], mlocals[i], codes[i].data, (uint16_t)codes[i].len,
                     smt_attr, smts[i], smt_lens[i]);
     }
 
-    buf_u2(out, 0);
+    buf_u2(out, 0); /* attributes_count */
 
     for (int i = 0; i < count; i++) {
         buf_free(&codes[i]);
@@ -595,10 +651,30 @@ int cf_read(const uint8_t *d, size_t len, ClassFile *cf) {
     p += (size_t)interfaces * 2;
 
     if (p + 2 > len) return -1;
-    uint16_t fields = rd_u2(d + p);
+    cf->fields_count = rd_u2(d + p);
     p += 2;
-    if (skip_members(d, len, &p, fields) != 0) return -1;
+    cf->fields = NULL;
+    if (cf->fields_count > 0) {
+        cf->fields = calloc(cf->fields_count, sizeof(FieldInfo));
+        if (!cf->fields) return -1;
+        for (uint16_t i = 0; i < cf->fields_count; i++) {
+            if (p + 8 > len) return -1;
+            cf->fields[i].access_flags = rd_u2(d + p);
+            cf->fields[i].name_index = rd_u2(d + p + 2);
+            cf->fields[i].desc_index = rd_u2(d + p + 4);
+            uint16_t attrs = rd_u2(d + p + 6);
+            p += 8;
+            for (uint16_t a = 0; a < attrs; a++) {
+                if (p + 6 > len) return -1;
+                uint32_t alen = rd_u4(d + p + 2);
+                p += 6;
+                if (alen > len - p) return -1;
+                p += alen;
+            }
+        }
+    }
     if (parse_methods(d, len, &p, cf) != 0) return -1;
+    (void)skip_members;
     return 0;
 }
 
@@ -642,6 +718,9 @@ const MethodInfo *cf_find_method_named(const ClassFile *cf, const char *name) {
 
 void cf_free(ClassFile *cf) {
     if (!cf) return;
+    free(cf->fields);
+    cf->fields = NULL;
+    cf->fields_count = 0;
     if (cf->cp) {
         for (uint16_t i = 0; i < cf->cp_count; i++) {
             if (cf->cp[i].tag == 1) free(cf->cp[i].u.utf8.bytes);

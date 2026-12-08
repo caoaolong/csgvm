@@ -117,7 +117,8 @@ static cJSON *expr_to_json(const AstExpr *e) {
             cJSON_AddStringToObject(o, "value", safe(e->u.string));
             break;
         case AST_EX_NAME:
-            cJSON_AddStringToObject(o, "name", safe(e->u.name));
+            cJSON_AddStringToObject(o, "name", safe(e->u.name.name));
+            if (e->u.name.is_field) cJSON_AddBoolToObject(o, "is_field", 1);
             break;
         case AST_EX_BIN:
             cJSON_AddStringToObject(o, "op", bin_op_name(e->u.bin.op));
@@ -256,6 +257,16 @@ char *ast_to_json(const AstProgram *program) {
     if (!root) return NULL;
     cJSON_AddStringToObject(root, "class_name", safe(program->class_name));
     cJSON_AddStringToObject(root, "src_name", safe(program->src_name));
+    cJSON *fields = cJSON_CreateArray();
+    for (int i = 0; i < program->field_count && program->fields; i++) {
+        const AstField *f = &program->fields[i];
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "name", safe(f->name));
+        cJSON_AddStringToObject(o, "type", type_name(f->type));
+        if (f->init) add_expr(o, "init", f->init);
+        push_item(fields, o);
+    }
+    cJSON_AddItemToObject(root, "fields", fields);
     cJSON_AddNumberToObject(root, "method_count", program->method_count);
     cJSON *methods = cJSON_CreateArray();
     for (int i = 0; i < program->method_count && program->methods; i++) {

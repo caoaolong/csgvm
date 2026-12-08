@@ -60,7 +60,10 @@ struct AstExpr {
     union {
         int32_t int_value;
         char *string;       /* 已解码的字符串字面量 */
-        char *name;         /* AST_EX_NAME */
+        struct {
+            char *name;
+            int is_field;   /* sema：1=本类静态字段，0=局部变量 */
+        } name;             /* AST_EX_NAME */
         struct { AstBinOp op; AstExpr *lhs, *rhs; } bin;
         struct { AstCmpOp op; AstExpr *lhs, *rhs; } cmp;
         struct { AstLogicOp op; AstExpr *lhs, *rhs; } logic;
@@ -102,6 +105,7 @@ struct AstStmt {
     int col;
     AstType type;         /* DECL / ASSIGN / ARRAY_STORE 的声明或目标元素类型 */
     char *name;           /* DECL / ASSIGN / ARRAY_STORE 的目标名字 */
+    int name_is_field;    /* ASSIGN：1=静态字段，0=局部变量（sema 填写） */
     AstExpr *expr;        /* 右值 / 条件 / return / print / call */
     AstExpr *index;       /* ARRAY_STORE 下标 */
     AstBlock then_block;
@@ -129,8 +133,18 @@ typedef struct {
 } AstMethod;
 
 typedef struct {
+    char *name;
+    int line;
+    int col;
+    AstType type;
+    AstExpr *init;        /* 可选初始化表达式 */
+} AstField;
+
+typedef struct {
     char *class_name;
     const char *src_name;
+    AstField *fields;
+    int field_count;
     AstMethod *methods;
     int method_count;
 } AstProgram;

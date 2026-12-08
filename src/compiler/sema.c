@@ -114,6 +114,38 @@ static const AstMethod *find_method(const AstProgram *p, const char *name) {
     return NULL;
 }
 
+static const AstField *find_field(const AstProgram *p, const char *name) {
+    if (!p || !name) return NULL;
+    for (int i = 0; i < p->field_count; i++) {
+        if (strcmp(p->fields[i].name, name) == 0) return &p->fields[i];
+    }
+    return NULL;
+}
+
+static int check_field_table(Sema *S, AstProgram *program) {
+    for (int i = 0; i < program->field_count; i++) {
+        AstField *f = &program->fields[i];
+        for (int j = 0; j < i; j++) {
+            if (strcmp(program->fields[j].name, f->name) == 0) {
+                fail_at(S, f->line, f->col, "duplicate static field");
+                return -1;
+            }
+        }
+        if (find_method(program, f->name)) {
+            fail_at(S, f->line, f->col, "static field conflicts with method name");
+            return -1;
+        }
+    }
+    for (int i = 0; i < program->method_count; i++) {
+        if (find_field(program, program->methods[i].name)) {
+            fail_at(S, program->methods[i].line, program->methods[i].col,
+                    "method conflicts with static field name");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static const char *ast_type_desc(AstType type) {
     switch (type) {
         case AST_TY_INT: return "I";
@@ -268,12 +300,19 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             e->ty = AST_TY_STRING;
             return 0;
         case AST_EX_NAME: {
-            int idx = locals_find(&S->locals, e->u.name);
-            if (idx < 0) {
+            int idx = locals_find(&S->locals, e->u.name.name);
+            if (idx >= 0) {
+                e->u.name.is_field = 0;
+                e->ty = S->locals.types[idx];
+                return 0;
+            }
+            const AstField *f = find_field(S->program, e->u.name.name);
+            if (!f) {
                 fail_at(S, e->line, e->col, "undeclared variable");
                 return -1;
             }
-            e->ty = S->locals.types[idx];
+            e->u.name.is_field = 1;
+            e->ty = f->type;
             return 0;
         }
         case AST_EX_NEG:
@@ -318,11 +357,18 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             return 0;
         case AST_ST_ASSIGN: {
             int idx = locals_find(&S->locals, s->name);
-            if (idx < 0) {
+            if (idx >= 0) {
+                s->name_is_field = 0;
+                s->type = S->locals.types[idx];
+                return resolve_expr(S, s->expr);
+            }
+            const AstField *f = find_field(S->program, s->name);
+            if (!f) {
                 fail_at(S, s->line, s->col, "assignment to undeclared variable");
                 return -1;
             }
-            s->type = S->locals.types[idx];
+            s->name_is_field = 1;
+            s->type = f->type;
             return resolve_expr(S, s->expr);
         }
         case AST_ST_ARRAY_STORE: {
@@ -407,6 +453,13 @@ static int resolve_method(Sema *S, AstMethod *m) {
 }
 
 static int pass_resolve(Sema *S, AstProgram *program) {
+    if (check_field_table(S, program) != 0) return -1;
+    /* 字段初值在无 locals 环境下解析 */
+    locals_reset(S);
+    for (int i = 0; i < program->field_count; i++) {
+        AstField *f = &program->fields[i];
+        if (f->init && resolve_expr(S, f->init) != 0) return -1;
+    }
     for (int i = 0; i < program->method_count; i++) {
         if (resolve_method(S, &program->methods[i]) != 0) return -1;
     }
@@ -432,7 +485,16 @@ static AstType type_of(Sema *S, AstExpr *e) {
             e->ty = AST_TY_STRING;
             return e->ty;
         case AST_EX_NAME: {
-            int idx = locals_find(&S->locals, e->u.name);
+            if (e->u.name.is_field) {
+                const AstField *f = find_field(S->program, e->u.name.name);
+                if (!f) {
+                    fail_at(S, e->line, e->col, "undeclared variable");
+                    return AST_TY_VOID;
+                }
+                e->ty = f->type;
+                return e->ty;
+            }
+            int idx = locals_find(&S->locals, e->u.name.name);
             if (idx < 0) {
                 fail_at(S, e->line, e->col, "undeclared variable");
                 return AST_TY_VOID;
@@ -615,12 +677,21 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             return 0;
         }
         case AST_ST_ASSIGN: {
-            int idx = locals_find(&S->locals, s->name);
-            if (idx < 0) {
-                fail_at(S, s->line, s->col, "assignment to undeclared variable");
-                return -1;
+            if (!s->name_is_field) {
+                int idx = locals_find(&S->locals, s->name);
+                if (idx < 0) {
+                    fail_at(S, s->line, s->col, "assignment to undeclared variable");
+                    return -1;
+                }
+                s->type = S->locals.types[idx];
+            } else {
+                const AstField *f = find_field(S->program, s->name);
+                if (!f) {
+                    fail_at(S, s->line, s->col, "assignment to undeclared variable");
+                    return -1;
+                }
+                s->type = f->type;
             }
-            s->type = S->locals.types[idx];
             AstType got = type_of(S, s->expr);
             if (S->failed) return -1;
             if (!(s->type == got || (is_int_type(s->type) && is_int_type(got)))) {
@@ -727,6 +798,17 @@ static int typecheck_method(Sema *S, AstMethod *m) {
 }
 
 static int pass_typecheck(Sema *S, AstProgram *program) {
+    locals_reset(S);
+    for (int i = 0; i < program->field_count; i++) {
+        AstField *f = &program->fields[i];
+        if (!f->init) continue;
+        AstType got = type_of(S, f->init);
+        if (S->failed) return -1;
+        if (!(f->type == got || (is_int_type(f->type) && is_int_type(got)))) {
+            fail_at(S, f->line, f->col, "field initializer type mismatch");
+            return -1;
+        }
+    }
     for (int i = 0; i < program->method_count; i++) {
         if (typecheck_method(S, &program->methods[i]) != 0) return -1;
     }

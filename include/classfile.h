@@ -30,6 +30,12 @@ typedef struct {
 } MethodInfo;
 
 typedef struct {
+    uint16_t access_flags;
+    uint16_t name_index;
+    uint16_t desc_index;
+} FieldInfo;
+
+typedef struct {
     uint16_t minor;
     uint16_t major;
     uint16_t cp_count;
@@ -37,6 +43,8 @@ typedef struct {
     uint16_t access_flags;
     uint16_t this_class;
     uint16_t super_class;
+    uint16_t fields_count;
+    FieldInfo *fields;
     uint16_t methods_count;
     MethodInfo *methods;
 } ClassFile;

@@ -244,8 +244,80 @@ static int binary_int(Frame *f, uint8_t op) {
     return 0;
 }
 
+static int find_field_index(const ClassFile *cf, const char *name) {
+    if (!cf || !name) return -1;
+    for (uint16_t i = 0; i < cf->fields_count; i++) {
+        const char *fn = cf_utf8(cf, cf->fields[i].name_index);
+        if (fn && strcmp(fn, name) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static int prepare_statics(LoadedClass *lc) {
+    if (!lc) return -1;
+    if (lc->statics) return 0;
+    if (lc->cf.fields_count == 0) {
+        lc->statics = NULL;
+        return 0;
+    }
+    lc->statics = calloc(lc->cf.fields_count, sizeof(ClValue));
+    if (!lc->statics) {
+        fprintf(stderr, "csgv: out of memory initializing statics\n");
+        return -1;
+    }
+    for (uint16_t i = 0; i < lc->cf.fields_count; i++) {
+        const char *desc = cf_utf8(&lc->cf, lc->cf.fields[i].desc_index);
+        if (desc && (desc[0] == 'L' || desc[0] == '[')) {
+            lc->statics[i].kind = VAL_NULL;
+            lc->statics[i].data = 0;
+        } else {
+            lc->statics[i].kind = VAL_INT;
+            lc->statics[i].data = 0;
+        }
+    }
+    return 0;
+}
+
+static int exec_loop(Vm *vm, int min_frames);
+
+static int ensure_initialized(Vm *vm, LoadedClass *lc) {
+    if (!vm || !lc) return -1;
+    if (lc->init_state == CL_INIT_DONE) return 0;
+    if (lc->init_state == CL_INIT_BUSY) return 0; /* 再入：用默认值 */
+
+    if (prepare_statics(lc) != 0) return -1;
+    lc->init_state = CL_INIT_BUSY;
+
+    const MethodInfo *clinit = cf_find_method_named(&lc->cf, "<clinit>");
+    if (clinit && clinit->code) {
+        if (vm->frame_count >= FRAME_CAP) {
+            fprintf(stderr, "csgv: call stack overflow in <clinit>\n");
+            return -1;
+        }
+        int base = vm->frame_count;
+        Frame nf;
+        memset(&nf, 0, sizeof(nf));
+        nf.method = clinit;
+        nf.clazz = &lc->cf;
+        nf.code = clinit->code;
+        nf.code_len = clinit->code_len;
+        nf.pc = 0;
+        nf.sp = 0;
+        vm->frames[vm->frame_count++] = nf;
+        if (exec_loop(vm, base) != 0) return -1;
+    }
+
+    lc->init_state = CL_INIT_DONE;
+    return 0;
+}
+
 static int execute(Vm *vm) {
+    return exec_loop(vm, 0);
+}
+
+static int exec_loop(Vm *vm, int min_frames) {
     for (;;) {
+        if (vm->frame_count <= min_frames) return 0;
         Frame *f = &vm->frames[vm->frame_count - 1];
         if (f->sp < 0 || f->sp > STACK_CAP) {
             fprintf(stderr, "csgv: operand stack overflow\n");
@@ -468,15 +540,55 @@ static int execute(Vm *vm) {
                 vm->frame_count--;
                 break;
             case 0xb2: { /* getstatic */
-                if (f->pc + 2 > f->code_len || !f->clazz) return -1;
+                if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
                 f->pc += 2;
                 const char *name = ref_name(f->clazz, idx);
-                if (!name || strcmp(name, "out") != 0) {
-                    fprintf(stderr, "csgv: unsupported static field %s\n", name ? name : "?");
+                const char *owner = cf_ref_class_name(f->clazz, idx);
+                if (!name || !owner) {
+                    fprintf(stderr, "csgv: bad getstatic constant\n");
                     return -1;
                 }
-                f->stack[f->sp++] = v_null();
+                if (strcmp(owner, "java/lang/System") == 0 && strcmp(name, "out") == 0) {
+                    f->stack[f->sp++] = v_null();
+                    break;
+                }
+                LoadedClass *lc = cl_load(vm->loader, owner);
+                if (!lc) return -1;
+                if (ensure_initialized(vm, lc) != 0) return -1;
+                int fi = find_field_index(&lc->cf, name);
+                if (fi < 0 || !lc->statics) {
+                    fprintf(stderr, "csgv: unknown static field %s.%s\n", owner, name);
+                    return -1;
+                }
+                ClValue *sv = &lc->statics[fi];
+                if (sv->kind == VAL_INT) f->stack[f->sp++] = v_int(sv->data);
+                else if (sv->kind == VAL_REF) f->stack[f->sp++] = v_ref(sv->data);
+                else f->stack[f->sp++] = v_null();
+                break;
+            }
+            case 0xb3: { /* putstatic */
+                if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
+                uint16_t idx = rd_u2(f->code + f->pc);
+                f->pc += 2;
+                if (f->sp < 1) return -1;
+                Value val = f->stack[--f->sp];
+                const char *name = ref_name(f->clazz, idx);
+                const char *owner = cf_ref_class_name(f->clazz, idx);
+                if (!name || !owner) {
+                    fprintf(stderr, "csgv: bad putstatic constant\n");
+                    return -1;
+                }
+                LoadedClass *lc = cl_load(vm->loader, owner);
+                if (!lc) return -1;
+                if (ensure_initialized(vm, lc) != 0) return -1;
+                int fi = find_field_index(&lc->cf, name);
+                if (fi < 0 || !lc->statics) {
+                    fprintf(stderr, "csgv: unknown static field %s.%s\n", owner, name);
+                    return -1;
+                }
+                lc->statics[fi].kind = val.kind;
+                lc->statics[fi].data = val.data;
                 break;
             }
             case 0xb6: { /* invokevirtual */
@@ -521,6 +633,7 @@ static int execute(Vm *vm) {
                 }
                 LoadedClass *lc = cl_load(vm->loader, owner);
                 if (!lc) return -1;
+                if (ensure_initialized(vm, lc) != 0) return -1;
                 const MethodInfo *callee = cf_find_method(&lc->cf, name, desc);
                 if (!callee || !callee->code) {
                     fprintf(stderr, "csgv: unknown static method %s.%s\n",
@@ -723,6 +836,13 @@ int vm_run_class(const char *classpath, const char *entry, int trace) {
     memset(&vm, 0, sizeof(vm));
     vm.loader = loader;
     vm.trace = trace;
+
+    if (ensure_initialized(&vm, main_lc) != 0) {
+        heap_release(&vm);
+        cl_free(loader);
+        return -1;
+    }
+
     Frame *root = &vm.frames[0];
     root->method = m;
     root->clazz = &main_lc->cf;

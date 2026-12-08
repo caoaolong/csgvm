@@ -279,8 +279,9 @@ static AstExpr *parse_primary(Parser *ps) {
         AstExpr *e = new_node(AST_EX_NAME);
         if (!e) { fail(ps, "out of memory"); return NULL; }
         mark_pos(e, id);
-        e->u.name = dup_text(name);
-        if (!e->u.name) { fail(ps, "out of memory"); return NULL; }
+        e->u.name.name = dup_text(name);
+        e->u.name.is_field = 0;
+        if (!e->u.name.name) { fail(ps, "out of memory"); return NULL; }
         ps->pos++;
         return e;
     }
@@ -827,8 +828,8 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
     while (!ps.failed && ps.pos < n && !cur_is(&ps, "}")) {
         int before = ps.pos;
         skip_modifiers(&ps);
-        AstType ret;
-        if (!parse_type(&ps, &ret)) {
+        AstType ty;
+        if (!parse_type(&ps, &ty)) {
             if (ps.failed) break;
             ps.pos = before + 1;
             continue;
@@ -843,28 +844,61 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
         int name_col = ps.t[ps.pos].col;
         ps.pos++;
 
-        AstMethod *methods = realloc(p->methods,
-                                     (size_t)(p->method_count + 1) * sizeof(*methods));
-        if (!methods) {
+        /* type name( → 方法；否则 → 静态字段 */
+        if (tok_is(&ps, ps.pos, "(")) {
+            AstMethod *methods = realloc(p->methods,
+                                         (size_t)(p->method_count + 1) * sizeof(*methods));
+            if (!methods) {
+                fail(&ps, "out of memory");
+                break;
+            }
+            p->methods = methods;
+            AstMethod *m = &p->methods[p->method_count++];
+            memset(m, 0, sizeof(*m));
+            m->name = dup_text(name);
+            if (!m->name) {
+                fail(&ps, "out of memory");
+                break;
+            }
+            m->line = name_line;
+            m->col = name_col;
+            m->return_type = ty;
+
+            parse_params(&ps, m);
+            if (ps.failed) break;
+
+            m->body = parse_block(&ps);
+            continue;
+        }
+
+        if (ty != AST_TY_INT && ty != AST_TY_BOOL && ty != AST_TY_STRING) {
+            fail_at(&ps, name_line, name_col,
+                    "static field type must be int, boolean, or String");
+            break;
+        }
+        AstField *fields = realloc(p->fields,
+                                   (size_t)(p->field_count + 1) * sizeof(*fields));
+        if (!fields) {
             fail(&ps, "out of memory");
             break;
         }
-        p->methods = methods;
-        AstMethod *m = &p->methods[p->method_count++];
-        memset(m, 0, sizeof(*m));
-        m->name = dup_text(name);
-        if (!m->name) {
+        p->fields = fields;
+        AstField *f = &p->fields[p->field_count++];
+        memset(f, 0, sizeof(*f));
+        f->name = dup_text(name);
+        if (!f->name) {
             fail(&ps, "out of memory");
             break;
         }
-        m->line = name_line;
-        m->col = name_col;
-        m->return_type = ret;
-
-        parse_params(&ps, m);
-        if (ps.failed) break;
-
-        m->body = parse_block(&ps);
+        f->line = name_line;
+        f->col = name_col;
+        f->type = ty;
+        f->init = NULL;
+        if (accept(&ps, "=")) {
+            f->init = parse_expr(&ps);
+            if (!f->init) break;
+        }
+        expect(&ps, ";");
     }
 
     if (!ps.failed) expect(&ps, "}");
