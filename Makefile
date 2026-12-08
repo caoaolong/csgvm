@@ -54,6 +54,7 @@ test: all
 	@sh tests/run.sh
 	@sh tests/test_ir.sh
 	@sh tests/test_ast.sh
+	@sh tests/test_class.sh
 	@sh tests/test_stackmap.sh
 	@sh tests/test_loader.sh
 

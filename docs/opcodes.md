@@ -1,0 +1,86 @@
+# csgv 字节码指令参考
+
+对应 `src/vm/vm.c` 中 `execute` 已实现的 opcode。逐条补齐即可。
+
+---
+
+## 目录
+
+| Opcode | 助记符 | 状态 |
+|--------|--------|------|
+| `0x00` | nop | 待补 |
+| `0x02` | iconst_m1 | 待补 |
+| `0x03`–`0x08` | iconst_0 … iconst_5 | 待补 |
+| `0x10` | bipush | 待补 |
+| `0x11` | sipush | 待补 |
+| `0x12` | ldc | 已写 |
+| `0x15` | iload | 待补 |
+| `0x19` | aload | 待补 |
+| `0x1a`–`0x1d` | iload_0 … iload_3 | 待补 |
+| `0x2a`–`0x2d` | aload_0 … aload_3 | 待补 |
+| `0x2e` | iaload | 待补 |
+| `0x32` | aaload | 待补 |
+| `0x36` | istore | 待补 |
+| `0x3a` | astore | 待补 |
+| `0x3b`–`0x3e` | istore_0 … istore_3 | 待补 |
+| `0x4b`–`0x4e` | astore_0 … astore_3 | 待补 |
+| `0x4f` | iastore | 待补 |
+| `0x53` | aastore | 待补 |
+| `0x60` | iadd | 待补 |
+| `0x64` | isub | 待补 |
+| `0x68` | imul | 待补 |
+| `0x6c` | idiv | 待补 |
+| `0x70` | irem | 待补 |
+| `0x74` | ineg | 待补 |
+| `0x99` | ifeq | 待补 |
+| `0x9a` | ifne | 待补 |
+| `0x9f` | if_icmpeq | 待补 |
+| `0xa0` | if_icmpne | 待补 |
+| `0xa1` | if_icmplt | 待补 |
+| `0xa2` | if_icmpge | 待补 |
+| `0xa3` | if_icmpgt | 待补 |
+| `0xa4` | if_icmple | 待补 |
+| `0xa7` | goto | 待补 |
+| `0xb1` | return | 已写 |
+| `0xb2` | getstatic | 已写 |
+| `0xb6` | invokevirtual | 已写 |
+| `0xb7` | invokespecial | 待补 |
+| `0xb8` | invokestatic | 待补 |
+| `0xac` | ireturn | 待补 |
+| `0xbc` | newarray | 待补 |
+| `0xbd` | anewarray | 待补 |
+| `0xbe` | arraylength | 待补 |
+
+---
+
+## ldc
+
+- Opcode：`0x12`
+- 助记符：`ldc`
+- 操作数：`u1` 常量池下标
+- 作用：从常量池加载常量并压栈
+- 与 JVM 区别：仅支持 Integer、String；不支持 float / Class / MethodType 等，也无 `ldc_w` / `ldc2_w`
+
+## return
+
+- Opcode：`0xb1`
+- 助记符：`return`
+- 操作数：无
+- 作用：从返回类型为 void 的方法返回（弹出当前帧）
+- 与 JVM 区别：若已是入口帧则直接结束进程；无监视器退出等额外语义
+
+## getstatic
+
+- Opcode：`0xb2`
+- 助记符：`getstatic`
+- 操作数：`u2` 常量池 Fieldref 下标
+- 作用：读取静态字段并压栈
+- 与 JVM 区别：仅识别 `System.out`，压占位 null，不加载真实类/字段
+
+## invokevirtual
+
+- Opcode：`0xb6`
+- 助记符：`invokevirtual`
+- 操作数：`u2` 常量池 Methodref 下标
+- 作用：调用实例方法（弹出接收者与参数，按需压入返回值）
+- 与 JVM 区别：仅支持 `PrintStream.println`（int/boolean/String），直接打印到 stdout，不查虚表、不建帧

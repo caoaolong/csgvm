@@ -60,6 +60,7 @@ ClassLoader *cl_create(const char *classpath) {
         return NULL;
     }
     const char *p = cp;
+    /* 根据分号拆分classpath，得到加载类的根目录列表 */
     while (*p) {
         while (*p && is_cp_sep(*p)) p++;
         if (!*p) break;
@@ -166,6 +167,7 @@ static uint8_t *read_file_quiet(const char *path, size_t *out_len) {
     return p;
 }
 
+/* 对读入的类进行定义解析和缓存登记 */
 static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
                                  const char *path_for_err) {
     if (cl->class_count >= cl->class_cap) {
@@ -196,7 +198,7 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
         free(data);
         return NULL;
     }
-    /* 已按真实类名缓存则复用，丢弃本次读入 */
+    /* 已按真实类名缓存则复用而丢弃本次读入 */
     LoadedClass *hit = cl_find(cl, real);
     if (hit) {
         cf_free(&lc->cf);
@@ -214,6 +216,7 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
     return lc;
 }
 
+/* 入口是路径时直接打开该文件读入 */
 LoadedClass *cl_load_file(ClassLoader *cl, const char *path) {
     if (!cl || !path || !path[0]) return NULL;
     size_t len = 0;
@@ -225,6 +228,7 @@ LoadedClass *cl_load_file(ClassLoader *cl, const char *path) {
     return define_class(cl, data, len, path);
 }
 
+/* 入口是纯类名时扫描classpath再读入 */
 LoadedClass *cl_load(ClassLoader *cl, const char *binary_name) {
     if (!cl || !binary_name || !binary_name[0]) return NULL;
     if (cl_is_bootstrap_name(binary_name)) {

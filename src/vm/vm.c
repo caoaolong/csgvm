@@ -44,18 +44,16 @@ static Value v_null(void) {
 }
 
 typedef struct {
-    Value locals[LOCALS_CAP];
-    Value stack[STACK_CAP];
-    int sp;
-    const MethodInfo *method;
-    ClassFile *clazz;     /* 当前方法所属类（常量池解析用） */
-    const uint8_t *code;
-    uint32_t code_len;
-    uint32_t pc;
+    Value locals[LOCALS_CAP];  /* 局部变量表 */
+    Value stack[STACK_CAP];    /* 操作数栈 */
+    int sp;                    /* 操作数栈顶下标 */
+    const MethodInfo *method;  /* 当前正在执行的方法元信息 */
+    ClassFile *clazz;          /* 当前方法所属类 */
+    const uint8_t *code;       /* 方法字节码起始指针 */
+    uint32_t code_len;         /* 字节码长度 */
+    uint32_t pc;               /* 程序计数器 */
 } Frame;
 
-/* 统一堆：字符串与数组共用一套句柄，句柄是 heap 下标。
-   字符串的文本指向常量池，不由堆拥有；数组的缓冲区由堆拥有。 */
 typedef enum {
     OBJ_FREE = 0,
     OBJ_STRING,
@@ -73,12 +71,12 @@ typedef struct {
 } Obj;
 
 typedef struct {
-    ClassLoader *loader;
-    Frame frames[FRAME_CAP];
-    int frame_count;
-    int trace;
-    Obj heap[HEAP_CAP];
-    int heap_count;
+    ClassLoader *loader;       /* 应用类加载器 */
+    Frame frames[FRAME_CAP];   /* 调用栈 */
+    int frame_count;           /* 当前有效帧数 */
+    int trace;                 /* 非 0 时打印字节码执行踪迹 */
+    Obj heap[HEAP_CAP];        /* 运行时堆：字符串与数组对象 */
+    int heap_count;            /* 已分配堆对象数量 */
 } Vm;
 
 static Obj *heap_get(Vm *vm, int handle) {
@@ -270,24 +268,29 @@ static int execute(Vm *vm) {
         }
 
         switch (op) {
-            case 0x00:
+            case 0x00: /* nop */
                 break;
-            case 0x02:
+            case 0x02: /* iconst_m1 */
                 f->stack[f->sp++] = v_int(-1);
                 break;
-            case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
+            case 0x03: /* iconst_0 */
+            case 0x04: /* iconst_1 */
+            case 0x05: /* iconst_2 */
+            case 0x06: /* iconst_3 */
+            case 0x07: /* iconst_4 */
+            case 0x08: /* iconst_5 */
                 f->stack[f->sp++] = v_int((int32_t)(op - 0x03));
                 break;
-            case 0x10:
+            case 0x10: /* bipush */
                 if (f->pc + 1 > f->code_len) return -1;
                 f->stack[f->sp++] = v_int((int8_t)f->code[f->pc++]);
                 break;
-            case 0x11:
+            case 0x11: /* sipush */
                 if (f->pc + 2 > f->code_len) return -1;
                 f->stack[f->sp++] = v_int((int16_t)rd_u2(f->code + f->pc));
                 f->pc += 2;
                 break;
-            case 0x12: {
+            case 0x12: { /* ldc */
                 if (f->pc + 1 > f->code_len || !f->clazz) return -1;
                 uint16_t idx = f->code[f->pc++];
                 if (idx == 0 || idx >= f->clazz->cp_count) return -1;
@@ -305,116 +308,28 @@ static int execute(Vm *vm) {
                 }
                 break;
             }
-            case 0x15: case 0x19: {
+            case 0x15: /* iload */
+            case 0x19: { /* aload */
                 if (f->pc + 1 > f->code_len) return -1;
                 uint16_t index = f->code[f->pc++];
                 if (index >= LOCALS_CAP) return -1;
                 f->stack[f->sp++] = f->locals[index];
                 break;
             }
-            case 0x1a: case 0x1b: case 0x1c: case 0x1d:
+            case 0x1a: /* iload_0 */
+            case 0x1b: /* iload_1 */
+            case 0x1c: /* iload_2 */
+            case 0x1d: /* iload_3 */
                 f->stack[f->sp++] = f->locals[op - 0x1a];
                 break;
-            case 0x2a: case 0x2b: case 0x2c: case 0x2d:
+            case 0x2a: /* aload_0 */
+            case 0x2b: /* aload_1 */
+            case 0x2c: /* aload_2 */
+            case 0x2d: /* aload_3 */
                 f->stack[f->sp++] = f->locals[op - 0x2a];
                 break;
-            case 0x36: case 0x3a: {
-                if (f->pc + 1 > f->code_len) return -1;
-                uint16_t index = f->code[f->pc++];
-                if (index >= LOCALS_CAP || f->sp < 1) return -1;
-                f->locals[index] = f->stack[--f->sp];
-                break;
-            }
-            case 0x3b: case 0x3c: case 0x3d: case 0x3e:
-                f->locals[op - 0x3b] = f->stack[--f->sp];
-                break;
-            case 0x4b: case 0x4c: case 0x4d: case 0x4e:
-                f->locals[op - 0x4b] = f->stack[--f->sp];
-                break;
-            case 0x60: case 0x64: case 0x68: case 0x6c: case 0x70:
-                if (binary_int(f, op) != 0) return -1;
-                break;
-            case 0x74: {
-                if (f->sp < 1) return -1;
-                int32_t x;
-                if (value_as_int(&f->stack[f->sp - 1], &x)) return -1;
-                f->stack[f->sp - 1] = v_int((int32_t)(0u - (uint32_t)x));
-                break;
-            }
-            case 0xbc: {   /* newarray：只支持 int 元素（atype 10） */
-                if (f->pc + 1 > f->code_len || f->sp < 1) return -1;
-                uint8_t atype = f->code[f->pc++];
-                int32_t len;
-                if (value_as_int(&f->stack[f->sp - 1], &len)) return -1;
-                if (atype != 10) {
-                    fprintf(stderr, "csgv: unsupported array element type %u\n", atype);
-                    return -1;
-                }
-                if (len < 0) {
-                    fprintf(stderr, "csgv: negative array size: %d\n", len);
-                    return -1;
-                }
-                int h = heap_alloc(vm, OBJ_INT_ARRAY);
-                if (h < 0) return -1;
-                vm->heap[h].length = len;
-                vm->heap[h].ints = calloc((size_t)(len > 0 ? len : 1), sizeof(int32_t));
-                if (!vm->heap[h].ints) {
-                    fprintf(stderr, "csgv: out of memory\n");
-                    return -1;
-                }
-                f->sp--;
-                f->stack[f->sp++] = v_ref(h);
-                break;
-            }
-            case 0xbd: {   /* anewarray：只支持 String 元素 */
-                if (f->pc + 2 > f->code_len || f->sp < 1 || !f->clazz) return -1;
-                uint16_t cls = rd_u2(f->code + f->pc);
-                f->pc += 2;
-                const char *cls_name = NULL;
-                if (cls > 0 && cls < f->clazz->cp_count && f->clazz->cp[cls].tag == 7) {
-                    cls_name = cf_utf8(f->clazz, f->clazz->cp[cls].u.class_ref.name_index);
-                }
-                if (!cls_name || strcmp(cls_name, "java/lang/String") != 0) {
-                    fprintf(stderr, "csgv: unsupported array class %s\n",
-                            cls_name ? cls_name : "?");
-                    return -1;
-                }
-                int32_t len;
-                if (value_as_int(&f->stack[f->sp - 1], &len)) return -1;
-                if (len < 0) {
-                    fprintf(stderr, "csgv: negative array size: %d\n", len);
-                    return -1;
-                }
-                int h = heap_alloc(vm, OBJ_STRING_ARRAY);
-                if (h < 0) return -1;
-                vm->heap[h].length = len;
-                vm->heap[h].refs = malloc((size_t)(len > 0 ? len : 1) * sizeof(int32_t));
-                if (!vm->heap[h].refs) {
-                    fprintf(stderr, "csgv: out of memory\n");
-                    return -1;
-                }
-                for (int32_t i = 0; i < len; i++) vm->heap[h].refs[i] = -1;
-                f->sp--;
-                f->stack[f->sp++] = v_ref(h);
-                break;
-            }
-            case 0xbe: {   /* arraylength */
-                if (f->sp < 1) return -1;
-                Value av = f->stack[f->sp - 1];
-                if (av.kind == VAL_NULL) {
-                    fprintf(stderr, "csgv: null array reference in arraylength\n");
-                    return -1;
-                }
-                Obj *o = heap_get(vm, av.data);
-                if (!o || (o->kind != OBJ_INT_ARRAY && o->kind != OBJ_STRING_ARRAY)) {
-                    fprintf(stderr, "csgv: arraylength on non-array value\n");
-                    return -1;
-                }
-                f->stack[f->sp - 1] = v_int(o->length);
-                break;
-            }
-            case 0x2e:     /* iaload */
-            case 0x32: {   /* aaload */
+            case 0x2e: /* iaload */
+            case 0x32: { /* aaload */
                 if (f->sp < 2) return -1;
                 Value iv = f->stack[--f->sp];
                 Value av = f->stack[--f->sp];
@@ -437,8 +352,28 @@ static int execute(Vm *vm) {
                 }
                 break;
             }
-            case 0x4f:     /* iastore */
-            case 0x53: {   /* aastore */
+            case 0x36: /* istore */
+            case 0x3a: { /* astore */
+                if (f->pc + 1 > f->code_len) return -1;
+                uint16_t index = f->code[f->pc++];
+                if (index >= LOCALS_CAP || f->sp < 1) return -1;
+                f->locals[index] = f->stack[--f->sp];
+                break;
+            }
+            case 0x3b: /* istore_0 */
+            case 0x3c: /* istore_1 */
+            case 0x3d: /* istore_2 */
+            case 0x3e: /* istore_3 */
+                f->locals[op - 0x3b] = f->stack[--f->sp];
+                break;
+            case 0x4b: /* astore_0 */
+            case 0x4c: /* astore_1 */
+            case 0x4d: /* astore_2 */
+            case 0x4e: /* astore_3 */
+                f->locals[op - 0x4b] = f->stack[--f->sp];
+                break;
+            case 0x4f: /* iastore */
+            case 0x53: { /* aastore */
                 if (f->sp < 3) return -1;
                 Value val = f->stack[--f->sp];
                 Value iv = f->stack[--f->sp];
@@ -470,7 +405,22 @@ static int execute(Vm *vm) {
                 }
                 break;
             }
-            case 0x99: case 0x9a: {
+            case 0x60: /* iadd */
+            case 0x64: /* isub */
+            case 0x68: /* imul */
+            case 0x6c: /* idiv */
+            case 0x70: /* irem */
+                if (binary_int(f, op) != 0) return -1;
+                break;
+            case 0x74: { /* ineg */
+                if (f->sp < 1) return -1;
+                int32_t x;
+                if (value_as_int(&f->stack[f->sp - 1], &x)) return -1;
+                f->stack[f->sp - 1] = v_int((int32_t)(0u - (uint32_t)x));
+                break;
+            }
+            case 0x99: /* ifeq */
+            case 0x9a: { /* ifne */
                 if (f->pc + 2 > f->code_len) return -1;
                 int16_t offset = (int16_t)rd_u2(f->code + f->pc);
                 f->pc += 2;
@@ -484,7 +434,12 @@ static int execute(Vm *vm) {
                 }
                 break;
             }
-            case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4: {
+            case 0x9f: /* if_icmpeq */
+            case 0xa0: /* if_icmpne */
+            case 0xa1: /* if_icmplt */
+            case 0xa2: /* if_icmpge */
+            case 0xa3: /* if_icmpgt */
+            case 0xa4: { /* if_icmple */
                 if (f->pc + 2 > f->code_len) return -1;
                 int16_t offset = (int16_t)rd_u2(f->code + f->pc);
                 f->pc += 2;
@@ -499,7 +454,7 @@ static int execute(Vm *vm) {
                 }
                 break;
             }
-            case 0xa7: {
+            case 0xa7: { /* goto */
                 if (f->pc + 2 > f->code_len) return -1;
                 int16_t offset = (int16_t)rd_u2(f->code + f->pc);
                 f->pc += 2;
@@ -508,7 +463,11 @@ static int execute(Vm *vm) {
                 f->pc = (uint32_t)target;
                 break;
             }
-            case 0xb2: {
+            case 0xb1: /* return */
+                if (vm->frame_count == 1) return 0;
+                vm->frame_count--;
+                break;
+            case 0xb2: { /* getstatic */
                 if (f->pc + 2 > f->code_len || !f->clazz) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
                 f->pc += 2;
@@ -520,7 +479,7 @@ static int execute(Vm *vm) {
                 f->stack[f->sp++] = v_null();
                 break;
             }
-            case 0xb6: {
+            case 0xb6: { /* invokevirtual */
                 if (f->pc + 2 > f->code_len || !f->clazz) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
                 f->pc += 2;
@@ -545,11 +504,11 @@ static int execute(Vm *vm) {
                 }
                 break;
             }
-            case 0xb7:
+            case 0xb7: /* invokespecial（当前仅跳过操作数，用于 <init> 等） */
                 if (f->pc + 2 > f->code_len) return -1;
                 f->pc += 2;
                 break;
-            case 0xb8: {
+            case 0xb8: { /* invokestatic */
                 if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
                 f->pc += 2;
@@ -586,7 +545,7 @@ static int execute(Vm *vm) {
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
-            case 0xac: {
+            case 0xac: { /* ireturn */
                 if (f->sp < 1) return -1;
                 Value value = f->stack[--f->sp];
                 if (vm->frame_count == 1) {
@@ -599,10 +558,78 @@ static int execute(Vm *vm) {
                 caller->stack[caller->sp++] = value;
                 break;
             }
-            case 0xb1:
-                if (vm->frame_count == 1) return 0;
-                vm->frame_count--;
+            case 0xbc: { /* newarray：只支持 int 元素（atype 10） */
+                if (f->pc + 1 > f->code_len || f->sp < 1) return -1;
+                uint8_t atype = f->code[f->pc++];
+                int32_t len;
+                if (value_as_int(&f->stack[f->sp - 1], &len)) return -1;
+                if (atype != 10) {
+                    fprintf(stderr, "csgv: unsupported array element type %u\n", atype);
+                    return -1;
+                }
+                if (len < 0) {
+                    fprintf(stderr, "csgv: negative array size: %d\n", len);
+                    return -1;
+                }
+                int h = heap_alloc(vm, OBJ_INT_ARRAY);
+                if (h < 0) return -1;
+                vm->heap[h].length = len;
+                vm->heap[h].ints = calloc((size_t)(len > 0 ? len : 1), sizeof(int32_t));
+                if (!vm->heap[h].ints) {
+                    fprintf(stderr, "csgv: out of memory\n");
+                    return -1;
+                }
+                f->sp--;
+                f->stack[f->sp++] = v_ref(h);
                 break;
+            }
+            case 0xbd: { /* anewarray：只支持 String 元素 */
+                if (f->pc + 2 > f->code_len || f->sp < 1 || !f->clazz) return -1;
+                uint16_t cls = rd_u2(f->code + f->pc);
+                f->pc += 2;
+                const char *cls_name = NULL;
+                if (cls > 0 && cls < f->clazz->cp_count && f->clazz->cp[cls].tag == 7) {
+                    cls_name = cf_utf8(f->clazz, f->clazz->cp[cls].u.class_ref.name_index);
+                }
+                if (!cls_name || strcmp(cls_name, "java/lang/String") != 0) {
+                    fprintf(stderr, "csgv: unsupported array class %s\n",
+                            cls_name ? cls_name : "?");
+                    return -1;
+                }
+                int32_t len;
+                if (value_as_int(&f->stack[f->sp - 1], &len)) return -1;
+                if (len < 0) {
+                    fprintf(stderr, "csgv: negative array size: %d\n", len);
+                    return -1;
+                }
+                int h = heap_alloc(vm, OBJ_STRING_ARRAY);
+                if (h < 0) return -1;
+                vm->heap[h].length = len;
+                vm->heap[h].refs = malloc((size_t)(len > 0 ? len : 1) * sizeof(int32_t));
+                if (!vm->heap[h].refs) {
+                    fprintf(stderr, "csgv: out of memory\n");
+                    return -1;
+                }
+                for (int32_t i = 0; i < len; i++) vm->heap[h].refs[i] = -1;
+                f->sp--;
+                f->stack[f->sp++] = v_ref(h);
+                break;
+            }
+            case 0xbe: { /* arraylength */
+                if (f->sp < 1) return -1;
+                Value av = f->stack[f->sp - 1];
+                if (av.kind == VAL_NULL) {
+                    fprintf(stderr, "csgv: null array reference in arraylength\n");
+                    return -1;
+                }
+                Obj *o = heap_get(vm, av.data);
+                if (!o || (o->kind != OBJ_INT_ARRAY && o->kind != OBJ_STRING_ARRAY)) {
+                    fprintf(stderr, "csgv: arraylength on non-array value\n");
+                    return -1;
+                }
+                f->stack[f->sp - 1] = v_int(o->length);
+                break;
+            }
             default:
                 fprintf(stderr, "csgv: unsupported opcode 0x%02x at %u\n", op, at);
                 return -1;
@@ -610,8 +637,7 @@ static int execute(Vm *vm) {
     }
 }
 
-/* 入口帧的参数没有调用者传值：引用型参数置 null，数值型置 0。
-   这样 main(String[] args) 里 args 就是 null，和真实 JVM 一致。 */
+/* 入口帧的参数没有调用者传值 */
 static void init_root_params(Frame *f, const MethodInfo *m, ClassFile *cf) {
     const char *desc = cf_utf8(cf, m->desc_index);
     const char *p = desc ? strchr(desc, '(') : NULL;
@@ -661,13 +687,14 @@ int vm_run_class(const char *classpath, const char *entry, int trace) {
         cp = cp_buf;
     }
 
+    /* 创建类加载器 */
     ClassLoader *loader = cl_create(cp);
     if (!loader) {
         fprintf(stderr, "csgv: cannot create class loader\n");
         return -1;
     }
 
-    /* 路径入口：按文件加载并以 this_class 名缓存；纯类名：走 classpath */
+    /* 加载类 */
     int entry_is_path = 0;
     {
         size_t n = strlen(entry);
@@ -683,6 +710,7 @@ int vm_run_class(const char *classpath, const char *entry, int trace) {
         return -1;
     }
 
+    /* 查找 main 方法 */
     const MethodInfo *m = cf_find_method_named(&main_lc->cf, "main");
     if (!m || !m->code) {
         fprintf(stderr, "csgv: no main method in %s\n",

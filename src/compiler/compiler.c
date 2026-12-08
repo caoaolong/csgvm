@@ -1,6 +1,7 @@
 #include "compiler.h"
 #include "ast.h"
 #include "ast_json.h"
+#include "class_json.h"
 #include "classfile.h"
 #include "csg.h"
 #include "ir.h"
@@ -13,8 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* 由输出路径推导旁路文件：替换最后一段扩展名为 suffix（如 ".ir.json" / ".ast.json"）；
-   没有扩展名则追加。例：build/Main.class + ".ast.json" -> build/Main.ast.json */
+/* 由输出路径推导旁路文件：替换最后一段扩展名为 suffix
+   （如 ".ir.json" / ".ast.json" / ".class.json"）；
+   没有扩展名则追加。例：build/Main.class + ".class.json" -> build/Main.class.json */
 static void derive_sidecar_path(const char *class_path, const char *suffix,
                                 char *buf, size_t cap) {
     if (!class_path || !suffix || cap == 0) return;
@@ -32,7 +34,8 @@ static void derive_sidecar_path(const char *class_path, const char *suffix,
 }
 
 int compile_source_to_class(const char *src_path, const char *out_path,
-                            const char *classpath, int dump_ir, int dump_ast) {
+                            const char *classpath, int dump_ir, int dump_ast,
+                            int dump_class) {
     size_t len = 0;
     uint8_t *text = read_file(src_path, &len);
     if (!text) {
@@ -112,6 +115,27 @@ int compile_source_to_class(const char *src_path, const char *out_path,
             printf("csgc: wrote %s (%zu bytes)\n", json_path, strlen(json));
         }
         ir_json_free(json);
+    }
+    if (rc == 0 && dump_class) {
+        char json_path[512];
+        derive_sidecar_path(out_path, ".class.json", json_path, sizeof(json_path));
+        ClassFile cf;
+        memset(&cf, 0, sizeof(cf));
+        char *json = NULL;
+        if (cf_read(out.data, out.len, &cf) != 0) {
+            fprintf(stderr, "csgc: cannot parse class for JSON: %s\n", out_path);
+            rc = -1;
+        } else {
+            json = class_to_json(&cf);
+            if (!json || write_file(json_path, (const uint8_t *)json, strlen(json)) != 0) {
+                fprintf(stderr, "csgc: cannot write Class JSON: %s\n", json_path);
+                rc = -1;
+            } else {
+                printf("csgc: wrote %s (%zu bytes)\n", json_path, strlen(json));
+            }
+            class_json_free(json);
+            cf_free(&cf);
+        }
     }
     buf_free(&out);
     ast_free(&ast);
