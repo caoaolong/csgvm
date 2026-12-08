@@ -136,6 +136,7 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             if (e->u.name.is_field) {
                 IrExpr *n = new_ir(EX_STATIC);
                 if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+                n->u.field.object = NULL;
                 n->u.field.name = dup_text(e->u.name.name);
                 n->u.field.type = map_type(e->ty);
                 if (!n->u.field.name) {
@@ -260,6 +261,25 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             IrExpr *n = new_ir(EX_ARRAY_LENGTH);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
             n->u.operand = op;
+            return n;
+        }
+        case AST_EX_NEW_OBJECT: {
+            IrExpr *n = new_ir(EX_NEW);
+            if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            return n;
+        }
+        case AST_EX_FIELD: {
+            IrExpr *obj = lower_expr(L, e->u.field.object);
+            if (!obj) return NULL;
+            IrExpr *n = new_ir(EX_FIELD);
+            if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            n->u.field.object = obj;
+            n->u.field.name = dup_text(e->u.field.name);
+            n->u.field.type = map_type(e->ty);
+            if (!n->u.field.name) {
+                fail_at(L, e->line, e->col, "out of memory");
+                return NULL;
+            }
             return n;
         }
     }
@@ -452,6 +472,22 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             out->expr = e;
             return 0;
         }
+        case AST_ST_FIELD_STORE: {
+            IrExpr *obj = lower_expr(L, s->object);
+            if (!obj) return -1;
+            IrExpr *value = lower_expr(L, s->expr);
+            if (!value) return -1;
+            out->kind = ST_FIELD_STORE;
+            out->object = obj;
+            out->field_name = dup_text(s->name);
+            out->type = map_type(s->type);
+            out->expr = value;
+            if (!out->field_name) {
+                fail_at(L, s->line, s->col, "out of memory");
+                return -1;
+            }
+            return 0;
+        }
         case AST_ST_ARRAY_STORE: {
             /* 数组性与元素类型已由 sema 核定，s->type 为元素类型 */
             int slot = locals_find(&L->method->locals, s->name);
@@ -601,6 +637,7 @@ int lower_program(const AstProgram *ast, IrProgram *out) {
         for (int i = 0; i < ast->field_count; i++) {
             out->fields[i].name = dup_text(ast->fields[i].name);
             out->fields[i].type = map_type(ast->fields[i].type);
+            out->fields[i].is_static = ast->fields[i].is_static;
             if (!out->fields[i].name) {
                 out->field_count = i;
                 free(L.marks);
@@ -610,15 +647,16 @@ int lower_program(const AstProgram *ast, IrProgram *out) {
         }
     }
 
-    /* 有初值的字段 → 合成 <clinit> */
+    /* 有初值的 static 字段 → 合成 <clinit>；有初值的实例字段 → 合成 <init> */
     int clinit_needed = 0;
+    int init_needed = 0;
     for (int i = 0; i < ast->field_count; i++) {
-        if (ast->fields[i].init) {
-            clinit_needed = 1;
-            break;
-        }
+        if (!ast->fields[i].init) continue;
+        if (ast->fields[i].is_static) clinit_needed = 1;
+        else init_needed = 1;
     }
-    int method_cap = ast->method_count + (clinit_needed ? 1 : 0);
+    int extra_methods = (clinit_needed ? 1 : 0) + (init_needed ? 1 : 0);
+    int method_cap = ast->method_count + extra_methods;
     if (method_cap > 0) {
         out->methods = calloc((size_t)method_cap, sizeof(IrMethod));
         if (!out->methods) {
@@ -644,7 +682,7 @@ int lower_program(const AstProgram *ast, IrProgram *out) {
         }
         int nstmt = 0;
         for (int i = 0; i < ast->field_count; i++) {
-            if (!ast->fields[i].init) continue;
+            if (!ast->fields[i].init || !ast->fields[i].is_static) continue;
             IrExpr *e = lower_expr(&L, ast->fields[i].init);
             if (!e) {
                 free(stmts);
@@ -667,6 +705,56 @@ int lower_program(const AstProgram *ast, IrProgram *out) {
         cm->stmts = stmts;
         cm->stmt_count = nstmt;
         /* void 方法末尾 0xb1 由 cf_write_program 追加 */
+    }
+
+    if (init_needed) {
+        IrMethod *im = &out->methods[out->method_count++];
+        memset(im, 0, sizeof(*im));
+        im->name = dup_text("<init>");
+        im->return_type = TY_VOID;
+        im->locals.max_count = 1;
+        if (!im->name) {
+            free(L.marks);
+            return -1;
+        }
+        L.method = im;
+        IrExpr *recv = new_ir(EX_LOCAL);
+        if (!recv) {
+            free(L.marks);
+            return -1;
+        }
+        recv->u.slot = 0;
+        recv->local_type = TY_OBJECT;
+        IrStmt *stmts = calloc((size_t)ast->field_count, sizeof(IrStmt));
+        if (!stmts) {
+            free(L.marks);
+            return -1;
+        }
+        int nstmt = 0;
+        for (int i = 0; i < ast->field_count; i++) {
+            if (!ast->fields[i].init || ast->fields[i].is_static) continue;
+            IrExpr *e = lower_expr(&L, ast->fields[i].init);
+            if (!e) {
+                free(stmts);
+                free(L.marks);
+                return -1;
+            }
+            stmts[nstmt].kind = ST_FIELD_STORE;
+            stmts[nstmt].object = recv;
+            stmts[nstmt].field_name = dup_text(ast->fields[i].name);
+            stmts[nstmt].type = map_type(ast->fields[i].type);
+            stmts[nstmt].expr = e;
+            stmts[nstmt].line = ast->fields[i].line;
+            stmts[nstmt].col = ast->fields[i].col;
+            if (!stmts[nstmt].field_name) {
+                free(stmts);
+                free(L.marks);
+                return -1;
+            }
+            nstmt++;
+        }
+        im->stmts = stmts;
+        im->stmt_count = nstmt;
     }
 
     for (int i = 0; i < ast->method_count; i++) {

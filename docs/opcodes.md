@@ -42,10 +42,15 @@
 | `0xa4` | if_icmple | 待补 |
 | `0xa7` | goto | 待补 |
 | `0xb1` | return | 已写 |
+| `0x57` | pop | 待补 |
+| `0x59` | dup | 待补 |
 | `0xb2` | getstatic | 已写 |
 | `0xb3` | putstatic | 已写 |
+| `0xb4` | getfield | 已写 |
+| `0xb5` | putfield | 已写 |
+| `0xbb` | new | 已写 |
 | `0xb6` | invokevirtual | 已写 |
-| `0xb7` | invokespecial | 待补 |
+| `0xb7` | invokespecial | 已写 |
 | `0xb8` | invokestatic | 待补 |
 | `0xac` | ireturn | 待补 |
 | `0xbc` | newarray | 待补 |
@@ -93,3 +98,43 @@
 - 操作数：`u2` 常量池 Methodref 下标
 - 作用：调用实例方法（弹出接收者与参数，按需压入返回值）
 - 与 JVM 区别：仅支持 `PrintStream.println`（int/boolean/String），直接打印到 stdout，不查虚表、不建帧
+
+## new
+
+- Opcode：`0xbb`
+- 助记符：`new`
+- 操作数：`u2` 常量池 Class 下标
+- 作用：分配未初始化实例引用并压栈（调用方常接 dup + invokespecial `<init>`）
+- 与 JVM 区别：仅支持已加载用户类；按声明顺序为非 static 字段分配槽并零初始化
+
+## dup
+
+- Opcode：`0x59`
+- 助记符：`dup`
+- 操作数：无
+- 作用：复制栈顶一项（用于 `new` 后保留一份引用再调用构造）
+- 与 JVM 区别：仅实现单字 dup；无 dup_x1 / dup2 等变体
+
+## getfield
+
+- Opcode：`0xb4`
+- 助记符：`getfield`
+- 操作数：`u2` 常量池 Fieldref 下标
+- 作用：弹出对象引用，读取其实例字段并压栈
+- 与 JVM 区别：仅非 static 字段；null 接收者报错
+
+## putfield
+
+- Opcode：`0xb5`
+- 助记符：`putfield`
+- 操作数：`u2` 常量池 Fieldref 下标
+- 作用：弹出值与对象引用，写入实例字段
+- 与 JVM 区别：仅非 static 字段；null 接收者报错
+
+## invokespecial
+
+- Opcode：`0xb7`
+- 助记符：`invokespecial`
+- 操作数：`u2` 常量池 Methodref 下标
+- 作用：调用构造或 super 专用方法
+- 与 JVM 区别：`Object.<init>` 仅丢弃接收者；本类 `<init>` 建帧且 `locals[0]` 为接收者

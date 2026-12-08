@@ -34,6 +34,9 @@ static void free_expr(AstExpr *e) {
             free(e->u.call.desc);
             free(e->u.call.args);
             break;
+        case AST_EX_FIELD:
+            free(e->u.field.name);
+            break;
         default:
             break;
     }

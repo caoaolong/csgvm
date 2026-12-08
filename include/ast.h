@@ -10,7 +10,8 @@ typedef enum {
     AST_TY_STRING,
     AST_TY_STRING_ARRAY,
     AST_TY_INT_ARRAY,
-    AST_TY_BOOL
+    AST_TY_BOOL,
+    AST_TY_OBJECT          /* 本类引用（new ThisClass） */
 } AstType;
 
 typedef enum {
@@ -48,7 +49,9 @@ typedef enum {
     AST_EX_LOGIC,
     AST_EX_NEW_ARRAY,
     AST_EX_ARRAY_LOAD,
-    AST_EX_ARRAY_LENGTH
+    AST_EX_ARRAY_LENGTH,
+    AST_EX_NEW_OBJECT,     /* new ThisClass() */
+    AST_EX_FIELD           /* obj.field 实例字段读取 */
 } AstExprKind;
 
 typedef struct AstExpr AstExpr;
@@ -77,6 +80,7 @@ struct AstExpr {
         } call;
         struct { AstType elem_type; AstExpr *size; } new_array;
         struct { AstExpr *array; AstExpr *index; } at;
+        struct { AstExpr *object; char *name; } field; /* AST_EX_FIELD */
     } u;
 };
 
@@ -90,7 +94,8 @@ typedef enum {
     AST_ST_FOR,
     AST_ST_BLOCK,
     AST_ST_EXPR,
-    AST_ST_ARRAY_STORE
+    AST_ST_ARRAY_STORE,
+    AST_ST_FIELD_STORE     /* obj.field = expr */
 } AstStmtKind;
 
 typedef struct AstStmt AstStmt;
@@ -108,6 +113,7 @@ struct AstStmt {
     int name_is_field;    /* ASSIGN：1=静态字段，0=局部变量（sema 填写） */
     AstExpr *expr;        /* 右值 / 条件 / return / print / call */
     AstExpr *index;       /* ARRAY_STORE 下标 */
+    AstExpr *object;      /* FIELD_STORE 接收者 */
     AstBlock then_block;
     AstBlock else_block;
     /* AST_ST_FOR */
@@ -137,6 +143,7 @@ typedef struct {
     int line;
     int col;
     AstType type;
+    int is_static;        /* 1=static 字段，0=实例字段 */
     AstExpr *init;        /* 可选初始化表达式 */
 } AstField;
 

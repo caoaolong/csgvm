@@ -75,36 +75,42 @@ static uint16_t cp_string(CpItem *cp, int *n, const char *text) {
     return cp_add(cp, n, 8, si, 0, NULL);
 }
 
-static const char *type_descriptor(IrType type) {
+static const char *type_descriptor(IrType type, const char *class_name) {
     switch (type) {
         case TY_INT: return "I";
         case TY_BOOL: return "Z";
         case TY_STRING: return "Ljava/lang/String;";
         case TY_STRING_ARRAY: return "[Ljava/lang/String;";
         case TY_INT_ARRAY: return "[I";
+        case TY_OBJECT: {
+            static char buf[128];
+            if (!class_name) return "Ljava/lang/Object;";
+            snprintf(buf, sizeof(buf), "L%s;", class_name);
+            return buf;
+        }
         default: return "V";
     }
 }
 
-static char *build_descriptor(const IrMethod *m) {
+static char *build_descriptor(const IrMethod *m, const char *class_name) {
     size_t need = 3; /* '(' ')' '\0' */
     for (int i = 0; i < m->param_count; i++) {
-        need += strlen(type_descriptor(m->params[i].type));
+        need += strlen(type_descriptor(m->params[i].type, class_name));
     }
-    need += strlen(type_descriptor(m->return_type));
+    need += strlen(type_descriptor(m->return_type, class_name));
 
     char *buf = malloc(need);
     if (!buf) return NULL;
     size_t at = 0;
     buf[at++] = '(';
     for (int i = 0; i < m->param_count; i++) {
-        const char *d = type_descriptor(m->params[i].type);
+        const char *d = type_descriptor(m->params[i].type, class_name);
         size_t len = strlen(d);
         memcpy(buf + at, d, len);
         at += len;
     }
     buf[at++] = ')';
-    const char *ret = type_descriptor(m->return_type);
+    const char *ret = type_descriptor(m->return_type, class_name);
     size_t rlen = strlen(ret);
     memcpy(buf + at, ret, rlen);
     at += rlen;
@@ -283,6 +289,49 @@ static void putstatic_field_cb(void *ctx, Buffer *code, const char *owner,
     buf_u2(code, ref);
 }
 
+static void new_object_cb(void *ctx, Buffer *code, const char *class_name) {
+    CgCtx *c = ctx;
+    if (!class_name) return;
+    uint16_t cls = cp_class(c->cp, c->n, class_name);
+    buf_u1(code, 0xbb);
+    buf_u2(code, cls);
+}
+
+static void invokespecial_cb(void *ctx, Buffer *code, const char *owner,
+                             const char *name, const char *desc) {
+    CgCtx *c = ctx;
+    if (!owner || !name || !desc) return;
+    uint16_t ref = cp_methodref(c->cp, c->n, owner, name, desc);
+    buf_u1(code, 0xb7);
+    buf_u2(code, ref);
+}
+
+static void getfield_cb(void *ctx, Buffer *code, const char *owner,
+                        const char *name, const char *desc) {
+    CgCtx *c = ctx;
+    if (!owner || !name || !desc) return;
+    uint16_t ref = cp_fieldref(c->cp, c->n, owner, name, desc);
+    buf_u1(code, 0xb4);
+    buf_u2(code, ref);
+}
+
+static void putfield_cb(void *ctx, Buffer *code, const char *owner,
+                        const char *name, const char *desc) {
+    CgCtx *c = ctx;
+    if (!owner || !name || !desc) return;
+    uint16_t ref = cp_fieldref(c->cp, c->n, owner, name, desc);
+    buf_u1(code, 0xb5);
+    buf_u2(code, ref);
+}
+
+static int ir_has_method(const IrProgram *p, const char *name) {
+    if (!p || !name) return 0;
+    for (int i = 0; i < p->method_count; i++) {
+        if (p->methods[i].name && strcmp(p->methods[i].name, name) == 0) return 1;
+    }
+    return 0;
+}
+
 int cf_write_program(const IrProgram *p, Buffer *out) {
     CpItem cp[CP_MAX];
     int n = 1;
@@ -335,10 +384,14 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     env.new_array = new_array_cb;
     env.getstatic_field = getstatic_field_cb;
     env.putstatic_field = putstatic_field_cb;
+    env.new_object = new_object_cb;
+    env.invokespecial = invokespecial_cb;
+    env.getfield = getfield_cb;
+    env.putfield = putfield_cb;
 
     for (int i = 0; i < p->method_count; i++) {
         const IrMethod *m = &p->methods[i];
-        char *desc = build_descriptor(m);
+        char *desc = build_descriptor(m, p->class_name);
         if (!desc) {
             cg_error_at(m->line, m->col, "out of memory");
             break;
@@ -351,11 +404,18 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         int stack = cg_stmts_stack(m->stmts, m->stmt_count);
         /* missing return 已由 sema returns 趟拒绝 */
         if (m->return_type == TY_VOID) buf_u1(&codes[i], 0xb1);
+        if (m->name && strcmp(m->name, "<init>") == 0) {
+            int loc = m->locals.max_count > m->locals.count
+                          ? m->locals.max_count : m->locals.count;
+            if (loc < 1) loc = 1;
+            mlocals[i] = (uint16_t)loc;
+        } else {
+            mlocals[i] = (uint16_t)(m->locals.base +
+                                    (m->locals.max_count > m->locals.count
+                                         ? m->locals.max_count
+                                         : m->locals.count));
+        }
         mstack[i] = (uint16_t)stack;
-        mlocals[i] = (uint16_t)(m->locals.base +
-                                (m->locals.max_count > m->locals.count
-                                     ? m->locals.max_count
-                                     : m->locals.count));
     }
 
     if (cg_had_error()) {
@@ -377,11 +437,27 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     smt_cp.get_b = smt_get_b;
     smt_cp.get_utf8 = smt_get_utf8;
     smt_cp.ensure_class = smt_ensure_class;
+    smt_cp.this_class = p->class_name;
 
     for (int i = 0; i < p->method_count; i++) {
         const IrMethod *m = &p->methods[i];
         IrType *entry = NULL;
-        if (m->param_count > 0) {
+        int entry_count = m->param_count;
+        if (m->name && strcmp(m->name, "<init>") == 0) {
+            entry_count = 1;
+            entry = malloc(sizeof(*entry));
+            if (!entry) {
+                for (int j = 0; j < count; j++) {
+                    buf_free(&codes[j]);
+                    free(smts[j]);
+                }
+                for (int j = 1; j < n; j++) free(cp[j].text);
+                free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
+                free(smts); free(smt_lens);
+                return -1;
+            }
+            entry[0] = TY_OBJECT;
+        } else if (m->param_count > 0) {
             entry = malloc((size_t)m->param_count * sizeof(*entry));
             if (!entry) {
                 for (int j = 0; j < count; j++) {
@@ -397,7 +473,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
         if (smt_build(codes[i].data, (uint32_t)codes[i].len,
                       mstack[i], mlocals[i],
-                      entry, m->param_count, &smt_cp,
+                      entry, entry_count, &smt_cp,
                       &smts[i], &smt_lens[i]) != 0) {
             fprintf(stderr, "csgc: failed to build StackMapTable for method '%s'\n",
                     m->name ? m->name : "?");
@@ -432,7 +508,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
         for (int i = 0; i < p->field_count; i++) {
             fname[i] = cp_utf8(cp, &n, p->fields[i].name);
-            fdesc[i] = cp_utf8(cp, &n, type_descriptor(p->fields[i].type));
+            fdesc[i] = cp_utf8(cp, &n, type_descriptor(p->fields[i].type, p->class_name));
         }
     }
 
@@ -475,7 +551,9 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
 
     buf_u2(out, (uint16_t)p->field_count);
     for (int i = 0; i < p->field_count; i++) {
-        buf_u2(out, ACC_PUBLIC | ACC_STATIC);
+        uint16_t facc = ACC_PUBLIC;
+        if (p->fields[i].is_static) facc |= ACC_STATIC;
+        buf_u2(out, facc);
         buf_u2(out, fname[i]);
         buf_u2(out, fdesc[i]);
         buf_u2(out, 0); /* attributes_count */
@@ -483,16 +561,21 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     free(fname);
     free(fdesc);
 
-    buf_u2(out, (uint16_t)(1 + p->method_count));
+    int emit_default_init = !ir_has_method(p, "<init>");
+    buf_u2(out, (uint16_t)(p->method_count + (emit_default_init ? 1 : 0)));
 
-    uint8_t init_code[5] = {0x2a, 0xb7, (uint8_t)(init_ref >> 8), (uint8_t)init_ref, 0xb1};
-    emit_method(out, ACC_PUBLIC, init_name, void_desc, code_attr, 1, 1,
-                init_code, (uint16_t)sizeof(init_code), smt_attr, NULL, 0);
+    if (emit_default_init) {
+        uint8_t init_code[5] = {0x2a, 0xb7, (uint8_t)(init_ref >> 8), (uint8_t)init_ref, 0xb1};
+        emit_method(out, ACC_PUBLIC, init_name, void_desc, code_attr, 1, 1,
+                    init_code, (uint16_t)sizeof(init_code), smt_attr, NULL, 0);
+    }
 
     for (int i = 0; i < p->method_count; i++) {
         uint16_t acc = ACC_PUBLIC | ACC_STATIC;
         if (p->methods[i].name && strcmp(p->methods[i].name, "<clinit>") == 0) {
             acc = ACC_STATIC;
+        } else if (p->methods[i].name && strcmp(p->methods[i].name, "<init>") == 0) {
+            acc = ACC_PUBLIC;
         }
         emit_method(out, acc, mname[i], mdesc[i], code_attr,
                     mstack[i], mlocals[i], codes[i].data, (uint16_t)codes[i].len,

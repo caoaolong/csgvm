@@ -127,19 +127,19 @@ static int check_field_table(Sema *S, AstProgram *program) {
         AstField *f = &program->fields[i];
         for (int j = 0; j < i; j++) {
             if (strcmp(program->fields[j].name, f->name) == 0) {
-                fail_at(S, f->line, f->col, "duplicate static field");
+                fail_at(S, f->line, f->col, "duplicate field");
                 return -1;
             }
         }
         if (find_method(program, f->name)) {
-            fail_at(S, f->line, f->col, "static field conflicts with method name");
+            fail_at(S, f->line, f->col, "field conflicts with method name");
             return -1;
         }
     }
     for (int i = 0; i < program->method_count; i++) {
         if (find_field(program, program->methods[i].name)) {
             fail_at(S, program->methods[i].line, program->methods[i].col,
-                    "method conflicts with static field name");
+                    "method conflicts with field name");
             return -1;
         }
     }
@@ -154,29 +154,40 @@ static const char *ast_type_desc(AstType type) {
         case AST_TY_STRING: return "Ljava/lang/String;";
         case AST_TY_INT_ARRAY: return "[I";
         case AST_TY_STRING_ARRAY: return "[Ljava/lang/String;";
+        case AST_TY_OBJECT: return "Lobject;"; /* 占位，对象方法描述符用 ast_type_desc_obj */
         default: return "I";
     }
 }
 
-static char *build_ast_descriptor(const AstMethod *m) {
+static const char *ast_type_desc_for(Sema *S, AstType type) {
+    if (type == AST_TY_OBJECT) {
+        static char obj_buf[128];
+        if (!S->program || !S->program->class_name) return "Ljava/lang/Object;";
+        snprintf(obj_buf, sizeof(obj_buf), "L%s;", S->program->class_name);
+        return obj_buf;
+    }
+    return ast_type_desc(type);
+}
+
+static char *build_ast_descriptor(Sema *S, const AstMethod *m) {
     size_t need = 3;
     for (int i = 0; i < m->param_count; i++) {
-        need += strlen(ast_type_desc(m->params[i].type));
+        need += strlen(ast_type_desc_for(S, m->params[i].type));
     }
-    need += strlen(ast_type_desc(m->return_type));
+    need += strlen(ast_type_desc_for(S, m->return_type));
     char *buf = malloc(need);
     if (!buf) return NULL;
     char *p = buf;
     *p++ = '(';
     for (int i = 0; i < m->param_count; i++) {
-        const char *d = ast_type_desc(m->params[i].type);
+        const char *d = ast_type_desc_for(S, m->params[i].type);
         size_t n = strlen(d);
         memcpy(p, d, n);
         p += n;
     }
     *p++ = ')';
     {
-        const char *d = ast_type_desc(m->return_type);
+        const char *d = ast_type_desc_for(S, m->return_type);
         size_t n = strlen(d);
         memcpy(p, d, n);
         p += n;
@@ -307,7 +318,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 return 0;
             }
             const AstField *f = find_field(S->program, e->u.name.name);
-            if (!f) {
+            if (!f || !f->is_static) {
                 fail_at(S, e->line, e->col, "undeclared variable");
                 return -1;
             }
@@ -315,6 +326,12 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             e->ty = f->type;
             return 0;
         }
+        case AST_EX_NEW_OBJECT:
+            e->ty = AST_TY_OBJECT;
+            return 0;
+        case AST_EX_FIELD:
+            if (resolve_expr(S, e->u.field.object) != 0) return -1;
+            return 0;
         case AST_EX_NEG:
         case AST_EX_NOT:
         case AST_EX_ARRAY_LENGTH:
@@ -363,7 +380,7 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
                 return resolve_expr(S, s->expr);
             }
             const AstField *f = find_field(S->program, s->name);
-            if (!f) {
+            if (!f || !f->is_static) {
                 fail_at(S, s->line, s->col, "assignment to undeclared variable");
                 return -1;
             }
@@ -371,6 +388,9 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             s->type = f->type;
             return resolve_expr(S, s->expr);
         }
+        case AST_ST_FIELD_STORE:
+            if (resolve_expr(S, s->object) != 0) return -1;
+            return resolve_expr(S, s->expr);
         case AST_ST_ARRAY_STORE: {
             int idx = locals_find(&S->locals, s->name);
             if (idx < 0) {
@@ -484,10 +504,31 @@ static AstType type_of(Sema *S, AstExpr *e) {
         case AST_EX_STRING:
             e->ty = AST_TY_STRING;
             return e->ty;
+        case AST_EX_NEW_OBJECT:
+            e->ty = AST_TY_OBJECT;
+            return e->ty;
+        case AST_EX_FIELD: {
+            AstType ot = type_of(S, e->u.field.object);
+            if (S->failed) return AST_TY_VOID;
+            if (ot != AST_TY_OBJECT) {
+                fail_at(S, e->line, e->col, "instance field access requires object");
+                return AST_TY_VOID;
+            }
+            const AstField *f = find_field(S->program, e->u.field.name);
+            if (!f || f->is_static) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "unknown instance field '%s'",
+                         e->u.field.name ? e->u.field.name : "?");
+                fail_at(S, e->line, e->col, msg);
+                return AST_TY_VOID;
+            }
+            e->ty = f->type;
+            return e->ty;
+        }
         case AST_EX_NAME: {
             if (e->u.name.is_field) {
                 const AstField *f = find_field(S->program, e->u.name.name);
-                if (!f) {
+                if (!f || !f->is_static) {
                     fail_at(S, e->line, e->col, "undeclared variable");
                     return AST_TY_VOID;
                 }
@@ -595,7 +636,7 @@ static AstType type_of(Sema *S, AstExpr *e) {
                     return AST_TY_VOID;
                 }
             }
-            e->u.call.desc = build_ast_descriptor(callee);
+            e->u.call.desc = build_ast_descriptor(S, callee);
             if (!e->u.call.desc) {
                 fail_at(S, e->line, e->col, "out of memory");
                 return AST_TY_VOID;
@@ -653,7 +694,8 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
         case AST_ST_PRINT: {
             AstType t = type_of(S, s->expr);
             if (S->failed) return -1;
-            if (t != AST_TY_INT && t != AST_TY_BOOL && t != AST_TY_STRING) {
+            if (t != AST_TY_INT && t != AST_TY_BOOL && t != AST_TY_STRING &&
+                t != AST_TY_OBJECT) {
                 fail_at(S, s->line, s->col, "println requires int, boolean or String");
                 return -1;
             }
@@ -669,7 +711,8 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             AstType got = type_of(S, s->expr);
             if (S->failed) return -1;
             AstType want = s->type;
-            if (!(want == got || (is_int_type(want) && is_int_type(got)))) {
+            if (!(want == got || (is_int_type(want) && is_int_type(got)) ||
+                  (want == AST_TY_OBJECT && got == AST_TY_OBJECT))) {
                 fail_at(S, s->line, s->col, "assignment type mismatch");
                 return -1;
             }
@@ -686,12 +729,33 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 s->type = S->locals.types[idx];
             } else {
                 const AstField *f = find_field(S->program, s->name);
-                if (!f) {
+                if (!f || !f->is_static) {
                     fail_at(S, s->line, s->col, "assignment to undeclared variable");
                     return -1;
                 }
                 s->type = f->type;
             }
+            AstType got = type_of(S, s->expr);
+            if (S->failed) return -1;
+            if (!(s->type == got || (is_int_type(s->type) && is_int_type(got)))) {
+                fail_at(S, s->line, s->col, "assignment type mismatch");
+                return -1;
+            }
+            return 0;
+        }
+        case AST_ST_FIELD_STORE: {
+            AstType ot = type_of(S, s->object);
+            if (S->failed) return -1;
+            if (ot != AST_TY_OBJECT) {
+                fail_at(S, s->line, s->col, "instance field store requires object");
+                return -1;
+            }
+            const AstField *f = find_field(S->program, s->name);
+            if (!f || f->is_static) {
+                fail_at(S, s->line, s->col, "unknown instance field");
+                return -1;
+            }
+            s->type = f->type;
             AstType got = type_of(S, s->expr);
             if (S->failed) return -1;
             if (!(s->type == got || (is_int_type(s->type) && is_int_type(got)))) {

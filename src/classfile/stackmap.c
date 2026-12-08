@@ -89,6 +89,11 @@ static VType ir_to_vt(SmtCp *cp, IrType t) {
             return vt_obj(cp->ensure_class(cp, "[I"));
         case TY_STRING_ARRAY:
             return vt_obj(cp->ensure_class(cp, "[Ljava/lang/String;"));
+        case TY_OBJECT:
+            if (cp->this_class && cp->this_class[0]) {
+                return vt_obj(cp->ensure_class(cp, cp->this_class));
+            }
+            return vt_top();
         default:
             return vt_top();
     }
@@ -258,7 +263,7 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
         case 0x2e: case 0x32:
         case 0x3b: case 0x3c: case 0x3d: case 0x3e:
         case 0x4b: case 0x4c: case 0x4d: case 0x4e:
-        case 0x4f: case 0x53: case 0x57:
+        case 0x4f: case 0x53: case 0x57: case 0x59:
         case 0x60: case 0x64: case 0x68: case 0x6c: case 0x70: case 0x74:
         case 0xac: case 0xb1: case 0xbe:
             return 1;
@@ -266,7 +271,8 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
             return 2;
         case 0x11: case 0x99: case 0x9a:
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
-        case 0xa7: case 0xb2: case 0xb3: case 0xb6: case 0xb7: case 0xb8: case 0xbd:
+        case 0xa7: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6:
+        case 0xb7: case 0xb8: case 0xbb: case 0xbd:
             return 3;
         default:
             return -1;
@@ -423,6 +429,9 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             return 0;
         case 0x57:
             return pop(fr, NULL);
+        case 0x59: /* dup */
+            if (fr->sp < 1) return -1;
+            return push(fr, fr->stack[fr->sp - 1]);
         case 0x60: case 0x64: case 0x68: case 0x6c: case 0x70:
             if (pop_expect(fr, VT_INT) != 0) return -1;
             if (pop_expect(fr, VT_INT) != 0) return -1;
@@ -478,6 +487,39 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
                 if (pop_expect(fr, VT_OBJECT) != 0) return -1;
             }
             return 0;
+        }
+        case 0xb4: {
+            uint16_t idx = rd16(code + pc + 1);
+            const char *desc = cp_ref_desc(cp, idx);
+            if (!desc) return -1;
+            const char *p = desc;
+            VType ft;
+            if (parse_field_type(cp, &p, &ft) != 0) return -1;
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            return push(fr, ft);
+        }
+        case 0xb5: {
+            uint16_t idx = rd16(code + pc + 1);
+            const char *desc = cp_ref_desc(cp, idx);
+            if (!desc) return -1;
+            const char *p = desc;
+            VType ft;
+            if (parse_field_type(cp, &p, &ft) != 0) return -1;
+            if (ft.tag == VT_INT) {
+                if (pop_expect(fr, VT_INT) != 0) return -1;
+            } else {
+                if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            }
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            return 0;
+        }
+        case 0xbb: {
+            uint16_t cls = rd16(code + pc + 1);
+            const char *name = NULL;
+            if (cp->get_tag(cp, cls) == 7)
+                name = cp->get_utf8(cp, cp->get_a(cp, cls));
+            if (!name) return -1;
+            return push(fr, vt_obj(cp->ensure_class(cp, name)));
         }
         case 0xb6: case 0xb7: case 0xb8: {
             uint16_t idx = rd16(code + pc + 1);

@@ -13,6 +13,7 @@ static const char *type_name(AstType t) {
         case AST_TY_STRING_ARRAY: return "String[]";
         case AST_TY_INT_ARRAY:    return "int[]";
         case AST_TY_BOOL:         return "boolean";
+        case AST_TY_OBJECT:       return "Object";
         default:                  return "unknown";
     }
 }
@@ -32,6 +33,8 @@ static const char *expr_kind_name(AstExprKind k) {
         case AST_EX_NEW_ARRAY:    return "AST_EX_NEW_ARRAY";
         case AST_EX_ARRAY_LOAD:   return "AST_EX_ARRAY_LOAD";
         case AST_EX_ARRAY_LENGTH: return "AST_EX_ARRAY_LENGTH";
+        case AST_EX_NEW_OBJECT:   return "AST_EX_NEW_OBJECT";
+        case AST_EX_FIELD:        return "AST_EX_FIELD";
         default:                  return "UNKNOWN";
     }
 }
@@ -48,6 +51,7 @@ static const char *stmt_kind_name(AstStmtKind k) {
         case AST_ST_BLOCK:       return "AST_ST_BLOCK";
         case AST_ST_EXPR:        return "AST_ST_EXPR";
         case AST_ST_ARRAY_STORE: return "AST_ST_ARRAY_STORE";
+        case AST_ST_FIELD_STORE: return "AST_ST_FIELD_STORE";
         default:                 return "UNKNOWN";
     }
 }
@@ -165,6 +169,12 @@ static cJSON *expr_to_json(const AstExpr *e) {
             add_expr(o, "array", e->u.at.array);
             add_expr(o, "index", e->u.at.index);
             break;
+        case AST_EX_NEW_OBJECT:
+            break;
+        case AST_EX_FIELD:
+            add_expr(o, "object", e->u.field.object);
+            cJSON_AddStringToObject(o, "name", safe(e->u.field.name));
+            break;
         default:
             break;
     }
@@ -224,6 +234,11 @@ static cJSON *stmt_to_json(const AstStmt *s) {
             add_expr(o, "index", s->index);
             add_expr(o, "value", s->expr);
             break;
+        case AST_ST_FIELD_STORE:
+            add_expr(o, "object", s->object);
+            cJSON_AddStringToObject(o, "name", safe(s->name));
+            add_expr(o, "value", s->expr);
+            break;
         default:
             break;
     }
@@ -263,6 +278,7 @@ char *ast_to_json(const AstProgram *program) {
         cJSON *o = cJSON_CreateObject();
         cJSON_AddStringToObject(o, "name", safe(f->name));
         cJSON_AddStringToObject(o, "type", type_name(f->type));
+        cJSON_AddBoolToObject(o, "is_static", f->is_static ? 1 : 0);
         if (f->init) add_expr(o, "init", f->init);
         push_item(fields, o);
     }

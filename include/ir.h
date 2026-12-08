@@ -17,7 +17,9 @@ typedef enum {
     EX_NEW_ARRAY,     /* u.new_array：elem_type + size */
     EX_ARRAY_LOAD,    /* u.at：array[index] */
     EX_ARRAY_LENGTH,  /* u.operand：array，结果为 int */
-    EX_STATIC         /* 本类静态字段读取：u.field */
+    EX_STATIC,        /* 本类静态字段读取：u.field.object == NULL */
+    EX_NEW,           /* new 本类：无额外载荷 */
+    EX_FIELD          /* 实例字段读取：u.field.object != NULL */
 } IrExprKind;
 
 typedef enum {
@@ -48,7 +50,8 @@ typedef enum {
     TY_STRING,
     TY_STRING_ARRAY,
     TY_INT_ARRAY,
-    TY_BOOL
+    TY_BOOL,
+    TY_OBJECT             /* 本类引用 */
 } IrType;
 
 /* 数组的元素类型；非数组返回 TY_VOID */
@@ -84,7 +87,11 @@ struct IrExpr {
         } call;
         struct { IrType elem_type; IrExpr *size; } new_array;
         struct { IrExpr *array; IrExpr *index; } at;
-        struct { char *name; IrType type; } field; /* EX_STATIC */
+        struct {
+            IrExpr *object; /* EX_FIELD 接收者；EX_STATIC 为 NULL */
+            char *name;
+            IrType type;
+        } field;
     } u;
 };
 
@@ -98,7 +105,8 @@ typedef enum {
     ST_BLOCK,
     ST_EXPR,
     ST_ARRAY_STORE,   /* array[index] = expr */
-    ST_STATIC_STORE   /* 本类静态字段写入：field_name + expr */
+    ST_STATIC_STORE,  /* 本类静态字段写入：field_name + expr */
+    ST_FIELD_STORE    /* 实例字段写入：object + field_name + expr */
 } IrStmtKind;
 
 typedef struct IrStmt IrStmt;
@@ -113,10 +121,11 @@ struct IrStmt {
     IrType type;      /* 声明/赋值的目标类型 */
     int line;
     int col;
-    char *field_name; /* ST_STATIC_STORE：字段名 */
+    char *field_name; /* ST_STATIC_STORE / ST_FIELD_STORE：字段名 */
     IrExpr *expr;
     IrExpr *array;    /* ST_ARRAY_STORE：被写入的数组 */
     IrExpr *index;    /* ST_ARRAY_STORE：下标 */
+    IrExpr *object;   /* ST_FIELD_STORE：接收者 */
     IrBlock then_block;
     IrBlock else_block;
 };
@@ -150,6 +159,7 @@ typedef struct {
 typedef struct {
     char *name;
     IrType type;
+    int is_static;
 } IrField;
 
 typedef struct {

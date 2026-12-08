@@ -58,7 +58,8 @@ typedef enum {
     OBJ_FREE = 0,
     OBJ_STRING,
     OBJ_INT_ARRAY,
-    OBJ_STRING_ARRAY
+    OBJ_STRING_ARRAY,
+    OBJ_INSTANCE
 } ObjKind;
 
 typedef struct {
@@ -68,6 +69,9 @@ typedef struct {
     int32_t length;       /* 数组长度 */
     int32_t *ints;        /* OBJ_INT_ARRAY 的元素 */
     int32_t *refs;        /* OBJ_STRING_ARRAY 的元素：字符串句柄，-1 表示 null */
+    LoadedClass *inst_class; /* OBJ_INSTANCE 所属类 */
+    ClValue *slots;       /* OBJ_INSTANCE 非 static 字段槽 */
+    int slot_count;
 } Obj;
 
 typedef struct {
@@ -101,8 +105,12 @@ static void heap_release(Vm *vm) {
     for (int i = 0; i < vm->heap_count; i++) {
         free(vm->heap[i].ints);
         free(vm->heap[i].refs);
+        free(vm->heap[i].slots);
         vm->heap[i].ints = NULL;
         vm->heap[i].refs = NULL;
+        vm->heap[i].slots = NULL;
+        vm->heap[i].inst_class = NULL;
+        vm->heap[i].slot_count = 0;
     }
     vm->heap_count = 0;
 }
@@ -253,26 +261,108 @@ static int find_field_index(const ClassFile *cf, const char *name) {
     return -1;
 }
 
+static int field_is_static(const ClassFile *cf, int field_index) {
+    if (!cf || field_index < 0 || (uint16_t)field_index >= cf->fields_count) return 0;
+    return (cf->fields[field_index].access_flags & ACC_STATIC) != 0;
+}
+
+static int static_slot_index(const ClassFile *cf, int field_index) {
+    if (!cf || field_index < 0) return -1;
+    int slot = 0;
+    for (uint16_t i = 0; (int)i < field_index; i++) {
+        if (cf->fields[i].access_flags & ACC_STATIC) slot++;
+    }
+    return field_is_static(cf, field_index) ? slot : -1;
+}
+
+static int instance_slot_index(const ClassFile *cf, int field_index) {
+    if (!cf || field_index < 0) return -1;
+    if (field_is_static(cf, field_index)) return -1;
+    int slot = 0;
+    for (uint16_t i = 0; (int)i < field_index; i++) {
+        if (!(cf->fields[i].access_flags & ACC_STATIC)) slot++;
+    }
+    return slot;
+}
+
+static int count_instance_fields(const ClassFile *cf) {
+    int n = 0;
+    if (!cf) return 0;
+    for (uint16_t i = 0; i < cf->fields_count; i++) {
+        if (!(cf->fields[i].access_flags & ACC_STATIC)) n++;
+    }
+    return n;
+}
+
+static int init_instance_slots(Obj *o, const ClassFile *cf) {
+    int n = count_instance_fields(cf);
+    o->slot_count = n;
+    if (n <= 0) {
+        o->slots = NULL;
+        return 0;
+    }
+    o->slots = calloc((size_t)n, sizeof(ClValue));
+    if (!o->slots) return -1;
+    for (int i = 0; i < n; i++) {
+        o->slots[i].kind = VAL_INT;
+        o->slots[i].data = 0;
+    }
+    for (uint16_t fi = 0; fi < cf->fields_count; fi++) {
+        if (cf->fields[fi].access_flags & ACC_STATIC) continue;
+        int si = instance_slot_index(cf, (int)fi);
+        const char *desc = cf_utf8(cf, cf->fields[fi].desc_index);
+        if (desc && (desc[0] == 'L' || desc[0] == '[')) {
+            o->slots[si].kind = VAL_NULL;
+            o->slots[si].data = 0;
+        }
+    }
+    return 0;
+}
+
+static Obj *instance_of(Vm *vm, const Value *v, const char *opname) {
+    if (v->kind == VAL_NULL) {
+        fprintf(stderr, "csgv: null pointer in %s\n", opname ? opname : "instance op");
+        return NULL;
+    }
+    if (v->kind != VAL_REF) {
+        fprintf(stderr, "csgv: expected reference in %s\n", opname ? opname : "instance op");
+        return NULL;
+    }
+    Obj *o = heap_get(vm, v->data);
+    if (!o || o->kind != OBJ_INSTANCE) {
+        fprintf(stderr, "csgv: expected instance object in %s\n", opname ? opname : "instance op");
+        return NULL;
+    }
+    return o;
+}
+
 static int prepare_statics(LoadedClass *lc) {
     if (!lc) return -1;
     if (lc->statics) return 0;
-    if (lc->cf.fields_count == 0) {
+    int nstatic = 0;
+    for (uint16_t i = 0; i < lc->cf.fields_count; i++) {
+        if (lc->cf.fields[i].access_flags & ACC_STATIC) nstatic++;
+    }
+    if (nstatic == 0) {
         lc->statics = NULL;
         return 0;
     }
-    lc->statics = calloc(lc->cf.fields_count, sizeof(ClValue));
+    lc->statics = calloc((size_t)nstatic, sizeof(ClValue));
     if (!lc->statics) {
         fprintf(stderr, "csgv: out of memory initializing statics\n");
         return -1;
     }
+    for (int i = 0; i < nstatic; i++) {
+        lc->statics[i].kind = VAL_INT;
+        lc->statics[i].data = 0;
+    }
     for (uint16_t i = 0; i < lc->cf.fields_count; i++) {
+        if (!(lc->cf.fields[i].access_flags & ACC_STATIC)) continue;
+        int si = static_slot_index(&lc->cf, (int)i);
         const char *desc = cf_utf8(&lc->cf, lc->cf.fields[i].desc_index);
         if (desc && (desc[0] == 'L' || desc[0] == '[')) {
-            lc->statics[i].kind = VAL_NULL;
-            lc->statics[i].data = 0;
-        } else {
-            lc->statics[i].kind = VAL_INT;
-            lc->statics[i].data = 0;
+            lc->statics[si].kind = VAL_NULL;
+            lc->statics[si].data = 0;
         }
     }
     return 0;
@@ -557,11 +647,13 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (!lc) return -1;
                 if (ensure_initialized(vm, lc) != 0) return -1;
                 int fi = find_field_index(&lc->cf, name);
-                if (fi < 0 || !lc->statics) {
+                if (fi < 0 || !field_is_static(&lc->cf, fi) || !lc->statics) {
                     fprintf(stderr, "csgv: unknown static field %s.%s\n", owner, name);
                     return -1;
                 }
-                ClValue *sv = &lc->statics[fi];
+                int ss = static_slot_index(&lc->cf, fi);
+                if (ss < 0) return -1;
+                ClValue *sv = &lc->statics[ss];
                 if (sv->kind == VAL_INT) f->stack[f->sp++] = v_int(sv->data);
                 else if (sv->kind == VAL_REF) f->stack[f->sp++] = v_ref(sv->data);
                 else f->stack[f->sp++] = v_null();
@@ -583,12 +675,55 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (!lc) return -1;
                 if (ensure_initialized(vm, lc) != 0) return -1;
                 int fi = find_field_index(&lc->cf, name);
-                if (fi < 0 || !lc->statics) {
+                if (fi < 0 || !field_is_static(&lc->cf, fi) || !lc->statics) {
                     fprintf(stderr, "csgv: unknown static field %s.%s\n", owner, name);
                     return -1;
                 }
-                lc->statics[fi].kind = val.kind;
-                lc->statics[fi].data = val.data;
+                int ss = static_slot_index(&lc->cf, fi);
+                if (ss < 0) return -1;
+                lc->statics[ss].kind = val.kind;
+                lc->statics[ss].data = val.data;
+                break;
+            }
+            case 0xb4: { /* getfield */
+                if (f->pc + 2 > f->code_len || f->sp < 1 || !f->clazz) return -1;
+                uint16_t idx = rd_u2(f->code + f->pc);
+                f->pc += 2;
+                const char *name = ref_name(f->clazz, idx);
+                Value recv = f->stack[--f->sp];
+                Obj *inst = instance_of(vm, &recv, "getfield");
+                if (!inst || !inst->inst_class) return -1;
+                int fi = find_field_index(&inst->inst_class->cf, name);
+                if (fi < 0 || field_is_static(&inst->inst_class->cf, fi)) {
+                    fprintf(stderr, "csgv: unknown instance field '%s'\n", name ? name : "?");
+                    return -1;
+                }
+                int si = instance_slot_index(&inst->inst_class->cf, fi);
+                if (si < 0 || !inst->slots) return -1;
+                ClValue *sv = &inst->slots[si];
+                if (sv->kind == VAL_INT) f->stack[f->sp++] = v_int(sv->data);
+                else if (sv->kind == VAL_REF) f->stack[f->sp++] = v_ref(sv->data);
+                else f->stack[f->sp++] = v_null();
+                break;
+            }
+            case 0xb5: { /* putfield */
+                if (f->pc + 2 > f->code_len || f->sp < 2 || !f->clazz) return -1;
+                uint16_t idx = rd_u2(f->code + f->pc);
+                f->pc += 2;
+                const char *name = ref_name(f->clazz, idx);
+                Value val = f->stack[--f->sp];
+                Value recv = f->stack[--f->sp];
+                Obj *inst = instance_of(vm, &recv, "putfield");
+                if (!inst || !inst->inst_class) return -1;
+                int fi = find_field_index(&inst->inst_class->cf, name);
+                if (fi < 0 || field_is_static(&inst->inst_class->cf, fi)) {
+                    fprintf(stderr, "csgv: unknown instance field '%s'\n", name ? name : "?");
+                    return -1;
+                }
+                int si = instance_slot_index(&inst->inst_class->cf, fi);
+                if (si < 0 || !inst->slots) return -1;
+                inst->slots[si].kind = val.kind;
+                inst->slots[si].data = val.data;
                 break;
             }
             case 0xb6: { /* invokevirtual */
@@ -616,10 +751,50 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 break;
             }
-            case 0xb7: /* invokespecial（当前仅跳过操作数，用于 <init> 等） */
-                if (f->pc + 2 > f->code_len) return -1;
+            case 0xb7: { /* invokespecial */
+                if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
+                uint16_t idx = rd_u2(f->code + f->pc);
                 f->pc += 2;
+                const char *desc = NULL;
+                const char *name = ref_full(f->clazz, idx, &desc);
+                const char *owner = cf_ref_class_name(f->clazz, idx);
+                if (!name || !desc || !owner) {
+                    fprintf(stderr, "csgv: bad invokespecial constant\n");
+                    return -1;
+                }
+                if (strcmp(owner, "java/lang/Object") == 0 &&
+                    strcmp(name, "<init>") == 0) {
+                    if (f->sp < 1) return -1;
+                    f->sp--; /* 丢弃未构造接收者 */
+                    break;
+                }
+                LoadedClass *lc = cl_load(vm->loader, owner);
+                if (!lc) return -1;
+                if (ensure_initialized(vm, lc) != 0) return -1;
+                const MethodInfo *callee = cf_find_method(&lc->cf, name, desc);
+                if (!callee || !callee->code) {
+                    fprintf(stderr, "csgv: unknown special method %s.%s\n", owner, name);
+                    return -1;
+                }
+                int argc = desc_arg_count(desc);
+                if (f->sp < argc + 1) return -1;
+                if (vm->frame_count >= FRAME_CAP) {
+                    fprintf(stderr, "csgv: call stack overflow\n");
+                    return -1;
+                }
+                Frame nf;
+                memset(&nf, 0, sizeof(nf));
+                for (int i = argc - 1; i >= 0; i--) nf.locals[i + 1] = f->stack[--f->sp];
+                nf.locals[0] = f->stack[--f->sp];
+                nf.sp = 0;
+                nf.method = callee;
+                nf.clazz = &lc->cf;
+                nf.code = callee->code;
+                nf.code_len = callee->code_len;
+                nf.pc = 0;
+                vm->frames[vm->frame_count++] = nf;
                 break;
+            }
             case 0xb8: { /* invokestatic */
                 if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
@@ -669,6 +844,41 @@ static int exec_loop(Vm *vm, int min_frames) {
                 vm->frame_count--;
                 Frame *caller = &vm->frames[vm->frame_count - 1];
                 caller->stack[caller->sp++] = value;
+                break;
+            }
+            case 0x57: /* pop */
+                if (f->sp < 1) return -1;
+                f->sp--;
+                break;
+            case 0x59: { /* dup */
+                if (f->sp < 1) return -1;
+                if (f->sp >= STACK_CAP) return -1;
+                f->stack[f->sp] = f->stack[f->sp - 1];
+                f->sp++;
+                break;
+            }
+            case 0xbb: { /* new */
+                if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
+                uint16_t cls_idx = rd_u2(f->code + f->pc);
+                f->pc += 2;
+                const char *owner = NULL;
+                if (cls_idx > 0 && cls_idx < f->clazz->cp_count &&
+                    f->clazz->cp[cls_idx].tag == 7) {
+                    owner = cf_utf8(f->clazz,
+                                    f->clazz->cp[cls_idx].u.class_ref.name_index);
+                }
+                if (!owner) {
+                    fprintf(stderr, "csgv: bad new class reference\n");
+                    return -1;
+                }
+                LoadedClass *lc = cl_load(vm->loader, owner);
+                if (!lc) return -1;
+                if (ensure_initialized(vm, lc) != 0) return -1;
+                int h = heap_alloc(vm, OBJ_INSTANCE);
+                if (h < 0) return -1;
+                vm->heap[h].inst_class = lc;
+                if (init_instance_slots(&vm->heap[h], &lc->cf) != 0) return -1;
+                f->stack[f->sp++] = v_ref(h);
                 break;
             }
             case 0xbc: { /* newarray：只支持 int 元素（atype 10） */

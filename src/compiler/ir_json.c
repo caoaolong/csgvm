@@ -14,6 +14,7 @@ static const char *type_name(IrType t) {
         case TY_STRING_ARRAY: return "String[]";
         case TY_INT_ARRAY:    return "int[]";
         case TY_BOOL:         return "boolean";
+        case TY_OBJECT:       return "Object";
         default:              return "unknown";
     }
 }
@@ -34,6 +35,8 @@ static const char *expr_kind_name(IrExprKind k) {
         case EX_ARRAY_LOAD:   return "EX_ARRAY_LOAD";
         case EX_ARRAY_LENGTH: return "EX_ARRAY_LENGTH";
         case EX_STATIC:       return "EX_STATIC";
+        case EX_NEW:          return "EX_NEW";
+        case EX_FIELD:        return "EX_FIELD";
         default:              return "UNKNOWN";
     }
 }
@@ -50,6 +53,7 @@ static const char *stmt_kind_name(IrStmtKind k) {
         case ST_EXPR:         return "ST_EXPR";
         case ST_ARRAY_STORE:  return "ST_ARRAY_STORE";
         case ST_STATIC_STORE: return "ST_STATIC_STORE";
+        case ST_FIELD_STORE:  return "ST_FIELD_STORE";
         default:              return "UNKNOWN";
     }
 }
@@ -168,6 +172,13 @@ static cJSON *expr_to_json(const IrExpr *e) {
             cJSON_AddStringToObject(o, "name", safe(e->u.field.name));
             cJSON_AddStringToObject(o, "type", type_name(e->u.field.type));
             break;
+        case EX_NEW:
+            break;
+        case EX_FIELD:
+            add_expr(o, "object", e->u.field.object);
+            cJSON_AddStringToObject(o, "name", safe(e->u.field.name));
+            cJSON_AddStringToObject(o, "type", type_name(e->u.field.type));
+            break;
         default:
             break;
     }
@@ -223,6 +234,12 @@ static cJSON *stmt_to_json(const IrStmt *s) {
             add_expr(o, "array", s->array);
             add_expr(o, "index", s->index);
             add_expr(o, "value", s->expr);
+            break;
+        case ST_FIELD_STORE:
+            add_expr(o, "object", s->object);
+            cJSON_AddStringToObject(o, "name", safe(s->field_name));
+            cJSON_AddStringToObject(o, "type", type_name(s->type));
+            add_expr(o, "expr", s->expr);
             break;
         default:
             break;
@@ -284,6 +301,7 @@ char *ir_to_json(const IrProgram *program) {
         cJSON *fo = cJSON_CreateObject();
         cJSON_AddStringToObject(fo, "name", safe(program->fields[i].name));
         cJSON_AddStringToObject(fo, "type", type_name(program->fields[i].type));
+        cJSON_AddBoolToObject(fo, "is_static", program->fields[i].is_static ? 1 : 0);
         push_item(fields, fo);
     }
     cJSON_AddItemToObject(root, "fields", fields);

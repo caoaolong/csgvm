@@ -76,8 +76,13 @@ static const char *opcode_name(uint8_t op) {
         case 0xa7: return "goto";
         case 0xac: return "ireturn";
         case 0xb1: return "return";
+        case 0x57: return "pop";
+        case 0x59: return "dup";
         case 0xb2: return "getstatic";
         case 0xb3: return "putstatic";
+        case 0xb4: return "getfield";
+        case 0xb5: return "putfield";
+        case 0xbb: return "new";
         case 0xb6: return "invokevirtual";
         case 0xb7: return "invokespecial";
         case 0xb8: return "invokestatic";
@@ -95,7 +100,8 @@ static int operand_len(uint8_t op) {
             return 1;
         case 0x11: case 0x99: case 0x9a:
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
-        case 0xa7: case 0xb2: case 0xb3: case 0xb6: case 0xb7: case 0xb8: case 0xbd:
+        case 0xa7: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6:
+        case 0xb7: case 0xb8: case 0xbb: case 0xbd:
             return 2;
         default:
             return 0;

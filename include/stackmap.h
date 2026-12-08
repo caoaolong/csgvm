@@ -8,6 +8,7 @@
 typedef struct SmtCp SmtCp;
 struct SmtCp {
     void *userdata;
+    const char *this_class; /* 本类二进制名，TY_OBJECT / new 用 */
     uint8_t (*get_tag)(SmtCp *cp, uint16_t index);
     uint16_t (*get_a)(SmtCp *cp, uint16_t index);
     uint16_t (*get_b)(SmtCp *cp, uint16_t index);

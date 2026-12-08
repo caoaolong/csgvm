@@ -151,7 +151,21 @@ static AstExpr *parse_primary(Parser *ps) {
     const Token *t = cur_tok(ps);
     if (cur_is(ps, "new")) {
         ps->pos++;
-        /* 这里只认元素类型（不带 []），数组的 [] 由下面的创建语法消费 */
+        /* new ThisClass()：本类实例；new int|String[n]：数组 */
+        if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+            ps->p && ps->p->class_name &&
+            strcmp(ps->t[ps->pos].text, ps->p->class_name) == 0 &&
+            tok_is(ps, ps->pos + 1, "(")) {
+            ps->pos += 2;
+            if (!accept(ps, ")")) {
+                fail(ps, "expected ')' in object creation");
+                return NULL;
+            }
+            AstExpr *e = new_node(AST_EX_NEW_OBJECT);
+            if (!e) { fail(ps, "out of memory"); return NULL; }
+            mark_pos(e, t);
+            return e;
+        }
         AstType elem = AST_TY_VOID;
         if (accept(ps, "int")) elem = AST_TY_INT;
         else if (accept(ps, "String")) elem = AST_TY_STRING;
@@ -308,13 +322,27 @@ static AstExpr *parse_postfix(Parser *ps) {
             n->u.at.array = e;
             n->u.at.index = index;
             e = n;
-        } else if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "length")) {
+        } else if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "length") &&
+                   !tok_is(ps, ps->pos + 2, "(")) {
             ps->pos += 2;
             AstExpr *n = new_node(AST_EX_ARRAY_LENGTH);
             if (!n) { fail(ps, "out of memory"); return NULL; }
             n->line = e->line;
             n->col = e->col;
             n->u.operand = e;
+            e = n;
+        } else if (cur_is(ps, ".") &&
+                   ps->pos + 1 < ps->n && ps->t[ps->pos + 1].kind == TK_IDENT &&
+                   !tok_is(ps, ps->pos + 2, "(")) {
+            const char *fname = ps->t[ps->pos + 1].text;
+            ps->pos += 2;
+            AstExpr *n = new_node(AST_EX_FIELD);
+            if (!n) { fail(ps, "out of memory"); return NULL; }
+            n->line = e->line;
+            n->col = e->col;
+            n->u.field.object = e;
+            n->u.field.name = dup_text(fname);
+            if (!n->u.field.name) { fail(ps, "out of memory"); return NULL; }
             e = n;
         } else {
             break;
@@ -547,7 +575,11 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         return;
     }
 
-    if (cur_is(ps, "int") || cur_is(ps, "boolean") || cur_is(ps, "String")) {
+    if (cur_is(ps, "int") || cur_is(ps, "boolean") || cur_is(ps, "String") ||
+        (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+         ps->p && ps->p->class_name &&
+         strcmp(ps->t[ps->pos].text, ps->p->class_name) == 0 &&
+         ps->pos + 1 < ps->n && ps->t[ps->pos + 1].kind == TK_IDENT)) {
         AstType type;
         if (!parse_type(ps, &type)) {
             fail(ps, "expected variable type");
@@ -571,6 +603,36 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         out->name = dup_text(name);
         if (!out->name) { fail(ps, "out of memory"); return; }
         out->expr = e;
+        return;
+    }
+
+    /* obj.field = v */
+    if (ps->pos + 3 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+        tok_is(ps, ps->pos + 1, ".") &&
+        ps->t[ps->pos + 2].kind == TK_IDENT &&
+        tok_is(ps, ps->pos + 3, "=")) {
+        const char *obj_name = ps->t[ps->pos].text;
+        const char *fname = ps->t[ps->pos + 2].text;
+        int line = ps->t[ps->pos].line;
+        int col = ps->t[ps->pos].col;
+        ps->pos += 4;
+        AstExpr *value = parse_expr(ps);
+        if (ps->failed) return;
+        accept(ps, ";");
+
+        AstExpr *obj = new_node(AST_EX_NAME);
+        if (!obj) { fail(ps, "out of memory"); return; }
+        obj->line = line;
+        obj->col = col;
+        obj->u.name.name = dup_text(obj_name);
+        obj->u.name.is_field = 0;
+        if (!obj->u.name.name) { fail(ps, "out of memory"); return; }
+
+        out->kind = AST_ST_FIELD_STORE;
+        out->object = obj;
+        out->name = dup_text(fname);
+        if (!out->name) { fail(ps, "out of memory"); return; }
+        out->expr = value;
         return;
     }
 
@@ -736,11 +798,14 @@ static AstBlock parse_block(Parser *ps) {
 }
 
 /* 跳过访问、静态修饰符 */
-static int skip_modifiers(Parser *ps) {
+/* 跳过修饰符；若见到 static 则 *saw_static=1。返回是否跳过了任何修饰符。 */
+static int skip_modifiers(Parser *ps, int *saw_static) {
     int any = 0;
+    if (saw_static) *saw_static = 0;
     while (cur_is(ps, "public") || cur_is(ps, "private") ||
            cur_is(ps, "protected") || cur_is(ps, "static") ||
            cur_is(ps, "final")) {
+        if (cur_is(ps, "static") && saw_static) *saw_static = 1;
         ps->pos++;
         any = 1;
     }
@@ -766,6 +831,14 @@ static int parse_type(Parser *ps, AstType *out) {
         } else {
             *out = AST_TY_STRING;
         }
+        return 1;
+    }
+    /* 本类名作为引用类型（方案 1：仅本类） */
+    if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+        ps->p && ps->p->class_name &&
+        strcmp(ps->t[ps->pos].text, ps->p->class_name) == 0) {
+        ps->pos++;
+        *out = AST_TY_OBJECT;
         return 1;
     }
     return 0;
@@ -827,7 +900,8 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
 
     while (!ps.failed && ps.pos < n && !cur_is(&ps, "}")) {
         int before = ps.pos;
-        skip_modifiers(&ps);
+        int is_static = 0;
+        skip_modifiers(&ps, &is_static);
         AstType ty;
         if (!parse_type(&ps, &ty)) {
             if (ps.failed) break;
@@ -844,7 +918,7 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
         int name_col = ps.t[ps.pos].col;
         ps.pos++;
 
-        /* type name( → 方法；否则 → 静态字段 */
+        /* type name( → 方法；否则 → 字段 */
         if (tok_is(&ps, ps.pos, "(")) {
             AstMethod *methods = realloc(p->methods,
                                          (size_t)(p->method_count + 1) * sizeof(*methods));
@@ -873,7 +947,7 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
 
         if (ty != AST_TY_INT && ty != AST_TY_BOOL && ty != AST_TY_STRING) {
             fail_at(&ps, name_line, name_col,
-                    "static field type must be int, boolean, or String");
+                    "field type must be int, boolean, or String");
             break;
         }
         AstField *fields = realloc(p->fields,
@@ -893,6 +967,7 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
         f->line = name_line;
         f->col = name_col;
         f->type = ty;
+        f->is_static = is_static;
         f->init = NULL;
         if (accept(&ps, "=")) {
             f->init = parse_expr(&ps);

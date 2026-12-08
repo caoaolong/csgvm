@@ -37,7 +37,7 @@ const IrMethod *cg_find_method(const IrProgram *program, const char *name) {
 }
 
 static int is_ref_type(IrType type) {
-    return type == TY_STRING || ir_is_array(type);
+    return type == TY_STRING || type == TY_OBJECT || ir_is_array(type);
 }
 
 IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *method) {
@@ -75,23 +75,37 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     if (*p == '[' && p[1] == 'L') return TY_STRING_ARRAY;
                     if (*p == 'L' && strncmp(p, "Ljava/lang/String;", 18) == 0)
                         return TY_STRING;
+                    if (*p == 'L' && program && program->class_name) {
+                        char want[128];
+                        snprintf(want, sizeof(want), "L%s;", program->class_name);
+                        if (strncmp(p, want, strlen(want)) == 0) return TY_OBJECT;
+                    }
                 }
             }
             const IrMethod *callee = cg_find_method(program, e->u.call.name);
             return callee ? callee->return_type : TY_INT;
         }
         case EX_STATIC:
+        case EX_FIELD:
             return e->u.field.type;
+        case EX_NEW:
+            return TY_OBJECT;
         default:
             return TY_VOID;
     }
 }
 
-static const char *field_desc(IrType type) {
+static const char *field_desc(const IrProgram *program, IrType type) {
     switch (type) {
         case TY_INT: return "I";
         case TY_BOOL: return "Z";
         case TY_STRING: return "Ljava/lang/String;";
+        case TY_OBJECT: {
+            static char buf[128];
+            if (!program || !program->class_name) return "Ljava/lang/Object;";
+            snprintf(buf, sizeof(buf), "L%s;", program->class_name);
+            return buf;
+        }
         default: return "I";
     }
 }
@@ -134,7 +148,10 @@ int cg_expr_stack(const IrExpr *e) {
             return max > 0 ? max : 1;
         }
         case EX_STATIC:
+        case EX_NEW:
             return 1;
+        case EX_FIELD:
+            return cg_expr_stack(e->u.field.object);
         case EX_NEW_ARRAY:
             return cg_expr_stack(e->u.new_array.size);
         case EX_ARRAY_LOAD: {
@@ -161,6 +178,11 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
             int with_index = base + cg_expr_stack(s->index);
             int with_value = with_index + cg_expr_stack(s->expr);
             if (with_index > depth) depth = with_index;
+            if (with_value > depth) depth = with_value;
+        }
+        if (s->kind == ST_FIELD_STORE) {
+            int base = cg_expr_stack(s->object);
+            int with_value = base + cg_expr_stack(s->expr);
             if (with_value > depth) depth = with_value;
         }
         if (s->kind == ST_IF || s->kind == ST_WHILE || s->kind == ST_BLOCK) {
@@ -369,7 +391,26 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
         case EX_STATIC:
             if (env->getstatic_field && e->u.field.name) {
                 env->getstatic_field(env->opaque, code, env->program->class_name,
-                                     e->u.field.name, field_desc(e->u.field.type));
+                                     e->u.field.name,
+                                     field_desc(env->program, e->u.field.type));
+            }
+            break;
+        case EX_NEW:
+            if (env->new_object) {
+                env->new_object(env->opaque, code, env->program->class_name);
+                buf_u1(code, 0x59); /* dup */
+                if (env->invokespecial) {
+                    env->invokespecial(env->opaque, code, env->program->class_name,
+                                       "<init>", "()V");
+                }
+            }
+            break;
+        case EX_FIELD:
+            if (e->u.field.object) emit_expr(e->u.field.object, code, env, method);
+            if (env->getfield && e->u.field.name) {
+                env->getfield(env->opaque, code, env->program->class_name,
+                              e->u.field.name,
+                              field_desc(env->program, e->u.field.type));
             }
             break;
         default:
@@ -434,7 +475,16 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             emit_expr(s->expr, code, env, method);
             if (env->putstatic_field && s->field_name) {
                 env->putstatic_field(env->opaque, code, env->program->class_name,
-                                     s->field_name, field_desc(s->type));
+                                     s->field_name, field_desc(env->program, s->type));
+            }
+            break;
+        }
+        case ST_FIELD_STORE: {
+            emit_expr(s->object, code, env, method);
+            emit_expr(s->expr, code, env, method);
+            if (env->putfield && s->field_name) {
+                env->putfield(env->opaque, code, env->program->class_name,
+                              s->field_name, field_desc(env->program, s->type));
             }
             break;
         }
@@ -487,5 +537,11 @@ static void emit_stmts(const IrStmt *stmts, int count, Buffer *code,
 
 void cg_emit_stmts(const IrMethod *method, Buffer *code, const CgEnv *env) {
     if (!method) return;
+    if (method->name && strcmp(method->name, "<init>") == 0) {
+        buf_u1(code, 0x2a); /* aload_0 */
+        if (env->invokespecial) {
+            env->invokespecial(env->opaque, code, "java/lang/Object", "<init>", "()V");
+        }
+    }
     emit_stmts(method->stmts, method->stmt_count, code, env, method);
 }

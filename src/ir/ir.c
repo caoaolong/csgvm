@@ -33,6 +33,7 @@ static void free_expr(IrExpr *e) {
             free(e->u.call.args);
             break;
         case EX_STATIC:
+        case EX_FIELD:
             free(e->u.field.name);
             break;
         default:

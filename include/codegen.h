@@ -19,6 +19,13 @@ typedef struct {
                             const char *name, const char *desc);
     void (*putstatic_field)(void *ctx, Buffer *code, const char *owner,
                             const char *name, const char *desc);
+    void (*new_object)(void *ctx, Buffer *code, const char *class_name);
+    void (*invokespecial)(void *ctx, Buffer *code, const char *owner,
+                          const char *name, const char *desc);
+    void (*getfield)(void *ctx, Buffer *code, const char *owner,
+                     const char *name, const char *desc);
+    void (*putfield)(void *ctx, Buffer *code, const char *owner,
+                     const char *name, const char *desc);
 } CgEnv;
 
 void cg_reset_error(void);
