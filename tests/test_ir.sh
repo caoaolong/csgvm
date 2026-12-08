@@ -30,7 +30,7 @@ else
 fi
 
 [ -f "$WORK/Arrays.class" ] && ok "class 文件生成" || bad "class 文件" "未生成"
-[ -f "$WORK/Arrays.json" ]  && ok "JSON 文件生成"  || bad "JSON 文件" "未生成"
+[ -f "$WORK/Arrays.ir.json" ]  && ok "IR JSON 文件生成"  || bad "IR JSON 文件" "未生成"
 
 # 2) class 仍可正常运行，输出与期望一致
 if [ -f "$WORK/Arrays.class" ]; then
@@ -42,10 +42,10 @@ if [ -f "$WORK/Arrays.class" ]; then
     fi
 fi
 
-# 3) 不带 --ir 不应生成 json（回归）
+# 3) 不带 --ir 不应生成 .ir.json（回归）
 if "$CSGC" "$CASEDIR/main.java" -o "$WORK/Plain.class" >/dev/null 2>&1; then
-    if [ -f "$WORK/Plain.class" ] && [ ! -f "$WORK/Plain.json" ]; then
-        ok "不带 --ir 时不生成 JSON"
+    if [ -f "$WORK/Plain.class" ] && [ ! -f "$WORK/Plain.ir.json" ]; then
+        ok "不带 --ir 时不生成 IR JSON"
     else
         bad "回归" "不带 --ir 时行为被改变"
     fi
@@ -53,9 +53,9 @@ else
     bad "回归" "不带 --ir 编译失败"
 fi
 
-# 4) 输出路径没有扩展名时应追加 .json
+# 4) 输出路径没有扩展名时应追加 .ir.json
 if "$CSGC" --ir "$CASEDIR/main.java" -o "$WORK/NoExt" >/dev/null 2>&1; then
-    [ -f "$WORK/NoExt.json" ] && ok "无扩展名路径推导" || bad "路径推导" "NoExt.json 未生成"
+    [ -f "$WORK/NoExt.ir.json" ] && ok "无扩展名路径推导" || bad "路径推导" "NoExt.ir.json 未生成"
 else
     bad "路径推导" "编译失败"
 fi
@@ -70,15 +70,15 @@ fi
 # 6) 编译期报错（字节码未生成）时不应导出 JSON
 if "$CSGC" --ir "$CASEDIR/array_bad_type.java" -o "$WORK/Bad.class" >/dev/null 2>&1; then
     bad "编译失败用例" "竟然编译成功"
-elif [ ! -f "$WORK/Bad.json" ]; then
-    ok "编译失败时不导出 JSON"
+elif [ ! -f "$WORK/Bad.ir.json" ]; then
+    ok "编译失败时不导出 IR JSON"
 else
-    bad "编译失败用例" "不应生成 JSON"
+    bad "编译失败用例" "不应生成 IR JSON"
 fi
 
 # 7) JSON 深度校验
-if [ -n "$PY" ] && [ -f "$WORK/Arrays.json" ]; then
-    if "$PY" - "$WORK/Arrays.json" "$WORK/IfElse.json" <<'PYEOF'
+if [ -n "$PY" ] && [ -f "$WORK/Arrays.ir.json" ]; then
+    if "$PY" - "$WORK/Arrays.ir.json" "$WORK/IfElse.ir.json" <<'PYEOF'
 import json, sys
 
 with open(sys.argv[1], encoding='utf-8') as f:

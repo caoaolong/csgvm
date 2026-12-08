@@ -7,7 +7,7 @@ BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj
 
 COMMON_SRC := src/common/util.c src/ir/ir.c src/classfile/classfile.c src/compiler/codegen.c
-CSGC_SRC := src/lexer/lexer.c src/compiler/compiler.c src/compiler/parser.c src/compiler/main.c src/compiler/ir_json.c $(CJSON_DIR)/cJSON.c
+CSGC_SRC := src/lexer/lexer.c src/compiler/compiler.c src/compiler/parser.c src/compiler/ast.c src/compiler/lower.c src/compiler/main.c src/compiler/ir_json.c src/compiler/ast_json.c $(CJSON_DIR)/cJSON.c
 CSGV_SRC := src/vm/vm.c src/vm/main.c
 CSGP_SRC := src/csgp/csgp.c src/csgp/main.c
 
@@ -47,6 +47,7 @@ $(BUILD_DIR)/csgp: $(COMMON_OBJ) $(CSGP_OBJ)
 test: all
 	@sh tests/run.sh
 	@sh tests/test_ir.sh
+	@sh tests/test_ast.sh
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -8,6 +8,8 @@
       "program": "${workspaceFolder}/build/csgc",
       "args": [
         "tests/cases/main.java",
+        "--ast",
+        "--ir",
         "-o",
         "build/main.class"
       ],

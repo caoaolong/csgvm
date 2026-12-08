@@ -1,18 +1,22 @@
 #include "compiler.h"
+#include "ast.h"
+#include "ast_json.h"
 #include "classfile.h"
 #include "csg.h"
 #include "ir.h"
 #include "ir_json.h"
 #include "lexer.h"
+#include "lower.h"
 #include "parser.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* 由 .class 路径推导 .json 路径：只替换最后一段路径里的扩展名；
-   没有扩展名则追加。例：build/Main.class -> build/Main.json */
-static void derive_json_path(const char *class_path, char *buf, size_t cap) {
-    if (!class_path || cap == 0) return;
+/* 由输出路径推导旁路文件：替换最后一段扩展名为 suffix（如 ".ir.json" / ".ast.json"）；
+   没有扩展名则追加。例：build/Main.class + ".ast.json" -> build/Main.ast.json */
+static void derive_sidecar_path(const char *class_path, const char *suffix,
+                                char *buf, size_t cap) {
+    if (!class_path || !suffix || cap == 0) return;
     snprintf(buf, cap, "%s", class_path);
     char *dot = strrchr(buf, '.');
     char *slash = strrchr(buf, '/');
@@ -23,10 +27,11 @@ static void derive_json_path(const char *class_path, char *buf, size_t cap) {
     size_t n;
     if (dot && (!sep || dot > sep)) n = (size_t)(dot - buf);
     else n = strlen(buf);
-    snprintf(buf + n, cap - n, ".json");
+    snprintf(buf + n, cap - n, "%s", suffix);
 }
 
-int compile_source_to_class(const char *src_path, const char *out_path, int dump_ir) {
+int compile_source_to_class(const char *src_path, const char *out_path,
+                            int dump_ir, int dump_ast) {
     size_t len = 0;
     uint8_t *text = read_file(src_path, &len);
     if (!text) {
@@ -43,11 +48,23 @@ int compile_source_to_class(const char *src_path, const char *out_path, int dump
         return -1;
     }
 
+    AstProgram ast;
+    memset(&ast, 0, sizeof(ast));
+    rc = parse_program(tokens.items, tokens.count, src_path, &ast);
+    lex_free(&tokens);
+    if (rc != 0) {
+        ast_free(&ast);
+        return -1;
+    }
+
     IrProgram program;
     memset(&program, 0, sizeof(program));
-    rc = parse_program(tokens.items, tokens.count, src_path, &program);
-    lex_free(&tokens);
-    if (rc != 0) return -1;
+    rc = lower_program(&ast, &program);
+    if (rc != 0) {
+        ast_free(&ast);
+        ir_free(&program);
+        return -1;
+    }
 
     char default_path[512];
     if (!out_path) {
@@ -64,10 +81,22 @@ int compile_source_to_class(const char *src_path, const char *out_path, int dump
         if (rc == 0) printf("csgc: wrote %s (%zu bytes)\n", out_path, out.len);
     }
 
-    /* 字节码生成成功后才导出 IR JSON；此时 IR 树仍完整（尚未 ir_free）。 */
+    /* 字节码生成成功后才导出；此时 AST / IR 树仍完整。 */
+    if (rc == 0 && dump_ast) {
+        char json_path[512];
+        derive_sidecar_path(out_path, ".ast.json", json_path, sizeof(json_path));
+        char *json = ast_to_json(&ast);
+        if (!json || write_file(json_path, (const uint8_t *)json, strlen(json)) != 0) {
+            fprintf(stderr, "csgc: cannot write AST JSON: %s\n", json_path);
+            rc = -1;
+        } else {
+            printf("csgc: wrote %s (%zu bytes)\n", json_path, strlen(json));
+        }
+        ast_json_free(json);
+    }
     if (rc == 0 && dump_ir) {
         char json_path[512];
-        derive_json_path(out_path, json_path, sizeof(json_path));
+        derive_sidecar_path(out_path, ".ir.json", json_path, sizeof(json_path));
         char *json = ir_to_json(&program);
         if (!json || write_file(json_path, (const uint8_t *)json, strlen(json)) != 0) {
             fprintf(stderr, "csgc: cannot write IR JSON: %s\n", json_path);
@@ -78,6 +107,7 @@ int compile_source_to_class(const char *src_path, const char *out_path, int dump
         ir_json_free(json);
     }
     buf_free(&out);
+    ast_free(&ast);
     ir_free(&program);
     return rc;
 }
