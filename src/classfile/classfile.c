@@ -279,14 +279,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
 
         cg_emit_stmts(m, &codes[i], &env);
         int stack = cg_stmts_stack(m->stmts, m->stmt_count);
-        if (m->return_type != TY_VOID &&
-            !cg_stmts_always_return(m->stmts, m->stmt_count)) {
-            cg_error_at(m->line, m->col, "missing return statement");
-            /* 报错后仍补一个 return，避免生成的字节码越界（文件不会写出） */
-            emit_int_push(cp, &n, &codes[i], 0);
-            buf_u1(&codes[i], 0xac);
-            if (stack < 1) stack = 1;
-        }
+        /* missing return 已由 sema returns 趟拒绝 */
         if (m->return_type == TY_VOID) buf_u1(&codes[i], 0xb1);
         mstack[i] = (uint16_t)stack;
         mlocals[i] = (uint16_t)(m->locals.base +

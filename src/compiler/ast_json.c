@@ -105,6 +105,7 @@ static cJSON *expr_to_json(const AstExpr *e) {
     cJSON_AddStringToObject(o, "kind", expr_kind_name(e->kind));
     cJSON_AddNumberToObject(o, "line", e->line);
     cJSON_AddNumberToObject(o, "col", e->col);
+    cJSON_AddStringToObject(o, "type", type_name(e->ty));
     switch (e->kind) {
         case AST_EX_INT:
             cJSON_AddNumberToObject(o, "value", (double)e->u.int_value);

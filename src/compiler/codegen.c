@@ -40,10 +40,6 @@ static int is_ref_type(IrType type) {
     return type == TY_STRING || ir_is_array(type);
 }
 
-static int is_int_type(IrType type) {
-    return type == TY_INT || type == TY_BOOL;
-}
-
 IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *method) {
     if (!e) return TY_VOID;
     switch (e->kind) {
@@ -290,10 +286,7 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             emit_load(code, e->u.slot, cg_expr_type(e, env->program, method));
             break;
         case EX_NEG:
-            if (cg_expr_type(e->u.operand, env->program, method) != TY_INT) {
-                type_error("unary minus requires int");
-                break;
-            }
+            /* 类型已由 sema 核定 */
             emit_expr(e->u.operand, code, env, method);
             buf_u1(code, 0x74);
             break;
@@ -302,11 +295,6 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             emit_bool_value(e, code, env, method);
             break;
         case EX_BIN:
-            if (cg_expr_type(e->u.bin.lhs, env->program, method) != TY_INT ||
-                cg_expr_type(e->u.bin.rhs, env->program, method) != TY_INT) {
-                type_error("arithmetic requires int operands");
-                break;
-            }
             emit_expr(e->u.bin.lhs, code, env, method);
             emit_expr(e->u.bin.rhs, code, env, method);
             switch (e->u.bin.op) {
@@ -319,54 +307,30 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             }
             break;
         case EX_CMP:
-            if (!is_int_type(cg_expr_type(e->u.cmp.lhs, env->program, method)) ||
-                !is_int_type(cg_expr_type(e->u.cmp.rhs, env->program, method))) {
-                type_error("comparison requires numeric operands");
-                break;
-            }
             emit_bool_value(e, code, env, method);
             break;
         case EX_CALL: {
+            /* 方法存在性已由 sema 核定 */
             const IrMethod *callee = cg_find_method(env->program, e->u.call.name);
-            if (!callee) {
-                type_error("unknown method call");
-                break;
-            }
             for (int i = 0; i < e->u.call.arg_count; i++) {
                 emit_expr(e->u.call.args[i], code, env, method);
             }
-            env->invoke_static(env->opaque, code, callee);
+            if (callee) env->invoke_static(env->opaque, code, callee);
             break;
         }
         case EX_NEW_ARRAY: {
-            if (cg_expr_type(e->u.new_array.size, env->program, method) != TY_INT) {
-                type_error("array size must be int");
-                break;
-            }
             emit_expr(e->u.new_array.size, code, env, method);
             env->new_array(env->opaque, code, e->u.new_array.elem_type);
             break;
         }
         case EX_ARRAY_LOAD: {
             IrType arr = cg_expr_type(e->u.at.array, env->program, method);
-            if (!ir_is_array(arr)) {
-                type_error("subscripted value is not an array");
-                break;
-            }
-            if (cg_expr_type(e->u.at.index, env->program, method) != TY_INT) {
-                type_error("array index must be int");
-                break;
-            }
             emit_expr(e->u.at.array, code, env, method);
             emit_expr(e->u.at.index, code, env, method);
             buf_u1(code, arr == TY_INT_ARRAY ? 0x2e : 0x32);   /* iaload / aaload */
             break;
         }
         case EX_ARRAY_LENGTH: {
-            if (!ir_is_array(cg_expr_type(e->u.operand, env->program, method))) {
-                type_error(".length requires an array");
-                break;
-            }
             emit_expr(e->u.operand, code, env, method);
             buf_u1(code, 0xbe);                                /* arraylength */
             break;
@@ -413,10 +377,6 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
     switch (s->kind) {
         case ST_PRINT: {
             IrType type = cg_expr_type(s->expr, env->program, method);
-            if (type != TY_INT && type != TY_BOOL && type != TY_STRING) {
-                type_error("println requires int, boolean or String");
-                break;
-            }
             env->getstatic_out(env->opaque, code);
             emit_expr(s->expr, code, env, method);
             env->invoke_println(env->opaque, code, type);
@@ -428,14 +388,9 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             break;
         case ST_DECL:
         case ST_ASSIGN: {
-            IrType want = s->type;
-            IrType got = cg_expr_type(s->expr, env->program, method);
-            if (want == got || (is_int_type(want) && is_int_type(got))) {
-                emit_expr(s->expr, code, env, method);
-                emit_store(code, s->slot, want);
-            } else {
-                type_error("assignment type mismatch");
-            }
+            /* 赋值类型已由 sema 核定 */
+            emit_expr(s->expr, code, env, method);
+            emit_store(code, s->slot, s->type);
             break;
         }
         case ST_IF: {
@@ -464,18 +419,6 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             break;
         case ST_ARRAY_STORE: {
             IrType arr = cg_expr_type(s->array, env->program, method);
-            if (!ir_is_array(arr)) {
-                type_error("subscripted value is not an array");
-                break;
-            }
-            if (cg_expr_type(s->index, env->program, method) != TY_INT) {
-                type_error("array index must be int");
-                break;
-            }
-            if (cg_expr_type(s->expr, env->program, method) != s->type) {
-                type_error("array element type mismatch");
-                break;
-            }
             emit_expr(s->array, code, env, method);
             emit_expr(s->index, code, env, method);
             emit_expr(s->expr, code, env, method);

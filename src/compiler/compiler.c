@@ -8,6 +8,7 @@
 #include "lexer.h"
 #include "lower.h"
 #include "parser.h"
+#include "sema.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +53,12 @@ int compile_source_to_class(const char *src_path, const char *out_path,
     memset(&ast, 0, sizeof(ast));
     rc = parse_program(tokens.items, tokens.count, src_path, &ast);
     lex_free(&tokens);
+    if (rc != 0) {
+        ast_free(&ast);
+        return -1;
+    }
+
+    rc = sema_analyze(&ast);
     if (rc != 0) {
         ast_free(&ast);
         return -1;

@@ -53,11 +53,6 @@ static IrLogicOp map_logic(AstLogicOp op) {
     return (IrLogicOp)op;
 }
 
-static int scope_start(const Lower *L) {
-    int m = L->mark_count;
-    return m > 0 ? L->marks[m - 1] : 0;
-}
-
 static int scope_push(Lower *L, int mark) {
     if (L->mark_count >= L->mark_cap) {
         int cap = L->mark_cap ? L->mark_cap * 2 : 16;
@@ -85,16 +80,7 @@ static int locals_find(IrLocals *l, const char *name) {
 
 static int locals_add(Lower *L, const char *name, IrType type, int line, int col) {
     IrLocals *l = &L->method->locals;
-    int from = scope_start(L);
-    for (int i = from; i < l->count; i++) {
-        if (strcmp(l->names[i], name) == 0) {
-            char msg[160];
-            snprintf(msg, sizeof(msg),
-                     "variable '%s' is already defined in this scope", name);
-            fail_at(L, line, col, msg);
-            return -1;
-        }
-    }
+    /* 同作用域重定义已由 sema 拒绝；此处只分配 slot */
     if (l->count >= l->cap) {
         int cap = l->cap ? l->cap * 2 : 8;
         char **names = realloc(l->names, (size_t)cap * sizeof(*names));
@@ -146,9 +132,10 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             return n;
         }
         case AST_EX_NAME: {
+            /* 名字合法性由 sema resolve 保证 */
             int slot = locals_find(&L->method->locals, e->u.name);
             if (slot < 0) {
-                fail_at(L, e->line, e->col, "undeclared variable");
+                fail_at(L, e->line, e->col, "internal error: unresolved name");
                 return NULL;
             }
             IrExpr *n = new_ir(EX_LOCAL);
@@ -157,7 +144,7 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             int idx = slot - L->method->locals.base;
             n->local_type = (idx >= 0 && idx < L->method->locals.count)
                                 ? L->method->locals.types[idx]
-                                : TY_INT;
+                                : map_type(e->ty);
             return n;
         }
         case AST_EX_NEG: {
@@ -426,7 +413,7 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
         case AST_ST_ASSIGN: {
             int slot = locals_find(&L->method->locals, s->name);
             if (slot < 0) {
-                fail_at(L, s->line, s->col, "assignment to undeclared variable");
+                fail_at(L, s->line, s->col, "internal error: unresolved name");
                 return -1;
             }
             IrExpr *e = lower_expr(L, s->expr);
@@ -438,19 +425,16 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             return 0;
         }
         case AST_ST_ARRAY_STORE: {
+            /* 数组性与元素类型已由 sema 核定，s->type 为元素类型 */
             int slot = locals_find(&L->method->locals, s->name);
             if (slot < 0) {
-                fail_at(L, s->line, s->col, "assignment to undeclared variable");
+                fail_at(L, s->line, s->col, "internal error: unresolved name");
                 return -1;
             }
             int idx = slot - L->method->locals.base;
             IrType arr_type = (idx >= 0 && idx < L->method->locals.count)
                                   ? L->method->locals.types[idx]
                                   : TY_INT;
-            if (!ir_is_array(arr_type)) {
-                fail_at(L, s->line, s->col, "subscripted value is not an array");
-                return -1;
-            }
             IrExpr *arr = new_ir(EX_LOCAL);
             if (!arr) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
             arr->u.slot = slot;
@@ -463,7 +447,7 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
 
             out->kind = ST_ARRAY_STORE;
             out->slot = slot;
-            out->type = ir_element_type(arr_type);
+            out->type = map_type(s->type);
             out->array = arr;
             out->index = index;
             out->expr = value;

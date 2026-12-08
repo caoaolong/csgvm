@@ -56,6 +56,7 @@ struct AstExpr {
     AstExprKind kind;
     int line;
     int col;
+    AstType ty;           /* 语义分析填写；Parser 置 AST_TY_VOID */
     union {
         int32_t int_value;
         char *string;       /* 已解码的字符串字面量 */
@@ -130,5 +131,15 @@ typedef struct {
 
 AstExpr *ast_alloc_expr(void);
 void ast_free(AstProgram *program);
+
+static inline AstType ast_element_type(AstType type) {
+    if (type == AST_TY_INT_ARRAY) return AST_TY_INT;
+    if (type == AST_TY_STRING_ARRAY) return AST_TY_STRING;
+    return AST_TY_VOID;
+}
+
+static inline int ast_is_array(AstType type) {
+    return type == AST_TY_INT_ARRAY || type == AST_TY_STRING_ARRAY;
+}
 
 #endif

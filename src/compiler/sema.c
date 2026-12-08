@@ -1,0 +1,637 @@
+#include "sema.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    char **names;
+    AstType *types;
+    int count;
+    int cap;
+} SemaLocals;
+
+typedef struct {
+    const char *src_name;
+    const AstProgram *program;
+    const AstMethod *method;
+    SemaLocals locals;
+    int *marks;
+    int mark_count;
+    int mark_cap;
+    int failed;
+} Sema;
+
+static void fail_at(Sema *S, int line, int col, const char *msg) {
+    if (S->failed) return;
+    fprintf(stderr, "%s:%d:%d: error: %s\n", S->src_name, line, col, msg);
+    S->failed = 1;
+}
+
+static int is_int_type(AstType type) {
+    return type == AST_TY_INT || type == AST_TY_BOOL;
+}
+
+static int scope_start(const Sema *S) {
+    return S->mark_count > 0 ? S->marks[S->mark_count - 1] : 0;
+}
+
+static int scope_push(Sema *S, int mark) {
+    if (S->mark_count >= S->mark_cap) {
+        int cap = S->mark_cap ? S->mark_cap * 2 : 16;
+        int *tmp = realloc(S->marks, (size_t)cap * sizeof(*tmp));
+        if (!tmp) return -1;
+        S->marks = tmp;
+        S->mark_cap = cap;
+    }
+    S->marks[S->mark_count++] = mark;
+    return 0;
+}
+
+static void scope_pop(Sema *S) {
+    if (S->mark_count <= 0) return;
+    S->locals.count = S->marks[--S->mark_count];
+}
+
+static int locals_find(const SemaLocals *l, const char *name) {
+    for (int i = l->count - 1; i >= 0; i--) {
+        if (strcmp(l->names[i], name) == 0) return i;
+    }
+    return -1;
+}
+
+static int locals_add(Sema *S, const char *name, AstType type, int line, int col) {
+    SemaLocals *l = &S->locals;
+    int from = scope_start(S);
+    for (int i = from; i < l->count; i++) {
+        if (strcmp(l->names[i], name) == 0) {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "variable '%s' is already defined in this scope", name);
+            fail_at(S, line, col, msg);
+            return -1;
+        }
+    }
+    if (l->count >= l->cap) {
+        int cap = l->cap ? l->cap * 2 : 8;
+        char **names = realloc(l->names, (size_t)cap * sizeof(*names));
+        if (!names) { fail_at(S, line, col, "out of memory"); return -1; }
+        l->names = names;
+        AstType *types = realloc(l->types, (size_t)cap * sizeof(*types));
+        if (!types) { fail_at(S, line, col, "out of memory"); return -1; }
+        l->types = types;
+        l->cap = cap;
+    }
+    l->names[l->count] = (char *)name; /* 借用 AST 中的名字，不负责释放 */
+    l->types[l->count] = type;
+    l->count++;
+    return l->count - 1;
+}
+
+static void locals_reset(Sema *S) {
+    S->locals.count = 0;
+    S->mark_count = 0;
+}
+
+static void locals_free(Sema *S) {
+    free(S->locals.names);
+    free(S->locals.types);
+    free(S->marks);
+    memset(&S->locals, 0, sizeof(S->locals));
+    S->marks = NULL;
+    S->mark_count = 0;
+    S->mark_cap = 0;
+}
+
+static const AstMethod *find_method(const AstProgram *p, const char *name) {
+    if (!p || !name) return NULL;
+    for (int i = 0; i < p->method_count; i++) {
+        if (strcmp(p->methods[i].name, name) == 0) return &p->methods[i];
+    }
+    return NULL;
+}
+
+static int init_method_params(Sema *S, const AstMethod *m) {
+    locals_reset(S);
+    for (int i = 0; i < m->param_count; i++) {
+        if (locals_add(S, m->params[i].name, m->params[i].type,
+                       m->line, m->col) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* ---------- Resolve ---------- */
+
+static int resolve_expr(Sema *S, AstExpr *e);
+static int resolve_stmt(Sema *S, AstStmt *s);
+static int resolve_block(Sema *S, AstBlock *b, int push_scope);
+
+static int resolve_expr(Sema *S, AstExpr *e) {
+    if (!e || S->failed) return S->failed ? -1 : 0;
+    switch (e->kind) {
+        case AST_EX_INT:
+            e->ty = AST_TY_INT;
+            return 0;
+        case AST_EX_BOOL:
+            e->ty = AST_TY_BOOL;
+            return 0;
+        case AST_EX_STRING:
+            e->ty = AST_TY_STRING;
+            return 0;
+        case AST_EX_NAME: {
+            int idx = locals_find(&S->locals, e->u.name);
+            if (idx < 0) {
+                fail_at(S, e->line, e->col, "undeclared variable");
+                return -1;
+            }
+            e->ty = S->locals.types[idx];
+            return 0;
+        }
+        case AST_EX_NEG:
+        case AST_EX_NOT:
+        case AST_EX_ARRAY_LENGTH:
+            return resolve_expr(S, e->u.operand);
+        case AST_EX_BIN:
+            if (resolve_expr(S, e->u.bin.lhs) != 0) return -1;
+            return resolve_expr(S, e->u.bin.rhs);
+        case AST_EX_CMP:
+            if (resolve_expr(S, e->u.cmp.lhs) != 0) return -1;
+            return resolve_expr(S, e->u.cmp.rhs);
+        case AST_EX_LOGIC:
+            if (resolve_expr(S, e->u.logic.lhs) != 0) return -1;
+            return resolve_expr(S, e->u.logic.rhs);
+        case AST_EX_CALL:
+            for (int i = 0; i < e->u.call.arg_count; i++) {
+                if (resolve_expr(S, e->u.call.args[i]) != 0) return -1;
+            }
+            return 0;
+        case AST_EX_NEW_ARRAY:
+            return resolve_expr(S, e->u.new_array.size);
+        case AST_EX_ARRAY_LOAD:
+            if (resolve_expr(S, e->u.at.array) != 0) return -1;
+            return resolve_expr(S, e->u.at.index);
+        default:
+            fail_at(S, e->line, e->col, "unsupported expression");
+            return -1;
+    }
+}
+
+static int resolve_stmt(Sema *S, AstStmt *s) {
+    if (!s || S->failed) return S->failed ? -1 : 0;
+    switch (s->kind) {
+        case AST_ST_PRINT:
+        case AST_ST_RETURN:
+        case AST_ST_EXPR:
+            return resolve_expr(S, s->expr);
+        case AST_ST_DECL:
+            if (resolve_expr(S, s->expr) != 0) return -1;
+            if (locals_add(S, s->name, s->type, s->line, s->col) < 0) return -1;
+            return 0;
+        case AST_ST_ASSIGN: {
+            int idx = locals_find(&S->locals, s->name);
+            if (idx < 0) {
+                fail_at(S, s->line, s->col, "assignment to undeclared variable");
+                return -1;
+            }
+            s->type = S->locals.types[idx];
+            return resolve_expr(S, s->expr);
+        }
+        case AST_ST_ARRAY_STORE: {
+            int idx = locals_find(&S->locals, s->name);
+            if (idx < 0) {
+                fail_at(S, s->line, s->col, "assignment to undeclared variable");
+                return -1;
+            }
+            AstType arr = S->locals.types[idx];
+            if (!ast_is_array(arr)) {
+                fail_at(S, s->line, s->col, "subscripted value is not an array");
+                return -1;
+            }
+            s->type = ast_element_type(arr);
+            if (resolve_expr(S, s->index) != 0) return -1;
+            return resolve_expr(S, s->expr);
+        }
+        case AST_ST_IF:
+            if (resolve_expr(S, s->expr) != 0) return -1;
+            if (resolve_block(S, &s->then_block, 1) != 0) return -1;
+            if (s->else_block.count > 0 &&
+                resolve_block(S, &s->else_block, 1) != 0) {
+                return -1;
+            }
+            return 0;
+        case AST_ST_WHILE:
+            if (resolve_expr(S, s->expr) != 0) return -1;
+            return resolve_block(S, &s->then_block, 1);
+        case AST_ST_BLOCK:
+            return resolve_block(S, &s->then_block, 1);
+        case AST_ST_FOR: {
+            if (scope_push(S, S->locals.count) != 0) {
+                fail_at(S, s->line, s->col, "out of memory");
+                return -1;
+            }
+            if (s->for_init && resolve_stmt(S, s->for_init) != 0) {
+                scope_pop(S);
+                return -1;
+            }
+            if (s->for_cond && resolve_expr(S, s->for_cond) != 0) {
+                scope_pop(S);
+                return -1;
+            }
+            if (resolve_block(S, &s->for_body, 1) != 0) {
+                scope_pop(S);
+                return -1;
+            }
+            if (s->for_update && resolve_stmt(S, s->for_update) != 0) {
+                scope_pop(S);
+                return -1;
+            }
+            scope_pop(S);
+            return 0;
+        }
+        default:
+            fail_at(S, s->line, s->col, "unsupported statement");
+            return -1;
+    }
+}
+
+static int resolve_block(Sema *S, AstBlock *b, int push_scope) {
+    if (push_scope) {
+        if (scope_push(S, S->locals.count) != 0) {
+            fail_at(S, 1, 1, "out of memory");
+            return -1;
+        }
+    }
+    for (int i = 0; i < b->count && !S->failed; i++) {
+        if (resolve_stmt(S, &b->items[i]) != 0) {
+            if (push_scope) scope_pop(S);
+            return -1;
+        }
+    }
+    if (push_scope) scope_pop(S);
+    return S->failed ? -1 : 0;
+}
+
+static int resolve_method(Sema *S, AstMethod *m) {
+    S->method = m;
+    if (init_method_params(S, m) != 0) return -1;
+    return resolve_block(S, &m->body, 1);
+}
+
+static int pass_resolve(Sema *S, AstProgram *program) {
+    for (int i = 0; i < program->method_count; i++) {
+        if (resolve_method(S, &program->methods[i]) != 0) return -1;
+    }
+    return 0;
+}
+
+/* ---------- Typecheck ---------- */
+
+static AstType type_of(Sema *S, AstExpr *e);
+static int typecheck_stmt(Sema *S, AstStmt *s);
+static int typecheck_block(Sema *S, AstBlock *b, int push_scope);
+
+static AstType type_of(Sema *S, AstExpr *e) {
+    if (!e || S->failed) return AST_TY_VOID;
+    switch (e->kind) {
+        case AST_EX_INT:
+            e->ty = AST_TY_INT;
+            return e->ty;
+        case AST_EX_BOOL:
+            e->ty = AST_TY_BOOL;
+            return e->ty;
+        case AST_EX_STRING:
+            e->ty = AST_TY_STRING;
+            return e->ty;
+        case AST_EX_NAME: {
+            int idx = locals_find(&S->locals, e->u.name);
+            if (idx < 0) {
+                fail_at(S, e->line, e->col, "undeclared variable");
+                return AST_TY_VOID;
+            }
+            e->ty = S->locals.types[idx];
+            return e->ty;
+        }
+        case AST_EX_NEG: {
+            AstType t = type_of(S, e->u.operand);
+            if (S->failed) return AST_TY_VOID;
+            if (t != AST_TY_INT) {
+                fail_at(S, e->line, e->col, "unary minus requires int");
+                return AST_TY_VOID;
+            }
+            e->ty = AST_TY_INT;
+            return e->ty;
+        }
+        case AST_EX_NOT: {
+            type_of(S, e->u.operand);
+            if (S->failed) return AST_TY_VOID;
+            e->ty = AST_TY_BOOL;
+            return e->ty;
+        }
+        case AST_EX_BIN: {
+            AstType l = type_of(S, e->u.bin.lhs);
+            AstType r = type_of(S, e->u.bin.rhs);
+            if (S->failed) return AST_TY_VOID;
+            if (l != AST_TY_INT || r != AST_TY_INT) {
+                fail_at(S, e->line, e->col, "arithmetic requires int operands");
+                return AST_TY_VOID;
+            }
+            e->ty = AST_TY_INT;
+            return e->ty;
+        }
+        case AST_EX_CMP: {
+            AstType l = type_of(S, e->u.cmp.lhs);
+            AstType r = type_of(S, e->u.cmp.rhs);
+            if (S->failed) return AST_TY_VOID;
+            if (!is_int_type(l) || !is_int_type(r)) {
+                fail_at(S, e->line, e->col, "comparison requires numeric operands");
+                return AST_TY_VOID;
+            }
+            e->ty = AST_TY_BOOL;
+            return e->ty;
+        }
+        case AST_EX_LOGIC: {
+            type_of(S, e->u.logic.lhs);
+            if (S->failed) return AST_TY_VOID;
+            type_of(S, e->u.logic.rhs);
+            if (S->failed) return AST_TY_VOID;
+            e->ty = AST_TY_BOOL;
+            return e->ty;
+        }
+        case AST_EX_CALL: {
+            const AstMethod *callee = find_method(S->program, e->u.call.name);
+            if (!callee) {
+                fail_at(S, e->line, e->col, "unknown method call");
+                return AST_TY_VOID;
+            }
+            for (int i = 0; i < e->u.call.arg_count; i++) {
+                type_of(S, e->u.call.args[i]);
+                if (S->failed) return AST_TY_VOID;
+            }
+            e->ty = callee->return_type;
+            return e->ty;
+        }
+        case AST_EX_NEW_ARRAY: {
+            AstType size_ty = type_of(S, e->u.new_array.size);
+            if (S->failed) return AST_TY_VOID;
+            if (size_ty != AST_TY_INT) {
+                fail_at(S, e->line, e->col, "array size must be int");
+                return AST_TY_VOID;
+            }
+            e->ty = e->u.new_array.elem_type == AST_TY_INT
+                        ? AST_TY_INT_ARRAY
+                        : AST_TY_STRING_ARRAY;
+            return e->ty;
+        }
+        case AST_EX_ARRAY_LOAD: {
+            AstType arr = type_of(S, e->u.at.array);
+            if (S->failed) return AST_TY_VOID;
+            if (!ast_is_array(arr)) {
+                fail_at(S, e->line, e->col, "subscripted value is not an array");
+                return AST_TY_VOID;
+            }
+            AstType idx = type_of(S, e->u.at.index);
+            if (S->failed) return AST_TY_VOID;
+            if (idx != AST_TY_INT) {
+                fail_at(S, e->line, e->col, "array index must be int");
+                return AST_TY_VOID;
+            }
+            e->ty = ast_element_type(arr);
+            return e->ty;
+        }
+        case AST_EX_ARRAY_LENGTH: {
+            AstType arr = type_of(S, e->u.operand);
+            if (S->failed) return AST_TY_VOID;
+            if (!ast_is_array(arr)) {
+                fail_at(S, e->line, e->col, ".length requires an array");
+                return AST_TY_VOID;
+            }
+            e->ty = AST_TY_INT;
+            return e->ty;
+        }
+        default:
+            fail_at(S, e->line, e->col, "unsupported expression");
+            return AST_TY_VOID;
+    }
+}
+
+static int typecheck_stmt(Sema *S, AstStmt *s) {
+    if (!s || S->failed) return S->failed ? -1 : 0;
+    switch (s->kind) {
+        case AST_ST_PRINT: {
+            AstType t = type_of(S, s->expr);
+            if (S->failed) return -1;
+            if (t != AST_TY_INT && t != AST_TY_BOOL && t != AST_TY_STRING) {
+                fail_at(S, s->line, s->col, "println requires int, boolean or String");
+                return -1;
+            }
+            return 0;
+        }
+        case AST_ST_RETURN:
+            type_of(S, s->expr);
+            return S->failed ? -1 : 0;
+        case AST_ST_EXPR:
+            type_of(S, s->expr);
+            return S->failed ? -1 : 0;
+        case AST_ST_DECL: {
+            AstType got = type_of(S, s->expr);
+            if (S->failed) return -1;
+            AstType want = s->type;
+            if (!(want == got || (is_int_type(want) && is_int_type(got)))) {
+                fail_at(S, s->line, s->col, "assignment type mismatch");
+                return -1;
+            }
+            if (locals_add(S, s->name, s->type, s->line, s->col) < 0) return -1;
+            return 0;
+        }
+        case AST_ST_ASSIGN: {
+            int idx = locals_find(&S->locals, s->name);
+            if (idx < 0) {
+                fail_at(S, s->line, s->col, "assignment to undeclared variable");
+                return -1;
+            }
+            s->type = S->locals.types[idx];
+            AstType got = type_of(S, s->expr);
+            if (S->failed) return -1;
+            if (!(s->type == got || (is_int_type(s->type) && is_int_type(got)))) {
+                fail_at(S, s->line, s->col, "assignment type mismatch");
+                return -1;
+            }
+            return 0;
+        }
+        case AST_ST_ARRAY_STORE: {
+            int idx = locals_find(&S->locals, s->name);
+            if (idx < 0) {
+                fail_at(S, s->line, s->col, "assignment to undeclared variable");
+                return -1;
+            }
+            AstType arr = S->locals.types[idx];
+            if (!ast_is_array(arr)) {
+                fail_at(S, s->line, s->col, "subscripted value is not an array");
+                return -1;
+            }
+            s->type = ast_element_type(arr);
+            AstType index_t = type_of(S, s->index);
+            if (S->failed) return -1;
+            if (index_t != AST_TY_INT) {
+                fail_at(S, s->line, s->col, "array index must be int");
+                return -1;
+            }
+            AstType val = type_of(S, s->expr);
+            if (S->failed) return -1;
+            if (val != s->type) {
+                fail_at(S, s->line, s->col, "array element type mismatch");
+                return -1;
+            }
+            return 0;
+        }
+        case AST_ST_IF:
+            type_of(S, s->expr);
+            if (S->failed) return -1;
+            if (typecheck_block(S, &s->then_block, 1) != 0) return -1;
+            if (s->else_block.count > 0 &&
+                typecheck_block(S, &s->else_block, 1) != 0) {
+                return -1;
+            }
+            return 0;
+        case AST_ST_WHILE:
+            type_of(S, s->expr);
+            if (S->failed) return -1;
+            return typecheck_block(S, &s->then_block, 1);
+        case AST_ST_BLOCK:
+            return typecheck_block(S, &s->then_block, 1);
+        case AST_ST_FOR: {
+            if (scope_push(S, S->locals.count) != 0) {
+                fail_at(S, s->line, s->col, "out of memory");
+                return -1;
+            }
+            if (s->for_init && typecheck_stmt(S, s->for_init) != 0) {
+                scope_pop(S);
+                return -1;
+            }
+            if (s->for_cond) {
+                type_of(S, s->for_cond);
+                if (S->failed) {
+                    scope_pop(S);
+                    return -1;
+                }
+            }
+            if (typecheck_block(S, &s->for_body, 1) != 0) {
+                scope_pop(S);
+                return -1;
+            }
+            if (s->for_update && typecheck_stmt(S, s->for_update) != 0) {
+                scope_pop(S);
+                return -1;
+            }
+            scope_pop(S);
+            return 0;
+        }
+        default:
+            fail_at(S, s->line, s->col, "unsupported statement");
+            return -1;
+    }
+}
+
+static int typecheck_block(Sema *S, AstBlock *b, int push_scope) {
+    if (push_scope) {
+        if (scope_push(S, S->locals.count) != 0) {
+            fail_at(S, 1, 1, "out of memory");
+            return -1;
+        }
+    }
+    for (int i = 0; i < b->count && !S->failed; i++) {
+        if (typecheck_stmt(S, &b->items[i]) != 0) {
+            if (push_scope) scope_pop(S);
+            return -1;
+        }
+    }
+    if (push_scope) scope_pop(S);
+    return S->failed ? -1 : 0;
+}
+
+static int typecheck_method(Sema *S, AstMethod *m) {
+    S->method = m;
+    if (init_method_params(S, m) != 0) return -1;
+    return typecheck_block(S, &m->body, 1);
+}
+
+static int pass_typecheck(Sema *S, AstProgram *program) {
+    for (int i = 0; i < program->method_count; i++) {
+        if (typecheck_method(S, &program->methods[i]) != 0) return -1;
+    }
+    return 0;
+}
+
+/* ---------- Returns ---------- */
+
+static int stmt_always_returns(const AstStmt *s);
+static int block_always_returns(const AstBlock *b);
+
+static int block_always_returns(const AstBlock *b) {
+    for (int i = 0; i < b->count; i++) {
+        if (stmt_always_returns(&b->items[i])) return 1;
+    }
+    return 0;
+}
+
+static int stmt_always_returns(const AstStmt *s) {
+    switch (s->kind) {
+        case AST_ST_RETURN:
+            return 1;
+        case AST_ST_IF:
+            if (s->then_block.count == 0 || s->else_block.count == 0) return 0;
+            return block_always_returns(&s->then_block) &&
+                   block_always_returns(&s->else_block);
+        case AST_ST_BLOCK:
+            return block_always_returns(&s->then_block);
+        case AST_ST_WHILE:
+            /* 语言目前没有 break/continue，字面 true 的循环不会走到块末尾。 */
+            if (s->expr && s->expr->kind == AST_EX_BOOL && s->expr->u.int_value == 1)
+                return 1;
+            return 0;
+        case AST_ST_FOR:
+            /* for 降糖后若 cond 恒真则等同 while(true)；缺省 cond 视为恒真 */
+            if (!s->for_cond) return 1;
+            if (s->for_cond->kind == AST_EX_BOOL && s->for_cond->u.int_value == 1)
+                return 1;
+            return 0;
+        default:
+            return 0;
+    }
+}
+
+static int pass_returns(Sema *S, AstProgram *program) {
+    for (int i = 0; i < program->method_count; i++) {
+        AstMethod *m = &program->methods[i];
+        if (m->return_type == AST_TY_VOID) continue;
+        if (!block_always_returns(&m->body)) {
+            fail_at(S, m->line, m->col, "missing return statement");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int sema_analyze(AstProgram *program) {
+    if (!program) return -1;
+    Sema S;
+    memset(&S, 0, sizeof(S));
+    S.src_name = program->src_name ? program->src_name : "<input>";
+    S.program = program;
+
+    if (pass_resolve(&S, program) != 0) {
+        locals_free(&S);
+        return -1;
+    }
+    if (pass_typecheck(&S, program) != 0) {
+        locals_free(&S);
+        return -1;
+    }
+    if (pass_returns(&S, program) != 0) {
+        locals_free(&S);
+        return -1;
+    }
+    locals_free(&S);
+    return S.failed ? -1 : 0;
+}
