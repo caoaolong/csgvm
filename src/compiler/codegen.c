@@ -64,6 +64,19 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
         case EX_ARRAY_LENGTH:
             return TY_INT;
         case EX_CALL: {
+            if (e->u.call.desc) {
+                const char *p = strchr(e->u.call.desc, ')');
+                if (p) {
+                    p++;
+                    if (*p == 'V') return TY_VOID;
+                    if (*p == 'I') return TY_INT;
+                    if (*p == 'Z') return TY_BOOL;
+                    if (*p == '[' && p[1] == 'I') return TY_INT_ARRAY;
+                    if (*p == '[' && p[1] == 'L') return TY_STRING_ARRAY;
+                    if (*p == 'L' && strncmp(p, "Ljava/lang/String;", 18) == 0)
+                        return TY_STRING;
+                }
+            }
             const IrMethod *callee = cg_find_method(program, e->u.call.name);
             return callee ? callee->return_type : TY_INT;
         }
@@ -310,12 +323,17 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             emit_bool_value(e, code, env, method);
             break;
         case EX_CALL: {
-            /* 方法存在性已由 sema 核定 */
-            const IrMethod *callee = cg_find_method(env->program, e->u.call.name);
+            /* 方法存在性与描述符已由 sema 核定 */
             for (int i = 0; i < e->u.call.arg_count; i++) {
                 emit_expr(e->u.call.args[i], code, env, method);
             }
-            if (callee) env->invoke_static(env->opaque, code, callee);
+            if (e->u.call.name && e->u.call.desc) {
+                const char *owner = e->u.call.owner
+                                        ? e->u.call.owner
+                                        : env->program->class_name;
+                env->invoke_static(env->opaque, code, owner, e->u.call.name,
+                                   e->u.call.desc);
+            }
             break;
         }
         case EX_NEW_ARRAY: {

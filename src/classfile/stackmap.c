@@ -1,0 +1,729 @@
+#include "stackmap.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define VT_TOP 0
+#define VT_INT 1
+#define VT_NULL 5
+#define VT_OBJECT 7
+
+#define MAX_STACK 256
+#define MAX_LOCALS 256
+
+typedef struct {
+    uint8_t tag;       /* VT_* */
+    uint16_t cp_index; /* VT_OBJECT */
+} VType;
+
+typedef struct {
+    VType locals[MAX_LOCALS];
+    VType stack[MAX_STACK];
+    int sp;
+    uint16_t max_locals;
+} Frame;
+
+typedef struct {
+    uint32_t pc;
+    Frame frame;
+    int set;
+} TargetFrame;
+
+static VType vt_top(void) {
+    VType t;
+    t.tag = VT_TOP;
+    t.cp_index = 0;
+    return t;
+}
+
+static VType vt_int(void) {
+    VType t;
+    t.tag = VT_INT;
+    t.cp_index = 0;
+    return t;
+}
+
+static VType vt_obj(uint16_t cp) {
+    VType t;
+    t.tag = VT_OBJECT;
+    t.cp_index = cp;
+    return t;
+}
+
+static int vt_equal(VType a, VType b) {
+    if (a.tag != b.tag) {
+        /* null 可与 object 在合并时放宽；equal 检查时 null != object */
+        return 0;
+    }
+    if (a.tag == VT_OBJECT) return a.cp_index == b.cp_index;
+    return 1;
+}
+
+static int vt_merge(VType *dst, VType src) {
+    if (vt_equal(*dst, src)) return 0;
+    /* TOP 与任意类型合并为 TOP（作用域结束后槽位在汇合点常见） */
+    if (dst->tag == VT_TOP || src.tag == VT_TOP) {
+        if (dst->tag != VT_TOP) {
+            *dst = vt_top();
+            return 1;
+        }
+        return 0;
+    }
+    if (dst->tag == VT_NULL && src.tag == VT_OBJECT) {
+        *dst = src;
+        return 1;
+    }
+    if (src.tag == VT_NULL && dst->tag == VT_OBJECT) return 0;
+    /* 不同引用类型 / int vs ref：本子集不做继承 lub，直接失败 */
+    return -1;
+}
+
+static VType ir_to_vt(SmtCp *cp, IrType t) {
+    switch (t) {
+        case TY_INT:
+        case TY_BOOL:
+            return vt_int();
+        case TY_STRING:
+            return vt_obj(cp->ensure_class(cp, "java/lang/String"));
+        case TY_INT_ARRAY:
+            return vt_obj(cp->ensure_class(cp, "[I"));
+        case TY_STRING_ARRAY:
+            return vt_obj(cp->ensure_class(cp, "[Ljava/lang/String;"));
+        default:
+            return vt_top();
+    }
+}
+
+static void frame_clear(Frame *f, uint16_t max_locals) {
+    memset(f, 0, sizeof(*f));
+    f->max_locals = max_locals;
+    for (int i = 0; i < max_locals; i++) f->locals[i] = vt_top();
+}
+
+static int frame_equal(const Frame *a, const Frame *b) {
+    if (a->sp != b->sp || a->max_locals != b->max_locals) return 0;
+    for (int i = 0; i < a->max_locals; i++) {
+        if (!vt_equal(a->locals[i], b->locals[i])) return 0;
+    }
+    for (int i = 0; i < a->sp; i++) {
+        if (!vt_equal(a->stack[i], b->stack[i])) return 0;
+    }
+    return 1;
+}
+
+static int frame_merge(Frame *dst, const Frame *src) {
+    if (dst->sp != src->sp || dst->max_locals != src->max_locals) return -1;
+    int changed = 0;
+    for (int i = 0; i < dst->max_locals; i++) {
+        int r = vt_merge(&dst->locals[i], src->locals[i]);
+        if (r < 0) return -1;
+        if (r) changed = 1;
+    }
+    for (int i = 0; i < dst->sp; i++) {
+        int r = vt_merge(&dst->stack[i], src->stack[i]);
+        if (r < 0) return -1;
+        if (r) changed = 1;
+    }
+    return changed;
+}
+
+static int push(Frame *f, VType t) {
+    if (f->sp >= MAX_STACK) return -1;
+    f->stack[f->sp++] = t;
+    return 0;
+}
+
+static int pop(Frame *f, VType *out) {
+    if (f->sp <= 0) return -1;
+    if (out) *out = f->stack[--f->sp];
+    else f->sp--;
+    return 0;
+}
+
+static int pop_expect(Frame *f, uint8_t tag) {
+    VType t;
+    if (pop(f, &t) != 0) return -1;
+    if (tag == VT_OBJECT) {
+        if (t.tag != VT_OBJECT && t.tag != VT_NULL) return -1;
+    } else if (t.tag != tag) {
+        return -1;
+    }
+    return 0;
+}
+
+static uint16_t rd16(const uint8_t *p) {
+    return (uint16_t)((p[0] << 8) | p[1]);
+}
+
+static int16_t rd16s(const uint8_t *p) {
+    return (int16_t)rd16(p);
+}
+
+/* 解析字段/方法描述符中的一个类型；*p 前进。返回 0 成功 */
+static int parse_field_type(SmtCp *cp, const char **p, VType *out) {
+    const char *s = *p;
+    if (!s || !*s) return -1;
+    switch (*s) {
+        case 'B': case 'C': case 'S': case 'I': case 'Z':
+            *out = vt_int();
+            (*p)++;
+            return 0;
+        case 'F': case 'D': case 'J':
+            return -1; /* 不支持 */
+        case 'V':
+            *out = vt_top();
+            (*p)++;
+            return 0;
+        case '[': {
+            const char *start = s;
+            s++;
+            if (*s == 'L') {
+                while (*s && *s != ';') s++;
+                if (*s != ';') return -1;
+                s++;
+            } else if (*s) {
+                s++;
+            } else {
+                return -1;
+            }
+            {
+                size_t n = (size_t)(s - start);
+                char *name = malloc(n + 1);
+                if (!name) return -1;
+                memcpy(name, start, n);
+                name[n] = 0;
+                uint16_t ci = cp->ensure_class(cp, name);
+                free(name);
+                if (!ci) return -1;
+                *out = vt_obj(ci);
+            }
+            *p = s;
+            return 0;
+        }
+        case 'L': {
+            const char *start = s + 1;
+            const char *end = strchr(start, ';');
+            if (!end) return -1;
+            size_t n = (size_t)(end - start);
+            char *name = malloc(n + 1);
+            if (!name) return -1;
+            memcpy(name, start, n);
+            name[n] = 0;
+            uint16_t ci = cp->ensure_class(cp, name);
+            free(name);
+            if (!ci) return -1;
+            *out = vt_obj(ci);
+            *p = end + 1;
+            return 0;
+        }
+        default:
+            return -1;
+    }
+}
+
+static int parse_method_desc(SmtCp *cp, const char *desc, VType *args, int *argc, VType *ret) {
+    if (!desc || desc[0] != '(') return -1;
+    const char *p = desc + 1;
+    *argc = 0;
+    while (*p && *p != ')') {
+        if (*argc >= 32) return -1;
+        if (parse_field_type(cp, &p, &args[*argc]) != 0) return -1;
+        if (args[*argc].tag != VT_TOP) (*argc)++;
+        else return -1; /* void arg */
+    }
+    if (*p != ')') return -1;
+    p++;
+    if (parse_field_type(cp, &p, ret) != 0) return -1;
+    return 0;
+}
+
+static const char *cp_nat_desc(SmtCp *cp, uint16_t nat_index) {
+    if (cp->get_tag(cp, nat_index) != 12) return NULL;
+    return cp->get_utf8(cp, cp->get_b(cp, nat_index));
+}
+
+static const char *cp_ref_desc(SmtCp *cp, uint16_t ref_index) {
+    uint8_t tag = cp->get_tag(cp, ref_index);
+    if (tag != 9 && tag != 10 && tag != 11) return NULL;
+    return cp_nat_desc(cp, cp->get_b(cp, ref_index));
+}
+
+static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
+    if (pc >= code_len) return -1;
+    uint8_t op = code[pc];
+    switch (op) {
+        case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
+        case 0x1a: case 0x1b: case 0x1c: case 0x1d:
+        case 0x2a: case 0x2b: case 0x2c: case 0x2d:
+        case 0x2e: case 0x32:
+        case 0x3b: case 0x3c: case 0x3d: case 0x3e:
+        case 0x4b: case 0x4c: case 0x4d: case 0x4e:
+        case 0x4f: case 0x53: case 0x57:
+        case 0x60: case 0x64: case 0x68: case 0x6c: case 0x70: case 0x74:
+        case 0xac: case 0xb1: case 0xbe:
+            return 1;
+        case 0x10: case 0x12: case 0x15: case 0x19: case 0x36: case 0x3a: case 0xbc:
+            return 2;
+        case 0x11: case 0x99: case 0x9a:
+        case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
+        case 0xa7: case 0xb2: case 0xb6: case 0xb7: case 0xb8: case 0xbd:
+            return 3;
+        default:
+            return -1;
+    }
+}
+
+static void collect_targets(const uint8_t *code, uint32_t code_len, uint8_t *is_target) {
+    memset(is_target, 0, code_len);
+    uint32_t pc = 0;
+    while (pc < code_len) {
+        int len = insn_length(code, code_len, pc);
+        if (len < 0) return;
+        uint8_t op = code[pc];
+        if (op == 0x99 || op == 0x9a || op == 0xa7 ||
+            (op >= 0x9f && op <= 0xa4)) {
+            int16_t off = rd16s(code + pc + 1);
+            int32_t dest = (int32_t)pc + (int32_t)off;
+            if (dest >= 0 && (uint32_t)dest < code_len) is_target[dest] = 1;
+        }
+        pc += (uint32_t)len;
+    }
+}
+
+static int install_target(TargetFrame *tf, int *tf_count, uint32_t pc, const Frame *fr,
+                          int *work_pcs, int *work_n, int work_cap) {
+    for (int i = 0; i < *tf_count; i++) {
+        if (tf[i].pc == pc) {
+            if (!tf[i].set) {
+                tf[i].frame = *fr;
+                tf[i].set = 1;
+                if (*work_n < work_cap) work_pcs[(*work_n)++] = (int)pc;
+                return 0;
+            }
+            if (frame_equal(&tf[i].frame, fr)) return 0;
+            /* 尝试 merge；本子集冲突则失败 */
+            Frame merged = tf[i].frame;
+            int r = frame_merge(&merged, fr);
+            if (r < 0) {
+                fprintf(stderr, "csgc: stack map conflict at pc %u\n", pc);
+                return -1;
+            }
+            if (r) {
+                tf[i].frame = merged;
+                if (*work_n < work_cap) work_pcs[(*work_n)++] = (int)pc;
+            }
+            return 0;
+        }
+    }
+    if (*tf_count >= 1024) return -1;
+    tf[*tf_count].pc = pc;
+    tf[*tf_count].frame = *fr;
+    tf[*tf_count].set = 1;
+    (*tf_count)++;
+    if (*work_n < work_cap) work_pcs[(*work_n)++] = (int)pc;
+    return 0;
+}
+
+static TargetFrame *find_target(TargetFrame *tf, int tf_count, uint32_t pc) {
+    for (int i = 0; i < tf_count; i++) {
+        if (tf[i].pc == pc && tf[i].set) return &tf[i];
+    }
+    return NULL;
+}
+
+static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_t pc,
+                      Frame *fr, int *no_fallthrough, uint32_t *branch_to, int *has_branch) {
+    *no_fallthrough = 0;
+    *has_branch = 0;
+    if (pc >= code_len) return -1;
+    uint8_t op = code[pc];
+    VType tmp;
+
+    switch (op) {
+        case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
+            return push(fr, vt_int());
+        case 0x10:
+            return push(fr, vt_int());
+        case 0x11:
+            return push(fr, vt_int());
+        case 0x12: {
+            uint8_t idx = code[pc + 1];
+            uint8_t tag = cp->get_tag(cp, idx);
+            if (tag == 3) return push(fr, vt_int());
+            if (tag == 8) {
+                return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/String")));
+            }
+            fprintf(stderr, "csgc: unsupported ldc cp tag %u\n", tag);
+            return -1;
+        }
+        case 0x15: {
+            uint8_t slot = code[pc + 1];
+            if (slot >= fr->max_locals) return -1;
+            return push(fr, fr->locals[slot].tag == VT_TOP ? vt_int() : fr->locals[slot]);
+        }
+        case 0x19: {
+            uint8_t slot = code[pc + 1];
+            if (slot >= fr->max_locals) return -1;
+            return push(fr, fr->locals[slot]);
+        }
+        case 0x1a: case 0x1b: case 0x1c: case 0x1d: {
+            int slot = op - 0x1a;
+            return push(fr, fr->locals[slot].tag == VT_TOP ? vt_int() : fr->locals[slot]);
+        }
+        case 0x2a: case 0x2b: case 0x2c: case 0x2d: {
+            int slot = op - 0x2a;
+            return push(fr, fr->locals[slot]);
+        }
+        case 0x2e: /* iaload */
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            return push(fr, vt_int());
+        case 0x32: /* aaload */
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (pop(fr, &tmp) != 0) return -1;
+            if (tmp.tag != VT_OBJECT && tmp.tag != VT_NULL) return -1;
+            return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/String")));
+        case 0x36: {
+            uint8_t slot = code[pc + 1];
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (slot >= fr->max_locals) return -1;
+            fr->locals[slot] = vt_int();
+            return 0;
+        }
+        case 0x3a: {
+            uint8_t slot = code[pc + 1];
+            if (pop(fr, &tmp) != 0) return -1;
+            if (tmp.tag != VT_OBJECT && tmp.tag != VT_NULL) return -1;
+            if (slot >= fr->max_locals) return -1;
+            fr->locals[slot] = tmp;
+            return 0;
+        }
+        case 0x3b: case 0x3c: case 0x3d: case 0x3e: {
+            int slot = op - 0x3b;
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            fr->locals[slot] = vt_int();
+            return 0;
+        }
+        case 0x4b: case 0x4c: case 0x4d: case 0x4e: {
+            int slot = op - 0x4b;
+            if (pop(fr, &tmp) != 0) return -1;
+            if (tmp.tag != VT_OBJECT && tmp.tag != VT_NULL) return -1;
+            fr->locals[slot] = tmp;
+            return 0;
+        }
+        case 0x4f: /* iastore */
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            return 0;
+        case 0x53: /* aastore */
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            return 0;
+        case 0x57:
+            return pop(fr, NULL);
+        case 0x60: case 0x64: case 0x68: case 0x6c: case 0x70:
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            return push(fr, vt_int());
+        case 0x74:
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            return push(fr, vt_int());
+        case 0x99: case 0x9a: {
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            *has_branch = 1;
+            *branch_to = (uint32_t)((int32_t)pc + (int32_t)rd16s(code + pc + 1));
+            return 0;
+        }
+        case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4: {
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            *has_branch = 1;
+            *branch_to = (uint32_t)((int32_t)pc + (int32_t)rd16s(code + pc + 1));
+            return 0;
+        }
+        case 0xa7: {
+            *has_branch = 1;
+            *branch_to = (uint32_t)((int32_t)pc + (int32_t)rd16s(code + pc + 1));
+            *no_fallthrough = 1;
+            return 0;
+        }
+        case 0xac:
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            *no_fallthrough = 1;
+            return 0;
+        case 0xb1:
+            *no_fallthrough = 1;
+            return 0;
+        case 0xb2: {
+            uint16_t idx = rd16(code + pc + 1);
+            const char *desc = cp_ref_desc(cp, idx);
+            if (!desc) return -1;
+            const char *p = desc;
+            VType ft;
+            if (parse_field_type(cp, &p, &ft) != 0) return -1;
+            return push(fr, ft);
+        }
+        case 0xb6: case 0xb7: case 0xb8: {
+            uint16_t idx = rd16(code + pc + 1);
+            const char *desc = cp_ref_desc(cp, idx);
+            if (!desc) return -1;
+            VType args[32], ret;
+            int argc = 0;
+            if (parse_method_desc(cp, desc, args, &argc, &ret) != 0) return -1;
+            for (int i = argc - 1; i >= 0; i--) {
+                if (args[i].tag == VT_INT) {
+                    if (pop_expect(fr, VT_INT) != 0) return -1;
+                } else {
+                    if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+                }
+            }
+            if (op != 0xb8) {
+                /* invokevirtual / special：弹出接收者 */
+                if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            }
+            if (ret.tag != VT_TOP) return push(fr, ret);
+            return 0;
+        }
+        case 0xbc:
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            return push(fr, vt_obj(cp->ensure_class(cp, "[I")));
+        case 0xbd: {
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            uint16_t cls = rd16(code + pc + 1);
+            /* anewarray: 操作数是元素类型 Class；数组类型是 [L...; 或 [I */
+            const char *elem = NULL;
+            if (cp->get_tag(cp, cls) == 7)
+                elem = cp->get_utf8(cp, cp->get_a(cp, cls));
+            if (!elem) return -1;
+            if (strcmp(elem, "java/lang/String") == 0) {
+                return push(fr, vt_obj(cp->ensure_class(cp, "[Ljava/lang/String;")));
+            }
+            {
+                size_t n = strlen(elem);
+                char *an = malloc(n + 3);
+                if (!an) return -1;
+                an[0] = '[';
+                if (elem[0] == '[') {
+                    memcpy(an + 1, elem, n + 1);
+                } else {
+                    an[1] = 'L';
+                    memcpy(an + 2, elem, n);
+                    an[2 + n] = ';';
+                    an[3 + n] = 0;
+                }
+                uint16_t ai = cp->ensure_class(cp, an);
+                free(an);
+                return push(fr, vt_obj(ai));
+            }
+        }
+        case 0xbe:
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            return push(fr, vt_int());
+        default:
+            fprintf(stderr, "csgc: unknown opcode 0x%02x at pc %u for stack map\n", op, pc);
+            return -1;
+    }
+}
+
+static int process_block(SmtCp *cp, const uint8_t *code, uint32_t code_len,
+                         uint8_t *is_target, uint32_t start_pc, Frame start_frame,
+                         TargetFrame *tf, int *tf_count,
+                         int *work_pcs, int *work_n, int work_cap,
+                         const Frame *entry_frame) {
+    uint32_t pc = start_pc;
+    Frame fr = start_frame;
+    while (pc < code_len) {
+        if (is_target[pc] && pc != start_pc) {
+            if (pc == 0) {
+                if (!frame_equal(entry_frame, &fr)) {
+                    fprintf(stderr, "csgc: stack map conflict at pc 0\n");
+                    return -1;
+                }
+            } else if (install_target(tf, tf_count, pc, &fr, work_pcs, work_n, work_cap) != 0) {
+                return -1;
+            }
+            return 0;
+        }
+
+        int no_ft = 0, has_br = 0;
+        uint32_t br_to = 0;
+        if (apply_insn(cp, code, code_len, pc, &fr, &no_ft, &br_to, &has_br) != 0) return -1;
+
+        int len = insn_length(code, code_len, pc);
+        if (len < 0) return -1;
+
+        if (has_br) {
+            if (br_to == 0) {
+                if (!frame_equal(entry_frame, &fr)) {
+                    fprintf(stderr, "csgc: stack map conflict branching to pc 0\n");
+                    return -1;
+                }
+            } else if (br_to < code_len) {
+                if (install_target(tf, tf_count, br_to, &fr, work_pcs, work_n, work_cap) != 0)
+                    return -1;
+            } else {
+                return -1;
+            }
+        }
+
+        if (no_ft) return 0;
+        pc += (uint32_t)len;
+
+        if (pc < code_len && is_target[pc]) {
+            if (install_target(tf, tf_count, pc, &fr, work_pcs, work_n, work_cap) != 0)
+                return -1;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static int locals_live_count(const Frame *fr) {
+    int n = fr->max_locals;
+    while (n > 0 && fr->locals[n - 1].tag == VT_TOP) n--;
+    return n;
+}
+
+static void write_u1(uint8_t **p, uint8_t v) { *(*p)++ = v; }
+static void write_u2(uint8_t **p, uint16_t v) {
+    *(*p)++ = (uint8_t)(v >> 8);
+    *(*p)++ = (uint8_t)v;
+}
+
+static void write_vt(uint8_t **p, VType t) {
+    write_u1(p, t.tag);
+    if (t.tag == VT_OBJECT) write_u2(p, t.cp_index);
+}
+
+static int cmp_u32(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a;
+    uint32_t y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+int smt_build(const uint8_t *code, uint32_t code_len,
+              uint16_t max_stack, uint16_t max_locals,
+              const IrType *entry_locals, int entry_local_count,
+              SmtCp *cp,
+              uint8_t **out_attr, uint32_t *out_len) {
+    (void)max_stack;
+    if (!out_attr || !out_len || !cp || !code) return -1;
+    *out_attr = NULL;
+    *out_len = 0;
+    if (code_len == 0) return 0;
+    if (max_locals > MAX_LOCALS) return -1;
+
+    uint8_t *is_target = calloc(code_len, 1);
+    if (!is_target) return -1;
+    collect_targets(code, code_len, is_target);
+
+    int any_target = 0;
+    for (uint32_t i = 1; i < code_len; i++) {
+        if (is_target[i]) { any_target = 1; break; }
+    }
+    if (!any_target) {
+        free(is_target);
+        return 0;
+    }
+
+    Frame entry;
+    frame_clear(&entry, max_locals);
+    for (int i = 0; i < entry_local_count && i < max_locals; i++) {
+        entry.locals[i] = ir_to_vt(cp, entry_locals[i]);
+        if (entry.locals[i].tag == VT_OBJECT && entry.locals[i].cp_index == 0) {
+            free(is_target);
+            return -1;
+        }
+    }
+
+    TargetFrame *tf = calloc(1024, sizeof(*tf));
+    int tf_count = 0;
+    int work_pcs[1024];
+    int work_n = 0;
+    if (!tf) {
+        free(is_target);
+        return -1;
+    }
+
+    if (process_block(cp, code, code_len, is_target, 0, entry,
+                      tf, &tf_count, work_pcs, &work_n, 1024, &entry) != 0) {
+        free(tf);
+        free(is_target);
+        return -1;
+    }
+
+    int guard = 0;
+    while (work_n > 0 && guard++ < 100000) {
+        int pc = work_pcs[--work_n];
+        TargetFrame *t = find_target(tf, tf_count, (uint32_t)pc);
+        if (!t) continue;
+        if (process_block(cp, code, code_len, is_target, (uint32_t)pc, t->frame,
+                          tf, &tf_count, work_pcs, &work_n, 1024, &entry) != 0) {
+            free(tf);
+            free(is_target);
+            return -1;
+        }
+    }
+
+    /* 收集需写出的帧（pc>0） */
+    uint32_t pcs[1024];
+    int npc = 0;
+    for (int i = 0; i < tf_count; i++) {
+        if (!tf[i].set || tf[i].pc == 0) continue;
+        pcs[npc++] = tf[i].pc;
+    }
+    qsort(pcs, (size_t)npc, sizeof(pcs[0]), cmp_u32);
+
+    if (npc == 0) {
+        free(tf);
+        free(is_target);
+        return 0;
+    }
+
+    /* 估算大小：每帧最坏 full_frame */
+    size_t cap = 2 + (size_t)npc * (7 + (size_t)max_locals * 3 + MAX_STACK * 3);
+    uint8_t *buf = malloc(cap);
+    if (!buf) {
+        free(tf);
+        free(is_target);
+        return -1;
+    }
+    uint8_t *p = buf;
+    write_u2(&p, (uint16_t)npc);
+
+    uint32_t prev_pc = 0;
+    int first = 1;
+    for (int i = 0; i < npc; i++) {
+        TargetFrame *t = find_target(tf, tf_count, pcs[i]);
+        if (!t) {
+            free(buf);
+            free(tf);
+            free(is_target);
+            return -1;
+        }
+        uint32_t offset_delta;
+        if (first) {
+            offset_delta = pcs[i];
+            first = 0;
+        } else {
+            offset_delta = pcs[i] - prev_pc - 1;
+        }
+        prev_pc = pcs[i];
+
+        int nlocals = locals_live_count(&t->frame);
+        write_u1(&p, 255); /* full_frame */
+        write_u2(&p, (uint16_t)offset_delta);
+        write_u2(&p, (uint16_t)nlocals);
+        for (int j = 0; j < nlocals; j++) write_vt(&p, t->frame.locals[j]);
+        write_u2(&p, (uint16_t)t->frame.sp);
+        for (int j = 0; j < t->frame.sp; j++) write_vt(&p, t->frame.stack[j]);
+    }
+
+    *out_len = (uint32_t)(p - buf);
+    *out_attr = buf;
+    free(tf);
+    free(is_target);
+    return 0;
+}

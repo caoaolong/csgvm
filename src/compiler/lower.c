@@ -202,8 +202,14 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
         case AST_EX_CALL: {
             IrExpr *n = new_ir(EX_CALL);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            n->u.call.owner = e->u.call.owner ? dup_text(e->u.call.owner) : NULL;
             n->u.call.name = dup_text(e->u.call.name);
-            if (!n->u.call.name) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            n->u.call.desc = e->u.call.desc ? dup_text(e->u.call.desc) : NULL;
+            if (!n->u.call.name || (e->u.call.owner && !n->u.call.owner) ||
+                (e->u.call.desc && !n->u.call.desc)) {
+                fail_at(L, e->line, e->col, "out of memory");
+                return NULL;
+            }
             n->u.call.args = NULL;
             n->u.call.arg_count = 0;
             if (e->u.call.arg_count > 0) {

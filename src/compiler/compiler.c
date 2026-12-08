@@ -32,7 +32,7 @@ static void derive_sidecar_path(const char *class_path, const char *suffix,
 }
 
 int compile_source_to_class(const char *src_path, const char *out_path,
-                            int dump_ir, int dump_ast) {
+                            const char *classpath, int dump_ir, int dump_ast) {
     size_t len = 0;
     uint8_t *text = read_file(src_path, &len);
     if (!text) {
@@ -58,7 +58,7 @@ int compile_source_to_class(const char *src_path, const char *out_path,
         return -1;
     }
 
-    rc = sema_analyze(&ast);
+    rc = sema_analyze(&ast, classpath);
     if (rc != 0) {
         ast_free(&ast);
         return -1;

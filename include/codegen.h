@@ -11,7 +11,8 @@ typedef struct {
     void (*push_string)(void *ctx, const char *text, Buffer *code);
     void (*getstatic_out)(void *ctx, Buffer *code);
     void (*invoke_println)(void *ctx, Buffer *code, IrType type);
-    void (*invoke_static)(void *ctx, Buffer *code, const IrMethod *method);
+    void (*invoke_static)(void *ctx, Buffer *code, const char *owner,
+                          const char *name, const char *desc);
     /* 分配数组：int 元素用 newarray，String 元素需要常量池 class 引用 */
     void (*new_array)(void *ctx, Buffer *code, IrType elem_type);
 } CgEnv;

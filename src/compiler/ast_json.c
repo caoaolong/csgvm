@@ -140,7 +140,13 @@ static cJSON *expr_to_json(const AstExpr *e) {
             add_expr(o, "operand", e->u.operand);
             break;
         case AST_EX_CALL: {
+            if (e->u.call.owner) {
+                cJSON_AddStringToObject(o, "owner", e->u.call.owner);
+            }
             cJSON_AddStringToObject(o, "name", safe(e->u.call.name));
+            if (e->u.call.desc) {
+                cJSON_AddStringToObject(o, "desc", e->u.call.desc);
+            }
             cJSON *args = cJSON_CreateArray();
             for (int i = 0; i < e->u.call.arg_count; i++) {
                 AstExpr *arg = e->u.call.args ? e->u.call.args[i] : NULL;

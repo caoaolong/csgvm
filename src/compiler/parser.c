@@ -212,12 +212,50 @@ static AstExpr *parse_primary(Parser *ps) {
         const char *name = ps->t[ps->pos].text;
         const Token *id = &ps->t[ps->pos];
 
+        /* Owner.method( ：他类静态调用 */
+        if (tok_is(ps, ps->pos + 1, ".") &&
+            ps->pos + 2 < ps->n && ps->t[ps->pos + 2].kind == TK_IDENT &&
+            tok_is(ps, ps->pos + 3, "(")) {
+            const char *owner = name;
+            const char *mname = ps->t[ps->pos + 2].text;
+            ps->pos += 4;
+            AstExpr *e = new_node(AST_EX_CALL);
+            if (!e) { fail(ps, "out of memory"); return NULL; }
+            mark_pos(e, id);
+            e->u.call.owner = dup_text(owner);
+            e->u.call.name = dup_text(mname);
+            e->u.call.desc = NULL;
+            if (!e->u.call.owner || !e->u.call.name) {
+                fail(ps, "out of memory");
+                return NULL;
+            }
+            e->u.call.args = NULL;
+            e->u.call.arg_count = 0;
+            int cap = 0;
+            while (!ps->failed && ps->pos < ps->n && !cur_is(ps, ")")) {
+                AstExpr *arg = parse_expr(ps);
+                if (!arg) return NULL;
+                if (e->u.call.arg_count >= cap) {
+                    cap = cap ? cap * 2 : 4;
+                    AstExpr **tmp = realloc(e->u.call.args, (size_t)cap * sizeof(AstExpr *));
+                    if (!tmp) { fail(ps, "out of memory"); return NULL; }
+                    e->u.call.args = tmp;
+                }
+                e->u.call.args[e->u.call.arg_count++] = arg;
+                if (!accept(ps, ",")) break;
+            }
+            expect(ps, ")");
+            return e;
+        }
+
         if (tok_is(ps, ps->pos + 1, "(")) {
             ps->pos += 2;
             AstExpr *e = new_node(AST_EX_CALL);
             if (!e) { fail(ps, "out of memory"); return NULL; }
             mark_pos(e, id);
+            e->u.call.owner = NULL;
             e->u.call.name = dup_text(name);
+            e->u.call.desc = NULL;
             if (!e->u.call.name) { fail(ps, "out of memory"); return NULL; }
             e->u.call.args = NULL;
             e->u.call.arg_count = 0;
@@ -495,8 +533,11 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         return;
     }
 
-    if (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
-        tok_is(ps, ps->pos + 1, "(")) {
+    if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+        (tok_is(ps, ps->pos + 1, "(") ||
+         (tok_is(ps, ps->pos + 1, ".") &&
+          ps->pos + 2 < ps->n && ps->t[ps->pos + 2].kind == TK_IDENT &&
+          tok_is(ps, ps->pos + 3, "(")))) {
         AstExpr *e = parse_expr(ps);
         if (ps->failed) return;
         accept(ps, ";");

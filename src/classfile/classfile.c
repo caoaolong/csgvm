@@ -1,5 +1,6 @@
 #include "classfile.h"
 #include "codegen.h"
+#include "stackmap.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -113,19 +114,65 @@ static char *build_descriptor(const IrMethod *m) {
 
 static void emit_method(Buffer *b, uint16_t access, uint16_t name, uint16_t desc,
                         uint16_t code_attr, uint16_t max_stack, uint16_t max_locals,
-                        const uint8_t *code, uint16_t code_len) {
+                        const uint8_t *code, uint16_t code_len,
+                        uint16_t smt_attr, const uint8_t *smt, uint32_t smt_len) {
+    uint32_t nested = (smt && smt_len > 0) ? (6u + smt_len) : 0;
     buf_u2(b, access);
     buf_u2(b, name);
     buf_u2(b, desc);
     buf_u2(b, 1);
     buf_u2(b, code_attr);
-    buf_u4(b, 12u + code_len);
+    buf_u4(b, 12u + code_len + nested);
     buf_u2(b, max_stack);
     buf_u2(b, max_locals);
     buf_u4(b, code_len);
     buf_bytes(b, code, code_len);
-    buf_u2(b, 0);
-    buf_u2(b, 0);
+    buf_u2(b, 0); /* exception_table_length */
+    if (nested) {
+        buf_u2(b, 1);
+        buf_u2(b, smt_attr);
+        buf_u4(b, smt_len);
+        buf_bytes(b, smt, smt_len);
+    } else {
+        buf_u2(b, 0);
+    }
+}
+
+/* ---- StackMap 用的常量池适配 ---- */
+typedef struct {
+    CpItem *cp;
+    int *n;
+} SmtCpUser;
+
+static uint8_t smt_get_tag(SmtCp *cp, uint16_t index) {
+    SmtCpUser *u = cp->userdata;
+    if (!u || index == 0 || index >= (uint16_t)(*u->n)) return 0;
+    return u->cp[index].tag;
+}
+
+static uint16_t smt_get_a(SmtCp *cp, uint16_t index) {
+    SmtCpUser *u = cp->userdata;
+    if (!u || index == 0 || index >= (uint16_t)(*u->n)) return 0;
+    return u->cp[index].a;
+}
+
+static uint16_t smt_get_b(SmtCp *cp, uint16_t index) {
+    SmtCpUser *u = cp->userdata;
+    if (!u || index == 0 || index >= (uint16_t)(*u->n)) return 0;
+    return u->cp[index].b;
+}
+
+static const char *smt_get_utf8(SmtCp *cp, uint16_t index) {
+    SmtCpUser *u = cp->userdata;
+    if (!u || index == 0 || index >= (uint16_t)(*u->n)) return NULL;
+    if (u->cp[index].tag != 1) return NULL;
+    return u->cp[index].text;
+}
+
+static uint16_t smt_ensure_class(SmtCp *cp, const char *binary_name) {
+    SmtCpUser *u = cp->userdata;
+    if (!u || !binary_name) return 0;
+    return cp_class(u->cp, u->n, binary_name);
 }
 
 static void emit_int_push(CpItem *cp, int *n, Buffer *code, int32_t v) {
@@ -197,12 +244,11 @@ static void invoke_println_cb(void *ctx, Buffer *code, IrType type) {
     buf_u2(code, ref);
 }
 
-static void invoke_static_cb(void *ctx, Buffer *code, const IrMethod *method) {
+static void invoke_static_cb(void *ctx, Buffer *code, const char *owner,
+                             const char *name, const char *desc) {
     CgCtx *c = ctx;
-    char *desc = build_descriptor(method);
-    if (!desc) return;
-    uint16_t ref = cp_methodref(c->cp, c->n, c->class_name, method->name, desc);
-    free(desc);
+    if (!owner || !name || !desc) return;
+    uint16_t ref = cp_methodref(c->cp, c->n, owner, name, desc);
     buf_u1(code, 0xb8);
     buf_u2(code, ref);
 }
@@ -227,6 +273,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     uint16_t this_class = cp_class(cp, &n, p->class_name);
     uint16_t super_class = cp_class(cp, &n, "java/lang/Object");
     uint16_t code_attr = cp_utf8(cp, &n, "Code");
+    uint16_t smt_attr = cp_utf8(cp, &n, "StackMapTable");
     uint16_t init_name = cp_utf8(cp, &n, "<init>");
     uint16_t void_desc = cp_utf8(cp, &n, "()V");
     uint16_t init_ref = cp_methodref(cp, &n, "java/lang/Object", "<init>", "()V");
@@ -237,8 +284,11 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     uint16_t *mstack = calloc((size_t)count + 1, sizeof(*mstack));
     uint16_t *mlocals = calloc((size_t)count + 1, sizeof(*mlocals));
     Buffer *codes = calloc((size_t)count + 1, sizeof(*codes));
-    if (!mname || !mdesc || !mstack || !mlocals || !codes) {
+    uint8_t **smts = calloc((size_t)count + 1, sizeof(*smts));
+    uint32_t *smt_lens = calloc((size_t)count + 1, sizeof(*smt_lens));
+    if (!mname || !mdesc || !mstack || !mlocals || !codes || !smts || !smt_lens) {
         free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
+        free(smts); free(smt_lens);
         for (int i = 1; i < n; i++) free(cp[i].text);
         return -1;
     }
@@ -292,14 +342,61 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         for (int i = 0; i < count; i++) buf_free(&codes[i]);
         for (int i = 1; i < n; i++) free(cp[i].text);
         free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
+        free(smts); free(smt_lens);
         return -1;
+    }
+
+    /* 字节码生成完毕后计算 StackMapTable（可能向常量池追加 Class） */
+    SmtCpUser smt_user;
+    smt_user.cp = cp;
+    smt_user.n = &n;
+    SmtCp smt_cp;
+    smt_cp.userdata = &smt_user;
+    smt_cp.get_tag = smt_get_tag;
+    smt_cp.get_a = smt_get_a;
+    smt_cp.get_b = smt_get_b;
+    smt_cp.get_utf8 = smt_get_utf8;
+    smt_cp.ensure_class = smt_ensure_class;
+
+    for (int i = 0; i < p->method_count; i++) {
+        const IrMethod *m = &p->methods[i];
+        IrType *entry = NULL;
+        if (m->param_count > 0) {
+            entry = malloc((size_t)m->param_count * sizeof(*entry));
+            if (!entry) {
+                for (int j = 0; j < count; j++) {
+                    buf_free(&codes[j]);
+                    free(smts[j]);
+                }
+                for (int j = 1; j < n; j++) free(cp[j].text);
+                free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
+                free(smts); free(smt_lens);
+                return -1;
+            }
+            for (int k = 0; k < m->param_count; k++) entry[k] = m->params[k].type;
+        }
+        if (smt_build(codes[i].data, (uint32_t)codes[i].len,
+                      mstack[i], mlocals[i],
+                      entry, m->param_count, &smt_cp,
+                      &smts[i], &smt_lens[i]) != 0) {
+            fprintf(stderr, "csgc: failed to build StackMapTable for method '%s'\n",
+                    m->name ? m->name : "?");
+            free(entry);
+            for (int j = 0; j < count; j++) {
+                buf_free(&codes[j]);
+                free(smts[j]);
+            }
+            for (int j = 1; j < n; j++) free(cp[j].text);
+            free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
+            free(smts); free(smt_lens);
+            return -1;
+        }
+        free(entry);
     }
 
     buf_u4(out, 0xCAFEBABEu);
     buf_u2(out, 0);
-    /* 临时降级到 Java 5：带分支的方法在 major>=50 时需要 StackMapTable，
-       等实现该属性后再恢复为 52。Java 17 仍能加载并执行 major 49。 */
-    buf_u2(out, 49);
+    buf_u2(out, 52); /* Java 8：带分支的方法已附带 StackMapTable */
     buf_u2(out, (uint16_t)n);
     for (int i = 1; i < n; i++) {
         CpItem *e = &cp[i];
@@ -338,17 +435,22 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
 
     uint8_t init_code[5] = {0x2a, 0xb7, (uint8_t)(init_ref >> 8), (uint8_t)init_ref, 0xb1};
     emit_method(out, ACC_PUBLIC, init_name, void_desc, code_attr, 1, 1,
-                init_code, (uint16_t)sizeof(init_code));
+                init_code, (uint16_t)sizeof(init_code), smt_attr, NULL, 0);
 
     for (int i = 0; i < p->method_count; i++) {
         emit_method(out, ACC_PUBLIC | ACC_STATIC, mname[i], mdesc[i], code_attr,
-                    mstack[i], mlocals[i], codes[i].data, (uint16_t)codes[i].len);
+                    mstack[i], mlocals[i], codes[i].data, (uint16_t)codes[i].len,
+                    smt_attr, smts[i], smt_lens[i]);
     }
 
     buf_u2(out, 0);
 
-    for (int i = 0; i < count; i++) buf_free(&codes[i]);
+    for (int i = 0; i < count; i++) {
+        buf_free(&codes[i]);
+        free(smts[i]);
+    }
     free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
+    free(smts); free(smt_lens);
     for (int i = 1; i < n; i++) free(cp[i].text);
     (void)code_attr;
     return 0;
@@ -498,6 +600,24 @@ int cf_read(const uint8_t *d, size_t len, ClassFile *cf) {
     if (skip_members(d, len, &p, fields) != 0) return -1;
     if (parse_methods(d, len, &p, cf) != 0) return -1;
     return 0;
+}
+
+const char *cf_class_name(const ClassFile *cf) {
+    if (!cf || cf->this_class == 0 || cf->this_class >= cf->cp_count) return NULL;
+    CpEntry *e = &cf->cp[cf->this_class];
+    if (e->tag != 7) return NULL;
+    return cf_utf8(cf, e->u.class_ref.name_index);
+}
+
+const char *cf_ref_class_name(const ClassFile *cf, uint16_t index) {
+    if (!cf || index == 0 || index >= cf->cp_count) return NULL;
+    CpEntry *e = &cf->cp[index];
+    if (e->tag != 9 && e->tag != 10 && e->tag != 11) return NULL;
+    uint16_t ci = e->u.ref.class_index;
+    if (ci == 0 || ci >= cf->cp_count) return NULL;
+    CpEntry *cls = &cf->cp[ci];
+    if (cls->tag != 7) return NULL;
+    return cf_utf8(cf, cls->u.class_ref.name_index);
 }
 
 const MethodInfo *cf_find_method(const ClassFile *cf, const char *name, const char *desc) {

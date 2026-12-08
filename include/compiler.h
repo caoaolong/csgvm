@@ -1,9 +1,9 @@
 #ifndef COMPILER_H
 #define COMPILER_H
 
-/* dump_ir / dump_ast 非 0 时，在生成 .class 成功后分别导出：
-   .ir.json（IR）与 .ast.json（AST） */
+/* classpath 供他类方法签名解析（NULL 视为 "."）。
+   dump_ir / dump_ast 非 0 时分别导出 .ir.json / .ast.json。 */
 int compile_source_to_class(const char *src_path, const char *out_path,
-                            int dump_ir, int dump_ast);
+                            const char *classpath, int dump_ir, int dump_ast);
 
 #endif

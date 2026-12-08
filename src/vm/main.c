@@ -3,11 +3,15 @@
 #include <string.h>
 
 static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s <Main.class> [--trace]\n", prog);
+    fprintf(stderr,
+            "usage: %s [-cp classpath] [--trace] <Main.class|Main>\n"
+            "  -cp   类路径（目录列表；Windows 用 ';'，Unix 用 ':'）\n",
+            prog);
 }
 
 int main(int argc, char **argv) {
     const char *path = NULL;
+    const char *classpath = NULL;
     int trace = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -16,6 +20,12 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "--trace") == 0 || strcmp(argv[i], "-t") == 0) {
             trace = 1;
+        } else if (strcmp(argv[i], "-cp") == 0 || strcmp(argv[i], "-classpath") == 0) {
+            if (i + 1 >= argc) {
+                usage(argv[0]);
+                return 1;
+            }
+            classpath = argv[++i];
         } else if (!path) {
             path = argv[i];
         } else {
@@ -28,5 +38,5 @@ int main(int argc, char **argv) {
         usage(argv[0]);
         return 1;
     }
-    return vm_run_class(path, trace) == 0 ? 0 : 1;
+    return vm_run_class(classpath, path, trace) == 0 ? 0 : 1;
 }

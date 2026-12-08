@@ -45,6 +45,10 @@ int cf_write_program(const IrProgram *program, Buffer *out);
 int cf_read(const uint8_t *data, size_t len, ClassFile *out);
 void cf_free(ClassFile *cf);
 const char *cf_utf8(const ClassFile *cf, uint16_t index);
+/* this_class 的二进制名；失败返回 NULL */
+const char *cf_class_name(const ClassFile *cf);
+/* Methodref/Fieldref 的拥有者类二进制名 */
+const char *cf_ref_class_name(const ClassFile *cf, uint16_t index);
 const MethodInfo *cf_find_method(const ClassFile *cf, const char *name, const char *desc);
 const MethodInfo *cf_find_method_named(const ClassFile *cf, const char *name);
 

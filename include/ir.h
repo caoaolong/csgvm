@@ -74,7 +74,13 @@ struct IrExpr {
         struct { IrCmpOp op; IrExpr *lhs, *rhs; } cmp;
         struct { IrLogicOp op; IrExpr *lhs, *rhs; } logic;
         IrExpr *operand;
-        struct { char *name; IrExpr **args; int arg_count; } call;
+        struct {
+            char *owner;      /* 限定类名，NULL 表示本类 */
+            char *name;
+            char *desc;       /* 方法描述符 */
+            IrExpr **args;
+            int arg_count;
+        } call;
         struct { IrType elem_type; IrExpr *size; } new_array;
         struct { IrExpr *array; IrExpr *index; } at;
     } u;

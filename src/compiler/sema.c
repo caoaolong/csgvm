@@ -1,4 +1,7 @@
 #include "sema.h"
+#include "classfile.h"
+#include "csg.h"
+#include "loader.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +17,7 @@ typedef struct {
     const char *src_name;
     const AstProgram *program;
     const AstMethod *method;
+    const char *classpath;
     SemaLocals locals;
     int *marks;
     int mark_count;
@@ -108,6 +112,130 @@ static const AstMethod *find_method(const AstProgram *p, const char *name) {
         if (strcmp(p->methods[i].name, name) == 0) return &p->methods[i];
     }
     return NULL;
+}
+
+static const char *ast_type_desc(AstType type) {
+    switch (type) {
+        case AST_TY_INT: return "I";
+        case AST_TY_BOOL: return "Z";
+        case AST_TY_VOID: return "V";
+        case AST_TY_STRING: return "Ljava/lang/String;";
+        case AST_TY_INT_ARRAY: return "[I";
+        case AST_TY_STRING_ARRAY: return "[Ljava/lang/String;";
+        default: return "I";
+    }
+}
+
+static char *build_ast_descriptor(const AstMethod *m) {
+    size_t need = 3;
+    for (int i = 0; i < m->param_count; i++) {
+        need += strlen(ast_type_desc(m->params[i].type));
+    }
+    need += strlen(ast_type_desc(m->return_type));
+    char *buf = malloc(need);
+    if (!buf) return NULL;
+    char *p = buf;
+    *p++ = '(';
+    for (int i = 0; i < m->param_count; i++) {
+        const char *d = ast_type_desc(m->params[i].type);
+        size_t n = strlen(d);
+        memcpy(p, d, n);
+        p += n;
+    }
+    *p++ = ')';
+    {
+        const char *d = ast_type_desc(m->return_type);
+        size_t n = strlen(d);
+        memcpy(p, d, n);
+        p += n;
+    }
+    *p = '\0';
+    return buf;
+}
+
+static int desc_arg_count(const char *d) {
+    if (!d || *d != '(') return -1;
+    int n = 0;
+    const char *p = d + 1;
+    while (*p && *p != ')') {
+        if (*p == 'L') {
+            while (*p && *p != ';') p++;
+            if (*p == ';') p++;
+            n++;
+        } else if (*p == '[') {
+            while (*p == '[') p++;
+            if (*p == 'L') {
+                while (*p && *p != ';') p++;
+                if (*p == ';') p++;
+            } else if (*p) {
+                p++;
+            }
+            n++;
+        } else {
+            p++;
+            n++;
+        }
+    }
+    return n;
+}
+
+static AstType desc_return_type(const char *desc) {
+    const char *p = desc ? strchr(desc, ')') : NULL;
+    if (!p) return AST_TY_VOID;
+    p++;
+    if (*p == 'V') return AST_TY_VOID;
+    if (*p == 'I') return AST_TY_INT;
+    if (*p == 'Z') return AST_TY_BOOL;
+    if (*p == '[' && p[1] == 'I') return AST_TY_INT_ARRAY;
+    if (*p == '[' && p[1] == 'L') return AST_TY_STRING_ARRAY;
+    if (*p == 'L' && strncmp(p, "Ljava/lang/String;", 18) == 0) return AST_TY_STRING;
+    return AST_TY_INT;
+}
+
+/* 从 classpath 加载类文件并按名查找方法；成功时 *out_desc 为 strdup 的描述符。 */
+static int resolve_external_method(Sema *S, const char *owner, const char *name,
+                                   char **out_desc, AstType *out_ret, int *out_arity) {
+    char path[512];
+    if (cl_find_class_file(S->classpath, owner, path, sizeof(path)) != 0) {
+        return -1;
+    }
+    size_t len = 0;
+    uint8_t *bytes = read_file(path, &len);
+    if (!bytes) return -1;
+    ClassFile cf;
+    memset(&cf, 0, sizeof(cf));
+    if (cf_read(bytes, len, &cf) != 0) {
+        free(bytes);
+        return -1;
+    }
+    const MethodInfo *m = cf_find_method_named(&cf, name);
+    if (!m) {
+        cf_free(&cf);
+        free(bytes);
+        return -1;
+    }
+    const char *desc = cf_utf8(&cf, m->desc_index);
+    if (!desc) {
+        cf_free(&cf);
+        free(bytes);
+        return -1;
+    }
+    {
+        size_t n = strlen(desc);
+        char *copy = malloc(n + 1);
+        if (!copy) {
+            cf_free(&cf);
+            free(bytes);
+            return -1;
+        }
+        memcpy(copy, desc, n + 1);
+        *out_desc = copy;
+    }
+    *out_ret = desc_return_type(desc);
+    *out_arity = desc_arg_count(desc);
+    cf_free(&cf);
+    free(bytes);
+    return 0;
 }
 
 static int init_method_params(Sema *S, const AstMethod *m) {
@@ -359,14 +487,56 @@ static AstType type_of(Sema *S, AstExpr *e) {
             return e->ty;
         }
         case AST_EX_CALL: {
+            for (int i = 0; i < e->u.call.arg_count; i++) {
+                type_of(S, e->u.call.args[i]);
+                if (S->failed) return AST_TY_VOID;
+            }
+            free(e->u.call.desc);
+            e->u.call.desc = NULL;
+
+            if (e->u.call.owner) {
+                char *desc = NULL;
+                AstType ret = AST_TY_VOID;
+                int arity = -1;
+                if (resolve_external_method(S, e->u.call.owner, e->u.call.name,
+                                            &desc, &ret, &arity) != 0) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "unknown method '%s.%s'",
+                             e->u.call.owner, e->u.call.name);
+                    fail_at(S, e->line, e->col, msg);
+                    return AST_TY_VOID;
+                }
+                if (arity != e->u.call.arg_count) {
+                    free(desc);
+                    fail_at(S, e->line, e->col, "wrong number of arguments");
+                    return AST_TY_VOID;
+                }
+                e->u.call.desc = desc;
+                e->ty = ret;
+                return e->ty;
+            }
+
             const AstMethod *callee = find_method(S->program, e->u.call.name);
             if (!callee) {
                 fail_at(S, e->line, e->col, "unknown method call");
                 return AST_TY_VOID;
             }
-            for (int i = 0; i < e->u.call.arg_count; i++) {
-                type_of(S, e->u.call.args[i]);
-                if (S->failed) return AST_TY_VOID;
+            if (callee->param_count != e->u.call.arg_count) {
+                fail_at(S, e->line, e->col, "wrong number of arguments");
+                return AST_TY_VOID;
+            }
+            for (int i = 0; i < callee->param_count; i++) {
+                AstType at = e->u.call.args[i]->ty;
+                AstType pt = callee->params[i].type;
+                if (at != pt && !(is_int_type(at) && is_int_type(pt))) {
+                    fail_at(S, e->line, e->col, "argument type mismatch");
+                    return AST_TY_VOID;
+                }
+            }
+            e->u.call.desc = build_ast_descriptor(callee);
+            if (!e->u.call.desc) {
+                fail_at(S, e->line, e->col, "out of memory");
+                return AST_TY_VOID;
             }
             e->ty = callee->return_type;
             return e->ty;
@@ -613,12 +783,13 @@ static int pass_returns(Sema *S, AstProgram *program) {
     return 0;
 }
 
-int sema_analyze(AstProgram *program) {
+int sema_analyze(AstProgram *program, const char *classpath) {
     if (!program) return -1;
     Sema S;
     memset(&S, 0, sizeof(S));
     S.src_name = program->src_name ? program->src_name : "<input>";
     S.program = program;
+    S.classpath = (classpath && classpath[0]) ? classpath : ".";
 
     if (pass_resolve(&S, program) != 0) {
         locals_free(&S);

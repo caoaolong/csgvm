@@ -65,7 +65,13 @@ struct AstExpr {
         struct { AstCmpOp op; AstExpr *lhs, *rhs; } cmp;
         struct { AstLogicOp op; AstExpr *lhs, *rhs; } logic;
         AstExpr *operand;
-        struct { char *name; AstExpr **args; int arg_count; } call;
+        struct {
+            char *owner;      /* 限定类名，NULL 表示本类 */
+            char *name;
+            char *desc;       /* 方法描述符，sema 填写 */
+            AstExpr **args;
+            int arg_count;
+        } call;
         struct { AstType elem_type; AstExpr *size; } new_array;
         struct { AstExpr *array; AstExpr *index; } at;
     } u;

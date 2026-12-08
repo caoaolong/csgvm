@@ -27,7 +27,9 @@ static void free_expr(IrExpr *e) {
             free(e->u.string);
             break;
         case EX_CALL:
+            free(e->u.call.owner);
             free(e->u.call.name);
+            free(e->u.call.desc);
             free(e->u.call.args);
             break;
         default:

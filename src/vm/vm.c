@@ -1,6 +1,7 @@
 #include "vm.h"
 #include "classfile.h"
 #include "csg.h"
+#include "loader.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,7 @@ typedef struct {
     Value stack[STACK_CAP];
     int sp;
     const MethodInfo *method;
+    ClassFile *clazz;     /* 当前方法所属类（常量池解析用） */
     const uint8_t *code;
     uint32_t code_len;
     uint32_t pc;
@@ -71,7 +73,7 @@ typedef struct {
 } Obj;
 
 typedef struct {
-    ClassFile *cf;
+    ClassLoader *loader;
     Frame frames[FRAME_CAP];
     int frame_count;
     int trace;
@@ -127,15 +129,19 @@ static const char *value_as_string(Vm *vm, const Value *v) {
     return NULL;
 }
 
-static int intern_string(Vm *vm, uint16_t cp_index) {
-    for (int i = 0; i < vm->heap_count; i++) {
-        if (vm->heap[i].kind == OBJ_STRING && vm->heap[i].cp_index == cp_index) return i;
-    }
-    if (cp_index == 0 || cp_index >= vm->cf->cp_count) return -1;
-    CpEntry *e = &vm->cf->cp[cp_index];
+static int intern_string(Vm *vm, ClassFile *cf, uint16_t cp_index) {
+    if (!cf || cp_index == 0 || cp_index >= cf->cp_count) return -1;
+    CpEntry *e = &cf->cp[cp_index];
     if (e->tag != 8) return -1;
-    const char *text = cf_utf8(vm->cf, e->u.class_ref.name_index);
+    const char *text = cf_utf8(cf, e->u.class_ref.name_index);
     if (!text) return -1;
+    /* 按文本去重，避免多类常量池下标碰撞 */
+    for (int i = 0; i < vm->heap_count; i++) {
+        if (vm->heap[i].kind == OBJ_STRING && vm->heap[i].text &&
+            strcmp(vm->heap[i].text, text) == 0) {
+            return i;
+        }
+    }
     int handle = heap_alloc(vm, OBJ_STRING);
     if (handle < 0) return -1;
     vm->heap[handle].cp_index = cp_index;
@@ -282,15 +288,15 @@ static int execute(Vm *vm) {
                 f->pc += 2;
                 break;
             case 0x12: {
-                if (f->pc + 1 > f->code_len) return -1;
+                if (f->pc + 1 > f->code_len || !f->clazz) return -1;
                 uint16_t idx = f->code[f->pc++];
-                if (idx == 0 || idx >= vm->cf->cp_count) return -1;
-                CpEntry *e = &vm->cf->cp[idx];
+                if (idx == 0 || idx >= f->clazz->cp_count) return -1;
+                CpEntry *e = &f->clazz->cp[idx];
                 if (e->tag == 3) {
                     f->stack[f->sp++] =
                         v_int((int32_t)(((uint32_t)e->u.integer.hi << 16) | e->u.integer.lo));
                 } else if (e->tag == 8) {
-                    int handle = intern_string(vm, idx);
+                    int handle = intern_string(vm, f->clazz, idx);
                     if (handle < 0) return -1;
                     f->stack[f->sp++] = v_ref(handle);
                 } else {
@@ -361,12 +367,12 @@ static int execute(Vm *vm) {
                 break;
             }
             case 0xbd: {   /* anewarray：只支持 String 元素 */
-                if (f->pc + 2 > f->code_len || f->sp < 1) return -1;
+                if (f->pc + 2 > f->code_len || f->sp < 1 || !f->clazz) return -1;
                 uint16_t cls = rd_u2(f->code + f->pc);
                 f->pc += 2;
                 const char *cls_name = NULL;
-                if (cls > 0 && cls < vm->cf->cp_count && vm->cf->cp[cls].tag == 7) {
-                    cls_name = cf_utf8(vm->cf, vm->cf->cp[cls].u.class_ref.name_index);
+                if (cls > 0 && cls < f->clazz->cp_count && f->clazz->cp[cls].tag == 7) {
+                    cls_name = cf_utf8(f->clazz, f->clazz->cp[cls].u.class_ref.name_index);
                 }
                 if (!cls_name || strcmp(cls_name, "java/lang/String") != 0) {
                     fprintf(stderr, "csgv: unsupported array class %s\n",
@@ -503,10 +509,10 @@ static int execute(Vm *vm) {
                 break;
             }
             case 0xb2: {
-                if (f->pc + 2 > f->code_len) return -1;
+                if (f->pc + 2 > f->code_len || !f->clazz) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
                 f->pc += 2;
-                const char *name = ref_name(vm->cf, idx);
+                const char *name = ref_name(f->clazz, idx);
                 if (!name || strcmp(name, "out") != 0) {
                     fprintf(stderr, "csgv: unsupported static field %s\n", name ? name : "?");
                     return -1;
@@ -515,11 +521,11 @@ static int execute(Vm *vm) {
                 break;
             }
             case 0xb6: {
-                if (f->pc + 2 > f->code_len) return -1;
+                if (f->pc + 2 > f->code_len || !f->clazz) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
                 f->pc += 2;
                 const char *desc = NULL;
-                const char *name = ref_full(vm->cf, idx, &desc);
+                const char *name = ref_full(f->clazz, idx, &desc);
                 if (!name || strcmp(name, "println") != 0) {
                     fprintf(stderr, "csgv: unsupported virtual method %s\n", name ? name : "?");
                     return -1;
@@ -544,14 +550,22 @@ static int execute(Vm *vm) {
                 f->pc += 2;
                 break;
             case 0xb8: {
-                if (f->pc + 2 > f->code_len) return -1;
+                if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
                 f->pc += 2;
                 const char *desc = NULL;
-                const char *name = ref_full(vm->cf, idx, &desc);
-                const MethodInfo *callee = cf_find_method(vm->cf, name, desc);
+                const char *name = ref_full(f->clazz, idx, &desc);
+                const char *owner = cf_ref_class_name(f->clazz, idx);
+                if (!name || !desc || !owner) {
+                    fprintf(stderr, "csgv: bad invokestatic constant\n");
+                    return -1;
+                }
+                LoadedClass *lc = cl_load(vm->loader, owner);
+                if (!lc) return -1;
+                const MethodInfo *callee = cf_find_method(&lc->cf, name, desc);
                 if (!callee || !callee->code) {
-                    fprintf(stderr, "csgv: unknown static method %s\n", name ? name : "?");
+                    fprintf(stderr, "csgv: unknown static method %s.%s\n",
+                            owner, name);
                     return -1;
                 }
                 int argc = desc_arg_count(desc);
@@ -565,6 +579,7 @@ static int execute(Vm *vm) {
                 for (int i = argc - 1; i >= 0; i--) nf.locals[i] = f->stack[--f->sp];
                 nf.sp = 0;
                 nf.method = callee;
+                nf.clazz = &lc->cf;
                 nf.code = callee->code;
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
@@ -617,42 +632,81 @@ static void init_root_params(Frame *f, const MethodInfo *m, ClassFile *cf) {
     }
 }
 
-int vm_run_class(const char *class_path, int trace) {
-    size_t len = 0;
-    uint8_t *data = read_file(class_path, &len);
-    if (!data) return -1;
+/* 从入口路径推断默认 classpath（文件所在目录；纯类名则用 "."） */
+static void default_cp_from_entry(const char *entry, char *buf, size_t cap) {
+    if (!entry || !buf || cap == 0) return;
+    const char *slash = strrchr(entry, '/');
+    const char *bslash = strrchr(entry, '\\');
+    const char *sep = NULL;
+    if (slash && bslash) sep = slash > bslash ? slash : bslash;
+    else sep = slash ? slash : bslash;
+    if (!sep) {
+        snprintf(buf, cap, ".");
+        return;
+    }
+    size_t n = (size_t)(sep - entry);
+    if (n == 0) n = 1; /* "/" 根 */
+    if (n >= cap) n = cap - 1;
+    memcpy(buf, entry, n);
+    buf[n] = 0;
+}
 
-    ClassFile cf;
-    if (cf_read(data, len, &cf) != 0) {
-        fprintf(stderr, "csgv: invalid class file: %s\n", class_path);
-        free(data);
+int vm_run_class(const char *classpath, const char *entry, int trace) {
+    if (!entry) return -1;
+
+    char cp_buf[1024];
+    const char *cp = classpath;
+    if (!cp || !cp[0]) {
+        default_cp_from_entry(entry, cp_buf, sizeof(cp_buf));
+        cp = cp_buf;
+    }
+
+    ClassLoader *loader = cl_create(cp);
+    if (!loader) {
+        fprintf(stderr, "csgv: cannot create class loader\n");
         return -1;
     }
 
-    const MethodInfo *m = cf_find_method_named(&cf, "main");
+    /* 路径入口：按文件加载并以 this_class 名缓存；纯类名：走 classpath */
+    int entry_is_path = 0;
+    {
+        size_t n = strlen(entry);
+        if ((n > 6 && strcmp(entry + n - 6, ".class") == 0) ||
+            strchr(entry, '/') || strchr(entry, '\\')) {
+            entry_is_path = 1;
+        }
+    }
+    LoadedClass *main_lc = entry_is_path ? cl_load_file(loader, entry)
+                                         : cl_load(loader, entry);
+    if (!main_lc) {
+        cl_free(loader);
+        return -1;
+    }
+
+    const MethodInfo *m = cf_find_method_named(&main_lc->cf, "main");
     if (!m || !m->code) {
-        fprintf(stderr, "csgv: no main method in %s\n", class_path);
-        cf_free(&cf);
-        free(data);
+        fprintf(stderr, "csgv: no main method in %s\n",
+                main_lc->name ? main_lc->name : entry);
+        cl_free(loader);
         return -1;
     }
 
     Vm vm;
     memset(&vm, 0, sizeof(vm));
-    vm.cf = &cf;
+    vm.loader = loader;
     vm.trace = trace;
     Frame *root = &vm.frames[0];
     root->method = m;
+    root->clazz = &main_lc->cf;
     root->code = m->code;
     root->code_len = m->code_len;
     root->pc = 0;
     root->sp = 0;
     vm.frame_count = 1;
-    init_root_params(root, m, &cf);
+    init_root_params(root, m, &main_lc->cf);
 
     int rc = execute(&vm);
     heap_release(&vm);
-    cf_free(&cf);
-    free(data);
+    cl_free(loader);
     return rc;
 }

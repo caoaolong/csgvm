@@ -29,7 +29,9 @@ static void free_expr(AstExpr *e) {
             free(e->u.name);
             break;
         case AST_EX_CALL:
+            free(e->u.call.owner);
             free(e->u.call.name);
+            free(e->u.call.desc);
             free(e->u.call.args);
             break;
         default:

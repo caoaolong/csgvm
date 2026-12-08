@@ -1,0 +1,32 @@
+#ifndef LOADER_H
+#define LOADER_H
+
+#include "classfile.h"
+
+typedef struct {
+    char *name;       /* 二进制名，如 Util */
+    ClassFile cf;
+    uint8_t *bytes;   /* 原始文件缓冲，随 LoadedClass 释放 */
+} LoadedClass;
+
+typedef struct ClassLoader ClassLoader;
+
+/* classpath 为目录列表；Windows 用 ';'，Unix 用 ':' 或 ';'。NULL/空视为 "." */
+ClassLoader *cl_create(const char *classpath);
+void cl_free(ClassLoader *cl);
+
+/* 已加载则返回缓存；否则从 classpath 读入。失败返回 NULL（已向 stderr 报错）。
+   缓存键为 ClassFile 的 this_class 二进制名。 */
+LoadedClass *cl_load(ClassLoader *cl, const char *binary_name);
+/* 从给定 .class 路径加载并按 this_class 名缓存（入口类用）。 */
+LoadedClass *cl_load_file(ClassLoader *cl, const char *path);
+LoadedClass *cl_find(ClassLoader *cl, const char *binary_name);
+
+/* java/lang、java/io 等引导类名：不落盘加载 */
+int cl_is_bootstrap_name(const char *binary_name);
+
+/* 在 classpath 上查找 name.class，找到则把绝对/拼接路径写入 path_buf。成功返回 0。 */
+int cl_find_class_file(const char *classpath, const char *binary_name,
+                       char *path_buf, size_t path_cap);
+
+#endif
