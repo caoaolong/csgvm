@@ -46,6 +46,7 @@ static const char *expr_kind_name(AstExprKind k) {
         case AST_EX_NEW_OBJECT:   return "AST_EX_NEW_OBJECT";
         case AST_EX_FIELD:        return "AST_EX_FIELD";
         case AST_EX_SUPER:        return "AST_EX_SUPER";
+        case AST_EX_IFACE_SUPER:  return "AST_EX_IFACE_SUPER";
         default:                  return "UNKNOWN";
     }
 }
@@ -186,6 +187,9 @@ static cJSON *expr_to_json(const AstExpr *e) {
             cJSON_AddItemToObject(o, "args", args);
             break;
         }
+        case AST_EX_IFACE_SUPER:
+            cJSON_AddStringToObject(o, "iface", safe(e->u.iface_super));
+            break;
         case AST_EX_NEW_ARRAY:
             cJSON_AddStringToObject(o, "elem_type",
                                     type_name(e->u.new_array.elem_type));

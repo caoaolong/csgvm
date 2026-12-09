@@ -26,8 +26,10 @@ typedef struct {
     void (*putstatic_field)(void *ctx, Buffer *code, const char *owner,
                             const char *name, const char *desc);
     void (*new_object)(void *ctx, Buffer *code, const char *class_name);
+    /* owner_iface=1 时用 InterfaceMethodref：super.m() 不需要，
+       但 I.super.m() 必须——那是接口方法（JVMS 6.5 invokespecial） */
     void (*invokespecial)(void *ctx, Buffer *code, const char *owner,
-                          const char *name, const char *desc);
+                          const char *name, const char *desc, int owner_iface);
     void (*getfield)(void *ctx, Buffer *code, const char *owner,
                      const char *name, const char *desc);
     void (*putfield)(void *ctx, Buffer *code, const char *owner,

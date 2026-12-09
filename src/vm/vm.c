@@ -750,6 +750,79 @@ static LoadedClass *method_owner(Vm *vm, LoadedClass *lc, const char *name,
     return iface_find_all(vm, lc, name, desc, 0, out);
 }
 
+/* 一个「接口方法声明」候选 */
+typedef struct {
+    LoadedClass *iface;
+    const MethodInfo *m;
+} IfaceMethod;
+
+static int iface_implements(Vm *vm, LoadedClass *lc, LoadedClass *sup, int depth);
+
+/* 收集 lc 的整条父链上所有（传递）父接口里 name/desc 匹配的**非抽象**方法。
+   菱形继承会让同一个接口被走到两次，所以按接口去重。 */
+static void collect_defaults(Vm *vm, LoadedClass *lc, const char *name,
+                             const char *desc, IfaceMethod *out, int *count,
+                             int cap, int depth) {
+    if (!lc || depth > 32) return;
+    for (int i = 0; i < (int)lc->cf.interfaces_count; i++) {
+        LoadedClass *iface = iface_at(vm, lc, i);
+        if (!iface) continue;
+        int dup = 0;
+        for (int k = 0; k < *count; k++) {
+            if (out[k].iface == iface) { dup = 1; break; }
+        }
+        if (!dup && *count < cap) {
+            const MethodInfo *m = cf_find_method(&iface->cf, name, desc);
+            if (m && !(m->access_flags & ACC_ABSTRACT) &&
+                !(m->access_flags & ACC_STATIC)) {
+                out[*count].iface = iface;
+                out[*count].m = m;
+                (*count)++;
+            }
+        }
+        collect_defaults(vm, iface, name, desc, out, count, cap, depth + 1);
+    }
+}
+
+/* 接口默认方法的选择（JVMS 5.4.3.3 / 6.5 invokeinterface）：
+   在接收者类的整个接口闭包里找默认实现，只保留「极大特化」的那些——
+   声明它的接口不被另一个同样声明它的接口特化。正好剩下一个才算选中。
+   这对应真实 JVM 的 itable：接口表里更具体的实现覆盖更一般的。
+   返回 1=唯一命中，0=没有默认实现，-1=多个互不相关的默认实现。 */
+static int iface_pick_default(Vm *vm, LoadedClass *cls, const char *name,
+                              const char *desc, LoadedClass **owner_out,
+                              const MethodInfo **out) {
+    IfaceMethod cands[64];
+    int n = 0;
+    int guard = 0;
+    for (LoadedClass *c = cls; c && guard++ < 64; c = ensure_super(vm, c)) {
+        collect_defaults(vm, c, name, desc, cands, &n, 64, 0);
+    }
+    int best = -1;
+    int best_count = 0;
+    for (int i = 0; i < n; i++) {
+        int shadowed = 0;
+        for (int j = 0; j < n && !shadowed; j++) {
+            if (i == j || cands[i].iface == cands[j].iface) continue;
+            if (iface_implements(vm, cands[j].iface, cands[i].iface, 0)) {
+                shadowed = 1;
+            }
+        }
+        if (shadowed) continue;
+        best = i;
+        best_count++;
+    }
+    if (best_count == 1) {
+        if (owner_out) *owner_out = cands[best].iface;
+        if (out) *out = cands[best].m;
+        return 1;
+    }
+    if (best_count == 0) return 0;
+    fprintf(stderr, "csgv: %d unrelated default methods named %s\n", best_count,
+            name ? name : "?");
+    return -1;
+}
+
 /* 运行期方法选择（JVMS 5.4.6）：从接收者的实际类出发，
    先找类层次里最具体的声明（抽象声明也会被选中，随后报 AbstractMethodError），
    类里都没有才去找接口的默认方法。这等价于 vtable 命中后再查 itable。 */
@@ -765,12 +838,7 @@ static int select_impl(Vm *vm, LoadedClass *cls, const char *name,
             return 1;
         }
     }
-    LoadedClass *r = iface_find_all(vm, cls, name, desc, 1, out);
-    if (r) {
-        if (owner_out) *owner_out = r;
-        return 1;
-    }
-    return 0;
+    return iface_pick_default(vm, cls, name, desc, owner_out, out);
 }
 
 /* lc 或它的任一（传递）父接口是不是 sup */
@@ -1336,7 +1404,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 const MethodInfo *callee = NULL;
                 LoadedClass *decl = NULL;
-                if (!select_impl(vm, inst->inst_class, name, desc, &decl, &callee) ||
+                if (select_impl(vm, inst->inst_class, name, desc, &decl, &callee) != 1 ||
                     !callee || (callee->access_flags & ACC_ABSTRACT) || !callee->code) {
                     fprintf(stderr, "csgv: abstract method %s.%s\n", owner, name);
                     return -1;
@@ -1505,7 +1573,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 const MethodInfo *callee = NULL;
                 LoadedClass *decl = NULL;
-                if (!select_impl(vm, inst->inst_class, name, desc, &decl, &callee) ||
+                if (select_impl(vm, inst->inst_class, name, desc, &decl, &callee) != 1 ||
                     !callee || (callee->access_flags & ACC_ABSTRACT) || !callee->code) {
                     fprintf(stderr, "csgv: abstract method %s.%s\n", owner, name);
                     return -1;

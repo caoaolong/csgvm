@@ -488,8 +488,10 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             }
             return n;
         }
-        case AST_EX_SUPER: {
-            /* super 不是值，就是一个「以父类类型看待的 this」 */
+        case AST_EX_SUPER:
+        case AST_EX_IFACE_SUPER: {
+            /* super / I.super 都不是值，就是「以某个父类型看待的 this」；
+               到底按哪个类型调用由 call.decl_owner 决定 */
             IrExpr *n = this_local_expr(L, e->line, e->col);
             if (!n) return NULL;
             n->local_type = TY_OBJECT;

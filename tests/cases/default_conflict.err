@@ -1,0 +1,1 @@
+types UA and UB are incompatible; class DefaultConflict inherits unrelated defaults for m() from types UA and UB

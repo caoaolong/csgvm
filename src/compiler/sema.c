@@ -380,6 +380,18 @@ static int method_lookup(const Sema *S, const char *cls_name, const char *name,
     return 0;
 }
 
+/* 只在接口图里查方法：起点是指名的接口 I，走到它的父接口为止。
+   接口的 super 恒为 -1，所以 lookup_walk 天然只沿父接口图走。
+   用于 I.super.m() 的方法解析（JLS 15.12.1）。 */
+static int iface_method_lookup(const Sema *S, int ii, const char *name,
+                               AstExpr **args, int argc, MethodRef *out) {
+    if (ii < 0) return 0;
+    for (int mode = LOOK_EXACT; mode <= LOOK_ANY; mode++) {
+        if (lookup_walk(S, ii, name, args, argc, mode, out, 0)) return 1;
+    }
+    return 0;
+}
+
 /* 构造器不参与继承（JLS 8.8）：只在指定类自己的 <init> 里挑，选择规则同 method_lookup。 */
 static int ctor_lookup(const Sema *S, const char *cls_name, AstExpr **args,
                        int argc, MethodRef *out) {
@@ -600,9 +612,134 @@ static int check_abstract_impl(Sema *S, int ci) {
     return 0;
 }
 
+/* ---------- 默认方法冲突（JLS 9.4.1.3） ---------- */
+
+/* 一个签名在某个接口里的声明 */
+typedef struct {
+    int iface;              /* 声明它的接口在类型表里的下标 */
+    const AstMethod *m;
+} DefaultDecl;
+
+/* ifaces[0..n) 里有没有「与 m 同签名」的方法；有就写入 out[(*count)++] */
+static void collect_sig_decls(const Sema *S, const int *ifaces, int ifn,
+                              const AstMethod *m, DefaultDecl *out, int *count,
+                              int cap) {
+    for (int i = 0; i < ifn && *count < cap; i++) {
+        const AstClass *iface = S->classes[ifaces[i]].decl;
+        for (int k = 0; k < iface->method_count; k++) {
+            const AstMethod *cand = &iface->methods[k];
+            if (!method_same_signature(cand, m)) continue;
+            if (cand->is_static) continue;      /* static 不参与继承 */
+            out[*count].iface = ifaces[i];
+            out[*count].m = cand;
+            (*count)++;
+            break;
+        }
+    }
+}
+
+/* JLS 9.4.1.3：一个类型从两个**无关**的父接口继承了同签名的默认方法时，
+   必须在自身里覆写一个；否则 javac 报 types A and B are incompatible。
+   相关的接口（子接口覆写了父接口的）不算冲突——子接口的声明胜出。 */
+static int check_default_conflicts(Sema *S, int ci) {
+    const AstClass *cl = S->classes[ci].decl;
+
+    /* 收集 ci 的所有（传递）父接口 */
+    int ifaces_buf[64];
+    int *ifaces = ifaces_buf;
+    int ifn = 0;
+    if (S->class_count > 64) {
+        ifaces = calloc((size_t)S->class_count, sizeof(*ifaces));
+        if (!ifaces) return 0;
+    }
+    for (int j = 0; j < S->class_count; j++) {
+        if (j == ci || !class_is_interface(S, j)) continue;
+        if (!class_is_sub_rec(S, ci, j, 0)) continue;
+        ifaces[ifn++] = j;
+    }
+    if (ifn < 2) {
+        if (ifaces != ifaces_buf) free(ifaces);
+        return 0;
+    }
+
+    int rc = 0;
+    /* 同一个签名只判定一次：从「默认方法」入手遍历 */
+    for (int i = 0; i < ifn && rc == 0; i++) {
+        const AstClass *iface = S->classes[ifaces[i]].decl;
+        for (int k = 0; k < iface->method_count && rc == 0; k++) {
+            const AstMethod *m = &iface->methods[k];
+            if (!m->name || m->is_ctor || m->is_static || m->is_abstract) continue;
+            /* 已经处理过这个签名？看 i 之前的接口里有没有同样的默认方法 */
+            int seen = 0;
+            for (int p = 0; p < i && !seen; p++) {
+                const AstClass *prev = S->classes[ifaces[p]].decl;
+                for (int q = 0; q < prev->method_count; q++) {
+                    if (method_same_signature(&prev->methods[q], m) &&
+                        !prev->methods[q].is_abstract &&
+                        !prev->methods[q].is_static) {
+                        seen = 1;
+                        break;
+                    }
+                }
+            }
+            if (seen) continue;
+
+            /* 本类型（或它的父类链）自己声明了就覆盖了接口的默认方法 */
+            int own = 0;
+            int guard = 0;
+            for (int c = ci; c >= 0 && guard++ <= S->class_count && !own;
+                 c = S->classes[c].super) {
+                const AstClass *k2 = S->classes[c].decl;
+                for (int q = 0; q < k2->method_count; q++) {
+                    if (method_same_signature(&k2->methods[q], m)) { own = 1; break; }
+                }
+            }
+            if (own) continue;
+
+            DefaultDecl decls[64];
+            int dn = 0;
+            collect_sig_decls(S, ifaces, ifn, m, decls, &dn, 64);
+            if (dn < 2) continue;
+
+            /* 只留极大元：被更具体的子接口覆写掉的声明不算 */
+            int first = -1, second = -1;
+            for (int a = 0; a < dn; a++) {
+                if (decls[a].m->is_abstract) continue;
+                int shadowed = 0;
+                for (int b = 0; b < dn; b++) {
+                    if (a == b) continue;
+                    if (class_is_sub_rec(S, decls[b].iface, decls[a].iface, 0)) {
+                        shadowed = 1;
+                        break;
+                    }
+                }
+                if (shadowed) continue;
+                if (first < 0) first = a;
+                else if (second < 0) second = a;
+            }
+            if (first < 0 || second < 0) continue;
+
+            char sig[160];
+            char msg[512];
+            method_sig_text(m, sig, sizeof(sig));
+            snprintf(msg, sizeof(msg),
+                     "types %s and %s are incompatible; %s %s inherits unrelated "
+                     "defaults for %s from types %s and %s",
+                     S->classes[decls[first].iface].decl->name,
+                     S->classes[decls[second].iface].decl->name,
+                     cl->is_interface ? "interface" : "class", cl->name, sig,
+                     S->classes[decls[first].iface].decl->name,
+                     S->classes[decls[second].iface].decl->name);
+            fail_at(S, cl->line, cl->col, msg);
+            rc = -1;
+        }
+    }
+    if (ifaces != ifaces_buf) free(ifaces);
+    return rc;
+}
+
 /* 接口与抽象类不能实例化（JLS 15.9.1） */
-static int check_instantiable(Sema *S, const char *cls, int line, int col) {
-    int ci = class_index(S, cls);
+static int check_instantiable(Sema *S, const char *cls, int line, int col) {    int ci = class_index(S, cls);
     if (ci < 0) return 0;
     if (S->classes[ci].decl->is_interface || S->classes[ci].decl->is_abstract) {
         char msg[224];
@@ -1033,6 +1170,10 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             e->ty = ast_ty_object(S->cls && S->cls->super_name ? S->cls->super_name
                                                                : "java/lang/Object");
             return 0;
+        case AST_EX_IFACE_SUPER:
+            /* I.super 的静态类型就是 I；合法性在调用点检查（JLS 15.12.1） */
+            e->ty = ast_ty_object(e->u.iface_super);
+            return 0;
         case AST_EX_NEW_OBJECT: {
             if (!e->u.new_object.cls ||
                 class_index(S, e->u.new_object.cls) < 0) {
@@ -1351,6 +1492,65 @@ static int check_call_args(Sema *S, AstExpr *call, const AstMethod *callee) {
                               callee, call->line, call->col);
 }
 
+/* I.super.m(...)：显式调用直接父接口 I 的（默认）方法。
+   JLS 15.12.1 要求 I 是当前类的直接超接口，并且只能出现在实例上下文里；
+   语义上是**非虚**调用——这正是 JVM 把 invokespecial 也留给接口方法的原因
+   （JVMS 6.5：InterfaceMethodref 形式的 invokespecial）。 */
+static AstTypeRef resolve_iface_super_call(Sema *S, AstExpr *e) {
+    AstExpr *recv = e->u.call.receiver;
+    const char *iname = recv->u.iface_super;
+    int ii = class_index(S, iname);
+    int ci = S->cls ? class_index(S, S->cls->name) : -1;
+    int direct = 0;
+    if (ii >= 0 && ci >= 0) {
+        for (int k = 0; k < S->classes[ci].iface_count; k++) {
+            if (S->classes[ci].ifaces[k] == ii) { direct = 1; break; }
+        }
+    }
+    if (!direct || !class_is_interface(S, ii) ||
+        !S->method || S->method->is_static) {
+        char msg[192];
+        snprintf(msg, sizeof(msg), "not an enclosing class: %s", iname);
+        fail_at(S, recv->line, recv->col, msg);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+    MethodRef mr;
+    if (!iface_method_lookup(S, ii, e->u.call.name, e->u.call.args,
+                             e->u.call.arg_count, &mr)) {
+        fail_at(S, e->line, e->col, "unknown method call");
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+    /* 抽象方法不能这样访问：I.super 只能用来「借用」默认实现 */
+    if (mr.method->is_abstract) {
+        char sig[160];
+        char msg[256];
+        method_sig_text(mr.method, sig, sizeof(sig));
+        snprintf(msg, sizeof(msg),
+                 "abstract method %s in %s cannot be accessed directly", sig,
+                 mr.owner->name);
+        fail_at(S, e->line, e->col, msg);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+    if (mr.method->is_static) {
+        fail_at(S, e->line, e->col, "unknown method call");
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+    if (check_call_args(S, e, mr.method) != 0) {
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+    /* JVMS 4.4.2：限定类型就是写在源码里的 I，而不是真正声明该方法的接口 */
+    e->u.call.decl_owner = dup_text(iname);
+    e->u.call.desc = build_ast_descriptor(S, mr.method);
+    if (!e->u.call.decl_owner || !e->u.call.desc) {
+        fail_at(S, e->line, e->col, "out of memory");
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+    e->u.call.invoke_kind = AST_CALL_SPECIAL;
+    e->u.call.owner_iface = 1;
+    e->ty = mr.method->return_type;
+    return e->ty;
+}
+
 static AstTypeRef type_of(Sema *S, AstExpr *e) {
     if (!e || S->failed) return ast_ty_builtin(AST_TY_VOID);
     switch (e->kind) {
@@ -1402,6 +1602,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
         }
         case AST_EX_SUPER:
             /* 类型已由 resolve 填好（直接父类） */
+            return e->ty;
+        case AST_EX_IFACE_SUPER:
+            /* 类型已由 resolve 填好（点名的接口） */
             return e->ty;
         case AST_EX_FIELD: {
             /* Type.NAME：resolve 期已解析成静态字段访问 */
@@ -1593,8 +1796,11 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 return e->ty;
             }
 
-            /* 2) 显式接收者：obj.m(...) / super.m(...) */
+            /* 2) 显式接收者：obj.m(...) / super.m(...) / I.super.m(...) */
             if (e->u.call.receiver) {
+                if (e->u.call.receiver->kind == AST_EX_IFACE_SUPER) {
+                    return resolve_iface_super_call(S, e);
+                }
                 AstTypeRef rt = type_of(S, e->u.call.receiver);
                 if (S->failed) return ast_ty_builtin(AST_TY_VOID);
                 MethodRef mr;
@@ -1672,7 +1878,15 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 e->u.call.owner_iface = mr.owner->is_interface;
             } else if (mr.method->access == AST_ACCESS_PRIVATE) {
                 e->u.call.decl_owner = dup_text(mr.owner->name);
-                e->u.call.invoke_kind = AST_CALL_SPECIAL;
+                /* 接口里的私有实例方法：javac 发 invokeinterface（不用
+                   invokespecial），因为它不是「继承来的父实现」，而是同一个
+                   接口内部的成员；类的私有方法仍然是 invokespecial。 */
+                if (mr.owner->is_interface) {
+                    e->u.call.invoke_kind = AST_CALL_INTERFACE;
+                    e->u.call.owner_iface = 1;
+                } else {
+                    e->u.call.invoke_kind = AST_CALL_SPECIAL;
+                }
             } else {
                 e->u.call.decl_owner = dup_text(S->cls ? S->cls->name
                                                        : mr.owner->name);
@@ -2135,6 +2349,10 @@ int sema_analyze(AstProgram *program, const char *classpath) {
     /* 具体类必须实现全部抽象方法（含接口里的） */
     for (int i = 0; i < program->class_count; i++) {
         if (check_abstract_impl(&S, i) != 0) goto done;
+    }
+    /* 两个无关父接口给了同签名的默认方法时必须自己覆写（JLS 9.4.1.3） */
+    for (int i = 0; i < program->class_count; i++) {
+        if (check_default_conflicts(&S, i) != 0) goto done;
     }
     /* 构造器链必须先规范化：补默认构造器、补隐式 super()，
        之后 resolve/typecheck 就能把构造器调用当普通语句处理 */

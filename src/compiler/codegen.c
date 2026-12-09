@@ -481,7 +481,8 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                     case IR_CALL_SPECIAL:
                         if (env->invokespecial) {
                             env->invokespecial(env->opaque, code, owner,
-                                               e->u.call.name, e->u.call.desc);
+                                               e->u.call.name, e->u.call.desc,
+                                               e->u.call.owner_iface);
                         }
                         break;
                     case IR_CALL_INTERFACE:
@@ -539,7 +540,8 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                 if (env->invokespecial) {
                     env->invokespecial(env->opaque, code, e->u.new_object.cls, "<init>",
                                        e->u.new_object.desc ? e->u.new_object.desc
-                                                            : "()V");
+                                                            : "()V",
+                                       0);
                 }
             }
             break;
@@ -693,7 +695,7 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             if (env->invokespecial && s->ctor_owner && s->ctor_desc) {
                 /* JVMS 4.10.1.9：未初始化对象的 <init> 只能指向本类或直接父类 */
                 env->invokespecial(env->opaque, code, s->ctor_owner, "<init>",
-                                   s->ctor_desc);
+                                   s->ctor_desc, 0);
             }
             break;
         }

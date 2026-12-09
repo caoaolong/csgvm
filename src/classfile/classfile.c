@@ -329,11 +329,15 @@ static void new_object_cb(void *ctx, Buffer *code, const char *class_name) {
     buf_u2(code, cls);
 }
 
+/* invokespecial：index 是 Methodref，或者当 owner 是接口时是
+   InterfaceMethodref（I.super.m()，JVMS 4.4.2） */
 static void invokespecial_cb(void *ctx, Buffer *code, const char *owner,
-                             const char *name, const char *desc) {
+                             const char *name, const char *desc,
+                             int owner_iface) {
     CgCtx *c = ctx;
     if (!owner || !name || !desc) return;
-    uint16_t ref = cp_methodref(c->cp, c->n, owner, name, desc);
+    uint16_t ref = owner_iface ? cp_ifacemethodref(c->cp, c->n, owner, name, desc)
+                               : cp_methodref(c->cp, c->n, owner, name, desc);
     buf_u1(code, 0xb7);
     buf_u2(code, ref);
 }

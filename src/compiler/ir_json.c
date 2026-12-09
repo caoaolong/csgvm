@@ -173,6 +173,10 @@ static cJSON *expr_to_json(const IrExpr *e) {
                                                         IR_CALL_INTERFACE
                                                     ? "interface"
                                                     : "virtual");
+            /* 接口 owner：常量池项是 InterfaceMethodref 而不是 Methodref */
+            if (e->u.call.owner_iface) {
+                cJSON_AddBoolToObject(o, "owner_iface", 1);
+            }
             cJSON *args = cJSON_CreateArray();
             for (int i = 0; i < e->u.call.arg_count; i++) {
                 IrExpr *arg = e->u.call.args ? e->u.call.args[i] : NULL;

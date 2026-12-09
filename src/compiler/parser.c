@@ -359,6 +359,24 @@ static AstExpr *parse_postfix(Parser *ps) {
             n->col = e->col;
             n->u.operand = e;
             e = n;
+        } else if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "super") &&
+                   tok_is(ps, ps->pos + 2, ".")) {
+            /* I.super.m(...)：显式调用直接父接口的默认方法（JLS 15.12.1）。
+               只吃掉「. super」，把最后一个 '.' 留给下一轮，让普通的
+               「.name(...)」分支去构造调用——这样 super 只是接收者。 */
+            if (e->kind != AST_EX_NAME || !e->u.name.name) {
+                fail(ps, "not an enclosing class");
+                return NULL;
+            }
+            AstExpr *n = new_node(AST_EX_IFACE_SUPER);
+            if (!n) { fail(ps, "out of memory"); return NULL; }
+            /* 诊断要指向接口名（javac 也报在 I 上），不是 '.' */
+            n->line = e->line;
+            n->col = e->col;
+            n->u.iface_super = dup_text(e->u.name.name);
+            if (!n->u.iface_super) { fail(ps, "out of memory"); return NULL; }
+            ps->pos += 2;                  /* '.' 'super' */
+            e = n;
         } else if (cur_is(ps, ".") &&
                    ps->pos + 1 < ps->n && ps->t[ps->pos + 1].kind == TK_IDENT &&
                    tok_is(ps, ps->pos + 2, "(")) {
@@ -1049,6 +1067,33 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             parse_params(ps, m);
             if (ps->failed) break;
 
+            /* 修饰符组合与接口成员限制（JLS 8.4.3、9.3、9.4）。
+               javac 把这几类错误都报在方法名上，这里保持一致。 */
+            if (is_static && is_abstract) {
+                fail_at(ps, m->line, m->col,
+                        "illegal combination of modifiers: abstract and static");
+                break;
+            }
+            if (is_abstract && access == AST_ACCESS_PRIVATE) {
+                fail_at(ps, m->line, m->col,
+                        "illegal combination of modifiers: abstract and private");
+                break;
+            }
+            if (is_default && access == AST_ACCESS_PRIVATE) {
+                fail_at(ps, m->line, m->col,
+                        "illegal combination of modifiers: private and default");
+                break;
+            }
+            if (cl->is_interface && access == AST_ACCESS_PROTECTED) {
+                fail_at(ps, m->line, m->col,
+                        "modifier protected not allowed here");
+                break;
+            }
+            if (cl->is_interface && is_final) {
+                fail_at(ps, m->line, m->col, "modifier final not allowed here");
+                break;
+            }
+
             /* 抽象方法与接口方法（JLS 8.4.3、9.4）：
                - 没有方法体（直接 ';'）→ abstract；类里写这种必须带 abstract 修饰符，
                  接口里则是默认情形；
@@ -1056,6 +1101,12 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
                - 接口里既不是 default 也不是 static 的方法只能是抽象方法。 */
             if (tok_is(ps, ps->pos, ";")) {
                 if (is_default) {
+                    fail_at(ps, m->line, m->col,
+                            "missing method body, or declare abstract");
+                    break;
+                }
+                /* 接口私有方法必须有方法体（JLS 9.4）：它不能是抽象的 */
+                if (cl->is_interface && access == AST_ACCESS_PRIVATE) {
                     fail_at(ps, m->line, m->col,
                             "missing method body, or declare abstract");
                     break;
@@ -1076,7 +1127,10 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
                             : "abstract methods cannot have a body");
                 break;
             }
-            if (cl->is_interface && !is_default && !is_static) {
+            /* 接口里只有 default / static / private 三类方法能带方法体
+               （JLS 9.4：private 方法必须有体，且不能是 abstract） */
+            if (cl->is_interface && !is_default && !is_static &&
+                access != AST_ACCESS_PRIVATE) {
                 fail_at(ps, m->line, m->col,
                         "interface abstract methods cannot have body");
                 break;
@@ -1088,6 +1142,16 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
 
         if (ty.kind == AST_TY_VOID) {
             fail_at(ps, name_line, name_col, "field type cannot be void");
+            break;
+        }
+        /* 接口字段隐式 public static final（JLS 9.3）：
+           写 private/protected 没有意义，javac 直接拒绝 */
+        if (cl->is_interface && access == AST_ACCESS_PRIVATE) {
+            fail_at(ps, name_line, name_col, "modifier private not allowed here");
+            break;
+        }
+        if (cl->is_interface && access == AST_ACCESS_PROTECTED) {
+            fail_at(ps, name_line, name_col, "modifier protected not allowed here");
             break;
         }
         AstField *fields = realloc(cl->fields,

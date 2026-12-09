@@ -107,7 +107,8 @@ typedef enum {
     AST_EX_ARRAY_LENGTH,
     AST_EX_NEW_OBJECT,     /* new Foo(args)：载荷见 u.new_object */
     AST_EX_FIELD,          /* obj.field 实例字段读取 */
-    AST_EX_SUPER           /* super：以父类类型看待的 this，用于 super.m() */
+    AST_EX_SUPER,          /* super：以父类类型看待的 this，用于 super.m() */
+    AST_EX_IFACE_SUPER     /* I.super：同上，但限定类型是接口（JLS 15.12.1） */
 } AstExprKind;
 
 typedef struct AstExpr AstExpr;
@@ -153,6 +154,7 @@ struct AstExpr {
             char *decl_owner; /* sema 解析出的字段声明类 */
             int is_static;    /* 1=Type.NAME 形式的静态字段访问 */
         } field;              /* AST_EX_FIELD */
+        char *iface_super;    /* AST_EX_IFACE_SUPER：I.super 里的接口名 I */
     } u;
 };
 
