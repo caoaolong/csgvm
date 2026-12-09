@@ -226,42 +226,6 @@ static AstExpr *parse_primary(Parser *ps) {
         const char *name = ps->t[ps->pos].text;
         const Token *id = &ps->t[ps->pos];
 
-        /* Owner.method( ：他类静态调用 */
-        if (tok_is(ps, ps->pos + 1, ".") &&
-            ps->pos + 2 < ps->n && ps->t[ps->pos + 2].kind == TK_IDENT &&
-            tok_is(ps, ps->pos + 3, "(")) {
-            const char *owner = name;
-            const char *mname = ps->t[ps->pos + 2].text;
-            ps->pos += 4;
-            AstExpr *e = new_node(AST_EX_CALL);
-            if (!e) { fail(ps, "out of memory"); return NULL; }
-            mark_pos(e, id);
-            e->u.call.owner = dup_text(owner);
-            e->u.call.name = dup_text(mname);
-            e->u.call.desc = NULL;
-            if (!e->u.call.owner || !e->u.call.name) {
-                fail(ps, "out of memory");
-                return NULL;
-            }
-            e->u.call.args = NULL;
-            e->u.call.arg_count = 0;
-            int cap = 0;
-            while (!ps->failed && ps->pos < ps->n && !cur_is(ps, ")")) {
-                AstExpr *arg = parse_expr(ps);
-                if (!arg) return NULL;
-                if (e->u.call.arg_count >= cap) {
-                    cap = cap ? cap * 2 : 4;
-                    AstExpr **tmp = realloc(e->u.call.args, (size_t)cap * sizeof(AstExpr *));
-                    if (!tmp) { fail(ps, "out of memory"); return NULL; }
-                    e->u.call.args = tmp;
-                }
-                e->u.call.args[e->u.call.arg_count++] = arg;
-                if (!accept(ps, ",")) break;
-            }
-            expect(ps, ")");
-            return e;
-        }
-
         if (tok_is(ps, ps->pos + 1, "(")) {
             ps->pos += 2;
             AstExpr *e = new_node(AST_EX_CALL);
@@ -270,6 +234,7 @@ static AstExpr *parse_primary(Parser *ps) {
             e->u.call.owner = NULL;
             e->u.call.name = dup_text(name);
             e->u.call.desc = NULL;
+            e->u.call.receiver = NULL;
             if (!e->u.call.name) { fail(ps, "out of memory"); return NULL; }
             e->u.call.args = NULL;
             e->u.call.arg_count = 0;
@@ -330,6 +295,37 @@ static AstExpr *parse_postfix(Parser *ps) {
             n->line = e->line;
             n->col = e->col;
             n->u.operand = e;
+            e = n;
+        } else if (cur_is(ps, ".") &&
+                   ps->pos + 1 < ps->n && ps->t[ps->pos + 1].kind == TK_IDENT &&
+                   tok_is(ps, ps->pos + 2, "(")) {
+            const char *mname = ps->t[ps->pos + 1].text;
+            const Token *dot_id = &ps->t[ps->pos + 1];
+            ps->pos += 3;
+            AstExpr *n = new_node(AST_EX_CALL);
+            if (!n) { fail(ps, "out of memory"); return NULL; }
+            mark_pos(n, dot_id);
+            n->u.call.receiver = e;
+            n->u.call.owner = NULL;
+            n->u.call.name = dup_text(mname);
+            n->u.call.desc = NULL;
+            if (!n->u.call.name) { fail(ps, "out of memory"); return NULL; }
+            n->u.call.args = NULL;
+            n->u.call.arg_count = 0;
+            int cap = 0;
+            while (!ps->failed && ps->pos < ps->n && !cur_is(ps, ")")) {
+                AstExpr *arg = parse_expr(ps);
+                if (!arg) return NULL;
+                if (n->u.call.arg_count >= cap) {
+                    cap = cap ? cap * 2 : 4;
+                    AstExpr **tmp = realloc(n->u.call.args, (size_t)cap * sizeof(AstExpr *));
+                    if (!tmp) { fail(ps, "out of memory"); return NULL; }
+                    n->u.call.args = tmp;
+                }
+                n->u.call.args[n->u.call.arg_count++] = arg;
+                if (!accept(ps, ",")) break;
+            }
+            expect(ps, ")");
             e = n;
         } else if (cur_is(ps, ".") &&
                    ps->pos + 1 < ps->n && ps->t[ps->pos + 1].kind == TK_IDENT &&
@@ -937,6 +933,7 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
             m->line = name_line;
             m->col = name_col;
             m->return_type = ty;
+            m->is_static = is_static;
 
             parse_params(&ps, m);
             if (ps.failed) break;

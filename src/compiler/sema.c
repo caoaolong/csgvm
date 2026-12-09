@@ -1,4 +1,5 @@
 #include "sema.h"
+#include "ast.h"
 #include "classfile.h"
 #include "csg.h"
 #include "loader.h"
@@ -283,6 +284,11 @@ static int resolve_external_method(Sema *S, const char *owner, const char *name,
 
 static int init_method_params(Sema *S, const AstMethod *m) {
     locals_reset(S);
+    if (!m->is_static) {
+        if (locals_add(S, "this", AST_TY_OBJECT, m->line, m->col) < 0) {
+            return -1;
+        }
+    }
     for (int i = 0; i < m->param_count; i++) {
         if (locals_add(S, m->params[i].name, m->params[i].type,
                        m->line, m->col) < 0) {
@@ -290,6 +296,54 @@ static int init_method_params(Sema *S, const AstMethod *m) {
         }
     }
     return 0;
+}
+
+static char *dup_text(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+/* 简单名是否可当作他类静态调用的限定名（Util.foo） */
+static int try_external_static_call(Sema *S, AstExpr *e) {
+    if (!e || e->kind != AST_EX_CALL || !e->u.call.receiver ||
+        e->u.call.owner) {
+        return 0;
+    }
+    AstExpr *recv = e->u.call.receiver;
+    if (recv->kind != AST_EX_NAME || !recv->u.name.name) return 0;
+    const char *owner = recv->u.name.name;
+    if (locals_find(&S->locals, owner) >= 0) return 0;
+    if (find_field(S->program, owner)) return 0;
+    char *desc = NULL;
+    AstType ret = AST_TY_VOID;
+    int arity = -1;
+    if (resolve_external_method(S, owner, e->u.call.name, &desc, &ret, &arity) != 0) {
+        return 0;
+    }
+    free(desc);
+    e->u.call.owner = dup_text(owner);
+    if (!e->u.call.owner) {
+        fail_at(S, e->line, e->col, "out of memory");
+        return -1;
+    }
+    e->u.call.receiver = NULL;
+    return 1;
+}
+
+static AstExpr *synthetic_this_expr(int line, int col) {
+    AstExpr *e = ast_alloc_expr();
+    if (!e) return NULL;
+    e->kind = AST_EX_NAME;
+    e->line = line;
+    e->col = col;
+    e->ty = AST_TY_OBJECT;
+    e->u.name.name = dup_text("this");
+    e->u.name.is_field = 0;
+    if (!e->u.name.name) return NULL;
+    return e;
 }
 
 /* ---------- Resolve ---------- */
@@ -318,6 +372,15 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 return 0;
             }
             const AstField *f = find_field(S->program, e->u.name.name);
+            if (f && !f->is_static) {
+                if (!S->method || S->method->is_static) {
+                    fail_at(S, e->line, e->col, "instance field in static context");
+                    return -1;
+                }
+                e->u.name.is_field = 2;
+                e->ty = f->type;
+                return 0;
+            }
             if (!f || !f->is_static) {
                 fail_at(S, e->line, e->col, "undeclared variable");
                 return -1;
@@ -346,6 +409,13 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             if (resolve_expr(S, e->u.logic.lhs) != 0) return -1;
             return resolve_expr(S, e->u.logic.rhs);
         case AST_EX_CALL:
+            if (e->u.call.receiver) {
+                int ext = try_external_static_call(S, e);
+                if (ext < 0) return -1;
+            }
+            if (e->u.call.receiver && resolve_expr(S, e->u.call.receiver) != 0) {
+                return -1;
+            }
             for (int i = 0; i < e->u.call.arg_count; i++) {
                 if (resolve_expr(S, e->u.call.args[i]) != 0) return -1;
             }
@@ -380,6 +450,15 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
                 return resolve_expr(S, s->expr);
             }
             const AstField *f = find_field(S->program, s->name);
+            if (f && !f->is_static) {
+                if (!S->method || S->method->is_static) {
+                    fail_at(S, s->line, s->col, "instance field in static context");
+                    return -1;
+                }
+                s->name_is_field = 2;
+                s->type = f->type;
+                return resolve_expr(S, s->expr);
+            }
             if (!f || !f->is_static) {
                 fail_at(S, s->line, s->col, "assignment to undeclared variable");
                 return -1;
@@ -526,9 +605,17 @@ static AstType type_of(Sema *S, AstExpr *e) {
             return e->ty;
         }
         case AST_EX_NAME: {
-            if (e->u.name.is_field) {
+            if (e->u.name.is_field == 1 || e->u.name.is_field == 2) {
                 const AstField *f = find_field(S->program, e->u.name.name);
-                if (!f || !f->is_static) {
+                if (!f) {
+                    fail_at(S, e->line, e->col, "undeclared variable");
+                    return AST_TY_VOID;
+                }
+                if (e->u.name.is_field == 1 && !f->is_static) {
+                    fail_at(S, e->line, e->col, "undeclared variable");
+                    return AST_TY_VOID;
+                }
+                if (e->u.name.is_field == 2 && f->is_static) {
                     fail_at(S, e->line, e->col, "undeclared variable");
                     return AST_TY_VOID;
                 }
@@ -619,10 +706,60 @@ static AstType type_of(Sema *S, AstExpr *e) {
                 return e->ty;
             }
 
+            if (e->u.call.receiver) {
+                AstType rt = type_of(S, e->u.call.receiver);
+                if (S->failed) return AST_TY_VOID;
+                if (rt != AST_TY_OBJECT) {
+                    fail_at(S, e->line, e->col, "instance method call requires object");
+                    return AST_TY_VOID;
+                }
+                const AstMethod *callee = find_method(S->program, e->u.call.name);
+                if (!callee) {
+                    fail_at(S, e->line, e->col, "unknown method call");
+                    return AST_TY_VOID;
+                }
+                if (callee->is_static) {
+                    fail_at(S, e->line, e->col, "static method called on instance");
+                    return AST_TY_VOID;
+                }
+                if (callee->param_count != e->u.call.arg_count) {
+                    fail_at(S, e->line, e->col, "wrong number of arguments");
+                    return AST_TY_VOID;
+                }
+                for (int i = 0; i < callee->param_count; i++) {
+                    AstType at = e->u.call.args[i]->ty;
+                    AstType pt = callee->params[i].type;
+                    if (at != pt && !(is_int_type(at) && is_int_type(pt))) {
+                        fail_at(S, e->line, e->col, "argument type mismatch");
+                        return AST_TY_VOID;
+                    }
+                }
+                e->u.call.desc = build_ast_descriptor(S, callee);
+                if (!e->u.call.desc) {
+                    fail_at(S, e->line, e->col, "out of memory");
+                    return AST_TY_VOID;
+                }
+                e->ty = callee->return_type;
+                return e->ty;
+            }
+
             const AstMethod *callee = find_method(S->program, e->u.call.name);
             if (!callee) {
                 fail_at(S, e->line, e->col, "unknown method call");
                 return AST_TY_VOID;
+            }
+            if (!callee->is_static) {
+                if (!S->method || S->method->is_static) {
+                    fail_at(S, e->line, e->col, "instance method call from static context");
+                    return AST_TY_VOID;
+                }
+                if (!e->u.call.receiver) {
+                    e->u.call.receiver = synthetic_this_expr(e->line, e->col);
+                    if (!e->u.call.receiver) {
+                        fail_at(S, e->line, e->col, "out of memory");
+                        return AST_TY_VOID;
+                    }
+                }
             }
             if (callee->param_count != e->u.call.arg_count) {
                 fail_at(S, e->line, e->col, "wrong number of arguments");
@@ -720,13 +857,20 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             return 0;
         }
         case AST_ST_ASSIGN: {
-            if (!s->name_is_field) {
+            if (s->name_is_field == 0) {
                 int idx = locals_find(&S->locals, s->name);
                 if (idx < 0) {
                     fail_at(S, s->line, s->col, "assignment to undeclared variable");
                     return -1;
                 }
                 s->type = S->locals.types[idx];
+            } else if (s->name_is_field == 2) {
+                const AstField *f = find_field(S->program, s->name);
+                if (!f || f->is_static) {
+                    fail_at(S, s->line, s->col, "assignment to undeclared variable");
+                    return -1;
+                }
+                s->type = f->type;
             } else {
                 const AstField *f = find_field(S->program, s->name);
                 if (!f || !f->is_static) {
@@ -862,6 +1006,13 @@ static int typecheck_method(Sema *S, AstMethod *m) {
 }
 
 static int pass_typecheck(Sema *S, AstProgram *program) {
+    for (int i = 0; i < program->method_count; i++) {
+        AstMethod *m = &program->methods[i];
+        if (strcmp(m->name, "main") == 0 && !m->is_static) {
+            fail_at(S, m->line, m->col, "main must be static");
+            return -1;
+        }
+    }
     locals_reset(S);
     for (int i = 0; i < program->field_count; i++) {
         AstField *f = &program->fields[i];

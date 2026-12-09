@@ -1,140 +1,184 @@
 # csgv 字节码指令参考
 
-对应 `src/vm/vm.c` 中 `execute` 已实现的 opcode。逐条补齐即可。
+本文件是 csgv 指令支持范围的唯一清单，状态以代码为准：
+
+- 执行：[`src/vm/vm.c`](../src/vm/vm.c) 的 `exec_loop`
+- 产出：[`src/compiler/codegen.c`](../src/compiler/codegen.c) 与 [`src/classfile/classfile.c`](../src/classfile/classfile.c)
+
+统计：JVMS 定义 **202 条**，本 VM 实现 **65 条**，其中 csgc 会产出 64 条（只有 `nop` 不产出）。
+这意味着 csgv 目前只能运行 csgc 自己的产物，读不了 javac 的 class——差异见「未实现」。
 
 ---
 
-## 目录
+## 一、已实现（65 条）
 
-| Opcode | 助记符 | 状态 |
+### 常量与栈操作
+
+| Opcode | 助记符 | 说明 |
 |--------|--------|------|
-| `0x00` | nop | 待补 |
-| `0x02` | iconst_m1 | 待补 |
-| `0x03`–`0x08` | iconst_0 … iconst_5 | 待补 |
-| `0x10` | bipush | 待补 |
-| `0x11` | sipush | 待补 |
-| `0x12` | ldc | 已写 |
-| `0x15` | iload | 待补 |
-| `0x19` | aload | 待补 |
-| `0x1a`–`0x1d` | iload_0 … iload_3 | 待补 |
-| `0x2a`–`0x2d` | aload_0 … aload_3 | 待补 |
-| `0x2e` | iaload | 待补 |
-| `0x32` | aaload | 待补 |
-| `0x36` | istore | 待补 |
-| `0x3a` | astore | 待补 |
-| `0x3b`–`0x3e` | istore_0 … istore_3 | 待补 |
-| `0x4b`–`0x4e` | astore_0 … astore_3 | 待补 |
-| `0x4f` | iastore | 待补 |
-| `0x53` | aastore | 待补 |
-| `0x60` | iadd | 待补 |
-| `0x64` | isub | 待补 |
-| `0x68` | imul | 待补 |
-| `0x6c` | idiv | 待补 |
-| `0x70` | irem | 待补 |
-| `0x74` | ineg | 待补 |
-| `0x99` | ifeq | 待补 |
-| `0x9a` | ifne | 待补 |
-| `0x9f` | if_icmpeq | 待补 |
-| `0xa0` | if_icmpne | 待补 |
-| `0xa1` | if_icmplt | 待补 |
-| `0xa2` | if_icmpge | 待补 |
-| `0xa3` | if_icmpgt | 待补 |
-| `0xa4` | if_icmple | 待补 |
-| `0xa7` | goto | 待补 |
-| `0xb1` | return | 已写 |
-| `0x57` | pop | 待补 |
-| `0x59` | dup | 待补 |
-| `0xb2` | getstatic | 已写 |
-| `0xb3` | putstatic | 已写 |
-| `0xb4` | getfield | 已写 |
-| `0xb5` | putfield | 已写 |
-| `0xbb` | new | 已写 |
-| `0xb6` | invokevirtual | 已写 |
-| `0xb7` | invokespecial | 已写 |
-| `0xb8` | invokestatic | 待补 |
-| `0xac` | ireturn | 待补 |
-| `0xbc` | newarray | 待补 |
-| `0xbd` | anewarray | 待补 |
-| `0xbe` | arraylength | 待补 |
+| `0x00` | nop | 空操作；csgc 不产出，保留以对齐 JVMS |
+| `0x02` | iconst_m1 | 压入 -1 |
+| `0x03`–`0x08` | iconst_0 … iconst_5 | 压入 0…5；布尔字面量走 `0x03`/`0x04` |
+| `0x10` | bipush | `int8` 立即数 |
+| `0x11` | sipush | `int16` 立即数（大端） |
+| `0x12` | ldc | `u1` 常量池下标；仅 Integer 与 String |
+| `0x57` | pop | 弹出栈顶一项 |
+| `0x59` | dup | 复制栈顶一项（用于 `new` 后保留引用） |
+
+`pop` / `dup` 只处理单字，`long`/`double` 场景需要的 `pop2`、`dup2` 等变体未实现。
+
+### 局部变量
+
+| Opcode | 助记符 | 说明 |
+|--------|--------|------|
+| `0x15` | iload | `u1` 槽位，压入局部变量 |
+| `0x19` | aload | 同上，引用语义（实现与 iload 完全一致） |
+| `0x1a`–`0x1d` | iload_0 … iload_3 | 免操作数快表形式 |
+| `0x2a`–`0x2d` | aload_0 … aload_3 | 同上 |
+| `0x36` | istore | `u1` 槽位，弹出并写入 |
+| `0x3a` | astore | 同上，引用语义 |
+| `0x3b`–`0x3e` | istore_0 … istore_3 | 快表形式 |
+| `0x4b`–`0x4e` | astore_0 … astore_3 | 同上 |
+
+VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽位，因此 iload 与 aload、istore 与 astore 的实现没有区别，类型检查交给编译器与 StackMapTable。
+
+### 数组
+
+| Opcode | 助记符 | 说明 |
+|--------|--------|------|
+| `0x2e` | iaload | 弹出下标与数组引用；越界、null、非 `int[]` 均报错 |
+| `0x32` | aaload | 仅 `String[]`；元素为空槽时压入 null |
+| `0x4f` | iastore | 同上，写入方向 |
+| `0x53` | aastore | 元素必须是 String 或 null，否则报错 |
+| `0xbc` | newarray | `atype` 只接受 10（int）；负长度报错 |
+| `0xbd` | anewarray | 只接受 `java/lang/String` |
+| `0xbe` | arraylength | null 或非数组报错，不再压回数组引用 |
+
+数组对象统一落在 VM 堆表里（`int[]` 与 `String[]` 两种 kind），没有多维数组与基本类型数组的其它元素类型。
+
+### 整数运算
+
+| Opcode | 助记符 | 说明 |
+|--------|--------|------|
+| `0x60` | iadd | |
+| `0x64` | isub | |
+| `0x68` | imul | |
+| `0x6c` | idiv | 除零直接终止进程；`INT32_MIN / -1` 按 JVM 规则返回 `INT32_MIN` |
+| `0x70` | irem | 除零同上；`INT32_MIN % -1` 返回 0 |
+| `0x74` | ineg | 按无符号取负，避免 `INT32_MIN` 的 UB |
+
+已覆盖负数字面量的两种路径：`iconst_m1` 与 `bipush`/`sipush` 的符号扩展。`ishl`/`iand`/`ixor` 等位运算**未实现**。
+
+### 分支与跳转
+
+| Opcode | 助记符 | 说明 |
+|--------|--------|------|
+| `0x99` | ifeq | 弹出栈顶与 0 比较 |
+| `0x9a` | ifne | 同上 |
+| `0x9f`–`0xa4` | if_icmpeq / ne / lt / ge / gt / le | 弹出两个 int 比较 |
+| `0xa7` | goto | `int16` 偏移；无 `goto_w` |
+
+偏移按 `当前指令起始 pc + offset` 计算，目标必须落在 `[0, code_len)` 内。`iflt`/`ifge`/`ifgt`/`ifle`（与 0 比较的另外四条）未实现——csgc 把比较都编成 `if_icmp*`，所以自己产出的代码不需要它们。
+
+### 返回
+
+| Opcode | 助记符 | 说明 |
+|--------|--------|------|
+| `0xac` | ireturn | 弹出返回值交给调用者；入口帧无调用者时打印 `Result: <v>` 并结束 |
+| `0xb1` | return | 入口帧直接结束进程 |
+
+`areturn`（返回引用）未实现，因此当前无法运行「返回 String / 数组 / 对象」的方法。
+
+### 字段与对象
+
+| Opcode | 助记符 | 说明 |
+|--------|--------|------|
+| `0xb2` | getstatic | `System.out` 压 null 占位；用户静态字段先 `ensure_initialized`（触发 `<clinit>`）再按槽位读取 |
+| `0xb3` | putstatic | 仅用户类静态字段，写入前同样保证已初始化 |
+| `0xb4` | getfield | 只在本类字段表中查找，不回溯父类；null 接收者报错 |
+| `0xb5` | putfield | 同上，写入方向 |
+| `0xbb` | new | 只支持用户类；按「非 static 字段声明顺序」分配槽并零初始化，后接 `dup` + `invokespecial <init>` |
+
+实例对象带 `inst_class` 指针指向 `LoadedClass`，字段槽是 `ClValue` 数组；没有对象头、mark word 与哈希码。
+
+### 方法调用
+
+| Opcode | 助记符 | 说明 |
+|--------|--------|------|
+| `0xb6` | invokevirtual | `println` 特判直接打印（int / boolean / String）；其余按常量池 owner 建帧调用，**不查虚表** |
+| `0xb7` | invokespecial | `Object.<init>` 只丢弃接收者；用户 `<init>` 建帧，`locals[0]` 为接收者 |
+| `0xb8` | invokestatic | 建帧，`locals[0]` 为首个参数；调用前保证目标类已初始化 |
+
+参数按描述符 `(...)` 倒序弹栈填入 `locals`。`invokevirtual` 命中 static 方法时报错，与 JVM 的校验行为一致。
 
 ---
 
-## ldc
+## 二、未实现
 
-- Opcode：`0x12`
-- 助记符：`ldc`
-- 操作数：`u1` 常量池下标
-- 作用：从常量池加载常量并压栈
-- 与 JVM 区别：仅支持 Integer、String；不支持 float / Class / MethodType 等，也无 `ldc_w` / `ldc2_w`
+按「跑通 javac 产物」到「语言能力扩展」排序，前两组是当前最硬的缺口。
 
-## return
+### T1 读 javac 产物必需
 
-- Opcode：`0xb1`
-- 助记符：`return`
-- 操作数：无
-- 作用：从返回类型为 void 的方法返回（弹出当前帧）
-- 与 JVM 区别：若已是入口帧则直接结束进程；无监视器退出等额外语义
+| Opcode | 助记符 | 缺失后果 |
+|--------|--------|----------|
+| `0x84` | iinc | javac 用 `iinc` 实现 `i++`，缺它就跑不了任何循环计数 |
+| `0xb0` | areturn | 缺它无法运行返回引用类型的方法 |
+| `0x13` | ldc_w | 常量池下标超过 255 时 javac 改用 `u2` 变体；csgc 目前对此直接报错 |
+| `0x9b`–`0x9e` | iflt / ifge / ifgt / ifle | javac 判 `x < 0` 用 `iflt`，不经过 `if_icmp` |
+| `0x01` | aconst_null | javac 用 `aconst_null` 压 null，csgc 用 `getstatic` 占位 |
+| `0x58`、`0x5a`–`0x5f` | pop2 / dup_x1 / dup_x2 / dup2 / swap | javac 的赋值与字段写回依赖双字变体 |
 
-## getstatic
+### T2 语言能力扩展
 
-- Opcode：`0xb2`
-- 助记符：`getstatic`
-- 操作数：`u2` 常量池 Fieldref 下标
-- 作用：读取静态字段并压栈
-- 与 JVM 区别：`System.out` 仍压占位 null；本类用户静态字段走 LoadedClass 槽位，并触发 `<clinit>`
+| Opcode | 助记符 | 缺失后果 |
+|--------|--------|----------|
+| `0xaa`、`0xab` | tableswitch / lookupswitch | 没有 `switch` |
+| `0xc0`、`0xc1` | checkcast / instanceof | 没有向下转型与类型判断 |
+| `0xc6`、`0xc7` | ifnull / ifnonnull | 引用判空只能靠 `if_acmp*`（也未实现） |
+| `0xa5`、`0xa6` | if_acmpeq / if_acmpne | 没有引用相等比较 |
+| `0xbf` | athrow | 没有异常抛出（还需异常表与栈展开） |
+| `0xb9` | invokeinterface | 没有接口调用 |
+| `0xc5` | multianewarray | 没有多维数组 |
+| `0x33`–`0x35`、`0x54`–`0x56` | baload/caload/saload、bastore/castore/sastore | 没有 byte/char/short 数组 |
 
-## putstatic
+### T3 其它（暂时不影响本课程用例）
 
-- Opcode：`0xb3`
-- 助记符：`putstatic`
-- 操作数：`u2` 常量池 Fieldref 下标
-- 作用：弹出栈顶写入静态字段
-- 与 JVM 区别：仅支持本项目用户类静态字段；写入前 ensure 类初始化
+| 范围 | 说明 |
+|------|------|
+| `long` / `float` / `double` 全家族 | `0x09`–`0x0f`、`0x14`、`0x16`–`0x18`、`0x1e`–`0x29`、`0x2f`–`0x31`、`0x37`–`0x39`、`0x3f`–`0x4a`、`0x50`–`0x52`、`0x61`–`0x63`、`0x65`–`0x67`、`0x69`–`0x6b`、`0x6d`–`0x6f`、`0x71`–`0x73`、`0x75`–`0x83`、`0x85`–`0x98`、`0xad`–`0xaf`（lreturn / freturn / dreturn） |
+| `0xc4` | wide：超过 255 的局部变量槽 |
+| `0xc2`、`0xc3` | monitorenter / monitorexit：synchronized |
+| `0xc8`、`0xc9` | goto_w / jsr_w：超长跳转 |
+| `0xa8`、`0xa9` | jsr / ret：已废弃的子程序跳转 |
+| `0xba` | invokedynamic：lambda 与方法句柄依赖它 |
 
-## invokevirtual
+---
 
-- Opcode：`0xb6`
-- 助记符：`invokevirtual`
-- 操作数：`u2` 常量池 Methodref 下标
-- 作用：调用实例方法（弹出接收者与参数，按需压入返回值）
-- 与 JVM 区别：仅支持 `PrintStream.println`（int/boolean/String），直接打印到 stdout，不查虚表、不建帧
+## 三、与 JVM 的语义差异
 
-## new
+1. **没有异常机制。** 所有运行时错误（越界、null、除零、类型不符）都是 `fprintf(stderr, ...)` 后终止进程，没有 `exception_table`、`athrow` 与栈展开。
+2. **没有虚分派。** `invokevirtual` 用常量池里的 owner 静态解析，方法表与继承尚未建立。
+3. **只有单字值。** `Value` 是 `int` / `ref` / `null` 的 tagged union，没有 `long`、`float`、`double`，也没有类别 2 的槽位占位规则。
+4. **没有类加载的链接阶段。** `loader.c` 完成读取、解析与 `<clinit>` 初始化，但没有独立的验证 / 准备 / 解析三步，也没有双亲委派（`java/*` 一律拒绝从磁盘加载）。
+5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
 
-- Opcode：`0xbb`
-- 助记符：`new`
-- 操作数：`u2` 常量池 Class 下标
-- 作用：分配未初始化实例引用并压栈（调用方常接 dup + invokespecial `<init>`）
-- 与 JVM 区别：仅支持已加载用户类；按声明顺序为非 static 字段分配槽并零初始化
+## 四、运行时限制
 
-## dup
+| 项 | 值 | 说明 |
+|----|----|------|
+| `STACK_CAP` | 256 | 每帧操作数栈上限，溢出报错 |
+| `LOCALS_CAP` | 256 | 每帧局部变量槽上限 |
+| `FRAME_CAP` | 64 | 调用深度上限 |
+| `HEAP_CAP` | 512 | 堆对象上限（含字符串与数组） |
 
-- Opcode：`0x59`
-- 助记符：`dup`
-- 操作数：无
-- 作用：复制栈顶一项（用于 `new` 后保留一份引用再调用构造）
-- 与 JVM 区别：仅实现单字 dup；无 dup_x1 / dup2 等变体
+这几个上限对应 JVMS 里 `max_stack` / `max_locals` 的「已声明但未使用」状态：`StackMapTable` 已有，但 VM 仍按固定容量分配，没有按方法声明的上限动态建帧。
 
-## getfield
+## 五、核对方式
 
-- Opcode：`0xb4`
-- 助记符：`getfield`
-- 操作数：`u2` 常量池 Fieldref 下标
-- 作用：弹出对象引用，读取其实例字段并压栈
-- 与 JVM 区别：仅非 static 字段；null 接收者报错
+表的行数应与 VM 的 `case` 分支数一致：
 
-## putfield
+```sh
+grep -o 'case 0x[0-9a-f][0-9a-f]' src/vm/vm.c | sort -u | wc -l    # 65
+```
 
-- Opcode：`0xb5`
-- 助记符：`putfield`
-- 操作数：`u2` 常量池 Fieldref 下标
-- 作用：弹出值与对象引用，写入实例字段
-- 与 JVM 区别：仅非 static 字段；null 接收者报错
-
-## invokespecial
-
-- Opcode：`0xb7`
-- 助记符：`invokespecial`
-- 操作数：`u2` 常量池 Methodref 下标
-- 作用：调用构造或 super 专用方法
-- 与 JVM 区别：`Object.<init>` 仅丢弃接收者；本类 `<init>` 建帧且 `locals[0]` 为接收者
+新增指令时同时改三处：`vm.c`（执行）、`csgp.c`（反汇编）、`classfile/stackmap.c`（帧推导），并同步本文件。

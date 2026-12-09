@@ -43,6 +43,17 @@ else
     sed -n '1,5p' "$WORK/call_csgc.err" | sed 's/^/         /'
 fi
 
+# 2b) classpath 分隔符回归：';' 多根；盘符路径里的 ':' 不能被当分隔符
+#     （步骤 2 的 "$WORK" 在 Git Bash 下会转成 D:\...，本身就在覆盖盘符场景）
+if ( cd "$ROOT" && "$CSGC" -cp "build/tests/loader;build/tests/loader" \
+        "$CASEDIR/CallUtil.java" -o "$WORK/CallUtilMulti.class" \
+        >"$WORK/multi_csgc.out" 2>"$WORK/multi_csgc.err" ); then
+    ok "classpath 支持多根与盘符路径"
+else
+    bad "classpath 分隔符" "多根 -cp 解析失败"
+    sed -n '1,5p' "$WORK/multi_csgc.err" | sed 's/^/         /'
+fi
+
 # 3) 用 -cp 运行
 if [ -f "$WORK/CallUtil.class" ] && [ -f "$WORK/Util.class" ]; then
     if "$CSGV" -cp "$WORK" "$WORK/CallUtil.class" \

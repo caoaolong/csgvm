@@ -122,7 +122,9 @@ static cJSON *expr_to_json(const AstExpr *e) {
             break;
         case AST_EX_NAME:
             cJSON_AddStringToObject(o, "name", safe(e->u.name.name));
-            if (e->u.name.is_field) cJSON_AddBoolToObject(o, "is_field", 1);
+            if (e->u.name.is_field) {
+                cJSON_AddNumberToObject(o, "is_field", e->u.name.is_field);
+            }
             break;
         case AST_EX_BIN:
             cJSON_AddStringToObject(o, "op", bin_op_name(e->u.bin.op));
@@ -147,6 +149,9 @@ static cJSON *expr_to_json(const AstExpr *e) {
         case AST_EX_CALL: {
             if (e->u.call.owner) {
                 cJSON_AddStringToObject(o, "owner", e->u.call.owner);
+            }
+            if (e->u.call.receiver) {
+                add_expr(o, "receiver", e->u.call.receiver);
             }
             cJSON_AddStringToObject(o, "name", safe(e->u.call.name));
             if (e->u.call.desc) {
@@ -252,6 +257,7 @@ static cJSON *method_to_json(const AstMethod *m) {
     cJSON_AddNumberToObject(o, "line", m->line);
     cJSON_AddNumberToObject(o, "col", m->col);
     cJSON_AddStringToObject(o, "return_type", type_name(m->return_type));
+    cJSON_AddBoolToObject(o, "is_static", m->is_static ? 1 : 0);
 
     cJSON *params = cJSON_CreateArray();
     for (int i = 0; i < m->param_count && m->params; i++) {

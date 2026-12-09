@@ -54,10 +54,12 @@ else
 fi
 
 # 4) JSON 结构粗检
+# 路径必须走 argv 传入：Git Bash 只对子进程参数做 POSIX→Windows 转换，
+# 内联进 -c 脚本文本里的 /d/... 会被 Windows 原生 Python 当成不存在的路径。
 if [ -n "$PY" ] && [ -f "$WORK/Main.class.json" ]; then
-    if "$PY" -c "
-import json
-with open(r'$WORK/Main.class.json', encoding='utf-8') as f:
+    if "$PY" - "$WORK/Main.class.json" >"$WORK/json_check.log" 2>&1 <<'PYEOF'
+import json, sys
+with open(sys.argv[1], encoding='utf-8') as f:
     d = json.load(f)
 assert 'constant_pool' in d and isinstance(d['constant_pool'], list)
 assert 'methods' in d and isinstance(d['methods'], list)
@@ -66,10 +68,14 @@ assert any(m.get('name') == 'main' for m in d['methods'])
 m = next(m for m in d['methods'] if m.get('name') == 'main')
 assert 'code' in m and isinstance(m['code'], list)
 assert any(ins.get('mnemonic') == 'getstatic' for ins in m['code'])
-"; then
+print('      结构校验通过：cp=%d，methods=%d' % (len(d['constant_pool']), len(d['methods'])))
+PYEOF
+    then
         ok "JSON 结构校验通过"
+        sed -n '$p' "$WORK/json_check.log" | sed 's/^/     /'
     else
         bad "JSON 结构" "字段不符合预期"
+        sed -n '$p' "$WORK/json_check.log" | sed 's/^/         /'
     fi
 else
     bad "JSON 结构" "缺少 python 或 JSON 文件"

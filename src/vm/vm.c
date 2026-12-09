@@ -732,23 +732,59 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->pc += 2;
                 const char *desc = NULL;
                 const char *name = ref_full(f->clazz, idx, &desc);
-                if (!name || strcmp(name, "println") != 0) {
-                    fprintf(stderr, "csgv: unsupported virtual method %s\n", name ? name : "?");
+                const char *owner = cf_ref_class_name(f->clazz, idx);
+                if (!name) {
+                    fprintf(stderr, "csgv: bad invokevirtual constant\n");
                     return -1;
                 }
-                if (f->sp < 2) return -1;
-                Value value = f->stack[--f->sp];
-                f->sp--;
-                if (desc && strstr(desc, "Ljava/lang/String;")) {
-                    const char *text = value_as_string(vm, &value);
-                    if (!text) return -1;
-                    printf("%s\n", text);
-                } else {
-                    int32_t x;
-                    if (value_as_int(&value, &x)) return -1;
-                    if (desc && strstr(desc, "(Z)")) printf("%s\n", x ? "true" : "false");
-                    else printf("%d\n", x);
+                if (strcmp(name, "println") == 0) {
+                    if (f->sp < 2) return -1;
+                    Value value = f->stack[--f->sp];
+                    f->sp--;
+                    if (desc && strstr(desc, "Ljava/lang/String;")) {
+                        const char *text = value_as_string(vm, &value);
+                        if (!text) return -1;
+                        printf("%s\n", text);
+                    } else {
+                        int32_t x;
+                        if (value_as_int(&value, &x)) return -1;
+                        if (desc && strstr(desc, "(Z)")) printf("%s\n", x ? "true" : "false");
+                        else printf("%d\n", x);
+                    }
+                    break;
                 }
+                if (!desc || !owner || !vm->loader) return -1;
+                LoadedClass *lc = cl_load(vm->loader, owner);
+                if (!lc) return -1;
+                if (ensure_initialized(vm, lc) != 0) return -1;
+                const MethodInfo *callee = cf_find_method(&lc->cf, name, desc);
+                if (!callee || !callee->code) {
+                    fprintf(stderr, "csgv: unknown virtual method %s.%s\n",
+                            owner, name);
+                    return -1;
+                }
+                if (callee->access_flags & ACC_STATIC) {
+                    fprintf(stderr, "csgv: invokevirtual on static method %s.%s\n",
+                            owner, name);
+                    return -1;
+                }
+                int argc = desc_arg_count(desc);
+                if (f->sp < argc + 1) return -1;
+                if (vm->frame_count >= FRAME_CAP) {
+                    fprintf(stderr, "csgv: call stack overflow\n");
+                    return -1;
+                }
+                Frame nf;
+                memset(&nf, 0, sizeof(nf));
+                for (int i = argc - 1; i >= 0; i--) nf.locals[i + 1] = f->stack[--f->sp];
+                nf.locals[0] = f->stack[--f->sp];
+                nf.sp = 0;
+                nf.method = callee;
+                nf.clazz = &lc->cf;
+                nf.code = callee->code;
+                nf.code_len = callee->code_len;
+                nf.pc = 0;
+                vm->frames[vm->frame_count++] = nf;
                 break;
             }
             case 0xb7: { /* invokespecial */

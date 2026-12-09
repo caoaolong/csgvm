@@ -8,9 +8,9 @@
       "program": "${workspaceFolder}/build/csgc",
       "args": [
         "--class",
-        "tests/HelloWorld.java",
+        "tests\\cases\\instance_method.java",
         "-o",
-        "build/HelloWorld.class"
+        "build\\instance_method.class"
       ],
       "stopAtEntry": false,
       "cwd": "${workspaceFolder}",
@@ -25,7 +25,7 @@
       "request": "launch",
       "program": "${workspaceFolder}/build/csgv",
       "args": [
-        "build/HelloWorld.class",
+        "build\\instance_method.class",
         "--trace"
       ],
       "stopAtEntry": false,

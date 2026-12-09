@@ -6,10 +6,8 @@
 
 #ifdef _WIN32
 #define PATH_SEP '\\'
-#define CP_SEP ';'
 #else
 #define PATH_SEP '/'
-#define CP_SEP ':'
 #endif
 
 struct ClassLoader {
@@ -33,12 +31,39 @@ int cl_is_bootstrap_name(const char *binary_name) {
     return strncmp(binary_name, "java/", 5) == 0;
 }
 
-static int is_cp_sep(char c) {
-#ifdef _WIN32
-    return c == ';';
-#else
-    return c == ':' || c == ';';
-#endif
+/* 判断 p 处是否为 classpath 条目分隔符。
+ * ';' 恒为分隔符；':' 通常也是，但 "D:" 这类盘符后的冒号不是。
+ * 不能只靠 _WIN32 分支：Cygwin gcc 不定义 _WIN32，会把 "D:/csgvm" 拆成 "D" 与
+ * "/csgvm"；按盘符识别则与平台无关，同时保留 POSIX 用 ':' 分隔多目录的能力。 */
+static int is_cp_sep(const char *entry, const char *p) {
+    if (*p == ';') return 1;
+    if (*p != ':') return 0;
+    if (p == entry + 1 &&
+        ((entry[0] >= 'A' && entry[0] <= 'Z') ||
+         (entry[0] >= 'a' && entry[0] <= 'z')))
+        return 0;
+    return 1;
+}
+
+/* 静默读文件（探测 classpath 时不 perror） */
+static uint8_t *read_file_quiet(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long n = ftell(f);
+    if (n < 0) { fclose(f); return NULL; }
+    rewind(f);
+    uint8_t *p = malloc((size_t)n + 1);
+    if (!p) { fclose(f); return NULL; }
+    if (fread(p, 1, (size_t)n, f) != (size_t)n) {
+        free(p);
+        fclose(f);
+        return NULL;
+    }
+    p[n] = 0;
+    fclose(f);
+    if (out_len) *out_len = (size_t)n;
+    return p;
 }
 
 static void free_roots(ClassLoader *cl) {
@@ -60,12 +85,12 @@ ClassLoader *cl_create(const char *classpath) {
         return NULL;
     }
     const char *p = cp;
-    /* 根据分号拆分classpath，得到加载类的根目录列表 */
+    /* 按输入约定拆分 classpath，得到加载类的根目录列表 */
     while (*p) {
-        while (*p && is_cp_sep(*p)) p++;
+        while (*p == ';' || *p == ':') p++;
         if (!*p) break;
         const char *start = p;
-        while (*p && !is_cp_sep(*p)) p++;
+        while (*p && !is_cp_sep(start, p)) p++;
         size_t n = (size_t)(p - start);
         while (n > 0 && (start[n - 1] == '/' || start[n - 1] == '\\')) n--;
         if (n == 0) continue;
@@ -136,7 +161,7 @@ int cl_find_class_file(const char *classpath, const char *binary_name,
         }
         memcpy(path_buf + at, ".class", 7);
         size_t len = 0;
-        uint8_t *data = read_file(path_buf, &len);
+        uint8_t *data = read_file_quiet(path_buf, &len);
         if (data) {
             free(data);
             found = 0;
@@ -145,27 +170,6 @@ int cl_find_class_file(const char *classpath, const char *binary_name,
     }
     cl_free(tmp);
     return found;
-}
-
-/* 静默读文件（探测 classpath 时不 perror） */
-static uint8_t *read_file_quiet(const char *path, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long n = ftell(f);
-    if (n < 0) { fclose(f); return NULL; }
-    rewind(f);
-    uint8_t *p = malloc((size_t)n + 1);
-    if (!p) { fclose(f); return NULL; }
-    if (fread(p, 1, (size_t)n, f) != (size_t)n) {
-        free(p);
-        fclose(f);
-        return NULL;
-    }
-    p[n] = 0;
-    fclose(f);
-    if (out_len) *out_len = (size_t)n;
-    return p;
 }
 
 /* 对读入的类进行定义解析和缓存登记 */

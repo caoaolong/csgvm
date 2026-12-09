@@ -78,6 +78,14 @@ static int locals_find(IrLocals *l, const char *name) {
     return -1;
 }
 
+static IrExpr *this_local_expr(Lower *L, int line, int col) {
+    IrExpr *n = new_ir(EX_LOCAL);
+    if (!n) { fail_at(L, line, col, "out of memory"); return NULL; }
+    n->u.slot = L->method->locals.base;
+    n->local_type = TY_OBJECT;
+    return n;
+}
+
 static int locals_add(Lower *L, const char *name, IrType type, int line, int col) {
     IrLocals *l = &L->method->locals;
     /* 同作用域重定义已由 sema 拒绝；此处只分配 slot */
@@ -133,7 +141,21 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
         }
         case AST_EX_NAME: {
             /* 名字合法性由 sema resolve 保证 */
-            if (e->u.name.is_field) {
+            if (e->u.name.is_field == 2) {
+                IrExpr *obj = this_local_expr(L, e->line, e->col);
+                if (!obj) return NULL;
+                IrExpr *n = new_ir(EX_FIELD);
+                if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+                n->u.field.object = obj;
+                n->u.field.name = dup_text(e->u.name.name);
+                n->u.field.type = map_type(e->ty);
+                if (!n->u.field.name) {
+                    fail_at(L, e->line, e->col, "out of memory");
+                    return NULL;
+                }
+                return n;
+            }
+            if (e->u.name.is_field == 1) {
                 IrExpr *n = new_ir(EX_STATIC);
                 if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
                 n->u.field.object = NULL;
@@ -224,6 +246,10 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             }
             n->u.call.args = NULL;
             n->u.call.arg_count = 0;
+            if (e->u.call.receiver) {
+                n->u.call.receiver = lower_expr(L, e->u.call.receiver);
+                if (!n->u.call.receiver) return NULL;
+            }
             if (e->u.call.arg_count > 0) {
                 n->u.call.args = calloc((size_t)e->u.call.arg_count, sizeof(IrExpr *));
                 if (!n->u.call.args) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
@@ -450,7 +476,21 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
         case AST_ST_ASSIGN: {
             IrExpr *e = lower_expr(L, s->expr);
             if (!e) return -1;
-            if (s->name_is_field) {
+            if (s->name_is_field == 2) {
+                IrExpr *obj = this_local_expr(L, s->line, s->col);
+                if (!obj) return -1;
+                out->kind = ST_FIELD_STORE;
+                out->object = obj;
+                out->field_name = dup_text(s->name);
+                out->type = map_type(s->type);
+                out->expr = e;
+                if (!out->field_name) {
+                    fail_at(L, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                return 0;
+            }
+            if (s->name_is_field == 1) {
                 out->kind = ST_STATIC_STORE;
                 out->field_name = dup_text(s->name);
                 out->type = map_type(s->type);
@@ -567,6 +607,7 @@ static int lower_method(Lower *L, const AstMethod *am, IrMethod *m) {
     m->line = am->line;
     m->col = am->col;
     m->return_type = map_type(am->return_type);
+    m->is_static = am->is_static;
 
     if (am->param_count > 0) {
         m->params = calloc((size_t)am->param_count, sizeof(IrParam));
@@ -586,20 +627,32 @@ static int lower_method(Lower *L, const AstMethod *am, IrMethod *m) {
     }
 
     m->locals.base = 0;
-    m->locals.count = m->param_count;
-    m->locals.max_count = m->param_count;
-    m->locals.cap = m->param_count;
-    if (m->param_count > 0) {
-        m->locals.names = calloc((size_t)m->param_count, sizeof(char *));
-        m->locals.types = calloc((size_t)m->param_count, sizeof(IrType));
-        if (!m->locals.names || !m->locals.types) {
+    int local_slots = am->param_count + (am->is_static ? 0 : 1);
+    m->locals.count = local_slots;
+    m->locals.max_count = local_slots;
+    m->locals.cap = local_slots > 0 ? local_slots : 1;
+    m->locals.names = calloc((size_t)m->locals.cap, sizeof(char *));
+    m->locals.types = calloc((size_t)m->locals.cap, sizeof(IrType));
+    if (!m->locals.names || !m->locals.types) {
+        fail_at(L, am->line, am->col, "out of memory");
+        return -1;
+    }
+    int slot = 0;
+    if (!am->is_static) {
+        m->locals.names[slot] = dup_text("this");
+        if (!m->locals.names[slot]) {
             fail_at(L, am->line, am->col, "out of memory");
             return -1;
         }
-        for (int i = 0; i < m->param_count; i++) {
-            m->locals.names[i] = dup_text(m->params[i].name);
-            m->locals.types[i] = m->params[i].type;
+        m->locals.types[slot++] = TY_OBJECT;
+    }
+    for (int i = 0; i < m->param_count; i++) {
+        m->locals.names[slot] = dup_text(m->params[i].name);
+        if (!m->locals.names[slot]) {
+            fail_at(L, am->line, am->col, "out of memory");
+            return -1;
         }
+        m->locals.types[slot++] = m->params[i].type;
     }
 
     L->method = m;
@@ -670,6 +723,7 @@ int lower_program(const AstProgram *ast, IrProgram *out) {
         memset(cm, 0, sizeof(*cm));
         cm->name = dup_text("<clinit>");
         cm->return_type = TY_VOID;
+        cm->is_static = 1;
         if (!cm->name) {
             free(L.marks);
             return -1;
@@ -712,7 +766,22 @@ int lower_program(const AstProgram *ast, IrProgram *out) {
         memset(im, 0, sizeof(*im));
         im->name = dup_text("<init>");
         im->return_type = TY_VOID;
+        im->is_static = 0;
         im->locals.max_count = 1;
+        im->locals.count = 1;
+        im->locals.cap = 1;
+        im->locals.names = calloc(1, sizeof(char *));
+        im->locals.types = calloc(1, sizeof(IrType));
+        if (!im->locals.names || !im->locals.types) {
+            free(L.marks);
+            return -1;
+        }
+        im->locals.names[0] = dup_text("this");
+        im->locals.types[0] = TY_OBJECT;
+        if (!im->locals.names[0]) {
+            free(L.marks);
+            return -1;
+        }
         if (!im->name) {
             free(L.marks);
             return -1;

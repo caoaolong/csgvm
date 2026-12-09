@@ -147,6 +147,9 @@ static cJSON *expr_to_json(const IrExpr *e) {
             if (e->u.call.owner) {
                 cJSON_AddStringToObject(o, "owner", e->u.call.owner);
             }
+            if (e->u.call.receiver) {
+                add_expr(o, "receiver", e->u.call.receiver);
+            }
             cJSON_AddStringToObject(o, "name", safe(e->u.call.name));
             if (e->u.call.desc) {
                 cJSON_AddStringToObject(o, "desc", e->u.call.desc);
@@ -254,11 +257,13 @@ static cJSON *method_to_json(const IrMethod *m) {
     cJSON_AddNumberToObject(o, "line", m->line);
     cJSON_AddNumberToObject(o, "col", m->col);
     cJSON_AddStringToObject(o, "return_type", type_name(m->return_type));
+    cJSON_AddBoolToObject(o, "is_static", m->is_static ? 1 : 0);
 
     cJSON *params = cJSON_CreateArray();
     for (int i = 0; i < m->param_count && m->params; i++) {
         cJSON *p = cJSON_CreateObject();
-        cJSON_AddNumberToObject(p, "slot", m->locals.base + i);
+        int param_slot = m->locals.base + i + (m->is_static ? 0 : 1);
+        cJSON_AddNumberToObject(p, "slot", param_slot);
         cJSON_AddStringToObject(p, "name", safe(m->params[i].name));
         cJSON_AddStringToObject(p, "type", type_name(m->params[i].type));
         push_item(params, p);

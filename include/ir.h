@@ -82,6 +82,7 @@ struct IrExpr {
             char *owner;      /* 限定类名，NULL 表示本类 */
             char *name;
             char *desc;       /* 方法描述符 */
+            IrExpr *receiver; /* 实例调用接收者 */
             IrExpr **args;
             int arg_count;
         } call;
@@ -151,6 +152,7 @@ typedef struct {
     IrType return_type;
     IrParam *params;
     int param_count;
+    int is_static;
     IrLocals locals;
     IrStmt *stmts;
     int stmt_count;

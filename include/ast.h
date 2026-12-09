@@ -65,7 +65,7 @@ struct AstExpr {
         char *string;       /* 已解码的字符串字面量 */
         struct {
             char *name;
-            int is_field;   /* sema：1=本类静态字段，0=局部变量 */
+            int is_field;   /* sema：0=局部，1=静态字段，2=实例字段（简单名） */
         } name;             /* AST_EX_NAME */
         struct { AstBinOp op; AstExpr *lhs, *rhs; } bin;
         struct { AstCmpOp op; AstExpr *lhs, *rhs; } cmp;
@@ -75,6 +75,7 @@ struct AstExpr {
             char *owner;      /* 限定类名，NULL 表示本类 */
             char *name;
             char *desc;       /* 方法描述符，sema 填写 */
+            AstExpr *receiver; /* 显式接收者；NULL 表示无 */
             AstExpr **args;
             int arg_count;
         } call;
@@ -110,7 +111,7 @@ struct AstStmt {
     int col;
     AstType type;         /* DECL / ASSIGN / ARRAY_STORE 的声明或目标元素类型 */
     char *name;           /* DECL / ASSIGN / ARRAY_STORE 的目标名字 */
-    int name_is_field;    /* ASSIGN：1=静态字段，0=局部变量（sema 填写） */
+    int name_is_field;    /* ASSIGN：0=局部，1=静态字段，2=实例字段（sema 填写） */
     AstExpr *expr;        /* 右值 / 条件 / return / print / call */
     AstExpr *index;       /* ARRAY_STORE 下标 */
     AstExpr *object;      /* FIELD_STORE 接收者 */
@@ -135,6 +136,7 @@ typedef struct {
     AstType return_type;
     AstParam *params;
     int param_count;
+    int is_static;        /* 1=static 方法，0=实例方法 */
     AstBlock body;
 } AstMethod;
 

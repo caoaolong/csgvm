@@ -306,6 +306,15 @@ static void invokespecial_cb(void *ctx, Buffer *code, const char *owner,
     buf_u2(code, ref);
 }
 
+static void invokevirtual_cb(void *ctx, Buffer *code, const char *owner,
+                             const char *name, const char *desc) {
+    CgCtx *c = ctx;
+    if (!owner || !name || !desc) return;
+    uint16_t ref = cp_methodref(c->cp, c->n, owner, name, desc);
+    buf_u1(code, 0xb6);
+    buf_u2(code, ref);
+}
+
 static void getfield_cb(void *ctx, Buffer *code, const char *owner,
                         const char *name, const char *desc) {
     CgCtx *c = ctx;
@@ -386,6 +395,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     env.putstatic_field = putstatic_field_cb;
     env.new_object = new_object_cb;
     env.invokespecial = invokespecial_cb;
+    env.invoke_virtual = invokevirtual_cb;
     env.getfield = getfield_cb;
     env.putfield = putfield_cb;
 
@@ -408,6 +418,12 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             int loc = m->locals.max_count > m->locals.count
                           ? m->locals.max_count : m->locals.count;
             if (loc < 1) loc = 1;
+            mlocals[i] = (uint16_t)loc;
+        } else if (!m->is_static) {
+            int loc = m->locals.max_count > m->locals.count
+                          ? m->locals.max_count : m->locals.count;
+            int need = 1 + m->param_count;
+            if (loc < need) loc = need;
             mlocals[i] = (uint16_t)loc;
         } else {
             mlocals[i] = (uint16_t)(m->locals.base +
@@ -443,9 +459,9 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         const IrMethod *m = &p->methods[i];
         IrType *entry = NULL;
         int entry_count = m->param_count;
-        if (m->name && strcmp(m->name, "<init>") == 0) {
-            entry_count = 1;
-            entry = malloc(sizeof(*entry));
+        if ((m->name && strcmp(m->name, "<init>") == 0) || !m->is_static) {
+            entry_count = 1 + m->param_count;
+            entry = malloc((size_t)entry_count * sizeof(*entry));
             if (!entry) {
                 for (int j = 0; j < count; j++) {
                     buf_free(&codes[j]);
@@ -457,6 +473,9 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                 return -1;
             }
             entry[0] = TY_OBJECT;
+            for (int k = 0; k < m->param_count; k++) {
+                entry[k + 1] = m->params[k].type;
+            }
         } else if (m->param_count > 0) {
             entry = malloc((size_t)m->param_count * sizeof(*entry));
             if (!entry) {
@@ -571,11 +590,13 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     }
 
     for (int i = 0; i < p->method_count; i++) {
-        uint16_t acc = ACC_PUBLIC | ACC_STATIC;
+        uint16_t acc = ACC_PUBLIC;
         if (p->methods[i].name && strcmp(p->methods[i].name, "<clinit>") == 0) {
             acc = ACC_STATIC;
         } else if (p->methods[i].name && strcmp(p->methods[i].name, "<init>") == 0) {
             acc = ACC_PUBLIC;
+        } else if (p->methods[i].is_static) {
+            acc |= ACC_STATIC;
         }
         emit_method(out, acc, mname[i], mdesc[i], code_attr,
                     mstack[i], mlocals[i], codes[i].data, (uint16_t)codes[i].len,

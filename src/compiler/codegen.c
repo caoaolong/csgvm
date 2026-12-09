@@ -139,9 +139,10 @@ int cg_expr_stack(const IrExpr *e) {
             return left > seq ? left : seq;
         }
         case EX_CALL: {
-            int max = 0;
+            int max = e->u.call.receiver ? cg_expr_stack(e->u.call.receiver) : 0;
             for (int i = 0; i < e->u.call.arg_count; i++) {
-                int depth = cg_expr_stack(e->u.call.args[i]) + i;
+                int depth = cg_expr_stack(e->u.call.args[i]) + i +
+                            (e->u.call.receiver ? 1 : 0);
                 if (depth > 255) depth = 255;
                 if (depth > max) max = depth;
             }
@@ -359,6 +360,9 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             break;
         case EX_CALL: {
             /* 方法存在性与描述符已由 sema 核定 */
+            if (e->u.call.receiver) {
+                emit_expr(e->u.call.receiver, code, env, method);
+            }
             for (int i = 0; i < e->u.call.arg_count; i++) {
                 emit_expr(e->u.call.args[i], code, env, method);
             }
@@ -366,8 +370,13 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                 const char *owner = e->u.call.owner
                                         ? e->u.call.owner
                                         : env->program->class_name;
-                env->invoke_static(env->opaque, code, owner, e->u.call.name,
-                                   e->u.call.desc);
+                if (e->u.call.receiver && env->invoke_virtual) {
+                    env->invoke_virtual(env->opaque, code, owner, e->u.call.name,
+                                        e->u.call.desc);
+                } else {
+                    env->invoke_static(env->opaque, code, owner, e->u.call.name,
+                                       e->u.call.desc);
+                }
             }
             break;
         }
