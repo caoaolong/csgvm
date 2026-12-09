@@ -13,15 +13,22 @@
     编译的被依赖类（Util 之于 CallUtil），第一遍失败的用例在第二遍重试。
     编译与运行都把用例所在目录作为 -cp。
 
+    -Jdk 开关（默认关闭）：对带 .out 的用例额外用 java -Xverify:all 跑一遍
+    csgc 的产物，并比对 stdout。csgv 不做字节码校验，只有真实校验器能发现
+    StackMapTable 之类的问题；缺 java 时该开关自动跳过。
+
     用法：
         powershell -NoProfile -ExecutionPolicy Bypass -File tests/test.ps1
         powershell ... -File tests/test.ps1 -Filter 'array_*'
+        powershell ... -File tests/test.ps1 -Jdk
         make test
 #>
 [CmdletBinding()]
 param(
     # 只跑名字匹配该通配符的用例，默认全部
-    [string]$Filter = '*'
+    [string]$Filter = '*',
+    # 额外用 JDK 的校验器验证 csgc 产物
+    [switch]$Jdk
 )
 
 Set-StrictMode -Version Latest
@@ -154,6 +161,19 @@ catch {
     exit 1
 }
 
+# JDK 校验是可选的：找不到 java 就关掉开关，不阻塞常规回归
+$java = $null
+if ($Jdk) {
+    $found = Get-Command java -ErrorAction SilentlyContinue
+    if ($found) {
+        $java = $found.Source
+    }
+    else {
+        Write-Output '未找到 java，-Jdk 校验跳过'
+        $Jdk = $false
+    }
+}
+
 if (-not (Test-Path -LiteralPath $CaseDir -PathType Container)) {
     throw "找不到用例目录：$CaseDir"
 }
@@ -165,7 +185,8 @@ $groups = @(Get-ChildItem -LiteralPath $CaseDir -Recurse -File -Filter *.java |
 
 if ($groups.Count -eq 0) { throw "用例目录里没有 .java：$CaseDir" }
 
-Write-Output "csgvm 回归测试`n"
+$mode = if ($Jdk) { '（含 JDK 校验）' } else { '' }
+Write-Output "csgvm 回归测试$mode`n"
 
 foreach ($group in $groups) {
     $dir = $group.Name
@@ -233,11 +254,47 @@ foreach ($group in $groups) {
         }
 
         # 3) 反汇编门禁：csgp 读不了自己的产物，说明 class 文件写坏了
-        $dump = Invoke-Native -Exe $csgp -ArgumentList @($classPath, '-c')
+        $dumpArgs = @($classPath, '-c')
+        if ($Jdk) { $dumpArgs = @($classPath, '-c', '-v') }
+        $dump = Invoke-Native -Exe $csgp -ArgumentList $dumpArgs
         if ($dump.ExitCode -ne 0) {
             Write-Fail $name 'csgp 反汇编失败'
             Write-Lines $dump.StdErr
             continue
+        }
+
+        # 3b) JDK 校验：csgv 不校验字节码，只有真实校验器能发现 StackMapTable 问题
+        if ($Jdk -and (Test-Path -LiteralPath $outFile)) {
+            $binary = $null
+            foreach ($line in ($dump.StdOut -split "`r?`n")) {
+                if ($line -match '^\s*this class:\s*(\S+)\s*$') { $binary = $Matches[1]; break }
+            }
+            if (-not $binary) {
+                Write-Fail $name 'Jdk: 无法从 csgp 输出取到类名'
+                continue
+            }
+            # csgc 的产物按文件名命名（main.class），而 java 按类名加载（Main）。
+            # Windows 大小写不敏感会掩盖这个差异，所以统一复制成 <类名>.class
+            # 到独立目录，避免与源文件同名时互相覆盖。
+            $jdkDir = Join-Path $outDir '_jdk'
+            New-Item -ItemType Directory -Path $jdkDir -Force | Out-Null
+            Copy-Item -LiteralPath $classPath -Destination (Join-Path $jdkDir "$binary.class") -Force
+            $sep = [System.IO.Path]::PathSeparator
+            $jc = Invoke-Native -Exe $java -ArgumentList @(
+                '-Xverify:all', '-Duser.language=en', '-Duser.country=US',
+                '-cp', "$jdkDir$sep$outDir", $binary)
+            if ($jc.ExitCode -ne 0) {
+                Write-Fail $name 'Jdk: 产物未通过 java -Xverify:all'
+                Write-Lines $jc.StdErr
+                continue
+            }
+            $want = Get-Normalized (Get-Content -LiteralPath $outFile -Raw -Encoding UTF8)
+            $got = Get-Normalized $jc.StdOut
+            if ($want -ne $got) {
+                Write-Fail $name 'Jdk: 输出与期望不一致'
+                Write-Diff -Want $want -Got $got
+                continue
+            }
         }
 
         # 4) 无运行期期望：只验证编译（工具类没有 main，跑不了）
