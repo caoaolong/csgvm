@@ -151,8 +151,17 @@ int cg_expr_stack(const IrExpr *e) {
             return max > 0 ? max : 1;
         }
         case EX_STATIC:
-        case EX_NEW:
             return 1;
+        case EX_NEW: {
+            /* new + dup 之后逐个压入实参 */
+            int depth = 2;
+            for (int i = 0; i < e->u.new_object.arg_count; i++) {
+                int d = depth + cg_expr_stack(e->u.new_object.args[i]);
+                if (d > 255) d = 255;
+                if (d > depth) depth = d;
+            }
+            return depth;
+        }
         case EX_FIELD:
             return cg_expr_stack(e->u.field.object);
         case EX_NEW_ARRAY:
@@ -196,6 +205,15 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
             int base = cg_expr_stack(s->object);
             int with_value = base + cg_expr_stack(s->expr);
             if (with_value > depth) depth = with_value;
+        }
+        if (s->kind == ST_CTOR_CALL) {
+            int cur = 1;                 /* aload_0 */
+            if (cur > depth) depth = cur;
+            for (int i = 0; i < s->arg_count; i++) {
+                cur += cg_expr_stack(s->args[i]);
+                if (cur > 255) cur = 255;
+                if (cur > depth) depth = cur;
+            }
         }
         if (s->kind == ST_IF || s->kind == ST_WHILE || s->kind == ST_BLOCK) {
             int body = cg_stmts_stack(s->then_block.items, s->then_block.count);
@@ -453,12 +471,25 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                                         : e->u.call.owner
                                               ? e->u.call.owner
                                               : env->program->class_name;
-                if (e->u.call.receiver && env->invoke_virtual) {
-                    env->invoke_virtual(env->opaque, code, owner, e->u.call.name,
-                                        e->u.call.desc);
-                } else {
-                    env->invoke_static(env->opaque, code, owner, e->u.call.name,
-                                       e->u.call.desc);
+                /* 三条 invoke* 指令的语义差别正是 JVM 分派模型的全部：
+                   virtual 走接收者实际类，special 静态绑定，static 无接收者 */
+                switch (e->u.call.invoke_kind) {
+                    case IR_CALL_STATIC:
+                        env->invoke_static(env->opaque, code, owner, e->u.call.name,
+                                           e->u.call.desc);
+                        break;
+                    case IR_CALL_SPECIAL:
+                        if (env->invokespecial) {
+                            env->invokespecial(env->opaque, code, owner,
+                                               e->u.call.name, e->u.call.desc);
+                        }
+                        break;
+                    default:
+                        if (env->invoke_virtual) {
+                            env->invoke_virtual(env->opaque, code, owner,
+                                                e->u.call.name, e->u.call.desc);
+                        }
+                        break;
                 }
             }
             break;
@@ -492,12 +523,16 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             break;
         case EX_NEW:
             /* new 的类是操作数，不再是「本类」：多类编译单元下必须用声明的那个类 */
-            if (env->new_object && e->u.new_cls) {
-                env->new_object(env->opaque, code, e->u.new_cls);
+            if (env->new_object && e->u.new_object.cls) {
+                env->new_object(env->opaque, code, e->u.new_object.cls);
                 buf_u1(code, 0x59); /* dup */
+                for (int i = 0; i < e->u.new_object.arg_count; i++) {
+                    emit_expr(e->u.new_object.args[i], code, env, method);
+                }
                 if (env->invokespecial) {
-                    env->invokespecial(env->opaque, code, e->u.new_cls,
-                                       "<init>", "()V");
+                    env->invokespecial(env->opaque, code, e->u.new_object.cls, "<init>",
+                                       e->u.new_object.desc ? e->u.new_object.desc
+                                                            : "()V");
                 }
             }
             break;
@@ -643,6 +678,18 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
         case ST_BLOCK:
             emit_stmts(s->then_block.items, s->then_block.count, code, env, method);
             break;
+        case ST_CTOR_CALL: {
+            buf_u1(code, 0x2a); /* aload_0：此刻的 this 还是「未初始化」的 */
+            for (int i = 0; i < s->arg_count; i++) {
+                emit_expr(s->args[i], code, env, method);
+            }
+            if (env->invokespecial && s->ctor_owner && s->ctor_desc) {
+                /* JVMS 4.10.1.9：未初始化对象的 <init> 只能指向本类或直接父类 */
+                env->invokespecial(env->opaque, code, s->ctor_owner, "<init>",
+                                   s->ctor_desc);
+            }
+            break;
+        }
         case ST_ARRAY_STORE: {
             IrType arr = cg_expr_type(s->array, env->program, method);
             emit_expr(s->array, code, env, method);
@@ -673,15 +720,7 @@ static void emit_stmts(const IrStmt *stmts, int count, Buffer *code,
 
 void cg_emit_stmts(const IrMethod *method, Buffer *code, const CgEnv *env) {
     if (!method) return;
-    if (method->name && strcmp(method->name, "<init>") == 0) {
-        buf_u1(code, 0x2a); /* aload_0 */
-        if (env->invokespecial) {
-            /* JVMS 4.10.1.9：未初始化对象的 <init> 只能指向本类或直接父类 */
-            const char *super_name = (env->program && env->program->super_name)
-                                         ? env->program->super_name
-                                         : "java/lang/Object";
-            env->invokespecial(env->opaque, code, super_name, "<init>", "()V");
-        }
-    }
+    /* 构造器链（super()/this(...)）已经是 IR 里的第一条语句，这里不再插 prologue；
+       这正是 javac 的做法：<init> 的字节码由 Lower 完整给出。 */
     emit_stmts(method->stmts, method->stmt_count, code, env, method);
 }

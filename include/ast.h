@@ -5,6 +5,25 @@
 #include <stdint.h>
 #include <string.h>
 
+/* 成员访问级别（JLS 6.6）。本工程没有 package 声明，所有类同属默认包，
+   因此 PACKAGE 与 PROTECTED 的「同包可见」分支总是成立；保留完整四种取值
+   是为了让检查逻辑与 JLS 6.6.1/6.6.2 一一对应，将来引入包时无需改结构。 */
+typedef enum {
+    AST_ACCESS_PACKAGE = 0,   /* 无修饰符：包内可见 */
+    AST_ACCESS_PUBLIC,
+    AST_ACCESS_PROTECTED,
+    AST_ACCESS_PRIVATE
+} AstAccess;
+
+/* 调用指令的语义（JVMS 6.5 的三条 invoke*）：
+   VIRTUAL 走接收者实际类的动态分派，SPECIAL 静态绑定（super/private/<init>），
+   STATIC 走 invokestatic。取值与 IrCallKind 对齐。 */
+typedef enum {
+    AST_CALL_VIRTUAL = 0,
+    AST_CALL_SPECIAL = 1,
+    AST_CALL_STATIC = 2
+} AstCallKind;
+
 /* 源码级类型种类；取值与 IrType 对齐，便于 Lower 直接转换 */
 typedef enum {
     AST_TY_VOID,
@@ -85,8 +104,9 @@ typedef enum {
     AST_EX_NEW_ARRAY,
     AST_EX_ARRAY_LOAD,
     AST_EX_ARRAY_LENGTH,
-    AST_EX_NEW_OBJECT,     /* new Foo()：类型见 e->ty */
-    AST_EX_FIELD           /* obj.field 实例字段读取 */
+    AST_EX_NEW_OBJECT,     /* new Foo(args)：载荷见 u.new_object */
+    AST_EX_FIELD,          /* obj.field 实例字段读取 */
+    AST_EX_SUPER           /* super：以父类类型看待的 this，用于 super.m() */
 } AstExprKind;
 
 typedef struct AstExpr AstExpr;
@@ -114,8 +134,15 @@ struct AstExpr {
             AstExpr *receiver; /* 显式接收者；NULL 表示无 */
             AstExpr **args;
             int arg_count;
+            int invoke_kind;  /* AstCallKind，sema 填写 */
         } call;
         struct { AstTypeRef elem_type; AstExpr *size; } new_array;
+        struct {
+            char *cls;        /* 被实例化的类 */
+            char *desc;       /* 构造器描述符，sema 按实参选定后填写 */
+            AstExpr **args;
+            int arg_count;
+        } new_object;
         struct { AstExpr *array; AstExpr *index; } at;
         struct {
             AstExpr *object;
@@ -136,7 +163,8 @@ typedef enum {
     AST_ST_BLOCK,
     AST_ST_EXPR,
     AST_ST_ARRAY_STORE,
-    AST_ST_FIELD_STORE     /* obj.field = expr */
+    AST_ST_FIELD_STORE,    /* obj.field = expr */
+    AST_ST_CTOR_CALL       /* 显式构造器调用 super(...) / this(...)，必须是构造器首句 */
 } AstStmtKind;
 
 typedef struct AstStmt AstStmt;
@@ -156,6 +184,12 @@ struct AstStmt {
     AstExpr *expr;        /* 右值 / 条件 / return / print / call */
     AstExpr *index;       /* ARRAY_STORE 下标 */
     AstExpr *object;      /* FIELD_STORE 接收者 */
+    /* AST_ST_CTOR_CALL：super(...) 或 this(...) */
+    int is_super;         /* 1=super(...)，0=this(...) */
+    AstExpr **args;       /* 构造器实参，所有权随 AST 统一释放 */
+    int arg_count;
+    char *ctor_owner;     /* sema 解析出的目标类 */
+    char *ctor_desc;      /* sema 选定的构造器描述符 */
     AstBlock then_block;
     AstBlock else_block;
     /* AST_ST_FOR */
@@ -178,7 +212,8 @@ typedef struct {
     AstParam *params;
     int param_count;
     int is_static;        /* 1=static 方法，0=实例方法 */
-    int is_public;
+    int is_ctor;          /* 1=构造器：名字存为 "<init>"、返回 void */
+    int access;           /* AstAccess */
     AstBlock body;
 } AstMethod;
 
@@ -188,7 +223,7 @@ typedef struct {
     int col;
     AstTypeRef type;
     int is_static;        /* 1=static 字段，0=实例字段 */
-    int is_public;
+    int access;           /* AstAccess */
     AstExpr *init;        /* 可选初始化表达式 */
 } AstField;
 

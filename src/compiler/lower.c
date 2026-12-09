@@ -340,6 +340,14 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             return n;
         }
         case AST_EX_NEG: {
+            /* 字面量取负在编译期折叠：javac 也是这样把 -1 落成 iconst_m1 */
+            if (e->u.operand && e->u.operand->kind == AST_EX_INT) {
+                IrExpr *n = new_ir(EX_INT);
+                if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+                n->u.int_value =
+                    (int32_t)(0u - (uint32_t)e->u.operand->u.int_value);
+                return n;
+            }
             IrExpr *op = lower_expr(L, e->u.operand);
             if (!op) return NULL;
             IrExpr *n = new_ir(EX_NEG);
@@ -401,6 +409,7 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                                        ? dup_text(e->u.call.decl_owner) : NULL;
             n->u.call.name = dup_text(e->u.call.name);
             n->u.call.desc = e->u.call.desc ? dup_text(e->u.call.desc) : NULL;
+            n->u.call.invoke_kind = e->u.call.invoke_kind;
             if (!n->u.call.name || (e->u.call.owner && !n->u.call.owner) ||
                 (e->u.call.desc && !n->u.call.desc)) {
                 fail_at(L, e->line, e->col, "out of memory");
@@ -454,11 +463,33 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
         case AST_EX_NEW_OBJECT: {
             IrExpr *n = new_ir(EX_NEW);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
-            n->u.new_cls = dup_text(e->ty.cls);
-            if (!n->u.new_cls) {
+            n->u.new_object.cls = dup_text(e->u.new_object.cls);
+            n->u.new_object.desc = e->u.new_object.desc
+                                       ? dup_text(e->u.new_object.desc) : NULL;
+            if (!n->u.new_object.cls) {
                 fail_at(L, e->line, e->col, "out of memory");
                 return NULL;
             }
+            if (e->u.new_object.arg_count > 0) {
+                n->u.new_object.args =
+                    calloc((size_t)e->u.new_object.arg_count, sizeof(IrExpr *));
+                if (!n->u.new_object.args) {
+                    fail_at(L, e->line, e->col, "out of memory");
+                    return NULL;
+                }
+                for (int i = 0; i < e->u.new_object.arg_count; i++) {
+                    n->u.new_object.args[i] = lower_expr(L, e->u.new_object.args[i]);
+                    if (!n->u.new_object.args[i]) return NULL;
+                    n->u.new_object.arg_count++;
+                }
+            }
+            return n;
+        }
+        case AST_EX_SUPER: {
+            /* super 不是值，就是一个「以父类类型看待的 this」 */
+            IrExpr *n = this_local_expr(L, e->line, e->col);
+            if (!n) return NULL;
+            n->local_type = TY_OBJECT;
             return n;
         }
         case AST_EX_FIELD: {
@@ -702,6 +733,28 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             }
             return 0;
         }
+        case AST_ST_CTOR_CALL: {
+            out->kind = ST_CTOR_CALL;
+            out->ctor_owner = dup_text(s->ctor_owner);
+            out->ctor_desc = dup_text(s->ctor_desc);
+            if (!out->ctor_owner || !out->ctor_desc) {
+                fail_at(L, s->line, s->col, "out of memory");
+                return -1;
+            }
+            if (s->arg_count > 0) {
+                out->args = calloc((size_t)s->arg_count, sizeof(IrExpr *));
+                if (!out->args) {
+                    fail_at(L, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                for (int i = 0; i < s->arg_count; i++) {
+                    out->args[i] = lower_expr(L, s->args[i]);
+                    if (!out->args[i]) return -1;
+                    out->arg_count++;
+                }
+            }
+            return 0;
+        }
         case AST_ST_ARRAY_STORE: {
             /* 数组性与元素类型已由 sema 核定，s->type 为元素类型 */
             int slot = locals_find(&L->method->locals, s->name);
@@ -771,7 +824,70 @@ static int lower_block(Lower *L, const AstBlock *in, IrBlock *out, int push_scop
     return L->failed ? -1 : 0;
 }
 
-static int lower_method(Lower *L, const AstMethod *am, IrMethod *m) {
+static int block_insert_at(IrBlock *b, int at, const IrStmt *items, int count) {
+    if (count <= 0) return 0;
+    IrStmt *tmp = realloc(b->items, (size_t)(b->count + count) * sizeof(IrStmt));
+    if (!tmp) return -1;
+    b->items = tmp;
+    if (at < b->count) {
+        memmove(&b->items[at + count], &b->items[at],
+                (size_t)(b->count - at) * sizeof(IrStmt));
+    }
+    memcpy(&b->items[at], items, (size_t)count * sizeof(IrStmt));
+    b->count += count;
+    return 0;
+}
+
+/* 实例字段的初值属于构造器：JLS 12.5 规定 super() 返回之后、构造器体
+   继续执行之前把它们按声明顺序写入。javac 也是这样把同一段代码复制进
+   每个构造器（含 this(...) 转发链里被调用的那个）。 */
+static int lower_field_inits_into(Lower *L, const AstClass *cl, IrBlock *body,
+                                  int at, int line, int col) {
+    int n = 0;
+    for (int i = 0; i < cl->field_count; i++) {
+        if (cl->fields[i].init && !cl->fields[i].is_static) n++;
+    }
+    if (n == 0) return 0;
+    IrStmt *items = calloc((size_t)n, sizeof(IrStmt));
+    if (!items) {
+        fail_at(L, line, col, "out of memory");
+        return -1;
+    }
+    int k = 0;
+    for (int i = 0; i < cl->field_count; i++) {
+        const AstField *f = &cl->fields[i];
+        if (!f->init || f->is_static) continue;
+        IrExpr *obj = this_local_expr(L, f->line, f->col);
+        IrExpr *e = lower_expr(L, f->init);
+        if (!obj || !e) {
+            free(items);
+            return -1;
+        }
+        items[k].kind = ST_FIELD_STORE;
+        items[k].object = obj;
+        items[k].field_name = dup_text(f->name);
+        items[k].type = map_type(f->type);
+        items[k].field_desc = dup_desc(f->type);
+        items[k].expr = e;
+        items[k].line = f->line;
+        items[k].col = f->col;
+        if (!items[k].field_name) {
+            free(items);
+            fail_at(L, f->line, f->col, "out of memory");
+            return -1;
+        }
+        k++;
+    }
+    if (block_insert_at(body, at, items, k) != 0) {
+        free(items);
+        fail_at(L, line, col, "out of memory");
+        return -1;
+    }
+    free(items);
+    return 0;
+}
+
+static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMethod *m) {
     memset(m, 0, sizeof(*m));
     m->name = dup_text(am->name);
     if (!m->name) {
@@ -782,6 +898,7 @@ static int lower_method(Lower *L, const AstMethod *am, IrMethod *m) {
     m->col = am->col;
     m->return_type = map_type(am->return_type);
     m->is_static = am->is_static;
+    m->access = am->access;
     m->desc = build_method_desc(am);
     if (!m->desc) {
         fail_at(L, am->line, am->col, "out of memory");
@@ -842,6 +959,21 @@ static int lower_method(Lower *L, const AstMethod *am, IrMethod *m) {
         free(body.items);
         return -1;
     }
+    /* 构造器：字段初值插在构造器调用之后。
+       JLS 12.5：走 this(...) 转发的构造器自己不跑实例初始化代码——那段代码在
+       被转发的那个构造器里执行，否则会重复初始化（javac 同样跳过）。 */
+    if (am->is_ctor) {
+        int has_ctor_call = body.count > 0 && body.items[0].kind == ST_CTOR_CALL;
+        int delegates_to_this = has_ctor_call && body.items[0].ctor_owner &&
+                                strcmp(body.items[0].ctor_owner, cl->name) == 0;
+        if (!delegates_to_this) {
+            int at = has_ctor_call ? 1 : 0;
+            if (lower_field_inits_into(L, cl, &body, at, am->line, am->col) != 0) {
+                free(body.items);
+                return -1;
+            }
+        }
+    }
     m->stmts = body.items;
     m->stmt_count = body.count;
     return 0;
@@ -858,6 +990,7 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
     out->src_name = L.src_name;
     out->class_name = dup_text(ast->name);
     out->super_name = ast->super_name ? dup_text(ast->super_name) : NULL;
+    out->is_public = ast->is_public;
     if (!out->class_name || (ast->super_name && !out->super_name)) return -1;
 
     if (ast->field_count > 0) {
@@ -872,6 +1005,7 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
             out->fields[i].type = map_type(ast->fields[i].type);
             out->fields[i].desc = dup_desc(ast->fields[i].type);
             out->fields[i].is_static = ast->fields[i].is_static;
+            out->fields[i].access = ast->fields[i].access;
             if (!out->fields[i].name) {
                 out->field_count = i;
                 free(L.marks);
@@ -881,15 +1015,13 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
         }
     }
 
-    /* 有初值的 static 字段 → 合成 <clinit>；有初值的实例字段 → 合成 <init> */
+    /* 有初值的 static 字段 → 合成 <clinit>；构造器由 sema 保证一定存在
+       （没有显式构造器时它会补一个默认的），字段初值由 lower_method 插进去 */
     int clinit_needed = 0;
-    int init_needed = 0;
     for (int i = 0; i < ast->field_count; i++) {
-        if (!ast->fields[i].init) continue;
-        if (ast->fields[i].is_static) clinit_needed = 1;
-        else init_needed = 1;
+        if (ast->fields[i].init && ast->fields[i].is_static) clinit_needed = 1;
     }
-    int extra_methods = (clinit_needed ? 1 : 0) + (init_needed ? 1 : 0);
+    int extra_methods = clinit_needed ? 1 : 0;
     int method_cap = ast->method_count + extra_methods;
     if (method_cap > 0) {
         out->methods = calloc((size_t)method_cap, sizeof(IrMethod));
@@ -944,75 +1076,9 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
         /* void 方法末尾 0xb1 由 cf_write_program 追加 */
     }
 
-    if (init_needed) {
-        IrMethod *im = &out->methods[out->method_count++];
-        memset(im, 0, sizeof(*im));
-        im->name = dup_text("<init>");
-        im->desc = dup_text("()V");
-        im->return_type = TY_VOID;
-        im->is_static = 0;
-        im->locals.max_count = 1;
-        im->locals.count = 1;
-        im->locals.cap = 1;
-        im->locals.names = calloc(1, sizeof(char *));
-        im->locals.types = calloc(1, sizeof(IrType));
-        if (!im->locals.names || !im->locals.types) {
-            free(L.marks);
-            return -1;
-        }
-        im->locals.names[0] = dup_text("this");
-        im->locals.types[0] = TY_OBJECT;
-        if (!im->locals.names[0]) {
-            free(L.marks);
-            return -1;
-        }
-        if (!im->name || !im->desc) {
-            free(L.marks);
-            return -1;
-        }
-        L.method = im;
-        IrExpr *recv = new_ir(EX_LOCAL);
-        if (!recv) {
-            free(L.marks);
-            return -1;
-        }
-        recv->u.slot = 0;
-        recv->local_type = TY_OBJECT;
-        IrStmt *stmts = calloc((size_t)ast->field_count, sizeof(IrStmt));
-        if (!stmts) {
-            free(L.marks);
-            return -1;
-        }
-        int nstmt = 0;
-        for (int i = 0; i < ast->field_count; i++) {
-            if (!ast->fields[i].init || ast->fields[i].is_static) continue;
-            IrExpr *e = lower_expr(&L, ast->fields[i].init);
-            if (!e) {
-                free(stmts);
-                free(L.marks);
-                return -1;
-            }
-            stmts[nstmt].kind = ST_FIELD_STORE;
-            stmts[nstmt].object = recv;
-            stmts[nstmt].field_name = dup_text(ast->fields[i].name);
-            stmts[nstmt].type = map_type(ast->fields[i].type);
-            stmts[nstmt].field_desc = dup_desc(ast->fields[i].type);
-            stmts[nstmt].expr = e;
-            stmts[nstmt].line = ast->fields[i].line;
-            stmts[nstmt].col = ast->fields[i].col;
-            if (!stmts[nstmt].field_name) {
-                free(stmts);
-                free(L.marks);
-                return -1;
-            }
-            nstmt++;
-        }
-        im->stmts = stmts;
-        im->stmt_count = nstmt;
-    }
-
     for (int i = 0; i < ast->method_count; i++) {
-        if (lower_method(&L, &ast->methods[i], &out->methods[out->method_count]) != 0) {
+        if (lower_method(&L, ast, &ast->methods[i],
+                         &out->methods[out->method_count]) != 0) {
             free(L.marks);
             out->method_count++;
             return -1;

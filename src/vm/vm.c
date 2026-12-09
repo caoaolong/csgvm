@@ -694,6 +694,17 @@ static LoadedClass *method_owner(Vm *vm, LoadedClass *lc, const char *name,
     return NULL;
 }
 
+/* sub 是否是 sup 的同类或子类。cl_load 按类名缓存，所以指针比较是可靠的。 */
+static int class_is_subtype(Vm *vm, LoadedClass *sub, LoadedClass *sup) {
+    int guard = 0;
+    LoadedClass *c = sub;
+    while (c && guard++ < 64) {
+        if (c == sup) return 1;
+        c = ensure_super(vm, c);
+    }
+    return 0;
+}
+
 static Obj *instance_of(Vm *vm, const Value *v, const char *opname) {
     if (v->kind == VAL_NULL) {
         fprintf(stderr, "csgv: null pointer in %s\n", opname ? opname : "instance op");
@@ -1102,16 +1113,32 @@ static int exec_loop(Vm *vm, int min_frames) {
                 break;
             }
             case 0xb4: { /* getfield */
-                if (f->pc + 2 > f->code_len || f->sp < 1 || !f->clazz) return -1;
+                if (f->pc + 2 > f->code_len || f->sp < 1 || !f->clazz ||
+                    !vm->loader) {
+                    return -1;
+                }
                 uint16_t idx = rd_u2(f->code + f->pc);
                 f->pc += 2;
                 const char *name = ref_name(f->clazz, idx);
+                const char *owner = cf_ref_class_name(f->clazz, idx);
+                if (!name || !owner) {
+                    fprintf(stderr, "csgv: bad getfield constant\n");
+                    return -1;
+                }
                 Value recv = f->stack[--f->sp];
                 Obj *inst = instance_of(vm, &recv, "getfield");
                 if (!inst || !inst->inst_class) return -1;
+                /* JVMS 5.4.3.2：字段解析从常量池点名的类开始，而不是接收者的
+                   实际类。这样 super.x 取到的才是父类那个字段（遮蔽场景）。 */
+                LoadedClass *lc = cl_load(vm->loader, owner);
+                if (!lc) return -1;
+                if (!class_is_subtype(vm, inst->inst_class, lc)) {
+                    fprintf(stderr, "csgv: getfield receiver is not a %s\n", owner);
+                    return -1;
+                }
                 LoadedClass *decl = NULL;
                 int fi = -1;
-                if (field_find_chain(vm, inst->inst_class, name, &decl, &fi) != 0 ||
+                if (field_find_chain(vm, lc, name, &decl, &fi) != 0 ||
                     field_is_static(&decl->cf, fi)) {
                     fprintf(stderr, "csgv: unknown instance field '%s'\n", name ? name : "?");
                     return -1;
@@ -1125,17 +1152,32 @@ static int exec_loop(Vm *vm, int min_frames) {
                 break;
             }
             case 0xb5: { /* putfield */
-                if (f->pc + 2 > f->code_len || f->sp < 2 || !f->clazz) return -1;
+                if (f->pc + 2 > f->code_len || f->sp < 2 || !f->clazz ||
+                    !vm->loader) {
+                    return -1;
+                }
                 uint16_t idx = rd_u2(f->code + f->pc);
                 f->pc += 2;
                 const char *name = ref_name(f->clazz, idx);
+                const char *owner = cf_ref_class_name(f->clazz, idx);
+                if (!name || !owner) {
+                    fprintf(stderr, "csgv: bad putfield constant\n");
+                    return -1;
+                }
                 Value val = f->stack[--f->sp];
                 Value recv = f->stack[--f->sp];
                 Obj *inst = instance_of(vm, &recv, "putfield");
                 if (!inst || !inst->inst_class) return -1;
+                /* 同 getfield：按点名类解析，super.x = v 才写父类那个槽 */
+                LoadedClass *lc = cl_load(vm->loader, owner);
+                if (!lc) return -1;
+                if (!class_is_subtype(vm, inst->inst_class, lc)) {
+                    fprintf(stderr, "csgv: putfield receiver is not a %s\n", owner);
+                    return -1;
+                }
                 LoadedClass *decl = NULL;
                 int fi = -1;
-                if (field_find_chain(vm, inst->inst_class, name, &decl, &fi) != 0 ||
+                if (field_find_chain(vm, lc, name, &decl, &fi) != 0 ||
                     field_is_static(&decl->cf, fi)) {
                     fprintf(stderr, "csgv: unknown instance field '%s'\n", name ? name : "?");
                     return -1;
@@ -1174,24 +1216,40 @@ static int exec_loop(Vm *vm, int min_frames) {
                     break;
                 }
                 if (!desc || !owner || !vm->loader) return -1;
-                LoadedClass *lc = cl_load(vm->loader, owner);
-                if (!lc) return -1;
-                if (ensure_initialized(vm, lc) != 0) return -1;
-                const MethodInfo *callee = NULL;
-                LoadedClass *decl = method_owner(vm, lc, name, desc, &callee);
-                if (!decl) {
+                int argc = desc_arg_count(desc);
+                if (f->sp < argc + 1) return -1;
+                /* 1) 链接期解析：常量池点名的类（含父链）里必须有这个方法 */
+                LoadedClass *named = cl_load(vm->loader, owner);
+                if (!named) return -1;
+                const MethodInfo *declared = NULL;
+                if (!method_owner(vm, named, name, desc, &declared)) {
                     fprintf(stderr, "csgv: unknown virtual method %s.%s\n",
                             owner, name);
                     return -1;
                 }
-                if (ensure_initialized(vm, decl) != 0) return -1;
-                if (callee->access_flags & ACC_STATIC) {
+                if (declared->access_flags & ACC_STATIC) {
                     fprintf(stderr, "csgv: invokevirtual on static method %s.%s\n",
                             owner, name);
                     return -1;
                 }
-                int argc = desc_arg_count(desc);
-                if (f->sp < argc + 1) return -1;
+                /* 2) 运行期选择：从接收者的实际类出发找最具体的实现
+                      （JVMS 5.4.6 的方法选择，等价于 vtable 查表） */
+                Value recv = f->stack[f->sp - 1 - argc];
+                Obj *inst = instance_of(vm, &recv, "invokevirtual");
+                if (!inst || !inst->inst_class) return -1;
+                if (!class_is_subtype(vm, inst->inst_class, named)) {
+                    fprintf(stderr,
+                            "csgv: invokevirtual receiver is not a %s (it is %s)\n",
+                            owner, inst->inst_class->name);
+                    return -1;
+                }
+                const MethodInfo *callee = NULL;
+                LoadedClass *decl = method_owner(vm, inst->inst_class, name, desc,
+                                                 &callee);
+                if (!decl || !callee || !callee->code) {
+                    fprintf(stderr, "csgv: abstract method %s.%s\n", owner, name);
+                    return -1;
+                }
                 if (vm->frame_count >= FRAME_CAP) {
                     fprintf(stderr, "csgv: call stack overflow\n");
                     return -1;
@@ -1231,7 +1289,19 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (!lc) return -1;
                 if (ensure_initialized(vm, lc) != 0) return -1;
                 const MethodInfo *callee = NULL;
-                LoadedClass *decl = method_owner(vm, lc, name, desc, &callee);
+                LoadedClass *decl = NULL;
+                if (strcmp(name, "<init>") == 0) {
+                    /* 构造器不继承（JLS 8.8）：只在点名的类里找，绝不沿父链上溯，
+                       否则 B 的 super() 可能错误地命中 A 的父类构造器 */
+                    const MethodInfo *m = cf_find_method(&lc->cf, name, desc);
+                    if (m && m->code) {
+                        decl = lc;
+                        callee = m;
+                    }
+                } else {
+                    /* super.m() 与 private 方法：静态绑定到点名的类（含父链） */
+                    decl = method_owner(vm, lc, name, desc, &callee);
+                }
                 if (!decl) {
                     fprintf(stderr, "csgv: unknown special method %s.%s\n", owner, name);
                     return -1;

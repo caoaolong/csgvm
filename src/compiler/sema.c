@@ -104,8 +104,55 @@ static int class_is_sub(const Sema *S, int src, int dst) {
     return 0;
 }
 
-static int ty_same(AstTypeRef a, AstTypeRef b) {
-    if (a.kind != b.kind) return 0;
+/* 两个类是否同一个包。本工程没有 package 声明，所有类都落在默认包里，
+   所以这里恒为真；保留这个函数是为了让 JLS 6.6 的判定结构完整可读。 */
+static int same_package(const char *a, const char *b) {
+    (void)a;
+    (void)b;
+    return 1;
+}
+
+/* JLS 6.6 的访问判定：当前类（S->cls）能否访问 decl_cls 里声明的成员。
+   private 只对本类开放；protected 在同包内等同 public，跨包还要求使用方是
+   声明方的子类；包可见只在同包内成立。 */
+static int access_allowed(const Sema *S, int access, const char *decl_cls) {
+    const char *use_cls = S->cls ? S->cls->name : NULL;
+    switch (access) {
+        case AST_ACCESS_PUBLIC:
+            return 1;
+        case AST_ACCESS_PRIVATE:
+            return use_cls && decl_cls && strcmp(use_cls, decl_cls) == 0;
+        case AST_ACCESS_PROTECTED:
+            return same_package(use_cls, decl_cls) ||
+                   class_is_sub(S, class_index(S, use_cls), class_index(S, decl_cls));
+        case AST_ACCESS_PACKAGE:
+        default:
+            return same_package(use_cls, decl_cls);
+    }
+}
+
+static const char *access_text(int access) {
+    switch (access) {
+        case AST_ACCESS_PRIVATE: return "private";
+        case AST_ACCESS_PROTECTED: return "protected";
+        case AST_ACCESS_PUBLIC: return "public";
+        default: return "package";
+    }
+}
+
+/* 访问被拒时的诊断（javac 的措辞：'m()' has private access in A） */
+static int access_check(Sema *S, int access, const char *decl_cls,
+                        const char *what, int line, int col) {
+    if (access_allowed(S, access, decl_cls)) return 0;
+    /* 措辞对齐 javac：secret has private access in Vault */
+    char msg[224];
+    snprintf(msg, sizeof(msg), "%s has %s access in %s", what,
+             access_text(access), decl_cls ? decl_cls : "?");
+    fail_at(S, line, col, msg);
+    return -1;
+}
+
+static int ty_same(AstTypeRef a, AstTypeRef b) {    if (a.kind != b.kind) return 0;
     if (a.kind != AST_TY_OBJECT) return 1;
     if (!a.cls || !b.cls) return 0;
     return strcmp(a.cls, b.cls) == 0;
@@ -239,22 +286,90 @@ static int field_lookup(const Sema *S, const char *cls_name, const char *name,
     return 0;
 }
 
+/* 实参能否匹配某个方法的形参表（JLS 15.12.2 适用性判定的简化版） */
+static int params_applicable(const Sema *S, const AstMethod *m, AstExpr **args,
+                             int argc) {
+    if (m->param_count != argc) return 0;
+    for (int i = 0; i < argc; i++) {
+        if (!args[i]) return 0;
+        if (!ty_assignable(S, m->params[i].type, args[i]->ty)) return 0;
+    }
+    return 1;
+}
+
+/* 沿父类链查同名方法（JVMS 5.4.3.3）。
+   重载选择按 JLS 15.12：先找形参类型完全适用的；没有再退回「参数个数相同」
+   的那个，让 check_args_against 报出 argument type mismatch；最后才是同名。 */
 static int method_lookup(const Sema *S, const char *cls_name, const char *name,
-                         MethodRef *out) {
+                         AstExpr **args, int argc, MethodRef *out) {
+    MethodRef arity_match, any;
+    int has_arity = 0, has_any = 0;
     int ci = class_index(S, cls_name);
     int guard = 0;
     while (ci >= 0 && guard++ <= S->class_count) {
         const AstClass *cl = S->classes[ci].decl;
         for (int i = 0; i < cl->method_count; i++) {
-            if (cl->methods[i].name && strcmp(cl->methods[i].name, name) == 0) {
+            const AstMethod *m = &cl->methods[i];
+            if (!m->name || strcmp(m->name, name) != 0) continue;
+            if (m->is_ctor) continue;
+            if (params_applicable(S, m, args, argc)) {
                 if (out) {
-                    out->method = &cl->methods[i];
+                    out->method = m;
                     out->owner = cl;
                 }
                 return 1;
             }
+            if (!has_arity && m->param_count == argc) {
+                arity_match.method = m;
+                arity_match.owner = cl;
+                has_arity = 1;
+            }
+            if (!has_any) {
+                any.method = m;
+                any.owner = cl;
+                has_any = 1;
+            }
         }
         ci = S->classes[ci].super;
+    }
+    if (has_arity) {
+        if (out) *out = arity_match;
+        return 1;
+    }
+    if (has_any) {
+        if (out) *out = any;
+        return 1;
+    }
+    return 0;
+}
+
+/* 构造器不参与继承（JLS 8.8）：只在指定类自己的 <init> 里挑，选择规则同 method_lookup。 */
+static int ctor_lookup(const Sema *S, const char *cls_name, AstExpr **args,
+                       int argc, MethodRef *out) {
+    int ci = class_index(S, cls_name);
+    if (ci < 0) return 0;
+    const AstClass *cl = S->classes[ci].decl;
+    int fallback = -1;
+    for (int i = 0; i < cl->method_count; i++) {
+        const AstMethod *m = &cl->methods[i];
+        if (!m->is_ctor) continue;
+        if (params_applicable(S, m, args, argc)) {
+            if (out) {
+                out->method = m;
+                out->owner = cl;
+            }
+            return 1;
+        }
+        if (fallback < 0 || cl->methods[fallback].param_count != argc) {
+            if (fallback < 0 || m->param_count == argc) fallback = i;
+        }
+    }
+    if (fallback >= 0) {
+        if (out) {
+            out->method = &cl->methods[fallback];
+            out->owner = cl;
+        }
+        return 1;
     }
     return 0;
 }
@@ -325,6 +440,126 @@ static int check_field_table(Sema *S, AstClass *cl) {
                 return -1;
             }
         }
+    }
+    /* 同名同参数的方法（含构造器重载）不能重复定义 */
+    for (int i = 0; i < cl->method_count; i++) {
+        for (int j = 0; j < i; j++) {
+            const AstMethod *a = &cl->methods[i];
+            const AstMethod *b = &cl->methods[j];
+            if (strcmp(a->name, b->name) != 0) continue;
+            if (a->param_count != b->param_count) continue;
+            int same = 1;
+            for (int k = 0; k < a->param_count; k++) {
+                if (!ty_same(a->params[k].type, b->params[k].type)) {
+                    same = 0;
+                    break;
+                }
+            }
+            if (!same) continue;
+            char msg[192];
+            snprintf(msg, sizeof(msg), "%s '%s' is already defined",
+                     a->is_ctor ? "constructor" : "method",
+                     a->is_ctor ? cl->name : a->name);
+            fail_at(S, a->line, a->col, msg);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* ---------- 构造器链 ---------- */
+
+static int has_ctor(const AstClass *cl) {
+    for (int i = 0; i < cl->method_count; i++) {
+        if (cl->methods[i].is_ctor) return 1;
+    }
+    return 0;
+}
+
+/* JLS 8.8.9：类没有声明任何构造器时，隐式补一个无参构造器，
+   访问级别与类相同，体内只有隐式 super()。 */
+static int synthesize_default_ctor(Sema *S, AstClass *cl) {
+    AstMethod *methods = realloc(cl->methods,
+                                 (size_t)(cl->method_count + 1) * sizeof(*methods));
+    if (!methods) {
+        fail_at(S, cl->line, cl->col, "out of memory");
+        return -1;
+    }
+    cl->methods = methods;
+    AstMethod *m = &cl->methods[cl->method_count];
+    memset(m, 0, sizeof(*m));
+    m->name = dup_text("<init>");
+    if (!m->name) {
+        fail_at(S, cl->line, cl->col, "out of memory");
+        return -1;
+    }
+    m->line = cl->line;
+    m->col = cl->col;
+    m->return_type = ast_ty_builtin(AST_TY_VOID);
+    m->is_ctor = 1;
+    m->access = cl->is_public ? AST_ACCESS_PUBLIC : AST_ACCESS_PACKAGE;
+    cl->method_count++;
+    return 0;
+}
+
+static int block_insert_front(Sema *S, AstBlock *b, const AstStmt *s,
+                              int line, int col) {
+    AstStmt *items = realloc(b->items, (size_t)(b->count + 1) * sizeof(*items));
+    if (!items) {
+        fail_at(S, line, col, "out of memory");
+        return -1;
+    }
+    b->items = items;
+    if (b->count > 0) {
+        memmove(&b->items[1], &b->items[0], (size_t)b->count * sizeof(*items));
+    }
+    b->items[0] = *s;
+    b->count++;
+    return 0;
+}
+
+/* 把每个构造器规范化：首句必须是显式构造器调用，否则补一个隐式 super()
+   （JLS 8.8.7）。这一步在 resolve 之前完成，之后构造器链就是普通语句。 */
+static int normalize_ctors(Sema *S, AstClass *cl) {
+    if (!has_ctor(cl) && synthesize_default_ctor(S, cl) != 0) return -1;
+    for (int i = 0; i < cl->method_count; i++) {
+        AstMethod *m = &cl->methods[i];
+        if (!m->is_ctor) continue;
+        for (int k = 1; k < m->body.count; k++) {
+            if (m->body.items[k].kind == AST_ST_CTOR_CALL) {
+                fail_at(S, m->body.items[k].line, m->body.items[k].col,
+                        "constructor invocation must be the first statement");
+                return -1;
+            }
+        }
+        if (m->body.count > 0 && m->body.items[0].kind == AST_ST_CTOR_CALL) continue;
+        AstStmt s;
+        memset(&s, 0, sizeof(s));
+        s.kind = AST_ST_CTOR_CALL;
+        s.is_super = 1;
+        s.line = m->line;
+        s.col = m->col;
+        if (block_insert_front(S, &m->body, &s, m->line, m->col) != 0) return -1;
+    }
+    return 0;
+}
+
+/* JLS 7.6：一个编译单元最多一个 public 顶层类。javac 的完整规则还要求文件名与
+   之相同；本工程的用例文件名是 snake_case，因此只检查数量。 */
+static int check_unit_visibility(Sema *S, const AstProgram *p) {
+    const AstClass *seen = NULL;
+    for (int i = 0; i < p->class_count; i++) {
+        const AstClass *cl = &p->classes[i];
+        if (!cl->is_public) continue;
+        if (seen) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "only one public class per compilation unit: '%s' and '%s'",
+                     seen->name, cl->name);
+            fail_at(S, cl->line, cl->col, msg);
+            return -1;
+        }
+        seen = cl;
     }
     return 0;
 }
@@ -477,6 +712,27 @@ static int init_method_params(Sema *S, const AstMethod *m) {
     return 0;
 }
 
+/* 接收者其实是本编译单元里的类名时，这是限定静态调用 Foo.bar()。 */
+static int try_unit_static_call(Sema *S, AstExpr *e) {
+    if (!e || e->kind != AST_EX_CALL || !e->u.call.receiver || e->u.call.owner) {
+        return 0;
+    }
+    AstExpr *recv = e->u.call.receiver;
+    if (recv->kind != AST_EX_NAME || !recv->u.name.name) return 0;
+    const char *owner = recv->u.name.name;
+    if (class_index(S, owner) < 0) return 0;               /* 不是本单元的类 */
+    if (locals_find(&S->locals, owner) >= 0) return 0;     /* 被局部变量遮蔽 */
+    FieldRef fr;
+    if (field_lookup(S, S->cls->name, owner, &fr)) return 0; /* 被字段遮蔽 */
+    e->u.call.owner = dup_text(owner);
+    if (!e->u.call.owner) {
+        fail_at(S, e->line, e->col, "out of memory");
+        return -1;
+    }
+    e->u.call.receiver = NULL;
+    return 1;
+}
+
 /* 简单名是否可当作他类静态调用的限定名（Util.foo） */
 static int try_external_static_call(Sema *S, AstExpr *e) {
     if (!e || e->kind != AST_EX_CALL || !e->u.call.receiver ||
@@ -550,6 +806,10 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 fail_at(S, e->line, e->col, "undeclared variable");
                 return -1;
             }
+            if (access_check(S, fr.field->access, fr.owner->name,
+                             e->u.name.name, e->line, e->col) != 0) {
+                return -1;
+            }
             if (!fr.field->is_static) {
                 if (!S->method || S->method->is_static) {
                     fail_at(S, e->line, e->col, "instance field in static context");
@@ -562,12 +822,22 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             e->ty = fr.field->type;
             return 0;
         }
-        case AST_EX_NEW_OBJECT:
-            if (!e->ty.cls || class_index(S, e->ty.cls) < 0) {
+        case AST_EX_SUPER:
+            /* super 的类型就是直接父类：方法/字段解析都从父类开始找 */
+            e->ty = ast_ty_object(S->cls && S->cls->super_name ? S->cls->super_name
+                                                               : "java/lang/Object");
+            return 0;
+        case AST_EX_NEW_OBJECT: {
+            if (!e->u.new_object.cls ||
+                class_index(S, e->u.new_object.cls) < 0) {
                 fail_at(S, e->line, e->col, "unknown class in object creation");
                 return -1;
             }
+            for (int i = 0; i < e->u.new_object.arg_count; i++) {
+                if (resolve_expr(S, e->u.new_object.args[i]) != 0) return -1;
+            }
             return 0;
+        }
         case AST_EX_FIELD: {
             if (resolve_expr(S, e->u.field.object) != 0) return -1;
             AstTypeRef ot = e->u.field.object->ty;
@@ -581,6 +851,10 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             }
             if (fr.field->is_static) {
                 fail_at(S, e->line, e->col, "static field accessed through instance");
+                return -1;
+            }
+            if (access_check(S, fr.field->access, fr.owner->name,
+                             e->u.field.name, e->line, e->col) != 0) {
                 return -1;
             }
             e->ty = fr.field->type;
@@ -602,8 +876,12 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             return resolve_expr(S, e->u.logic.rhs);
         case AST_EX_CALL:
             if (e->u.call.receiver) {
-                int ext = try_external_static_call(S, e);
-                if (ext < 0) return -1;
+                int unit = try_unit_static_call(S, e);
+                if (unit < 0) return -1;
+                if (!unit) {
+                    int ext = try_external_static_call(S, e);
+                    if (ext < 0) return -1;
+                }
             }
             if (e->u.call.receiver && resolve_expr(S, e->u.call.receiver) != 0) {
                 return -1;
@@ -646,6 +924,10 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "assignment to undeclared variable");
                 return -1;
             }
+            if (access_check(S, fr.field->access, fr.owner->name, s->name,
+                             s->line, s->col) != 0) {
+                return -1;
+            }
             if (!fr.field->is_static) {
                 if (!S->method || S->method->is_static) {
                     fail_at(S, s->line, s->col, "instance field in static context");
@@ -658,9 +940,33 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             s->type = fr.field->type;
             return resolve_expr(S, s->expr);
         }
-        case AST_ST_FIELD_STORE:
+        case AST_ST_FIELD_STORE: {
             if (resolve_expr(S, s->object) != 0) return -1;
+            AstTypeRef ot = s->object->ty;
+            FieldRef fr;
+            if (ot.kind == AST_TY_OBJECT &&
+                field_lookup(S, ot.cls, s->name, &fr) &&
+                access_check(S, fr.field->access, fr.owner->name, s->name,
+                             s->line, s->col) != 0) {
+                return -1;
+            }
             return resolve_expr(S, s->expr);
+        }
+        case AST_ST_CTOR_CALL: {
+            /* 位置合法性已由 normalize_ctors 保证；这里只拦「非构造器里写
+               super(...)/this(...)」这种语法上合法、语义上非法的用法 */
+            if (!S->method || !S->method->is_ctor) {
+                fail_at(S, s->line, s->col,
+                        s->is_super
+                            ? "call to super must be first statement in constructor"
+                            : "call to this must be first statement in constructor");
+                return -1;
+            }
+            for (int i = 0; i < s->arg_count; i++) {
+                if (resolve_expr(S, s->args[i]) != 0) return -1;
+            }
+            return 0;
+        }
         case AST_ST_ARRAY_STORE: {
             int idx = locals_find(&S->locals, s->name);
             if (idx < 0) {
@@ -761,23 +1067,37 @@ static int pass_resolve(Sema *S, AstClass *cl) {
 /* ---------- Typecheck ---------- */
 
 static AstTypeRef type_of(Sema *S, AstExpr *e);
+
+/* 方法访问检查：错误信息里带 javac 那样的括号（'m()' has private access in A） */
+static int method_access_check(Sema *S, AstExpr *call, const char *decl_cls, int access) {
+    char what[192];
+    snprintf(what, sizeof(what), "%s()", call->u.call.name ? call->u.call.name : "?");
+    return access_check(S, access, decl_cls, what, call->line, call->col);
+}
+
 static int typecheck_stmt(Sema *S, AstStmt *s);
 static int typecheck_block(Sema *S, AstBlock *b, int push_scope);
 
-static int check_call_args(Sema *S, AstExpr *call, const AstMethod *callee) {
-    if (callee->param_count != call->u.call.arg_count) {
-        fail_at(S, call->line, call->col, "wrong number of arguments");
+static int check_args_against(Sema *S, AstExpr **args, int arg_count,
+                              const AstMethod *callee, int line, int col) {
+    if (callee->param_count != arg_count) {
+        fail_at(S, line, col, "wrong number of arguments");
         return -1;
     }
     for (int i = 0; i < callee->param_count; i++) {
-        AstTypeRef at = call->u.call.args[i]->ty;
+        AstTypeRef at = args[i]->ty;
         AstTypeRef pt = callee->params[i].type;
         if (!ty_assignable(S, pt, at)) {
-            fail_at(S, call->line, call->col, "argument type mismatch");
+            fail_at(S, line, col, "argument type mismatch");
             return -1;
         }
     }
     return 0;
+}
+
+static int check_call_args(Sema *S, AstExpr *call, const AstMethod *callee) {
+    return check_args_against(S, call->u.call.args, call->u.call.arg_count,
+                              callee, call->line, call->col);
 }
 
 static AstTypeRef type_of(Sema *S, AstExpr *e) {
@@ -792,8 +1112,42 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
         case AST_EX_STRING:
             e->ty = ast_ty_builtin(AST_TY_STRING);
             return e->ty;
-        case AST_EX_NEW_OBJECT:
-            /* 解析期已确定类名 */
+        case AST_EX_NEW_OBJECT: {
+            for (int i = 0; i < e->u.new_object.arg_count; i++) {
+                type_of(S, e->u.new_object.args[i]);
+                if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            }
+            const char *cls = e->u.new_object.cls;
+            free(e->u.new_object.desc);
+            e->u.new_object.desc = NULL;
+            MethodRef mr;
+            if (!cls || !ctor_lookup(S, cls, e->u.new_object.args,
+                                     e->u.new_object.arg_count, &mr)) {
+                char msg[192];
+                snprintf(msg, sizeof(msg), "no suitable constructor in '%s'",
+                         cls ? cls : "?");
+                fail_at(S, e->line, e->col, msg);
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            if (access_check(S, mr.method->access, mr.owner->name, cls,
+                             e->line, e->col) != 0) {
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            if (check_args_against(S, e->u.new_object.args,
+                                   e->u.new_object.arg_count, mr.method,
+                                   e->line, e->col) != 0) {
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            e->u.new_object.desc = build_ast_descriptor(S, mr.method);
+            if (!e->u.new_object.desc) {
+                fail_at(S, e->line, e->col, "out of memory");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            e->ty = ast_ty_object(cls);
+            return e->ty;
+        }
+        case AST_EX_SUPER:
+            /* 类型已由 resolve 填好（直接父类） */
             return e->ty;
         case AST_EX_FIELD: {
             AstTypeRef ot = type_of(S, e->u.field.object);
@@ -911,7 +1265,46 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             free(e->u.call.desc);
             e->u.call.desc = NULL;
 
+            /* 1) 限定类名调用 Foo.bar() */
             if (e->u.call.owner) {
+                int oi = class_index(S, e->u.call.owner);
+                if (oi >= 0) {
+                    MethodRef mr;
+                    if (!method_lookup(S, e->u.call.owner, e->u.call.name, e->u.call.args,
+                                       e->u.call.arg_count, &mr)) {
+                        char msg[192];
+                        snprintf(msg, sizeof(msg), "unknown method '%s.%s'",
+                                 e->u.call.owner, e->u.call.name);
+                        fail_at(S, e->line, e->col, msg);
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    if (!mr.method->is_static) {
+                        char msg[192];
+                        snprintf(msg, sizeof(msg),
+                                 "non-static method '%s()' cannot be referenced "
+                                 "from a static context",
+                                 e->u.call.name);
+                        fail_at(S, e->line, e->col, msg);
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    if (method_access_check(S, e, mr.owner->name,
+                                            mr.method->access) != 0) {
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    if (check_call_args(S, e, mr.method) != 0) {
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    e->u.call.decl_owner = dup_text(mr.owner->name);
+                    e->u.call.desc = build_ast_descriptor(S, mr.method);
+                    if (!e->u.call.decl_owner || !e->u.call.desc) {
+                        fail_at(S, e->line, e->col, "out of memory");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    e->u.call.invoke_kind = AST_CALL_STATIC;
+                    e->ty = mr.method->return_type;
+                    return e->ty;
+                }
+                /* classpath 上的类（例如 System 之外的 JDK 静态方法） */
                 char *desc = NULL;
                 AstTypeRef ret = ast_ty_builtin(AST_TY_VOID);
                 int arity = -1;
@@ -929,16 +1322,19 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 e->u.call.desc = desc;
+                e->u.call.invoke_kind = AST_CALL_STATIC;
                 e->ty = ret;
                 return e->ty;
             }
 
+            /* 2) 显式接收者：obj.m(...) / super.m(...) */
             if (e->u.call.receiver) {
                 AstTypeRef rt = type_of(S, e->u.call.receiver);
                 if (S->failed) return ast_ty_builtin(AST_TY_VOID);
                 MethodRef mr;
                 if (rt.kind != AST_TY_OBJECT ||
-                    !method_lookup(S, rt.cls, e->u.call.name, &mr)) {
+                    !method_lookup(S, rt.cls, e->u.call.name, e->u.call.args,
+                                   e->u.call.arg_count, &mr)) {
                     fail_at(S, e->line, e->col, "unknown method call");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
@@ -946,22 +1342,39 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     fail_at(S, e->line, e->col, "static method called on instance");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
+                if (method_access_check(S, e, mr.owner->name,
+                                        mr.method->access) != 0) {
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
                 if (check_call_args(S, e, mr.method) != 0) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 e->u.call.decl_owner = dup_text(mr.owner->name);
                 e->u.call.desc = build_ast_descriptor(S, mr.method);
-                if (!e->u.call.desc) {
+                if (!e->u.call.decl_owner || !e->u.call.desc) {
                     fail_at(S, e->line, e->col, "out of memory");
                     return ast_ty_builtin(AST_TY_VOID);
+                }
+                /* super.m() 与 private 方法都是「静态绑定」，
+                   正是 JVM 把 invokespecial 留给它们的原因（JVMS 6.5）。 */
+                if (e->u.call.receiver->kind == AST_EX_SUPER ||
+                    mr.method->access == AST_ACCESS_PRIVATE) {
+                    e->u.call.invoke_kind = AST_CALL_SPECIAL;
+                } else {
+                    e->u.call.invoke_kind = AST_CALL_VIRTUAL;
                 }
                 e->ty = mr.method->return_type;
                 return e->ty;
             }
 
+            /* 3) 无限定名：本类或父类里的方法 */
             MethodRef mr;
-            if (!method_lookup(S, S->cls->name, e->u.call.name, &mr)) {
+            if (!method_lookup(S, S->cls->name, e->u.call.name, e->u.call.args,
+                               e->u.call.arg_count, &mr)) {
                 fail_at(S, e->line, e->col, "unknown method call");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            if (method_access_check(S, e, mr.owner->name, mr.method->access) != 0) {
                 return ast_ty_builtin(AST_TY_VOID);
             }
             if (!mr.method->is_static) {
@@ -980,9 +1393,16 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             }
             e->u.call.decl_owner = dup_text(mr.owner->name);
             e->u.call.desc = build_ast_descriptor(S, mr.method);
-            if (!e->u.call.desc) {
+            if (!e->u.call.decl_owner || !e->u.call.desc) {
                 fail_at(S, e->line, e->col, "out of memory");
                 return ast_ty_builtin(AST_TY_VOID);
+            }
+            if (mr.method->is_static) {
+                e->u.call.invoke_kind = AST_CALL_STATIC;
+            } else if (mr.method->access == AST_ACCESS_PRIVATE) {
+                e->u.call.invoke_kind = AST_CALL_SPECIAL;
+            } else {
+                e->u.call.invoke_kind = AST_CALL_VIRTUAL;
             }
             e->ty = mr.method->return_type;
             return e->ty;
@@ -1163,6 +1583,87 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             }
             return 0;
         }
+        case AST_ST_CTOR_CALL: {
+            if (!S->method || !S->method->is_ctor) {
+                fail_at(S, s->line, s->col,
+                        s->is_super
+                            ? "call to super must be first statement in constructor"
+                            : "call to this must be first statement in constructor");
+                return -1;
+            }
+            for (int i = 0; i < s->arg_count; i++) {
+                type_of(S, s->args[i]);
+                if (S->failed) return -1;
+            }
+            free(s->ctor_owner);
+            free(s->ctor_desc);
+            s->ctor_owner = NULL;
+            s->ctor_desc = NULL;
+
+            /* this(...) 转发到本类，super(...) 转发到直接父类（JVMS 4.10.1.9） */
+            const char *target = s->is_super
+                                     ? (S->cls->super_name ? S->cls->super_name
+                                                           : "java/lang/Object")
+                                     : S->cls->name;
+            if (strcmp(target, "java/lang/Object") == 0) {
+                if (s->arg_count != 0) {
+                    fail_at(S, s->line, s->col,
+                            "no suitable constructor in 'java/lang/Object'");
+                    return -1;
+                }
+                s->ctor_owner = dup_text(target);
+                s->ctor_desc = dup_text("()V");
+                if (!s->ctor_owner || !s->ctor_desc) {
+                    fail_at(S, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                return 0;
+            }
+            if (class_index(S, target) < 0) {
+                /* classpath 上的父类：描述符来自真实类文件 */
+                char *desc = NULL;
+                AstTypeRef ret = ast_ty_builtin(AST_TY_VOID);
+                int arity = -1;
+                if (resolve_external_method(S, target, "<init>", &desc, &ret,
+                                            &arity) != 0 ||
+                    arity != s->arg_count) {
+                    free(desc);
+                    char msg[192];
+                    snprintf(msg, sizeof(msg), "no suitable constructor in '%s'", target);
+                    fail_at(S, s->line, s->col, msg);
+                    return -1;
+                }
+                s->ctor_owner = dup_text(target);
+                s->ctor_desc = desc;
+                return 0;
+            }
+            MethodRef mr;
+            if (!ctor_lookup(S, target, s->args, s->arg_count, &mr)) {
+                char msg[192];
+                snprintf(msg, sizeof(msg), "no suitable constructor in '%s'", target);
+                fail_at(S, s->line, s->col, msg);
+                return -1;
+            }
+            if (mr.method == S->method) {
+                fail_at(S, s->line, s->col, "recursive constructor invocation");
+                return -1;
+            }
+            if (access_check(S, mr.method->access, mr.owner->name, target,
+                             s->line, s->col) != 0) {
+                return -1;
+            }
+            if (check_args_against(S, s->args, s->arg_count, mr.method,
+                                   s->line, s->col) != 0) {
+                return -1;
+            }
+            s->ctor_owner = dup_text(mr.owner->name);
+            s->ctor_desc = build_ast_descriptor(S, mr.method);
+            if (!s->ctor_owner || !s->ctor_desc) {
+                fail_at(S, s->line, s->col, "out of memory");
+                return -1;
+            }
+            return 0;
+        }
         case AST_ST_IF:
             type_of(S, s->expr);
             if (S->failed) return -1;
@@ -1331,6 +1832,12 @@ int sema_analyze(AstProgram *program, const char *classpath) {
 
     int rc = -1;
     if (check_class_table(&S, program) != 0) goto done;
+    if (check_unit_visibility(&S, program) != 0) goto done;
+    /* 构造器链必须先规范化：补默认构造器、补隐式 super()，
+       之后 resolve/typecheck 就能把构造器调用当普通语句处理 */
+    for (int i = 0; i < program->class_count; i++) {
+        if (normalize_ctors(&S, &program->classes[i]) != 0) goto done;
+    }
     for (int i = 0; i < program->class_count; i++) {
         if (pass_resolve(&S, &program->classes[i]) != 0) goto done;
         if (pass_typecheck(&S, &program->classes[i]) != 0) goto done;

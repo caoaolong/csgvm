@@ -4,9 +4,11 @@
 #include "csg.h"
 #include "ir.h"
 
-#define ACC_PUBLIC 0x0001u
-#define ACC_STATIC 0x0008u
-#define ACC_SUPER  0x0020u
+#define ACC_PUBLIC    0x0001u
+#define ACC_PRIVATE   0x0002u
+#define ACC_PROTECTED 0x0004u
+#define ACC_STATIC    0x0008u
+#define ACC_SUPER     0x0020u
 
 typedef struct {
     uint8_t tag;

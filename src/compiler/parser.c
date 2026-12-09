@@ -154,6 +154,32 @@ static void mark_pos(AstExpr *e, const Token *t) {
     e->col = t->col;
 }
 
+/* '(' [expr {',' expr}] ')'：实参表。返回 0 成功（*count 已填好）。
+   实参指针数组由调用方经由 AST 释放链统一 free。 */
+static int parse_arg_list(Parser *ps, AstExpr ***args, int *count) {
+    *args = NULL;
+    *count = 0;
+    if (!accept(ps, "(")) {
+        fail(ps, "expected '('");
+        return -1;
+    }
+    int cap = 0;
+    while (!ps->failed && ps->pos < ps->n && !cur_is(ps, ")")) {
+        AstExpr *arg = parse_expr(ps);
+        if (!arg) return -1;
+        if (*count >= cap) {
+            cap = cap ? cap * 2 : 4;
+            AstExpr **tmp = realloc(*args, (size_t)cap * sizeof(AstExpr *));
+            if (!tmp) { fail(ps, "out of memory"); return -1; }
+            *args = tmp;
+        }
+        (*args)[(*count)++] = arg;
+        if (!accept(ps, ",")) break;
+    }
+    expect(ps, ")");
+    return ps->failed ? -1 : 0;
+}
+
 static AstExpr *make_bin(AstBinOp op, AstExpr *lhs, AstExpr *rhs) {
     AstExpr *e = new_node(AST_EX_BIN);
     if (!e) return NULL;
@@ -185,20 +211,22 @@ static AstExpr *parse_primary(Parser *ps) {
     const Token *t = cur_tok(ps);
     if (cur_is(ps, "new")) {
         ps->pos++;
-        /* new Foo()：任意本编译单元里声明的类；new int|String[n]：数组 */
+        /* new Foo(args)：任意本编译单元里声明的类；new int|String[n]：数组 */
         if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
             ast_find_class(ps->p, ps->t[ps->pos].text) &&
             tok_is(ps, ps->pos + 1, "(")) {
             const AstClass *cl = ast_find_class(ps->p, ps->t[ps->pos].text);
-            ps->pos += 2;
-            if (!accept(ps, ")")) {
-                fail(ps, "expected ')' in object creation");
-                return NULL;
-            }
+            ps->pos++;
             AstExpr *e = new_node(AST_EX_NEW_OBJECT);
             if (!e) { fail(ps, "out of memory"); return NULL; }
             mark_pos(e, t);
             e->ty = ast_ty_object(cl->name);
+            e->u.new_object.cls = dup_text(cl->name);
+            if (!e->u.new_object.cls) { fail(ps, "out of memory"); return NULL; }
+            if (parse_arg_list(ps, &e->u.new_object.args,
+                               &e->u.new_object.arg_count) != 0) {
+                return NULL;
+            }
             return e;
         }
         AstTypeRef elem = ast_ty_builtin(AST_TY_VOID);
@@ -257,12 +285,25 @@ static AstExpr *parse_primary(Parser *ps) {
         ps->pos++;
         return e;
     }
+    if (cur_is(ps, "super")) {
+        /* super.m()/super.f 的接收者：以父类类型看待的 this。
+           构造器调用 super(...) 在语句层单独处理，不会走到这里。 */
+        if (!tok_is(ps, ps->pos + 1, ".")) {
+            fail(ps, "super must be followed by '.'");
+            return NULL;
+        }
+        AstExpr *e = new_node(AST_EX_SUPER);
+        if (!e) { fail(ps, "out of memory"); return NULL; }
+        mark_pos(e, cur_tok(ps));
+        ps->pos++;
+        return e;
+    }
     if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
         const char *name = ps->t[ps->pos].text;
         const Token *id = &ps->t[ps->pos];
 
         if (tok_is(ps, ps->pos + 1, "(")) {
-            ps->pos += 2;
+            ps->pos += 1;                  /* 名字；'(' 留给 parse_arg_list */
             AstExpr *e = new_node(AST_EX_CALL);
             if (!e) { fail(ps, "out of memory"); return NULL; }
             mark_pos(e, id);
@@ -271,22 +312,9 @@ static AstExpr *parse_primary(Parser *ps) {
             e->u.call.desc = NULL;
             e->u.call.receiver = NULL;
             if (!e->u.call.name) { fail(ps, "out of memory"); return NULL; }
-            e->u.call.args = NULL;
-            e->u.call.arg_count = 0;
-            int cap = 0;
-            while (!ps->failed && ps->pos < ps->n && !cur_is(ps, ")")) {
-                AstExpr *arg = parse_expr(ps);
-                if (!arg) return NULL;
-                if (e->u.call.arg_count >= cap) {
-                    cap = cap ? cap * 2 : 4;
-                    AstExpr **tmp = realloc(e->u.call.args, (size_t)cap * sizeof(AstExpr *));
-                    if (!tmp) { fail(ps, "out of memory"); return NULL; }
-                    e->u.call.args = tmp;
-                }
-                e->u.call.args[e->u.call.arg_count++] = arg;
-                if (!accept(ps, ",")) break;
+            if (parse_arg_list(ps, &e->u.call.args, &e->u.call.arg_count) != 0) {
+                return NULL;
             }
-            expect(ps, ")");
             return e;
         }
 
@@ -336,7 +364,7 @@ static AstExpr *parse_postfix(Parser *ps) {
                    tok_is(ps, ps->pos + 2, "(")) {
             const char *mname = ps->t[ps->pos + 1].text;
             const Token *dot_id = &ps->t[ps->pos + 1];
-            ps->pos += 3;
+            ps->pos += 2;                  /* '.' 与名字；'(' 留给 parse_arg_list */
             AstExpr *n = new_node(AST_EX_CALL);
             if (!n) { fail(ps, "out of memory"); return NULL; }
             mark_pos(n, dot_id);
@@ -345,22 +373,9 @@ static AstExpr *parse_postfix(Parser *ps) {
             n->u.call.name = dup_text(mname);
             n->u.call.desc = NULL;
             if (!n->u.call.name) { fail(ps, "out of memory"); return NULL; }
-            n->u.call.args = NULL;
-            n->u.call.arg_count = 0;
-            int cap = 0;
-            while (!ps->failed && ps->pos < ps->n && !cur_is(ps, ")")) {
-                AstExpr *arg = parse_expr(ps);
-                if (!arg) return NULL;
-                if (n->u.call.arg_count >= cap) {
-                    cap = cap ? cap * 2 : 4;
-                    AstExpr **tmp = realloc(n->u.call.args, (size_t)cap * sizeof(AstExpr *));
-                    if (!tmp) { fail(ps, "out of memory"); return NULL; }
-                    n->u.call.args = tmp;
-                }
-                n->u.call.args[n->u.call.arg_count++] = arg;
-                if (!accept(ps, ",")) break;
+            if (parse_arg_list(ps, &n->u.call.args, &n->u.call.arg_count) != 0) {
+                return NULL;
             }
-            expect(ps, ")");
             e = n;
         } else if (cur_is(ps, ".") &&
                    ps->pos + 1 < ps->n && ps->t[ps->pos + 1].kind == TK_IDENT &&
@@ -537,6 +552,18 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         return;
     }
 
+    /* 显式构造器调用 super(...) / this(...)。JLS 8.8.7.1 要求它必须是
+       构造器的第一条语句，位置合法性由 sema 检查（这里只做语法）。 */
+    if ((cur_is(ps, "super") || cur_is(ps, "this")) && tok_is(ps, ps->pos + 1, "(")) {
+        int is_super = cur_is(ps, "super");
+        ps->pos++;
+        out->kind = AST_ST_CTOR_CALL;
+        out->is_super = is_super;
+        if (parse_arg_list(ps, &out->args, &out->arg_count) != 0) return;
+        accept(ps, ";");
+        return;
+    }
+
     if (cur_is(ps, "return")) {
         ps->pos++;
         AstExpr *e = parse_expr(ps);
@@ -649,13 +676,17 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         if (ps->failed) return;
         accept(ps, ";");
 
-        AstExpr *obj = new_node(AST_EX_NAME);
+        /* super.x = v 的接收者是「以父类类型看待的 this」，不是变量名 */
+        AstExpr *obj = strcmp(obj_name, "super") == 0 ? new_node(AST_EX_SUPER)
+                                                     : new_node(AST_EX_NAME);
         if (!obj) { fail(ps, "out of memory"); return; }
         obj->line = line;
         obj->col = col;
-        obj->u.name.name = dup_text(obj_name);
-        obj->u.name.is_field = 0;
-        if (!obj->u.name.name) { fail(ps, "out of memory"); return; }
+        if (obj->kind == AST_EX_NAME) {
+            obj->u.name.name = dup_text(obj_name);
+            obj->u.name.is_field = 0;
+            if (!obj->u.name.name) { fail(ps, "out of memory"); return; }
+        }
 
         out->kind = AST_ST_FIELD_STORE;
         out->object = obj;
@@ -826,15 +857,22 @@ static AstBlock parse_block(Parser *ps) {
     return b;
 }
 
-/* 跳过访问、静态修饰符 */
-/* 跳过修饰符；若见到 static 则 *saw_static=1。返回是否跳过了任何修饰符。 */
-static int skip_modifiers(Parser *ps, int *saw_static) {
+/* 跳过修饰符；若见到 static 则 *saw_static=1，并把访问修饰符记进 *access。
+   返回是否跳过了任何修饰符。 */
+static int parse_modifiers(Parser *ps, int *saw_static, int *access) {
     int any = 0;
     if (saw_static) *saw_static = 0;
+    if (access) *access = AST_ACCESS_PACKAGE;
     while (cur_is(ps, "public") || cur_is(ps, "private") ||
            cur_is(ps, "protected") || cur_is(ps, "static") ||
            cur_is(ps, "final")) {
-        if (cur_is(ps, "static") && saw_static) *saw_static = 1;
+        if (cur_is(ps, "static")) {
+            if (saw_static) *saw_static = 1;
+        } else if (access) {
+            if (cur_is(ps, "public")) *access = AST_ACCESS_PUBLIC;
+            else if (cur_is(ps, "private")) *access = AST_ACCESS_PRIVATE;
+            else if (cur_is(ps, "protected")) *access = AST_ACCESS_PROTECTED;
+        }
         ps->pos++;
         any = 1;
     }
@@ -905,7 +943,45 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
     while (!ps->failed && ps->pos < ps->n && !cur_is(ps, "}")) {
         int before = ps->pos;
         int is_static = 0;
-        skip_modifiers(ps, &is_static);
+        int access = AST_ACCESS_PACKAGE;
+        parse_modifiers(ps, &is_static, &access);
+
+        /* 构造器：名字与类名相同且紧跟 '('（JLS 8.8）。AST 里统一记为 <init>。 */
+        if (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+            strcmp(ps->t[ps->pos].text, cl->name) == 0 &&
+            tok_is(ps, ps->pos + 1, "(")) {
+            const Token *id = &ps->t[ps->pos];
+            if (is_static) {
+                fail_at(ps, id->line, id->col, "constructor cannot be static");
+                break;
+            }
+            AstMethod *methods = realloc(cl->methods,
+                                         (size_t)(cl->method_count + 1) * sizeof(*methods));
+            if (!methods) {
+                fail(ps, "out of memory");
+                break;
+            }
+            cl->methods = methods;
+            AstMethod *m = &cl->methods[cl->method_count++];
+            memset(m, 0, sizeof(*m));
+            m->name = dup_text("<init>");
+            if (!m->name) {
+                fail(ps, "out of memory");
+                break;
+            }
+            m->line = id->line;
+            m->col = id->col;
+            m->return_type = ast_ty_builtin(AST_TY_VOID);
+            m->is_static = 0;
+            m->is_ctor = 1;
+            m->access = access;
+            ps->pos++;                    /* 构造器名 */
+            parse_params(ps, m);
+            if (ps->failed) break;
+            m->body = parse_block(ps);
+            continue;
+        }
+
         AstTypeRef ty;
         if (!parse_type(ps, &ty)) {
             if (ps->failed) break;
@@ -942,7 +1018,7 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             m->col = name_col;
             m->return_type = ty;
             m->is_static = is_static;
-            m->is_public = 1;
+            m->access = access;
 
             parse_params(ps, m);
             if (ps->failed) break;
@@ -973,7 +1049,7 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
         f->col = name_col;
         f->type = ty;
         f->is_static = is_static;
-        f->is_public = 1;
+        f->access = access;
         f->init = NULL;
         if (accept(ps, "=")) {
             f->init = parse_expr(ps);

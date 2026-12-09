@@ -39,6 +39,11 @@ static void free_expr(AstExpr *e) {
             free(e->u.field.name);
             free(e->u.field.decl_owner);
             break;
+        case AST_EX_NEW_OBJECT:
+            free(e->u.new_object.cls);
+            free(e->u.new_object.desc);
+            free(e->u.new_object.args);
+            break;
         default:
             break;
     }
@@ -58,8 +63,14 @@ static void free_stmt(AstStmt *s) {
     if (!s) return;
     free(s->name);
     free(s->field_owner);
+    free(s->ctor_owner);
+    free(s->ctor_desc);
+    free(s->args);
     s->name = NULL;
     s->field_owner = NULL;
+    s->ctor_owner = NULL;
+    s->ctor_desc = NULL;
+    s->args = NULL;
     free_block(&s->then_block);
     free_block(&s->else_block);
     if (s->kind == AST_ST_FOR) {

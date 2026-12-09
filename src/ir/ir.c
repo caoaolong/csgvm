@@ -40,7 +40,9 @@ static void free_expr(IrExpr *e) {
             free(e->u.field.desc);
             break;
         case EX_NEW:
-            free(e->u.new_cls);
+            free(e->u.new_object.cls);
+            free(e->u.new_object.desc);
+            free(e->u.new_object.args);
             break;
         case EX_CONCAT:
             free(e->u.concat.parts);
@@ -56,8 +58,14 @@ static void free_block(IrBlock *b) {
         free(b->items[i].field_name);
         free(b->items[i].field_desc);
         free(b->items[i].field_owner);
+        free(b->items[i].ctor_owner);
+        free(b->items[i].ctor_desc);
+        free(b->items[i].args);
         b->items[i].field_name = NULL;
         b->items[i].field_desc = NULL;
+        b->items[i].ctor_owner = NULL;
+        b->items[i].ctor_desc = NULL;
+        b->items[i].args = NULL;
         free_block(&b->items[i].then_block);
         free_block(&b->items[i].else_block);
     }
@@ -81,8 +89,14 @@ static void free_method(IrMethod *m) {
         free(m->stmts[i].field_name);
         free(m->stmts[i].field_desc);
         free(m->stmts[i].field_owner);
+        free(m->stmts[i].ctor_owner);
+        free(m->stmts[i].ctor_desc);
+        free(m->stmts[i].args);
         m->stmts[i].field_name = NULL;
         m->stmts[i].field_desc = NULL;
+        m->stmts[i].ctor_owner = NULL;
+        m->stmts[i].ctor_desc = NULL;
+        m->stmts[i].args = NULL;
         free_block(&m->stmts[i].then_block);
         free_block(&m->stmts[i].else_block);
     }

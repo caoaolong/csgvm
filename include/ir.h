@@ -45,6 +45,21 @@ typedef enum {
     CMP_NE
 } IrCmpOp;
 
+/* 与 AstAccess 对齐的访问级别；Lower 直接按值搬运，classfile 据此写 access_flags */
+typedef enum {
+    IR_ACCESS_PACKAGE = 0,
+    IR_ACCESS_PUBLIC = 1,
+    IR_ACCESS_PROTECTED = 2,
+    IR_ACCESS_PRIVATE = 3
+} IrAccess;
+
+/* 与 AstCallKind 对齐 */
+typedef enum {
+    IR_CALL_VIRTUAL = 0,
+    IR_CALL_SPECIAL = 1,
+    IR_CALL_STATIC = 2
+} IrCallKind;
+
 typedef enum {
     TY_VOID,
     TY_INT,
@@ -87,6 +102,7 @@ struct IrExpr {
             IrExpr *receiver; /* 实例调用接收者 */
             IrExpr **args;
             int arg_count;
+            int invoke_kind;  /* IrCallKind：virtual / special / static */
         } call;
         struct { IrType elem_type; IrExpr *size; } new_array;
         struct { IrExpr *array; IrExpr *index; } at;
@@ -98,7 +114,12 @@ struct IrExpr {
             IrType type;
             char *desc;     /* 字段描述符，Lower 按声明类型算出 */
         } field;
-        char *new_cls;      /* EX_NEW：被实例化的类名 */
+        struct {            /* EX_NEW：被实例化的类与构造器实参 */
+            char *cls;      /* 被实例化的类名 */
+            char *desc;     /* 构造器描述符，sema 按实参选定 */
+            IrExpr **args;
+            int arg_count;
+        } new_object;
     } u;
 };
 
@@ -113,7 +134,8 @@ typedef enum {
     ST_EXPR,
     ST_ARRAY_STORE,   /* array[index] = expr */
     ST_STATIC_STORE,  /* 本类静态字段写入：field_name + expr */
-    ST_FIELD_STORE    /* 实例字段写入：object + field_name + expr */
+    ST_FIELD_STORE,   /* 实例字段写入：object + field_name + expr */
+    ST_CTOR_CALL      /* 构造器链：aload_0 + args + invokespecial <init> */
 } IrStmtKind;
 
 typedef struct IrStmt IrStmt;
@@ -135,6 +157,11 @@ struct IrStmt {
     IrExpr *array;    /* ST_ARRAY_STORE：被写入的数组 */
     IrExpr *index;    /* ST_ARRAY_STORE：下标 */
     IrExpr *object;   /* ST_FIELD_STORE：接收者 */
+    /* ST_CTOR_CALL */
+    char *ctor_owner; /* 目标类：this(...) 是本类，super(...) 是直接父类 */
+    char *ctor_desc;  /* 构造器描述符 */
+    IrExpr **args;
+    int arg_count;
     IrBlock then_block;
     IrBlock else_block;
 };
@@ -161,6 +188,7 @@ typedef struct {
     IrParam *params;
     int param_count;
     int is_static;
+    int access;       /* AstAccess：写出 class 文件时的访问标志 */
     char *desc;       /* 方法描述符，Lower 按 AST 类型算好 */
     IrLocals locals;
     IrStmt *stmts;
@@ -171,6 +199,7 @@ typedef struct {
     char *name;
     IrType type;
     int is_static;
+    int access;       /* AstAccess */
     char *desc;       /* 字段描述符 */
 } IrField;
 
@@ -178,6 +207,7 @@ typedef struct {
     char *class_name;
     char *super_name; /* NULL 表示 java/lang/Object */
     const char *src_name;
+    int is_public;    /* 顶层类访问级别：public 或包可见 */
     IrField *fields;
     int field_count;
     IrMethod *methods;

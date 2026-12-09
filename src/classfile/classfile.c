@@ -421,6 +421,16 @@ static void invoke_dynamic_concat_cb(void *ctx, Buffer *code, const char *desc,
     buf_u1(code, 0);
 }
 
+/* AstAccess/IrAccess → class 文件的 access_flags 位 */
+static uint16_t access_bits(int access) {
+    switch (access) {
+        case IR_ACCESS_PUBLIC: return ACC_PUBLIC;
+        case IR_ACCESS_PROTECTED: return ACC_PROTECTED;
+        case IR_ACCESS_PRIVATE: return ACC_PRIVATE;
+        default: return 0;   /* 包可见：三个访问位都不置 */
+    }
+}
+
 static int ir_has_method(const IrProgram *p, const char *name) {
     if (!p || !name) return 0;
     for (int i = 0; i < p->method_count; i++) {
@@ -669,14 +679,14 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
     }
 
-    buf_u2(out, ACC_PUBLIC | ACC_SUPER);
+    buf_u2(out, (uint16_t)((p->is_public ? ACC_PUBLIC : 0) | ACC_SUPER));
     buf_u2(out, this_class);
     buf_u2(out, super_class);
     buf_u2(out, 0); /* interfaces_count */
 
     buf_u2(out, (uint16_t)p->field_count);
     for (int i = 0; i < p->field_count; i++) {
-        uint16_t facc = ACC_PUBLIC;
+        uint16_t facc = access_bits(p->fields[i].access);
         if (p->fields[i].is_static) facc |= ACC_STATIC;
         buf_u2(out, facc);
         buf_u2(out, fname[i]);
@@ -691,16 +701,18 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
 
     if (emit_default_init) {
         uint8_t init_code[5] = {0x2a, 0xb7, (uint8_t)(init_ref >> 8), (uint8_t)init_ref, 0xb1};
-        emit_method(out, ACC_PUBLIC, init_name, void_desc, code_attr, 1, 1,
+        emit_method(out, access_bits(IR_ACCESS_PUBLIC), init_name, void_desc,
+                    code_attr, 1, 1,
                     init_code, (uint16_t)sizeof(init_code), smt_attr, NULL, 0);
     }
 
     for (int i = 0; i < p->method_count; i++) {
-        uint16_t acc = ACC_PUBLIC;
+        /* <clinit> 只能是 ACC_STATIC；<init> 只能带一个访问位、不能带 ACC_STATIC */
+        uint16_t acc = access_bits(p->methods[i].access);
         if (p->methods[i].name && strcmp(p->methods[i].name, "<clinit>") == 0) {
             acc = ACC_STATIC;
         } else if (p->methods[i].name && strcmp(p->methods[i].name, "<init>") == 0) {
-            acc = ACC_PUBLIC;
+            /* 保持 access_bits 的结果 */
         } else if (p->methods[i].is_static) {
             acc |= ACC_STATIC;
         }

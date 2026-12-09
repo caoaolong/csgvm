@@ -18,6 +18,16 @@ static const char *type_name(AstTypeRef t) {
     }
 }
 
+/* 与 AstAccess 对应，便于 --ast/--ir 直接看出访问级别 */
+static const char *access_name(int access) {
+    switch (access) {
+        case AST_ACCESS_PUBLIC:    return "public";
+        case AST_ACCESS_PROTECTED: return "protected";
+        case AST_ACCESS_PRIVATE:   return "private";
+        default:                   return "package";
+    }
+}
+
 static const char *expr_kind_name(AstExprKind k) {
     switch (k) {
         case AST_EX_INT:          return "AST_EX_INT";
@@ -35,6 +45,7 @@ static const char *expr_kind_name(AstExprKind k) {
         case AST_EX_ARRAY_LENGTH: return "AST_EX_ARRAY_LENGTH";
         case AST_EX_NEW_OBJECT:   return "AST_EX_NEW_OBJECT";
         case AST_EX_FIELD:        return "AST_EX_FIELD";
+        case AST_EX_SUPER:        return "AST_EX_SUPER";
         default:                  return "UNKNOWN";
     }
 }
@@ -52,6 +63,7 @@ static const char *stmt_kind_name(AstStmtKind k) {
         case AST_ST_EXPR:        return "AST_ST_EXPR";
         case AST_ST_ARRAY_STORE: return "AST_ST_ARRAY_STORE";
         case AST_ST_FIELD_STORE: return "AST_ST_FIELD_STORE";
+        case AST_ST_CTOR_CALL:   return "AST_ST_CTOR_CALL";
         default:                 return "UNKNOWN";
     }
 }
@@ -157,6 +169,12 @@ static cJSON *expr_to_json(const AstExpr *e) {
             if (e->u.call.desc) {
                 cJSON_AddStringToObject(o, "desc", e->u.call.desc);
             }
+            cJSON_AddStringToObject(o, "invoke",
+                                    e->u.call.invoke_kind == AST_CALL_STATIC
+                                        ? "static"
+                                        : e->u.call.invoke_kind == AST_CALL_SPECIAL
+                                              ? "special"
+                                              : "virtual");
             cJSON *args = cJSON_CreateArray();
             for (int i = 0; i < e->u.call.arg_count; i++) {
                 AstExpr *arg = e->u.call.args ? e->u.call.args[i] : NULL;
@@ -174,8 +192,19 @@ static cJSON *expr_to_json(const AstExpr *e) {
             add_expr(o, "array", e->u.at.array);
             add_expr(o, "index", e->u.at.index);
             break;
-        case AST_EX_NEW_OBJECT:
+        case AST_EX_NEW_OBJECT: {
+            cJSON_AddStringToObject(o, "class", safe(e->u.new_object.cls));
+            if (e->u.new_object.desc) {
+                cJSON_AddStringToObject(o, "ctor", e->u.new_object.desc);
+            }
+            cJSON *args = cJSON_CreateArray();
+            for (int i = 0; i < e->u.new_object.arg_count; i++) {
+                AstExpr *arg = e->u.new_object.args ? e->u.new_object.args[i] : NULL;
+                push_item(args, arg ? expr_to_json(arg) : NULL);
+            }
+            cJSON_AddItemToObject(o, "args", args);
             break;
+        }
         case AST_EX_FIELD:
             add_expr(o, "object", e->u.field.object);
             cJSON_AddStringToObject(o, "name", safe(e->u.field.name));
@@ -244,6 +273,19 @@ static cJSON *stmt_to_json(const AstStmt *s) {
             cJSON_AddStringToObject(o, "name", safe(s->name));
             add_expr(o, "value", s->expr);
             break;
+        case AST_ST_CTOR_CALL: {
+            cJSON_AddStringToObject(o, "target", s->is_super ? "super" : "this");
+            cJSON_AddStringToObject(o, "owner", safe(s->ctor_owner));
+            if (s->ctor_desc) {
+                cJSON_AddStringToObject(o, "ctor", s->ctor_desc);
+            }
+            cJSON *args = cJSON_CreateArray();
+            for (int i = 0; i < s->arg_count; i++) {
+                push_item(args, s->args && s->args[i] ? expr_to_json(s->args[i]) : NULL);
+            }
+            cJSON_AddItemToObject(o, "args", args);
+            break;
+        }
         default:
             break;
     }
@@ -258,6 +300,8 @@ static cJSON *method_to_json(const AstMethod *m) {
     cJSON_AddNumberToObject(o, "col", m->col);
     cJSON_AddStringToObject(o, "return_type", type_name(m->return_type));
     cJSON_AddBoolToObject(o, "is_static", m->is_static ? 1 : 0);
+    cJSON_AddBoolToObject(o, "is_ctor", m->is_ctor ? 1 : 0);
+    cJSON_AddStringToObject(o, "access", access_name(m->access));
 
     cJSON *params = cJSON_CreateArray();
     for (int i = 0; i < m->param_count && m->params; i++) {
@@ -288,6 +332,7 @@ static cJSON *class_to_json(const AstClass *cl) {
         cJSON_AddStringToObject(fo, "name", safe(f->name));
         cJSON_AddStringToObject(fo, "type", type_name(f->type));
         cJSON_AddBoolToObject(fo, "is_static", f->is_static ? 1 : 0);
+        cJSON_AddStringToObject(fo, "access", access_name(f->access));
         if (f->init) add_expr(fo, "init", f->init);
         push_item(fields, fo);
     }

@@ -6,7 +6,7 @@
 - 产出：[`src/compiler/codegen.c`](../src/compiler/codegen.c) 与 [`src/classfile/classfile.c`](../src/classfile/classfile.c)
 
 统计：JVMS 定义 **202 条**，本 VM 实现 **81 条**，其中 csgc 会产出 66 条（`nop` 与「读 javac 产物必需」那批不产出）。
-csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.length` 与字符串拼接一类程序；剩余差异见「未实现」。
+csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.length`、字符串拼接、继承与虚分派、`super` 调用与构造器链一类程序；剩余差异见「未实现」。
 
 ---
 
@@ -102,11 +102,11 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 |--------|--------|------|
 | `0xb2` | getstatic | `System.out` 压 null 占位；用户静态字段先 `ensure_initialized`（触发 `<clinit>`）再按槽位读取 |
 | `0xb3` | putstatic | 仅用户类静态字段，写入前同样保证已初始化 |
-| `0xb4` | getfield | 从对象实际类起**沿父类链**查字段；null 接收者报错 |
+| `0xb4` | getfield | 从**常量池点名的类**起沿父类链查字段（JVMS 5.4.3.2），再按声明类算槽位；`super.x` 因此拿到父类那个被遮蔽的字段。null 接收者报错 |
 | `0xb5` | putfield | 同上，写入方向 |
 | `0xbb` | new | 按类名加载任意用户类；实例槽位「父类字段在前、子类追加」，引用类型置 null，后接 `dup` + `invokespecial <init>` |
 
-字段槽位公式：`slot = instance_base(声明类) + 该类内部序号`，`instance_base` 是整条父类链的实例字段总数——等价 HotSpot 的字段布局，父类在前，子类追加。静态字段按「声明类」的 `statics` 数组访问，`getstatic`/`putstatic` 触发的初始化也是声明类（JVMS 5.5），不是引用它的类。
+字段槽位公式：`slot = instance_base(声明类) + 该类内部序号`，`instance_base` 是整条父类链的实例字段总数——等价 HotSpot 的字段布局，父类在前，子类追加。解析从**常量池点名的类**开始（不是接收者的实际类），这是 `super.x` 与字段遮蔽能得到正确结果的前提：`A.x` 与 `B.x` 是两个不同的槽，指令里写的 owner 决定用哪个。静态字段按「声明类」的 `statics` 数组访问，`getstatic`/`putstatic` 触发的初始化也是声明类（JVMS 5.5），不是引用它的类。
 
 实例对象带 `inst_class` 指针指向 `LoadedClass`，字段槽是 `ClValue` 数组；没有对象头、mark word 与哈希码。
 
@@ -114,13 +114,59 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 
 | Opcode | 助记符 | 说明 |
 |--------|--------|------|
-| `0xb6` | invokevirtual | `println` 特判直接打印（int / boolean / String）；其余按常量池 owner 建帧调用，方法**沿父类链解析**（JVMS 5.4.3.3），但仍**不按接收者实际类型选实现** |
-| `0xb7` | invokespecial | `Object.<init>` 只丢弃接收者；用户 `<init>` 建帧，`locals[0]` 为接收者；构造器里调的父类 `<init>` 必须是直接父类（JVMS 4.10.1.9） |
+| `0xb6` | invokevirtual | `println` 特判直接打印（int / boolean / String）；其余**两步走**：先在常量池点名的类（含父链）里解析（JVMS 5.4.3.3），再**按接收者实际类重新查表选实现**（JVMS 5.4.6），等价 vtable 查表 |
+| `0xb7` | invokespecial | **静态绑定**：不按接收者类型分派。`Object.<init>` 只丢弃接收者；`<init>` 只在点名的类里找（构造器不继承，JLS 8.8）；`super.m()` / private 方法沿点名类的父链解析 |
 | `0xb8` | invokestatic | 建帧，`locals[0]` 为首个参数；调用前保证目标类已初始化 |
 | `0xba` | invokedynamic | 首次执行时链接（读 `BootstrapMethods` → 引导方法句柄 → 建调用点并缓存），目前支持 `StringConcatFactory.makeConcatWithConstants` / `makeConcat` |
 
 参数按描述符 `(...)` 倒序弹栈填入 `locals`。`invokevirtual` 命中 static 方法时报错，与 JVM 的校验行为一致。
+
 入口方法（`main`）的数组参数按「空数组」初始化而不是 null——与 `java` 一致：`args` 恒非 null，只是长度为 0，因此 `args.length` 合法。
+
+#### 分派模型
+
+三条 `invoke*` 的差别就是 JVM 分派模型的全部，csgv 一一对应：
+
+| 指令 | 链接（解析） | 选择（分派） | 编译器什么时候发它 |
+|------|--------------|--------------|--------------------|
+| `invokevirtual` | 常量池 owner 的类层次里找方法，找不到即 `NoSuchMethodError` | 从**接收者实际类**出发向上找最近的非 abstract 实现 | 普通实例方法调用 |
+| `invokespecial` | 只在 owner 的类层次里找，之后**直接调用** | 无（静态绑定） | `super.m()`、`private` 方法、`<init>` |
+| `invokestatic` | 同上 | 无 | `static` 方法 |
+
+`invokevirtual` 的选择从对象里存的 `inst_class` 指针出发，沿 `ensure_super` 链上溯，与 HotSpot 用 `Klass::_secondary_super_cache` / vtable 槽位做的是同一件事；本实现是「每次调用沿链查符号」，没有预生成 vtable 数组，语义等价而常数因子不同。分派前还会校验接收者确实是 owner 的子类型，否则报错——对应 JVM 的 `IncompatibleClassChangeError`。
+
+`invokespecial` 对 `<init>` 特别要求**不沿父链上溯**：构造器不被继承，若上溯，`B` 的 `super()` 可能错误命中 `A` 的父类构造器。这也是 JVMS 4.10.1.9「未初始化对象的 `<init>` 只能指向本类或直接父类」在运行期的对应约束。
+
+关于 private 方法用哪条指令：**Java 8 的 javac 发 `invokespecial`，Java 11 起（JEP 181 nestmates）改发 `invokevirtual`**，因为同 nest 内的私有访问已被 `NestHost`/`NestMembers` 属性放行，虚分派表里也查得到。csgc 沿用经典做法（`invokespecial`），语义完全合法，`java -Xverify:all` 与 HotSpot 都接受；两种产物在 csgv 上跑出的结果一致。
+
+#### 编译器侧：构造器链（JLS 8.8 / 12.5）
+
+构造器在 AST 里就叫 `<init>`（`AstMethod.is_ctor`），构造器调用则是一条**真正的语句** `AST_ST_CTOR_CALL`，不是普通方法调用节点。整条链分三步落地，与 javac 的分工一致：
+
+1. **sema 规范化**（`normalize_ctors`）：类没有声明任何构造器时补一个默认构造器（访问级别与类相同，JLS 8.8.9）；每个构造器首句必须是 `super(...)`/`this(...)`，否则**隐式插入无参 `super()`**（JLS 8.8.7）；`super(...)` 出现在非首句时直接报错。
+2. **sema/typecheck 解析目标**：`this(...)` 在本类的 `<init>` 里挑，`super(...)` 在直接父类的 `<init>` 里挑（构造器不继承），按实参类型做适用性判定；`this(...)` 指向自己时报 `recursive constructor invocation`。父类若是 `java/lang/Object` 则只接受 `()V`。
+3. **Lower 落字节码**（`ST_CTOR_CALL`）：`aload_0` + 实参 + `invokespecial <owner>.<init>`，其中 owner 对 `super(...)` 是直接父类、对 `this(...)` 是本类——这正是 JVMS 4.10.1.9 的约束。
+
+实例字段初值（`int x = 5;`）不是构造器语句，而是由 Lower 插在**构造器调用之后**：`super()` 返回后、构造器体之前（JLS 12.5）。走 `this(...)` 转发的构造器**不插**这段代码——初值只在被转发到的那个构造器里执行一次，否则会重复初始化。javac 的做法完全相同。
+
+所以 `class C extends B { int c; C(int v) { super(v + 1); c = v; } }` 的 `<init>(I)V` 与 javac 逐条一致：
+
+```
+aload_0; iload_1; iconst_1; iadd; invokespecial B.<init>(I)V
+aload_0; iload_1; putfield C.c:I
+return
+```
+
+#### 编译器侧：访问控制（JLS 6.6）
+
+`AstAccess` 四值（package / public / protected / private）解析时落在成员与类上，`sema` 的 `access_allowed` 按 JLS 6.6.1/6.6.2 判定，拒绝时给出与 javac 相同的措辞：
+
+```
+Vault.java:4: error: secret has private access in Vault
+Vault.java:4: error: reveal() has private access in Vault
+```
+
+本工程没有 `package` 声明，所有类同属默认包，因此包可见与 protected 的「同包」分支恒真——真正会被拒绝的只有 private 跨类访问（含子类访问父类 private，因为 private 不参与继承）。判定结构仍按 JLS 写全（`same_package` / `class_is_sub`），将来引入包时只改 `same_package` 一处。写出 class 文件时按同一套值翻译成 `ACC_PUBLIC` / `ACC_PRIVATE` / `ACC_PROTECTED`（包可见则三个位都不置），`javap -p` 与 javac 的产物逐项一致。
 
 ### 动态调用（invokedynamic）
 
@@ -172,7 +218,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 ## 三、与 JVM 的语义差异
 
 1. **没有异常机制。** 所有运行时错误（越界、null、除零、类型不符）都是 `fprintf(stderr, ...)` 后终止进程，没有 `exception_table`、`athrow` 与栈展开。
-2. **没有虚分派。** 类层次（`extends`、父链字段布局、沿父链的方法解析）已经建立，但 `invokevirtual` 仍按常量池 owner 静态选实现，没有 vtable/itable：父类引用指向子类对象且子类覆写时，调到的还是父类实现。
+2. **没有接口与抽象方法。** 类之间的虚分派已经按 JVMS 5.4.6 实现（含 `super`、`private`、构造器的 `invokespecial` 静态绑定），但没有 `interface`/`abstract`，因此没有 itable、默认方法与 `invokeinterface`。也没有 `@Override` 级别的「覆写必须兼容返回类型」检查——覆写判定只按「类层次里同名同描述符」进行。
 3. **只有单字值。** `Value` 是 `int` / `ref` / `null` 的 tagged union，没有 `long`、`float`、`double`，也没有类别 2 的槽位占位规则。
 4. **没有类加载的链接阶段。** `loader.c` 完成读取、解析与 `<clinit>` 初始化，但没有独立的验证 / 准备 / 解析三步，也没有双亲委派（`java/*` 一律拒绝从磁盘加载）。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
@@ -193,7 +239,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 表的行数应与 VM 的 `case` 分支数一致：
 
 ```sh
-grep -o 'case 0x[0-9a-f][0-9a-f]' src/vm/vm.c | sort -u | wc -l    # 80
+grep -o 'case 0x[0-9a-f][0-9a-f]' src/vm/vm.c | sort -u | wc -l    # 81
 ```
 
 新增指令时同时改四处：`vm.c`（执行）、`csgp.c`（反汇编）、`classfile/stackmap.c`（帧推导，仅当 csgc 会产出该指令）、本文件。

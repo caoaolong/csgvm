@@ -19,6 +19,15 @@ static const char *type_name(IrType t) {
     }
 }
 
+static const char *access_name(int access) {
+    switch (access) {
+        case IR_ACCESS_PUBLIC:    return "public";
+        case IR_ACCESS_PROTECTED: return "protected";
+        case IR_ACCESS_PRIVATE:   return "private";
+        default:                  return "package";
+    }
+}
+
 static const char *expr_kind_name(IrExprKind k) {
     switch (k) {
         case EX_INT:          return "EX_INT";
@@ -54,6 +63,7 @@ static const char *stmt_kind_name(IrStmtKind k) {
         case ST_ARRAY_STORE:  return "ST_ARRAY_STORE";
         case ST_STATIC_STORE: return "ST_STATIC_STORE";
         case ST_FIELD_STORE:  return "ST_FIELD_STORE";
+        case ST_CTOR_CALL:    return "ST_CTOR_CALL";
         default:              return "UNKNOWN";
     }
 }
@@ -154,6 +164,12 @@ static cJSON *expr_to_json(const IrExpr *e) {
             if (e->u.call.desc) {
                 cJSON_AddStringToObject(o, "desc", e->u.call.desc);
             }
+            cJSON_AddStringToObject(o, "invoke",
+                                    e->u.call.invoke_kind == IR_CALL_STATIC
+                                        ? "static"
+                                        : e->u.call.invoke_kind == IR_CALL_SPECIAL
+                                              ? "special"
+                                              : "virtual");
             cJSON *args = cJSON_CreateArray();
             for (int i = 0; i < e->u.call.arg_count; i++) {
                 IrExpr *arg = e->u.call.args ? e->u.call.args[i] : NULL;
@@ -175,8 +191,19 @@ static cJSON *expr_to_json(const IrExpr *e) {
             cJSON_AddStringToObject(o, "name", safe(e->u.field.name));
             cJSON_AddStringToObject(o, "type", type_name(e->u.field.type));
             break;
-        case EX_NEW:
+        case EX_NEW: {
+            cJSON_AddStringToObject(o, "class", safe(e->u.new_object.cls));
+            if (e->u.new_object.desc) {
+                cJSON_AddStringToObject(o, "ctor", e->u.new_object.desc);
+            }
+            cJSON *args = cJSON_CreateArray();
+            for (int i = 0; i < e->u.new_object.arg_count; i++) {
+                IrExpr *arg = e->u.new_object.args ? e->u.new_object.args[i] : NULL;
+                push_item(args, arg ? expr_to_json(arg) : NULL);
+            }
+            cJSON_AddItemToObject(o, "args", args);
             break;
+        }
         case EX_FIELD:
             add_expr(o, "object", e->u.field.object);
             cJSON_AddStringToObject(o, "name", safe(e->u.field.name));
@@ -244,6 +271,18 @@ static cJSON *stmt_to_json(const IrStmt *s) {
             cJSON_AddStringToObject(o, "type", type_name(s->type));
             add_expr(o, "expr", s->expr);
             break;
+        case ST_CTOR_CALL: {
+            cJSON_AddStringToObject(o, "owner", safe(s->ctor_owner));
+            if (s->ctor_desc) {
+                cJSON_AddStringToObject(o, "ctor", s->ctor_desc);
+            }
+            cJSON *args = cJSON_CreateArray();
+            for (int i = 0; i < s->arg_count; i++) {
+                push_item(args, s->args && s->args[i] ? expr_to_json(s->args[i]) : NULL);
+            }
+            cJSON_AddItemToObject(o, "args", args);
+            break;
+        }
         default:
             break;
     }
@@ -258,6 +297,7 @@ static cJSON *method_to_json(const IrMethod *m) {
     cJSON_AddNumberToObject(o, "col", m->col);
     cJSON_AddStringToObject(o, "return_type", type_name(m->return_type));
     cJSON_AddBoolToObject(o, "is_static", m->is_static ? 1 : 0);
+    cJSON_AddStringToObject(o, "access", access_name(m->access));
 
     cJSON *params = cJSON_CreateArray();
     for (int i = 0; i < m->param_count && m->params; i++) {
@@ -307,6 +347,7 @@ char *ir_to_json(const IrProgram *program) {
         cJSON_AddStringToObject(fo, "name", safe(program->fields[i].name));
         cJSON_AddStringToObject(fo, "type", type_name(program->fields[i].type));
         cJSON_AddBoolToObject(fo, "is_static", program->fields[i].is_static ? 1 : 0);
+        cJSON_AddStringToObject(fo, "access", access_name(program->fields[i].access));
         push_item(fields, fo);
     }
     cJSON_AddItemToObject(root, "fields", fields);
