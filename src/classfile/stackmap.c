@@ -279,21 +279,50 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
     }
 }
 
-static void collect_targets(const uint8_t *code, uint32_t code_len, uint8_t *is_target) {
+static int collect_targets(const uint8_t *code, uint32_t code_len, uint8_t *is_target) {
     memset(is_target, 0, code_len);
+    uint8_t *is_start = calloc(code_len, 1);
+    if (!is_start) return -1;
+
+    /* 第一遍：确认每条指令都能识别，并记下指令起始位置 */
     uint32_t pc = 0;
     while (pc < code_len) {
         int len = insn_length(code, code_len, pc);
-        if (len < 0) return;
+        if (len < 0) {
+            fprintf(stderr, "csgc: unknown opcode 0x%02x at pc %u\n", code[pc], pc);
+            free(is_start);
+            return -1;
+        }
+        is_start[pc] = 1;
+        pc += (uint32_t)len;
+    }
+
+    /* 第二遍：分支目标必须落在 [0, code_len) 内，且必须是指令边界。
+       越界或指向指令中间都说明生成阶段发了非法指令，必须报错：
+       静默丢弃只会让产物在校验器那里才暴露。 */
+    pc = 0;
+    while (pc < code_len) {
+        int len = insn_length(code, code_len, pc);
         uint8_t op = code[pc];
         if (op == 0x99 || op == 0x9a || op == 0xa7 ||
             (op >= 0x9f && op <= 0xa4)) {
             int16_t off = rd16s(code + pc + 1);
             int32_t dest = (int32_t)pc + (int32_t)off;
-            if (dest >= 0 && (uint32_t)dest < code_len) is_target[dest] = 1;
+            if (dest < 0 || (uint32_t)dest >= code_len || !is_start[dest]) {
+                fprintf(stderr,
+                        "csgc: internal error: branch target %d outside code "
+                        "or not on an instruction boundary, at pc %u\n",
+                        dest, pc);
+                free(is_start);
+                return -1;
+            }
+            is_target[dest] = 1;
         }
         pc += (uint32_t)len;
     }
+
+    free(is_start);
+    return 0;
 }
 
 static int install_target(TargetFrame *tf, int *tf_count, uint32_t pc, const Frame *fr,
@@ -673,10 +702,13 @@ int smt_build(const uint8_t *code, uint32_t code_len,
 
     uint8_t *is_target = calloc(code_len, 1);
     if (!is_target) return -1;
-    collect_targets(code, code_len, is_target);
+    if (collect_targets(code, code_len, is_target) != 0) {
+        free(is_target);
+        return -1;
+    }
 
     int any_target = 0;
-    for (uint32_t i = 1; i < code_len; i++) {
+    for (uint32_t i = 0; i < code_len; i++) {
         if (is_target[i]) { any_target = 1; break; }
     }
     if (!any_target) {
@@ -723,11 +755,27 @@ int smt_build(const uint8_t *code, uint32_t code_len,
         }
     }
 
-    /* 收集需写出的帧（pc>0） */
+    /* 回边指向 pc 0 时，校验器要求一条显式的 offset_delta = 0 帧。
+       该帧就是入口帧（process_block 已校验过回边帧与入口帧一致）。 */
+    if (is_target[0]) {
+        if (tf_count >= 1024 || find_target(tf, tf_count, 0) != NULL) {
+            free(tf);
+            free(is_target);
+            return -1;
+        }
+        tf[tf_count].pc = 0;
+        tf[tf_count].frame = entry;
+        tf[tf_count].set = 1;
+        tf_count++;
+    }
+
+    /* 收集需写出的帧。pc 0 也要写：它一旦成为回边目标，
+       校验器就要求有一条 offset_delta = 0 的帧（javac 同样如此）。 */
     uint32_t pcs[1024];
     int npc = 0;
     for (int i = 0; i < tf_count; i++) {
-        if (!tf[i].set || tf[i].pc == 0) continue;
+        if (!tf[i].set) continue;
+        if (npc >= 1024) break;
         pcs[npc++] = tf[i].pc;
     }
     qsort(pcs, (size_t)npc, sizeof(pcs[0]), cmp_u32);

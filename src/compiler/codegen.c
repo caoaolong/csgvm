@@ -500,22 +500,41 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
         case ST_IF: {
             size_t false_patch = emit_branch(s->expr, 0, code, env, method);
             emit_stmts(s->then_block.items, s->then_block.count, code, env, method);
+            /* then 分支已经终止时不存在「落到 else」的路径，merge jump 是死代码，
+               且它的目标会落在代码末尾之外（非法分支），因此不发。 */
+            int then_dies = cg_stmts_always_return(s->then_block.items,
+                                                   s->then_block.count);
             size_t goto_patch = 0;
-            if (s->else_block.count > 0) goto_patch = emit_cond(code, 0xa7);
+            int has_goto = 0;
+            if (s->else_block.count > 0 && !then_dies) {
+                goto_patch = emit_cond(code, 0xa7);
+                has_goto = 1;
+            }
             patch(code, false_patch, code->len);
             if (s->else_block.count > 0) {
                 emit_stmts(s->else_block.items, s->else_block.count, code, env, method);
-                patch(code, goto_patch, code->len);
+                if (has_goto) patch(code, goto_patch, code->len);
             }
             break;
         }
         case ST_WHILE: {
+            /* 字面 true 的循环没有退出路径：javac 对常量条件也不发条件判断，
+               否则 ifeq 的目标会落在代码末尾之外。 */
+            int forever = s->expr && s->expr->kind == EX_BOOL && s->expr->u.int_value == 1;
             size_t loop_start = code->len;
-            size_t exit_patch = emit_branch(s->expr, 0, code, env, method);
+            size_t exit_patch = 0;
+            int has_exit = 0;
+            if (!forever) {
+                exit_patch = emit_branch(s->expr, 0, code, env, method);
+                has_exit = 1;
+            }
             emit_stmts(s->then_block.items, s->then_block.count, code, env, method);
-            size_t back = emit_cond(code, 0xa7);
-            patch(code, back, loop_start);
-            patch(code, exit_patch, code->len);
+            /* 循环体已经终止时回边不可达，不发 */
+            if (!cg_stmts_always_return(s->then_block.items, s->then_block.count)) {
+                size_t back = emit_cond(code, 0xa7);
+                patch(code, back, loop_start);
+            }
+            if (has_exit) patch(code, exit_patch, code->len);
             break;
         }
         case ST_BLOCK:
@@ -541,7 +560,12 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
 
 static void emit_stmts(const IrStmt *stmts, int count, Buffer *code,
                        const CgEnv *env, const IrMethod *method) {
-    for (int i = 0; i < count; i++) emit_stmt(&stmts[i], code, env, method);
+    for (int i = 0; i < count; i++) {
+        emit_stmt(&stmts[i], code, env, method);
+        /* 终止语句之后的语句不可达，不生成（对应 javac Gen 的 alive 标记）：
+           既避免死代码，也避免它们引出的分支目标落在代码末尾之外。 */
+        if (stmt_always_returns(&stmts[i])) break;
+    }
 }
 
 void cg_emit_stmts(const IrMethod *method, Buffer *code, const CgEnv *env) {
