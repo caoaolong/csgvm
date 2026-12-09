@@ -50,13 +50,11 @@ $(BUILD_DIR)/csgp: $(COMMON_OBJ) $(CSGP_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
+# 测试驱动：PowerShell 脚本，全量跑 tests/cases
+POWERSHELL ?= powershell.exe
+
 test: all
-	@sh tests/run.sh
-	@sh tests/test_ir.sh
-	@sh tests/test_ast.sh
-	@sh tests/test_class.sh
-	@sh tests/test_stackmap.sh
-	@sh tests/test_loader.sh
+	@$(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tests/test.ps1
 
 clean:
 	rm -rf $(BUILD_DIR)
