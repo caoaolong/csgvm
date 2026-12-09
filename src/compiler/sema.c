@@ -9,20 +9,42 @@
 
 typedef struct {
     char **names;
-    AstType *types;
+    AstTypeRef *types;
     int count;
     int cap;
 } SemaLocals;
 
+/* 类型表的一项：一个已声明的类 */
+typedef struct {
+    const AstClass *decl;
+    int super;          /* 父类在表里的下标；-1 表示 java/lang/Object */
+} ClassInfo;
+
+typedef struct {
+    const AstField *field;
+    const AstClass *owner;
+} FieldRef;
+
+typedef struct {
+    const AstMethod *method;
+    const AstClass *owner;
+} MethodRef;
+
 typedef struct {
     const char *src_name;
     const AstProgram *program;
+    const AstClass *cls;        /* 当前正在分析的类 */
     const AstMethod *method;
     const char *classpath;
+    ClassInfo *classes;
+    int class_count;
     SemaLocals locals;
     int *marks;
     int mark_count;
     int mark_cap;
+    char **scratch;             /* 外部描述符解析出的类名，分析结束时统一释放 */
+    int scratch_count;
+    int scratch_cap;
     int failed;
 } Sema;
 
@@ -32,9 +54,92 @@ static void fail_at(Sema *S, int line, int col, const char *msg) {
     S->failed = 1;
 }
 
-static int is_int_type(AstType type) {
-    return type == AST_TY_INT || type == AST_TY_BOOL;
+static int is_int_type(AstTypeRef t) {
+    return t.kind == AST_TY_INT || t.kind == AST_TY_BOOL;
 }
+
+/* ---------- 字符串与类型表 ---------- */
+
+static char *dup_text(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+static const char *sema_intern(Sema *S, const char *s) {
+    if (!s) return NULL;
+    if (S->scratch_count >= S->scratch_cap) {
+        int cap = S->scratch_cap ? S->scratch_cap * 2 : 8;
+        char **tmp = realloc(S->scratch, (size_t)cap * sizeof(*tmp));
+        if (!tmp) return NULL;
+        S->scratch = tmp;
+        S->scratch_cap = cap;
+    }
+    char *copy = dup_text(s);
+    if (!copy) return NULL;
+    S->scratch[S->scratch_count++] = copy;
+    return copy;
+}
+
+static int class_index(const Sema *S, const char *name) {
+    if (!S || !name) return -1;
+    for (int i = 0; i < S->class_count; i++) {
+        if (S->classes[i].decl->name && strcmp(S->classes[i].decl->name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* src 是否是 dst 的同类或子类（沿 super 链） */
+static int class_is_sub(const Sema *S, int src, int dst) {
+    int guard = 0;
+    while (src >= 0 && guard <= S->class_count) {
+        if (src == dst) return 1;
+        src = S->classes[src].super;
+        guard++;
+    }
+    return 0;
+}
+
+static int ty_same(AstTypeRef a, AstTypeRef b) {
+    if (a.kind != b.kind) return 0;
+    if (a.kind != AST_TY_OBJECT) return 1;
+    if (!a.cls || !b.cls) return 0;
+    return strcmp(a.cls, b.cls) == 0;
+}
+
+/* 赋值兼容性（JLS 5.2 的简化版）：int/boolean 互通，引用类型按子类关系 */
+static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
+    if (is_int_type(dst) && is_int_type(src)) return 1;
+    if (ty_same(dst, src)) return 1;
+    if (dst.kind == AST_TY_OBJECT && src.kind == AST_TY_OBJECT) {
+        int d = class_index(S, dst.cls);
+        int s = class_index(S, src.cls);
+        if (d >= 0 && s >= 0) return class_is_sub(S, s, d);
+    }
+    return 0;
+}
+
+static const char *ty_desc(AstTypeRef t, char *buf, size_t cap) {
+    switch (t.kind) {
+        case AST_TY_INT: return "I";
+        case AST_TY_BOOL: return "Z";
+        case AST_TY_VOID: return "V";
+        case AST_TY_STRING: return "Ljava/lang/String;";
+        case AST_TY_INT_ARRAY: return "[I";
+        case AST_TY_STRING_ARRAY: return "[Ljava/lang/String;";
+        case AST_TY_OBJECT:
+            if (!t.cls) return "Ljava/lang/Object;";
+            snprintf(buf, cap, "L%s;", t.cls);
+            return buf;
+        default: return "I";
+    }
+}
+
+/* ---------- 作用域 ---------- */
 
 static int scope_start(const Sema *S) {
     return S->mark_count > 0 ? S->marks[S->mark_count - 1] : 0;
@@ -64,7 +169,7 @@ static int locals_find(const SemaLocals *l, const char *name) {
     return -1;
 }
 
-static int locals_add(Sema *S, const char *name, AstType type, int line, int col) {
+static int locals_add(Sema *S, const char *name, AstTypeRef type, int line, int col) {
     SemaLocals *l = &S->locals;
     int from = scope_start(S);
     for (int i = from; i < l->count; i++) {
@@ -81,7 +186,7 @@ static int locals_add(Sema *S, const char *name, AstType type, int line, int col
         char **names = realloc(l->names, (size_t)cap * sizeof(*names));
         if (!names) { fail_at(S, line, col, "out of memory"); return -1; }
         l->names = names;
-        AstType *types = realloc(l->types, (size_t)cap * sizeof(*types));
+        AstTypeRef *types = realloc(l->types, (size_t)cap * sizeof(*types));
         if (!types) { fail_at(S, line, col, "out of memory"); return -1; }
         l->types = types;
         l->cap = cap;
@@ -105,96 +210,154 @@ static void locals_free(Sema *S) {
     S->marks = NULL;
     S->mark_count = 0;
     S->mark_cap = 0;
+    for (int i = 0; i < S->scratch_count; i++) free(S->scratch[i]);
+    free(S->scratch);
+    S->scratch = NULL;
+    S->scratch_count = 0;
+    S->scratch_cap = 0;
 }
 
-static const AstMethod *find_method(const AstProgram *p, const char *name) {
-    if (!p || !name) return NULL;
-    for (int i = 0; i < p->method_count; i++) {
-        if (strcmp(p->methods[i].name, name) == 0) return &p->methods[i];
-    }
-    return NULL;
-}
+/* ---------- 成员查找（沿父类链上溯） ---------- */
 
-static const AstField *find_field(const AstProgram *p, const char *name) {
-    if (!p || !name) return NULL;
-    for (int i = 0; i < p->field_count; i++) {
-        if (strcmp(p->fields[i].name, name) == 0) return &p->fields[i];
-    }
-    return NULL;
-}
-
-static int check_field_table(Sema *S, AstProgram *program) {
-    for (int i = 0; i < program->field_count; i++) {
-        AstField *f = &program->fields[i];
-        for (int j = 0; j < i; j++) {
-            if (strcmp(program->fields[j].name, f->name) == 0) {
-                fail_at(S, f->line, f->col, "duplicate field");
-                return -1;
+static int field_lookup(const Sema *S, const char *cls_name, const char *name,
+                        FieldRef *out) {
+    int ci = class_index(S, cls_name);
+    int guard = 0;
+    while (ci >= 0 && guard++ <= S->class_count) {
+        const AstClass *cl = S->classes[ci].decl;
+        for (int i = 0; i < cl->field_count; i++) {
+            if (cl->fields[i].name && strcmp(cl->fields[i].name, name) == 0) {
+                if (out) {
+                    out->field = &cl->fields[i];
+                    out->owner = cl;
+                }
+                return 1;
             }
         }
-        if (find_method(program, f->name)) {
-            fail_at(S, f->line, f->col, "field conflicts with method name");
-            return -1;
+        ci = S->classes[ci].super;
+    }
+    return 0;
+}
+
+static int method_lookup(const Sema *S, const char *cls_name, const char *name,
+                         MethodRef *out) {
+    int ci = class_index(S, cls_name);
+    int guard = 0;
+    while (ci >= 0 && guard++ <= S->class_count) {
+        const AstClass *cl = S->classes[ci].decl;
+        for (int i = 0; i < cl->method_count; i++) {
+            if (cl->methods[i].name && strcmp(cl->methods[i].name, name) == 0) {
+                if (out) {
+                    out->method = &cl->methods[i];
+                    out->owner = cl;
+                }
+                return 1;
+            }
+        }
+        ci = S->classes[ci].super;
+    }
+    return 0;
+}
+
+static int check_class_table(Sema *S, AstProgram *program) {
+    for (int i = 0; i < program->class_count; i++) {
+        AstClass *cl = &program->classes[i];
+        if (cl->super_name) {
+            int si = class_index(S, cl->super_name);
+            if (si < 0) {
+                /* 允许继承 classpath 上的类（例如后续的 java/lang/Exception） */
+                char path[512];
+                if (cl_find_class_file(S->classpath, cl->super_name, path, sizeof(path)) != 0) {
+                    char msg[192];
+                    snprintf(msg, sizeof(msg), "unknown superclass '%s'", cl->super_name);
+                    fail_at(S, cl->line, cl->col, msg);
+                    return -1;
+                }
+                S->classes[i].super = -1;
+            } else if (si == i) {
+                fail_at(S, cl->line, cl->col, "class cannot extend itself");
+                return -1;
+            } else {
+                S->classes[i].super = si;
+            }
+        } else {
+            S->classes[i].super = -1;
         }
     }
-    for (int i = 0; i < program->method_count; i++) {
-        if (find_field(program, program->methods[i].name)) {
-            fail_at(S, program->methods[i].line, program->methods[i].col,
-                    "method conflicts with field name");
-            return -1;
+    /* 继承环检测 */
+    for (int i = 0; i < program->class_count; i++) {
+        int cur = S->classes[i].super;
+        int steps = 0;
+        while (cur >= 0 && steps <= program->class_count) {
+            if (cur == i) {
+                fail_at(S, program->classes[i].line, program->classes[i].col,
+                        "cyclic inheritance");
+                return -1;
+            }
+            cur = S->classes[cur].super;
+            steps++;
         }
     }
     return 0;
 }
 
-static const char *ast_type_desc(AstType type) {
-    switch (type) {
-        case AST_TY_INT: return "I";
-        case AST_TY_BOOL: return "Z";
-        case AST_TY_VOID: return "V";
-        case AST_TY_STRING: return "Ljava/lang/String;";
-        case AST_TY_INT_ARRAY: return "[I";
-        case AST_TY_STRING_ARRAY: return "[Ljava/lang/String;";
-        case AST_TY_OBJECT: return "Lobject;"; /* 占位，对象方法描述符用 ast_type_desc_obj */
-        default: return "I";
+static int check_field_table(Sema *S, AstClass *cl) {
+    for (int i = 0; i < cl->field_count; i++) {
+        AstField *f = &cl->fields[i];
+        for (int j = 0; j < i; j++) {
+            if (strcmp(cl->fields[j].name, f->name) == 0) {
+                fail_at(S, f->line, f->col, "duplicate field");
+                return -1;
+            }
+        }
+        for (int j = 0; j < cl->method_count; j++) {
+            if (strcmp(cl->methods[j].name, f->name) == 0) {
+                fail_at(S, f->line, f->col, "field conflicts with method name");
+                return -1;
+            }
+        }
     }
+    for (int i = 0; i < cl->method_count; i++) {
+        for (int j = 0; j < cl->field_count; j++) {
+            if (strcmp(cl->fields[j].name, cl->methods[i].name) == 0) {
+                fail_at(S, cl->methods[i].line, cl->methods[i].col,
+                        "method conflicts with field name");
+                return -1;
+            }
+        }
+    }
+    return 0;
 }
 
-static const char *ast_type_desc_for(Sema *S, AstType type) {
-    if (type == AST_TY_OBJECT) {
-        static char obj_buf[128];
-        if (!S->program || !S->program->class_name) return "Ljava/lang/Object;";
-        snprintf(obj_buf, sizeof(obj_buf), "L%s;", S->program->class_name);
-        return obj_buf;
-    }
-    return ast_type_desc(type);
-}
+/* ---------- 描述符 ---------- */
 
 static char *build_ast_descriptor(Sema *S, const AstMethod *m) {
+    char buf[128];
     size_t need = 3;
     for (int i = 0; i < m->param_count; i++) {
-        need += strlen(ast_type_desc_for(S, m->params[i].type));
+        need += strlen(ty_desc(m->params[i].type, buf, sizeof(buf)));
     }
-    need += strlen(ast_type_desc_for(S, m->return_type));
-    char *buf = malloc(need);
-    if (!buf) return NULL;
-    char *p = buf;
+    need += strlen(ty_desc(m->return_type, buf, sizeof(buf)));
+    char *out = malloc(need);
+    if (!out) return NULL;
+    char *p = out;
     *p++ = '(';
     for (int i = 0; i < m->param_count; i++) {
-        const char *d = ast_type_desc_for(S, m->params[i].type);
+        const char *d = ty_desc(m->params[i].type, buf, sizeof(buf));
         size_t n = strlen(d);
         memcpy(p, d, n);
         p += n;
     }
     *p++ = ')';
     {
-        const char *d = ast_type_desc_for(S, m->return_type);
+        const char *d = ty_desc(m->return_type, buf, sizeof(buf));
         size_t n = strlen(d);
         memcpy(p, d, n);
         p += n;
     }
     *p = '\0';
-    return buf;
+    (void)S;
+    return out;
 }
 
 static int desc_arg_count(const char *d) {
@@ -223,22 +386,37 @@ static int desc_arg_count(const char *d) {
     return n;
 }
 
-static AstType desc_return_type(const char *desc) {
+static AstTypeRef ty_from_desc(Sema *S, const char *desc) {
     const char *p = desc ? strchr(desc, ')') : NULL;
-    if (!p) return AST_TY_VOID;
+    if (!p) return ast_ty_builtin(AST_TY_VOID);
     p++;
-    if (*p == 'V') return AST_TY_VOID;
-    if (*p == 'I') return AST_TY_INT;
-    if (*p == 'Z') return AST_TY_BOOL;
-    if (*p == '[' && p[1] == 'I') return AST_TY_INT_ARRAY;
-    if (*p == '[' && p[1] == 'L') return AST_TY_STRING_ARRAY;
-    if (*p == 'L' && strncmp(p, "Ljava/lang/String;", 18) == 0) return AST_TY_STRING;
-    return AST_TY_INT;
+    if (*p == 'V') return ast_ty_builtin(AST_TY_VOID);
+    if (*p == 'I') return ast_ty_builtin(AST_TY_INT);
+    if (*p == 'Z') return ast_ty_builtin(AST_TY_BOOL);
+    if (*p == '[' && p[1] == 'I') return ast_ty_builtin(AST_TY_INT_ARRAY);
+    if (*p == '[' && p[1] == 'L') return ast_ty_builtin(AST_TY_STRING_ARRAY);
+    if (*p == 'L') {
+        if (strncmp(p, "Ljava/lang/String;", 18) == 0) {
+            return ast_ty_builtin(AST_TY_STRING);
+        }
+        const char *end = strchr(p, ';');
+        if (end && end > p + 1) {
+            size_t n = (size_t)(end - p - 1);
+            if (n < 200) {
+                char name[200];
+                memcpy(name, p + 1, n);
+                name[n] = 0;
+                return ast_ty_object(sema_intern(S, name));
+            }
+        }
+        return ast_ty_object("java/lang/Object");
+    }
+    return ast_ty_builtin(AST_TY_INT);
 }
 
-/* 从 classpath 加载类文件并按名查找方法；成功时 *out_desc 为 strdup 的描述符。 */
+/* 从 classpath 加载类文件并按名查找方法；成功时 *out_desc 为 malloc 的描述符。 */
 static int resolve_external_method(Sema *S, const char *owner, const char *name,
-                                   char **out_desc, AstType *out_ret, int *out_arity) {
+                                   char **out_desc, AstTypeRef *out_ret, int *out_arity) {
     char path[512];
     if (cl_find_class_file(S->classpath, owner, path, sizeof(path)) != 0) {
         return -1;
@@ -275,7 +453,7 @@ static int resolve_external_method(Sema *S, const char *owner, const char *name,
         memcpy(copy, desc, n + 1);
         *out_desc = copy;
     }
-    *out_ret = desc_return_type(desc);
+    *out_ret = ty_from_desc(S, desc);
     *out_arity = desc_arg_count(desc);
     cf_free(&cf);
     free(bytes);
@@ -285,7 +463,8 @@ static int resolve_external_method(Sema *S, const char *owner, const char *name,
 static int init_method_params(Sema *S, const AstMethod *m) {
     locals_reset(S);
     if (!m->is_static) {
-        if (locals_add(S, "this", AST_TY_OBJECT, m->line, m->col) < 0) {
+        AstTypeRef this_ty = ast_ty_object(S->cls ? S->cls->name : NULL);
+        if (locals_add(S, "this", this_ty, m->line, m->col) < 0) {
             return -1;
         }
     }
@@ -298,14 +477,6 @@ static int init_method_params(Sema *S, const AstMethod *m) {
     return 0;
 }
 
-static char *dup_text(const char *s) {
-    if (!s) return NULL;
-    size_t n = strlen(s) + 1;
-    char *p = malloc(n);
-    if (p) memcpy(p, s, n);
-    return p;
-}
-
 /* 简单名是否可当作他类静态调用的限定名（Util.foo） */
 static int try_external_static_call(Sema *S, AstExpr *e) {
     if (!e || e->kind != AST_EX_CALL || !e->u.call.receiver ||
@@ -316,9 +487,12 @@ static int try_external_static_call(Sema *S, AstExpr *e) {
     if (recv->kind != AST_EX_NAME || !recv->u.name.name) return 0;
     const char *owner = recv->u.name.name;
     if (locals_find(&S->locals, owner) >= 0) return 0;
-    if (find_field(S->program, owner)) return 0;
+    {
+        FieldRef fr;
+        if (field_lookup(S, S->cls->name, owner, &fr)) return 0;
+    }
     char *desc = NULL;
-    AstType ret = AST_TY_VOID;
+    AstTypeRef ret = ast_ty_builtin(AST_TY_VOID);
     int arity = -1;
     if (resolve_external_method(S, owner, e->u.call.name, &desc, &ret, &arity) != 0) {
         return 0;
@@ -333,13 +507,13 @@ static int try_external_static_call(Sema *S, AstExpr *e) {
     return 1;
 }
 
-static AstExpr *synthetic_this_expr(int line, int col) {
+static AstExpr *synthetic_this_expr(Sema *S, int line, int col) {
     AstExpr *e = ast_alloc_expr();
     if (!e) return NULL;
     e->kind = AST_EX_NAME;
     e->line = line;
     e->col = col;
-    e->ty = AST_TY_OBJECT;
+    e->ty = ast_ty_object(S->cls ? S->cls->name : NULL);
     e->u.name.name = dup_text("this");
     e->u.name.is_field = 0;
     if (!e->u.name.name) return NULL;
@@ -356,13 +530,13 @@ static int resolve_expr(Sema *S, AstExpr *e) {
     if (!e || S->failed) return S->failed ? -1 : 0;
     switch (e->kind) {
         case AST_EX_INT:
-            e->ty = AST_TY_INT;
+            e->ty = ast_ty_builtin(AST_TY_INT);
             return 0;
         case AST_EX_BOOL:
-            e->ty = AST_TY_BOOL;
+            e->ty = ast_ty_builtin(AST_TY_BOOL);
             return 0;
         case AST_EX_STRING:
-            e->ty = AST_TY_STRING;
+            e->ty = ast_ty_builtin(AST_TY_STRING);
             return 0;
         case AST_EX_NAME: {
             int idx = locals_find(&S->locals, e->u.name.name);
@@ -371,30 +545,48 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 e->ty = S->locals.types[idx];
                 return 0;
             }
-            const AstField *f = find_field(S->program, e->u.name.name);
-            if (f && !f->is_static) {
+            FieldRef fr;
+            if (!field_lookup(S, S->cls->name, e->u.name.name, &fr)) {
+                fail_at(S, e->line, e->col, "undeclared variable");
+                return -1;
+            }
+            if (!fr.field->is_static) {
                 if (!S->method || S->method->is_static) {
                     fail_at(S, e->line, e->col, "instance field in static context");
                     return -1;
                 }
                 e->u.name.is_field = 2;
-                e->ty = f->type;
-                return 0;
+            } else {
+                e->u.name.is_field = 1;
             }
-            if (!f || !f->is_static) {
-                fail_at(S, e->line, e->col, "undeclared variable");
-                return -1;
-            }
-            e->u.name.is_field = 1;
-            e->ty = f->type;
+            e->ty = fr.field->type;
             return 0;
         }
         case AST_EX_NEW_OBJECT:
-            e->ty = AST_TY_OBJECT;
+            if (!e->ty.cls || class_index(S, e->ty.cls) < 0) {
+                fail_at(S, e->line, e->col, "unknown class in object creation");
+                return -1;
+            }
             return 0;
-        case AST_EX_FIELD:
+        case AST_EX_FIELD: {
             if (resolve_expr(S, e->u.field.object) != 0) return -1;
+            AstTypeRef ot = e->u.field.object->ty;
+            FieldRef fr;
+            if (ot.kind != AST_TY_OBJECT || !field_lookup(S, ot.cls, e->u.field.name, &fr)) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "unknown instance field '%s'",
+                         e->u.field.name ? e->u.field.name : "?");
+                fail_at(S, e->line, e->col, msg);
+                return -1;
+            }
+            if (fr.field->is_static) {
+                fail_at(S, e->line, e->col, "static field accessed through instance");
+                return -1;
+            }
+            e->ty = fr.field->type;
+            e->u.field.decl_owner = dup_text(fr.owner->name);
             return 0;
+        }
         case AST_EX_NEG:
         case AST_EX_NOT:
         case AST_EX_ARRAY_LENGTH:
@@ -449,22 +641,21 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
                 s->type = S->locals.types[idx];
                 return resolve_expr(S, s->expr);
             }
-            const AstField *f = find_field(S->program, s->name);
-            if (f && !f->is_static) {
+            FieldRef fr;
+            if (!field_lookup(S, S->cls->name, s->name, &fr)) {
+                fail_at(S, s->line, s->col, "assignment to undeclared variable");
+                return -1;
+            }
+            if (!fr.field->is_static) {
                 if (!S->method || S->method->is_static) {
                     fail_at(S, s->line, s->col, "instance field in static context");
                     return -1;
                 }
                 s->name_is_field = 2;
-                s->type = f->type;
-                return resolve_expr(S, s->expr);
+            } else {
+                s->name_is_field = 1;
             }
-            if (!f || !f->is_static) {
-                fail_at(S, s->line, s->col, "assignment to undeclared variable");
-                return -1;
-            }
-            s->name_is_field = 1;
-            s->type = f->type;
+            s->type = fr.field->type;
             return resolve_expr(S, s->expr);
         }
         case AST_ST_FIELD_STORE:
@@ -476,12 +667,12 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "assignment to undeclared variable");
                 return -1;
             }
-            AstType arr = S->locals.types[idx];
-            if (!ast_is_array(arr)) {
+            AstTypeRef arr = S->locals.types[idx];
+            if (!ast_ty_is_array(arr)) {
                 fail_at(S, s->line, s->col, "subscripted value is not an array");
                 return -1;
             }
-            s->type = ast_element_type(arr);
+            s->type = ast_ty_element(arr);
             if (resolve_expr(S, s->index) != 0) return -1;
             return resolve_expr(S, s->expr);
         }
@@ -551,159 +742,178 @@ static int resolve_method(Sema *S, AstMethod *m) {
     return resolve_block(S, &m->body, 1);
 }
 
-static int pass_resolve(Sema *S, AstProgram *program) {
-    if (check_field_table(S, program) != 0) return -1;
+static int pass_resolve(Sema *S, AstClass *cl) {
+    S->cls = cl;
+    if (check_field_table(S, cl) != 0) return -1;
     /* 字段初值在无 locals 环境下解析 */
     locals_reset(S);
-    for (int i = 0; i < program->field_count; i++) {
-        AstField *f = &program->fields[i];
+    S->method = NULL;
+    for (int i = 0; i < cl->field_count; i++) {
+        AstField *f = &cl->fields[i];
         if (f->init && resolve_expr(S, f->init) != 0) return -1;
     }
-    for (int i = 0; i < program->method_count; i++) {
-        if (resolve_method(S, &program->methods[i]) != 0) return -1;
+    for (int i = 0; i < cl->method_count; i++) {
+        if (resolve_method(S, &cl->methods[i]) != 0) return -1;
     }
     return 0;
 }
 
 /* ---------- Typecheck ---------- */
 
-static AstType type_of(Sema *S, AstExpr *e);
+static AstTypeRef type_of(Sema *S, AstExpr *e);
 static int typecheck_stmt(Sema *S, AstStmt *s);
 static int typecheck_block(Sema *S, AstBlock *b, int push_scope);
 
-static AstType type_of(Sema *S, AstExpr *e) {
-    if (!e || S->failed) return AST_TY_VOID;
+static int check_call_args(Sema *S, AstExpr *call, const AstMethod *callee) {
+    if (callee->param_count != call->u.call.arg_count) {
+        fail_at(S, call->line, call->col, "wrong number of arguments");
+        return -1;
+    }
+    for (int i = 0; i < callee->param_count; i++) {
+        AstTypeRef at = call->u.call.args[i]->ty;
+        AstTypeRef pt = callee->params[i].type;
+        if (!ty_assignable(S, pt, at)) {
+            fail_at(S, call->line, call->col, "argument type mismatch");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static AstTypeRef type_of(Sema *S, AstExpr *e) {
+    if (!e || S->failed) return ast_ty_builtin(AST_TY_VOID);
     switch (e->kind) {
         case AST_EX_INT:
-            e->ty = AST_TY_INT;
+            e->ty = ast_ty_builtin(AST_TY_INT);
             return e->ty;
         case AST_EX_BOOL:
-            e->ty = AST_TY_BOOL;
+            e->ty = ast_ty_builtin(AST_TY_BOOL);
             return e->ty;
         case AST_EX_STRING:
-            e->ty = AST_TY_STRING;
+            e->ty = ast_ty_builtin(AST_TY_STRING);
             return e->ty;
         case AST_EX_NEW_OBJECT:
-            e->ty = AST_TY_OBJECT;
+            /* 解析期已确定类名 */
             return e->ty;
         case AST_EX_FIELD: {
-            AstType ot = type_of(S, e->u.field.object);
-            if (S->failed) return AST_TY_VOID;
-            if (ot != AST_TY_OBJECT) {
-                fail_at(S, e->line, e->col, "instance field access requires object");
-                return AST_TY_VOID;
-            }
-            const AstField *f = find_field(S->program, e->u.field.name);
-            if (!f || f->is_static) {
+            AstTypeRef ot = type_of(S, e->u.field.object);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            FieldRef fr;
+            if (ot.kind != AST_TY_OBJECT || !field_lookup(S, ot.cls, e->u.field.name, &fr)) {
                 char msg[160];
                 snprintf(msg, sizeof(msg), "unknown instance field '%s'",
                          e->u.field.name ? e->u.field.name : "?");
                 fail_at(S, e->line, e->col, msg);
-                return AST_TY_VOID;
+                return ast_ty_builtin(AST_TY_VOID);
             }
-            e->ty = f->type;
+            if (fr.field->is_static) {
+                fail_at(S, e->line, e->col, "static field accessed through instance");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            e->ty = fr.field->type;
+            e->u.field.decl_owner = dup_text(fr.owner->name);
             return e->ty;
         }
         case AST_EX_NAME: {
             if (e->u.name.is_field == 1 || e->u.name.is_field == 2) {
-                const AstField *f = find_field(S->program, e->u.name.name);
-                if (!f) {
+                FieldRef fr;
+                if (!field_lookup(S, S->cls->name, e->u.name.name, &fr)) {
                     fail_at(S, e->line, e->col, "undeclared variable");
-                    return AST_TY_VOID;
+                    return ast_ty_builtin(AST_TY_VOID);
                 }
-                if (e->u.name.is_field == 1 && !f->is_static) {
+                if (e->u.name.is_field == 1 && !fr.field->is_static) {
                     fail_at(S, e->line, e->col, "undeclared variable");
-                    return AST_TY_VOID;
+                    return ast_ty_builtin(AST_TY_VOID);
                 }
-                if (e->u.name.is_field == 2 && f->is_static) {
+                if (e->u.name.is_field == 2 && fr.field->is_static) {
                     fail_at(S, e->line, e->col, "undeclared variable");
-                    return AST_TY_VOID;
+                    return ast_ty_builtin(AST_TY_VOID);
                 }
-                e->ty = f->type;
+                e->ty = fr.field->type;
                 return e->ty;
             }
             int idx = locals_find(&S->locals, e->u.name.name);
             if (idx < 0) {
                 fail_at(S, e->line, e->col, "undeclared variable");
-                return AST_TY_VOID;
+                return ast_ty_builtin(AST_TY_VOID);
             }
             e->ty = S->locals.types[idx];
             return e->ty;
         }
         case AST_EX_NEG: {
-            AstType t = type_of(S, e->u.operand);
-            if (S->failed) return AST_TY_VOID;
-            if (t != AST_TY_INT) {
+            AstTypeRef t = type_of(S, e->u.operand);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (t.kind != AST_TY_INT) {
                 fail_at(S, e->line, e->col, "unary minus requires int");
-                return AST_TY_VOID;
+                return ast_ty_builtin(AST_TY_VOID);
             }
-            e->ty = AST_TY_INT;
+            e->ty = ast_ty_builtin(AST_TY_INT);
             return e->ty;
         }
         case AST_EX_NOT: {
             type_of(S, e->u.operand);
-            if (S->failed) return AST_TY_VOID;
-            e->ty = AST_TY_BOOL;
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            e->ty = ast_ty_builtin(AST_TY_BOOL);
             return e->ty;
         }
         case AST_EX_BIN: {
-            AstType l = type_of(S, e->u.bin.lhs);
-            AstType r = type_of(S, e->u.bin.rhs);
-            if (S->failed) return AST_TY_VOID;
+            AstTypeRef l = type_of(S, e->u.bin.lhs);
+            AstTypeRef r = type_of(S, e->u.bin.rhs);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
             /* 任一侧是 String 时，+ 是拼接（JLS 15.18.1），结果仍是 String */
-            if (l == AST_TY_STRING || r == AST_TY_STRING) {
+            if (l.kind == AST_TY_STRING || r.kind == AST_TY_STRING) {
                 if (e->u.bin.op != AST_OP_ADD) {
                     fail_at(S, e->line, e->col,
                             "only + can concatenate strings");
-                    return AST_TY_VOID;
+                    return ast_ty_builtin(AST_TY_VOID);
                 }
-                AstType other = (l == AST_TY_STRING) ? r : l;
-                if (other != AST_TY_STRING && other != AST_TY_INT &&
-                    other != AST_TY_BOOL) {
+                AstTypeRef other = (l.kind == AST_TY_STRING) ? r : l;
+                if (other.kind != AST_TY_STRING && other.kind != AST_TY_INT &&
+                    other.kind != AST_TY_BOOL) {
                     fail_at(S, e->line, e->col,
                             "string concatenation requires int, boolean, or String operand");
-                    return AST_TY_VOID;
+                    return ast_ty_builtin(AST_TY_VOID);
                 }
-                e->ty = AST_TY_STRING;
+                e->ty = ast_ty_builtin(AST_TY_STRING);
                 return e->ty;
             }
-            if (l != AST_TY_INT || r != AST_TY_INT) {
+            if (l.kind != AST_TY_INT || r.kind != AST_TY_INT) {
                 fail_at(S, e->line, e->col, "arithmetic requires int operands");
-                return AST_TY_VOID;
+                return ast_ty_builtin(AST_TY_VOID);
             }
-            e->ty = AST_TY_INT;
+            e->ty = ast_ty_builtin(AST_TY_INT);
             return e->ty;
         }
         case AST_EX_CMP: {
-            AstType l = type_of(S, e->u.cmp.lhs);
-            AstType r = type_of(S, e->u.cmp.rhs);
-            if (S->failed) return AST_TY_VOID;
+            AstTypeRef l = type_of(S, e->u.cmp.lhs);
+            AstTypeRef r = type_of(S, e->u.cmp.rhs);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
             if (!is_int_type(l) || !is_int_type(r)) {
                 fail_at(S, e->line, e->col, "comparison requires numeric operands");
-                return AST_TY_VOID;
+                return ast_ty_builtin(AST_TY_VOID);
             }
-            e->ty = AST_TY_BOOL;
+            e->ty = ast_ty_builtin(AST_TY_BOOL);
             return e->ty;
         }
         case AST_EX_LOGIC: {
             type_of(S, e->u.logic.lhs);
-            if (S->failed) return AST_TY_VOID;
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
             type_of(S, e->u.logic.rhs);
-            if (S->failed) return AST_TY_VOID;
-            e->ty = AST_TY_BOOL;
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            e->ty = ast_ty_builtin(AST_TY_BOOL);
             return e->ty;
         }
         case AST_EX_CALL: {
             for (int i = 0; i < e->u.call.arg_count; i++) {
                 type_of(S, e->u.call.args[i]);
-                if (S->failed) return AST_TY_VOID;
+                if (S->failed) return ast_ty_builtin(AST_TY_VOID);
             }
             free(e->u.call.desc);
             e->u.call.desc = NULL;
 
             if (e->u.call.owner) {
                 char *desc = NULL;
-                AstType ret = AST_TY_VOID;
+                AstTypeRef ret = ast_ty_builtin(AST_TY_VOID);
                 int arity = -1;
                 if (resolve_external_method(S, e->u.call.owner, e->u.call.name,
                                             &desc, &ret, &arity) != 0) {
@@ -711,12 +921,12 @@ static AstType type_of(Sema *S, AstExpr *e) {
                     snprintf(msg, sizeof(msg), "unknown method '%s.%s'",
                              e->u.call.owner, e->u.call.name);
                     fail_at(S, e->line, e->col, msg);
-                    return AST_TY_VOID;
+                    return ast_ty_builtin(AST_TY_VOID);
                 }
                 if (arity != e->u.call.arg_count) {
                     free(desc);
                     fail_at(S, e->line, e->col, "wrong number of arguments");
-                    return AST_TY_VOID;
+                    return ast_ty_builtin(AST_TY_VOID);
                 }
                 e->u.call.desc = desc;
                 e->ty = ret;
@@ -724,121 +934,100 @@ static AstType type_of(Sema *S, AstExpr *e) {
             }
 
             if (e->u.call.receiver) {
-                AstType rt = type_of(S, e->u.call.receiver);
-                if (S->failed) return AST_TY_VOID;
-                if (rt != AST_TY_OBJECT) {
-                    fail_at(S, e->line, e->col, "instance method call requires object");
-                    return AST_TY_VOID;
-                }
-                const AstMethod *callee = find_method(S->program, e->u.call.name);
-                if (!callee) {
+                AstTypeRef rt = type_of(S, e->u.call.receiver);
+                if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+                MethodRef mr;
+                if (rt.kind != AST_TY_OBJECT ||
+                    !method_lookup(S, rt.cls, e->u.call.name, &mr)) {
                     fail_at(S, e->line, e->col, "unknown method call");
-                    return AST_TY_VOID;
+                    return ast_ty_builtin(AST_TY_VOID);
                 }
-                if (callee->is_static) {
+                if (mr.method->is_static) {
                     fail_at(S, e->line, e->col, "static method called on instance");
-                    return AST_TY_VOID;
+                    return ast_ty_builtin(AST_TY_VOID);
                 }
-                if (callee->param_count != e->u.call.arg_count) {
-                    fail_at(S, e->line, e->col, "wrong number of arguments");
-                    return AST_TY_VOID;
+                if (check_call_args(S, e, mr.method) != 0) {
+                    return ast_ty_builtin(AST_TY_VOID);
                 }
-                for (int i = 0; i < callee->param_count; i++) {
-                    AstType at = e->u.call.args[i]->ty;
-                    AstType pt = callee->params[i].type;
-                    if (at != pt && !(is_int_type(at) && is_int_type(pt))) {
-                        fail_at(S, e->line, e->col, "argument type mismatch");
-                        return AST_TY_VOID;
-                    }
-                }
-                e->u.call.desc = build_ast_descriptor(S, callee);
+                e->u.call.decl_owner = dup_text(mr.owner->name);
+                e->u.call.desc = build_ast_descriptor(S, mr.method);
                 if (!e->u.call.desc) {
                     fail_at(S, e->line, e->col, "out of memory");
-                    return AST_TY_VOID;
+                    return ast_ty_builtin(AST_TY_VOID);
                 }
-                e->ty = callee->return_type;
+                e->ty = mr.method->return_type;
                 return e->ty;
             }
 
-            const AstMethod *callee = find_method(S->program, e->u.call.name);
-            if (!callee) {
+            MethodRef mr;
+            if (!method_lookup(S, S->cls->name, e->u.call.name, &mr)) {
                 fail_at(S, e->line, e->col, "unknown method call");
-                return AST_TY_VOID;
+                return ast_ty_builtin(AST_TY_VOID);
             }
-            if (!callee->is_static) {
+            if (!mr.method->is_static) {
                 if (!S->method || S->method->is_static) {
                     fail_at(S, e->line, e->col, "instance method call from static context");
-                    return AST_TY_VOID;
+                    return ast_ty_builtin(AST_TY_VOID);
                 }
+                e->u.call.receiver = synthetic_this_expr(S, e->line, e->col);
                 if (!e->u.call.receiver) {
-                    e->u.call.receiver = synthetic_this_expr(e->line, e->col);
-                    if (!e->u.call.receiver) {
-                        fail_at(S, e->line, e->col, "out of memory");
-                        return AST_TY_VOID;
-                    }
+                    fail_at(S, e->line, e->col, "out of memory");
+                    return ast_ty_builtin(AST_TY_VOID);
                 }
             }
-            if (callee->param_count != e->u.call.arg_count) {
-                fail_at(S, e->line, e->col, "wrong number of arguments");
-                return AST_TY_VOID;
+            if (check_call_args(S, e, mr.method) != 0) {
+                return ast_ty_builtin(AST_TY_VOID);
             }
-            for (int i = 0; i < callee->param_count; i++) {
-                AstType at = e->u.call.args[i]->ty;
-                AstType pt = callee->params[i].type;
-                if (at != pt && !(is_int_type(at) && is_int_type(pt))) {
-                    fail_at(S, e->line, e->col, "argument type mismatch");
-                    return AST_TY_VOID;
-                }
-            }
-            e->u.call.desc = build_ast_descriptor(S, callee);
+            e->u.call.decl_owner = dup_text(mr.owner->name);
+            e->u.call.desc = build_ast_descriptor(S, mr.method);
             if (!e->u.call.desc) {
                 fail_at(S, e->line, e->col, "out of memory");
-                return AST_TY_VOID;
+                return ast_ty_builtin(AST_TY_VOID);
             }
-            e->ty = callee->return_type;
+            e->ty = mr.method->return_type;
             return e->ty;
         }
         case AST_EX_NEW_ARRAY: {
-            AstType size_ty = type_of(S, e->u.new_array.size);
-            if (S->failed) return AST_TY_VOID;
-            if (size_ty != AST_TY_INT) {
+            AstTypeRef size_ty = type_of(S, e->u.new_array.size);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (size_ty.kind != AST_TY_INT) {
                 fail_at(S, e->line, e->col, "array size must be int");
-                return AST_TY_VOID;
+                return ast_ty_builtin(AST_TY_VOID);
             }
-            e->ty = e->u.new_array.elem_type == AST_TY_INT
-                        ? AST_TY_INT_ARRAY
-                        : AST_TY_STRING_ARRAY;
+            e->ty = e->u.new_array.elem_type.kind == AST_TY_INT
+                        ? ast_ty_builtin(AST_TY_INT_ARRAY)
+                        : ast_ty_builtin(AST_TY_STRING_ARRAY);
             return e->ty;
         }
         case AST_EX_ARRAY_LOAD: {
-            AstType arr = type_of(S, e->u.at.array);
-            if (S->failed) return AST_TY_VOID;
-            if (!ast_is_array(arr)) {
+            AstTypeRef arr = type_of(S, e->u.at.array);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (!ast_ty_is_array(arr)) {
                 fail_at(S, e->line, e->col, "subscripted value is not an array");
-                return AST_TY_VOID;
+                return ast_ty_builtin(AST_TY_VOID);
             }
-            AstType idx = type_of(S, e->u.at.index);
-            if (S->failed) return AST_TY_VOID;
-            if (idx != AST_TY_INT) {
+            AstTypeRef idx = type_of(S, e->u.at.index);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (idx.kind != AST_TY_INT) {
                 fail_at(S, e->line, e->col, "array index must be int");
-                return AST_TY_VOID;
+                return ast_ty_builtin(AST_TY_VOID);
             }
-            e->ty = ast_element_type(arr);
+            e->ty = ast_ty_element(arr);
             return e->ty;
         }
         case AST_EX_ARRAY_LENGTH: {
-            AstType arr = type_of(S, e->u.operand);
-            if (S->failed) return AST_TY_VOID;
-            if (!ast_is_array(arr)) {
+            AstTypeRef arr = type_of(S, e->u.operand);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (!ast_ty_is_array(arr)) {
                 fail_at(S, e->line, e->col, ".length requires an array");
-                return AST_TY_VOID;
+                return ast_ty_builtin(AST_TY_VOID);
             }
-            e->ty = AST_TY_INT;
+            e->ty = ast_ty_builtin(AST_TY_INT);
             return e->ty;
         }
         default:
             fail_at(S, e->line, e->col, "unsupported expression");
-            return AST_TY_VOID;
+            return ast_ty_builtin(AST_TY_VOID);
     }
 }
 
@@ -846,27 +1035,48 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
     if (!s || S->failed) return S->failed ? -1 : 0;
     switch (s->kind) {
         case AST_ST_PRINT: {
-            AstType t = type_of(S, s->expr);
+            AstTypeRef t = type_of(S, s->expr);
             if (S->failed) return -1;
-            if (t != AST_TY_INT && t != AST_TY_BOOL && t != AST_TY_STRING &&
-                t != AST_TY_OBJECT) {
+            if (t.kind != AST_TY_INT && t.kind != AST_TY_BOOL &&
+                t.kind != AST_TY_STRING && t.kind != AST_TY_OBJECT) {
                 fail_at(S, s->line, s->col, "println requires int, boolean or String");
                 return -1;
             }
             return 0;
         }
-        case AST_ST_RETURN:
-            type_of(S, s->expr);
-            return S->failed ? -1 : 0;
+        case AST_ST_RETURN: {
+            AstTypeRef want = S->method ? S->method->return_type
+                                        : ast_ty_builtin(AST_TY_VOID);
+            if (!s->expr) {
+                if (want.kind != AST_TY_VOID) {
+                    fail_at(S, s->line, s->col, "return value required");
+                    return -1;
+                }
+                return 0;
+            }
+            AstTypeRef got = type_of(S, s->expr);
+            if (S->failed) return -1;
+            if (want.kind == AST_TY_VOID) {
+                fail_at(S, s->line, s->col, "void method cannot return a value");
+                return -1;
+            }
+            if (!ty_assignable(S, want, got)) {
+                fail_at(S, s->line, s->col, "return type mismatch");
+                return -1;
+            }
+            return 0;
+        }
         case AST_ST_EXPR:
             type_of(S, s->expr);
             return S->failed ? -1 : 0;
         case AST_ST_DECL: {
-            AstType got = type_of(S, s->expr);
+            AstTypeRef got = type_of(S, s->expr);
             if (S->failed) return -1;
-            AstType want = s->type;
-            if (!(want == got || (is_int_type(want) && is_int_type(got)) ||
-                  (want == AST_TY_OBJECT && got == AST_TY_OBJECT))) {
+            if (s->type.kind == AST_TY_VOID) {
+                fail_at(S, s->line, s->col, "variable type cannot be void");
+                return -1;
+            }
+            if (!ty_assignable(S, s->type, got)) {
                 fail_at(S, s->line, s->col, "assignment type mismatch");
                 return -1;
             }
@@ -881,45 +1091,47 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                     return -1;
                 }
                 s->type = S->locals.types[idx];
-            } else if (s->name_is_field == 2) {
-                const AstField *f = find_field(S->program, s->name);
-                if (!f || f->is_static) {
-                    fail_at(S, s->line, s->col, "assignment to undeclared variable");
-                    return -1;
-                }
-                s->type = f->type;
             } else {
-                const AstField *f = find_field(S->program, s->name);
-                if (!f || !f->is_static) {
+                FieldRef fr;
+                if (!field_lookup(S, S->cls->name, s->name, &fr)) {
                     fail_at(S, s->line, s->col, "assignment to undeclared variable");
                     return -1;
                 }
-                s->type = f->type;
+                if (s->name_is_field == 1 && !fr.field->is_static) {
+                    fail_at(S, s->line, s->col, "assignment to undeclared variable");
+                    return -1;
+                }
+                if (s->name_is_field == 2 && fr.field->is_static) {
+                    fail_at(S, s->line, s->col, "assignment to undeclared variable");
+                    return -1;
+                }
+                s->type = fr.field->type;
             }
-            AstType got = type_of(S, s->expr);
+            AstTypeRef got = type_of(S, s->expr);
             if (S->failed) return -1;
-            if (!(s->type == got || (is_int_type(s->type) && is_int_type(got)))) {
+            if (!ty_assignable(S, s->type, got)) {
                 fail_at(S, s->line, s->col, "assignment type mismatch");
                 return -1;
             }
             return 0;
         }
         case AST_ST_FIELD_STORE: {
-            AstType ot = type_of(S, s->object);
+            AstTypeRef ot = type_of(S, s->object);
             if (S->failed) return -1;
-            if (ot != AST_TY_OBJECT) {
-                fail_at(S, s->line, s->col, "instance field store requires object");
-                return -1;
-            }
-            const AstField *f = find_field(S->program, s->name);
-            if (!f || f->is_static) {
+            FieldRef fr;
+            if (ot.kind != AST_TY_OBJECT || !field_lookup(S, ot.cls, s->name, &fr)) {
                 fail_at(S, s->line, s->col, "unknown instance field");
                 return -1;
             }
-            s->type = f->type;
-            AstType got = type_of(S, s->expr);
+            if (fr.field->is_static) {
+                fail_at(S, s->line, s->col, "static field accessed through instance");
+                return -1;
+            }
+            s->type = fr.field->type;
+            s->field_owner = dup_text(fr.owner->name);
+            AstTypeRef got = type_of(S, s->expr);
             if (S->failed) return -1;
-            if (!(s->type == got || (is_int_type(s->type) && is_int_type(got)))) {
+            if (!ty_assignable(S, s->type, got)) {
                 fail_at(S, s->line, s->col, "assignment type mismatch");
                 return -1;
             }
@@ -931,21 +1143,21 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "assignment to undeclared variable");
                 return -1;
             }
-            AstType arr = S->locals.types[idx];
-            if (!ast_is_array(arr)) {
+            AstTypeRef arr = S->locals.types[idx];
+            if (!ast_ty_is_array(arr)) {
                 fail_at(S, s->line, s->col, "subscripted value is not an array");
                 return -1;
             }
-            s->type = ast_element_type(arr);
-            AstType index_t = type_of(S, s->index);
+            s->type = ast_ty_element(arr);
+            AstTypeRef index_t = type_of(S, s->index);
             if (S->failed) return -1;
-            if (index_t != AST_TY_INT) {
+            if (index_t.kind != AST_TY_INT) {
                 fail_at(S, s->line, s->col, "array index must be int");
                 return -1;
             }
-            AstType val = type_of(S, s->expr);
+            AstTypeRef val = type_of(S, s->expr);
             if (S->failed) return -1;
-            if (val != s->type) {
+            if (!ty_assignable(S, s->type, val)) {
                 fail_at(S, s->line, s->col, "array element type mismatch");
                 return -1;
             }
@@ -1022,27 +1234,29 @@ static int typecheck_method(Sema *S, AstMethod *m) {
     return typecheck_block(S, &m->body, 1);
 }
 
-static int pass_typecheck(Sema *S, AstProgram *program) {
-    for (int i = 0; i < program->method_count; i++) {
-        AstMethod *m = &program->methods[i];
+static int pass_typecheck(Sema *S, AstClass *cl) {
+    S->cls = cl;
+    for (int i = 0; i < cl->method_count; i++) {
+        AstMethod *m = &cl->methods[i];
         if (strcmp(m->name, "main") == 0 && !m->is_static) {
             fail_at(S, m->line, m->col, "main must be static");
             return -1;
         }
     }
     locals_reset(S);
-    for (int i = 0; i < program->field_count; i++) {
-        AstField *f = &program->fields[i];
+    S->method = NULL;
+    for (int i = 0; i < cl->field_count; i++) {
+        AstField *f = &cl->fields[i];
         if (!f->init) continue;
-        AstType got = type_of(S, f->init);
+        AstTypeRef got = type_of(S, f->init);
         if (S->failed) return -1;
-        if (!(f->type == got || (is_int_type(f->type) && is_int_type(got)))) {
+        if (!ty_assignable(S, f->type, got)) {
             fail_at(S, f->line, f->col, "field initializer type mismatch");
             return -1;
         }
     }
-    for (int i = 0; i < program->method_count; i++) {
-        if (typecheck_method(S, &program->methods[i]) != 0) return -1;
+    for (int i = 0; i < cl->method_count; i++) {
+        if (typecheck_method(S, &cl->methods[i]) != 0) return -1;
     }
     return 0;
 }
@@ -1085,10 +1299,10 @@ static int stmt_always_returns(const AstStmt *s) {
     }
 }
 
-static int pass_returns(Sema *S, AstProgram *program) {
-    for (int i = 0; i < program->method_count; i++) {
-        AstMethod *m = &program->methods[i];
-        if (m->return_type == AST_TY_VOID) continue;
+static int pass_returns(Sema *S, AstClass *cl) {
+    for (int i = 0; i < cl->method_count; i++) {
+        AstMethod *m = &cl->methods[i];
+        if (m->return_type.kind == AST_TY_VOID) continue;
         if (!block_always_returns(&m->body)) {
             fail_at(S, m->line, m->col, "missing return statement");
             return -1;
@@ -1105,18 +1319,26 @@ int sema_analyze(AstProgram *program, const char *classpath) {
     S.program = program;
     S.classpath = (classpath && classpath[0]) ? classpath : ".";
 
-    if (pass_resolve(&S, program) != 0) {
-        locals_free(&S);
-        return -1;
+    S.class_count = program->class_count;
+    if (S.class_count > 0) {
+        S.classes = calloc((size_t)S.class_count, sizeof(*S.classes));
+        if (!S.classes) return -1;
+        for (int i = 0; i < S.class_count; i++) {
+            S.classes[i].decl = &program->classes[i];
+            S.classes[i].super = -1;
+        }
     }
-    if (pass_typecheck(&S, program) != 0) {
-        locals_free(&S);
-        return -1;
+
+    int rc = -1;
+    if (check_class_table(&S, program) != 0) goto done;
+    for (int i = 0; i < program->class_count; i++) {
+        if (pass_resolve(&S, &program->classes[i]) != 0) goto done;
+        if (pass_typecheck(&S, &program->classes[i]) != 0) goto done;
+        if (pass_returns(&S, &program->classes[i]) != 0) goto done;
     }
-    if (pass_returns(&S, program) != 0) {
-        locals_free(&S);
-        return -1;
-    }
+    rc = S.failed ? -1 : 0;
+done:
     locals_free(&S);
-    return S.failed ? -1 : 0;
+    free(S.classes);
+    return rc;
 }

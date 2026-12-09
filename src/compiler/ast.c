@@ -30,12 +30,14 @@ static void free_expr(AstExpr *e) {
             break;
         case AST_EX_CALL:
             free(e->u.call.owner);
+            free(e->u.call.decl_owner);
             free(e->u.call.name);
             free(e->u.call.desc);
             free(e->u.call.args);
             break;
         case AST_EX_FIELD:
             free(e->u.field.name);
+            free(e->u.field.decl_owner);
             break;
         default:
             break;
@@ -55,7 +57,9 @@ static void free_block(AstBlock *b) {
 static void free_stmt(AstStmt *s) {
     if (!s) return;
     free(s->name);
+    free(s->field_owner);
     s->name = NULL;
+    s->field_owner = NULL;
     free_block(&s->then_block);
     free_block(&s->else_block);
     if (s->kind == AST_ST_FOR) {
@@ -89,21 +93,19 @@ void ast_free(AstProgram *program) {
     g_expr_count = 0;
     g_expr_cap = 0;
 
-    if (program->fields) {
-        for (int i = 0; i < program->field_count; i++) {
-            free(program->fields[i].name);
+    for (int c = 0; c < program->class_count; c++) {
+        AstClass *cl = &program->classes[c];
+        for (int i = 0; i < cl->field_count; i++) {
+            free(cl->fields[i].name);
             /* init 表达式由 g_exprs 统一释放 */
         }
-        free(program->fields);
+        free(cl->fields);
+        for (int i = 0; i < cl->method_count; i++) free_method(&cl->methods[i]);
+        free(cl->methods);
+        free(cl->name);
+        free(cl->super_name);
     }
-    if (program->methods) {
-        for (int i = 0; i < program->method_count; i++) free_method(&program->methods[i]);
-        free(program->methods);
-    }
-    free(program->class_name);
-    program->class_name = NULL;
-    program->fields = NULL;
-    program->field_count = 0;
-    program->methods = NULL;
-    program->method_count = 0;
+    free(program->classes);
+    program->classes = NULL;
+    program->class_count = 0;
 }

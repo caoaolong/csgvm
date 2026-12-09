@@ -114,32 +114,6 @@ static const char *type_descriptor(IrType type, const char *class_name) {
     }
 }
 
-static char *build_descriptor(const IrMethod *m, const char *class_name) {
-    size_t need = 3; /* '(' ')' '\0' */
-    for (int i = 0; i < m->param_count; i++) {
-        need += strlen(type_descriptor(m->params[i].type, class_name));
-    }
-    need += strlen(type_descriptor(m->return_type, class_name));
-
-    char *buf = malloc(need);
-    if (!buf) return NULL;
-    size_t at = 0;
-    buf[at++] = '(';
-    for (int i = 0; i < m->param_count; i++) {
-        const char *d = type_descriptor(m->params[i].type, class_name);
-        size_t len = strlen(d);
-        memcpy(buf + at, d, len);
-        at += len;
-    }
-    buf[at++] = ')';
-    const char *ret = type_descriptor(m->return_type, class_name);
-    size_t rlen = strlen(ret);
-    memcpy(buf + at, ret, rlen);
-    at += rlen;
-    buf[at] = 0;
-    return buf;
-}
-
 static void emit_method(Buffer *b, uint16_t access, uint16_t name, uint16_t desc,
                         uint16_t code_attr, uint16_t max_stack, uint16_t max_locals,
                         const uint8_t *code, uint16_t code_len,
@@ -461,12 +435,17 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     memset(cp, 0, sizeof(cp));
 
     uint16_t this_class = cp_class(cp, &n, p->class_name);
-    uint16_t super_class = cp_class(cp, &n, "java/lang/Object");
+    /* 父类来自 AST 的 extends；没有显式父类时按 JVMS 4.1 用 java/lang/Object */
+    uint16_t super_class = cp_class(cp, &n, p->super_name ? p->super_name
+                                                          : "java/lang/Object");
     uint16_t code_attr = cp_utf8(cp, &n, "Code");
     uint16_t smt_attr = cp_utf8(cp, &n, "StackMapTable");
     uint16_t init_name = cp_utf8(cp, &n, "<init>");
     uint16_t void_desc = cp_utf8(cp, &n, "()V");
-    uint16_t init_ref = cp_methodref(cp, &n, "java/lang/Object", "<init>", "()V");
+    /* 默认构造器要调直接父类的 <init>，不是一律 Object */
+    uint16_t init_ref = cp_methodref(cp, &n, p->super_name ? p->super_name
+                                                           : "java/lang/Object",
+                                     "<init>", "()V");
     /* 类级属性名要在写常量池之前进池 */
     uint16_t bsm_attr = cp_utf8(cp, &n, "BootstrapMethods");
 
@@ -521,14 +500,14 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
 
     for (int i = 0; i < p->method_count; i++) {
         const IrMethod *m = &p->methods[i];
-        char *desc = build_descriptor(m, p->class_name);
+        /* 描述符由 Lower 按 AST 类型算好（可能引用本类以外的类） */
+        const char *desc = m->desc;
         if (!desc) {
-            cg_error_at(m->line, m->col, "out of memory");
+            cg_error_at(m->line, m->col, "missing method descriptor");
             break;
         }
         mname[i] = cp_utf8(cp, &n, m->name);
         mdesc[i] = cp_utf8(cp, &n, desc);
-        free(desc);
 
         cg_emit_stmts(m, &codes[i], &env);
         int stack = cg_stmts_stack(m->stmts, m->stmt_count);
@@ -648,7 +627,9 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
         for (int i = 0; i < p->field_count; i++) {
             fname[i] = cp_utf8(cp, &n, p->fields[i].name);
-            fdesc[i] = cp_utf8(cp, &n, type_descriptor(p->fields[i].type, p->class_name));
+            fdesc[i] = cp_utf8(cp, &n, p->fields[i].desc
+                                          ? p->fields[i].desc
+                                          : type_descriptor(p->fields[i].type, p->class_name));
         }
     }
 

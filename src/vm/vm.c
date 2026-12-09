@@ -590,8 +590,73 @@ static int count_instance_fields(const ClassFile *cf) {
     return n;
 }
 
-static int init_instance_slots(Obj *o, const ClassFile *cf) {
-    int n = count_instance_fields(cf);
+/* ---------- 类层次：父类解析、字段布局、方法解析 ---------- */
+
+/* 懒解析父类。NULL 表示没有父类（java/lang/Object）或父类不在 classpath 上。 */
+static LoadedClass *ensure_super(Vm *vm, LoadedClass *lc) {
+    if (!lc) return NULL;
+    if (lc->super_linked) return lc->super;
+    lc->super_linked = 1;
+    if (!vm->loader) return NULL;
+    if (lc->cf.super_class == 0 || lc->cf.super_class >= lc->cf.cp_count) return NULL;
+    if (lc->cf.cp[lc->cf.super_class].tag != 7) return NULL;
+    const char *name = cf_utf8(&lc->cf,
+                               lc->cf.cp[lc->cf.super_class].u.class_ref.name_index);
+    if (!name || strcmp(name, "java/lang/Object") == 0) return NULL;
+    lc->super = cl_load(vm->loader, name);
+    return lc->super;
+}
+
+/* 沿父类链查字段；成功时 owner 与 index 指向真正声明它的类 */
+static int field_find_chain(Vm *vm, LoadedClass *lc, const char *name,
+                            LoadedClass **owner, int *index) {
+    int guard = 0;
+    LoadedClass *c = lc;
+    while (c && guard++ < 64) {
+        int fi = find_field_index(&c->cf, name);
+        if (fi >= 0) {
+            if (owner) *owner = c;
+            if (index) *index = fi;
+            return 0;
+        }
+        c = ensure_super(vm, c);
+    }
+    return -1;
+}
+
+/* 父类链占用的实例槽数：父类字段在前，子类追加 */
+static int instance_base(Vm *vm, LoadedClass *lc) {
+    int total = 0;
+    int guard = 0;
+    LoadedClass *s = ensure_super(vm, lc);
+    while (s && guard++ < 64) {
+        total += count_instance_fields(&s->cf);
+        s = ensure_super(vm, s);
+    }
+    return total;
+}
+
+/* 把一个类自己声明的实例字段写进对象槽（引用类型置 null） */
+static int init_own_slots(Vm *vm, Obj *o, LoadedClass *lc) {
+    int base = instance_base(vm, lc);
+    const ClassFile *cf = &lc->cf;
+    for (uint16_t fi = 0; fi < cf->fields_count; fi++) {
+        if (cf->fields[fi].access_flags & ACC_STATIC) continue;
+        int si = base + instance_slot_index(cf, (int)fi);
+        if (si < 0 || si >= o->slot_count) return -1;
+        const char *desc = cf_utf8(cf, cf->fields[fi].desc_index);
+        o->slots[si].kind = VAL_INT;
+        o->slots[si].data = 0;
+        if (desc && (desc[0] == 'L' || desc[0] == '[')) {
+            o->slots[si].kind = VAL_NULL;
+            o->slots[si].data = 0;
+        }
+    }
+    return 0;
+}
+
+static int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc) {
+    int n = instance_base(vm, lc) + count_instance_fields(&lc->cf);
     o->slot_count = n;
     if (n <= 0) {
         o->slots = NULL;
@@ -603,16 +668,30 @@ static int init_instance_slots(Obj *o, const ClassFile *cf) {
         o->slots[i].kind = VAL_INT;
         o->slots[i].data = 0;
     }
-    for (uint16_t fi = 0; fi < cf->fields_count; fi++) {
-        if (cf->fields[fi].access_flags & ACC_STATIC) continue;
-        int si = instance_slot_index(cf, (int)fi);
-        const char *desc = cf_utf8(cf, cf->fields[fi].desc_index);
-        if (desc && (desc[0] == 'L' || desc[0] == '[')) {
-            o->slots[si].kind = VAL_NULL;
-            o->slots[si].data = 0;
-        }
+    /* 父类槽位按各自声明初始化：引用类型必须是 null 而不是 0 */
+    int guard = 0;
+    LoadedClass *s = ensure_super(vm, lc);
+    while (s && guard++ < 64) {
+        if (init_own_slots(vm, o, s) != 0) return -1;
+        s = ensure_super(vm, s);
     }
-    return 0;
+    return init_own_slots(vm, o, lc);
+}
+
+/* 沿父类链查方法（JVMS 5.4.3.3 的方法解析顺序） */
+static LoadedClass *method_owner(Vm *vm, LoadedClass *lc, const char *name,
+                                 const char *desc, const MethodInfo **out) {
+    int guard = 0;
+    LoadedClass *c = lc;
+    while (c && guard++ < 64) {
+        const MethodInfo *m = cf_find_method(&c->cf, name, desc);
+        if (m && m->code) {
+            if (out) *out = m;
+            return c;
+        }
+        c = ensure_super(vm, c);
+    }
+    return NULL;
 }
 
 static Obj *instance_of(Vm *vm, const Value *v, const char *opname) {
@@ -974,15 +1053,19 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 LoadedClass *lc = cl_load(vm->loader, owner);
                 if (!lc) return -1;
-                if (ensure_initialized(vm, lc) != 0) return -1;
-                int fi = find_field_index(&lc->cf, name);
-                if (fi < 0 || !field_is_static(&lc->cf, fi) || !lc->statics) {
+                LoadedClass *decl = NULL;
+                int fi = -1;
+                if (field_find_chain(vm, lc, name, &decl, &fi) != 0 ||
+                    !field_is_static(&decl->cf, fi)) {
                     fprintf(stderr, "csgv: unknown static field %s.%s\n", owner, name);
                     return -1;
                 }
-                int ss = static_slot_index(&lc->cf, fi);
+                /* 初始化的是声明该字段的类，不是引用它的类（JVMS 5.5） */
+                if (ensure_initialized(vm, decl) != 0) return -1;
+                if (!decl->statics) return -1;
+                int ss = static_slot_index(&decl->cf, fi);
                 if (ss < 0) return -1;
-                ClValue *sv = &lc->statics[ss];
+                ClValue *sv = &decl->statics[ss];
                 if (sv->kind == VAL_INT) f->stack[f->sp++] = v_int(sv->data);
                 else if (sv->kind == VAL_REF) f->stack[f->sp++] = v_ref(sv->data);
                 else f->stack[f->sp++] = v_null();
@@ -1002,16 +1085,20 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 LoadedClass *lc = cl_load(vm->loader, owner);
                 if (!lc) return -1;
-                if (ensure_initialized(vm, lc) != 0) return -1;
-                int fi = find_field_index(&lc->cf, name);
-                if (fi < 0 || !field_is_static(&lc->cf, fi) || !lc->statics) {
+                LoadedClass *decl = NULL;
+                int fi = -1;
+                if (field_find_chain(vm, lc, name, &decl, &fi) != 0 ||
+                    !field_is_static(&decl->cf, fi)) {
                     fprintf(stderr, "csgv: unknown static field %s.%s\n", owner, name);
                     return -1;
                 }
-                int ss = static_slot_index(&lc->cf, fi);
+                /* 初始化的是声明该字段的类，不是引用它的类（JVMS 5.5） */
+                if (ensure_initialized(vm, decl) != 0) return -1;
+                if (!decl->statics) return -1;
+                int ss = static_slot_index(&decl->cf, fi);
                 if (ss < 0) return -1;
-                lc->statics[ss].kind = val.kind;
-                lc->statics[ss].data = val.data;
+                decl->statics[ss].kind = val.kind;
+                decl->statics[ss].data = val.data;
                 break;
             }
             case 0xb4: { /* getfield */
@@ -1022,12 +1109,14 @@ static int exec_loop(Vm *vm, int min_frames) {
                 Value recv = f->stack[--f->sp];
                 Obj *inst = instance_of(vm, &recv, "getfield");
                 if (!inst || !inst->inst_class) return -1;
-                int fi = find_field_index(&inst->inst_class->cf, name);
-                if (fi < 0 || field_is_static(&inst->inst_class->cf, fi)) {
+                LoadedClass *decl = NULL;
+                int fi = -1;
+                if (field_find_chain(vm, inst->inst_class, name, &decl, &fi) != 0 ||
+                    field_is_static(&decl->cf, fi)) {
                     fprintf(stderr, "csgv: unknown instance field '%s'\n", name ? name : "?");
                     return -1;
                 }
-                int si = instance_slot_index(&inst->inst_class->cf, fi);
+                int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
                 if (si < 0 || !inst->slots) return -1;
                 ClValue *sv = &inst->slots[si];
                 if (sv->kind == VAL_INT) f->stack[f->sp++] = v_int(sv->data);
@@ -1044,12 +1133,14 @@ static int exec_loop(Vm *vm, int min_frames) {
                 Value recv = f->stack[--f->sp];
                 Obj *inst = instance_of(vm, &recv, "putfield");
                 if (!inst || !inst->inst_class) return -1;
-                int fi = find_field_index(&inst->inst_class->cf, name);
-                if (fi < 0 || field_is_static(&inst->inst_class->cf, fi)) {
+                LoadedClass *decl = NULL;
+                int fi = -1;
+                if (field_find_chain(vm, inst->inst_class, name, &decl, &fi) != 0 ||
+                    field_is_static(&decl->cf, fi)) {
                     fprintf(stderr, "csgv: unknown instance field '%s'\n", name ? name : "?");
                     return -1;
                 }
-                int si = instance_slot_index(&inst->inst_class->cf, fi);
+                int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
                 if (si < 0 || !inst->slots) return -1;
                 inst->slots[si].kind = val.kind;
                 inst->slots[si].data = val.data;
@@ -1086,12 +1177,14 @@ static int exec_loop(Vm *vm, int min_frames) {
                 LoadedClass *lc = cl_load(vm->loader, owner);
                 if (!lc) return -1;
                 if (ensure_initialized(vm, lc) != 0) return -1;
-                const MethodInfo *callee = cf_find_method(&lc->cf, name, desc);
-                if (!callee || !callee->code) {
+                const MethodInfo *callee = NULL;
+                LoadedClass *decl = method_owner(vm, lc, name, desc, &callee);
+                if (!decl) {
                     fprintf(stderr, "csgv: unknown virtual method %s.%s\n",
                             owner, name);
                     return -1;
                 }
+                if (ensure_initialized(vm, decl) != 0) return -1;
                 if (callee->access_flags & ACC_STATIC) {
                     fprintf(stderr, "csgv: invokevirtual on static method %s.%s\n",
                             owner, name);
@@ -1109,8 +1202,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 nf.locals[0] = f->stack[--f->sp];
                 nf.sp = 0;
                 nf.method = callee;
-                nf.clazz = &lc->cf;
-                nf.owner = lc;
+                nf.clazz = &decl->cf;
+                nf.owner = decl;
                 nf.code = callee->code;
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
@@ -1137,11 +1230,13 @@ static int exec_loop(Vm *vm, int min_frames) {
                 LoadedClass *lc = cl_load(vm->loader, owner);
                 if (!lc) return -1;
                 if (ensure_initialized(vm, lc) != 0) return -1;
-                const MethodInfo *callee = cf_find_method(&lc->cf, name, desc);
-                if (!callee || !callee->code) {
+                const MethodInfo *callee = NULL;
+                LoadedClass *decl = method_owner(vm, lc, name, desc, &callee);
+                if (!decl) {
                     fprintf(stderr, "csgv: unknown special method %s.%s\n", owner, name);
                     return -1;
                 }
+                if (ensure_initialized(vm, decl) != 0) return -1;
                 int argc = desc_arg_count(desc);
                 if (f->sp < argc + 1) return -1;
                 if (vm->frame_count >= FRAME_CAP) {
@@ -1154,8 +1249,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 nf.locals[0] = f->stack[--f->sp];
                 nf.sp = 0;
                 nf.method = callee;
-                nf.clazz = &lc->cf;
-                nf.owner = lc;
+                nf.clazz = &decl->cf;
+                nf.owner = decl;
                 nf.code = callee->code;
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
@@ -1176,12 +1271,14 @@ static int exec_loop(Vm *vm, int min_frames) {
                 LoadedClass *lc = cl_load(vm->loader, owner);
                 if (!lc) return -1;
                 if (ensure_initialized(vm, lc) != 0) return -1;
-                const MethodInfo *callee = cf_find_method(&lc->cf, name, desc);
-                if (!callee || !callee->code) {
+                const MethodInfo *callee = NULL;
+                LoadedClass *decl = method_owner(vm, lc, name, desc, &callee);
+                if (!decl) {
                     fprintf(stderr, "csgv: unknown static method %s.%s\n",
                             owner, name);
                     return -1;
                 }
+                if (ensure_initialized(vm, decl) != 0) return -1;
                 int argc = desc_arg_count(desc);
                 if (f->sp < argc) return -1;
                 if (vm->frame_count >= FRAME_CAP) {
@@ -1193,8 +1290,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 for (int i = argc - 1; i >= 0; i--) nf.locals[i] = f->stack[--f->sp];
                 nf.sp = 0;
                 nf.method = callee;
-                nf.clazz = &lc->cf;
-                nf.owner = lc;
+                nf.clazz = &decl->cf;
+                nf.owner = decl;
                 nf.code = callee->code;
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
@@ -1319,7 +1416,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int h = heap_alloc(vm, OBJ_INSTANCE);
                 if (h < 0) return -1;
                 vm->heap[h].inst_class = lc;
-                if (init_instance_slots(&vm->heap[h], &lc->cf) != 0) return -1;
+                if (init_instance_slots(vm, &vm->heap[h], lc) != 0) return -1;
                 f->stack[f->sp++] = v_ref(h);
                 break;
             }

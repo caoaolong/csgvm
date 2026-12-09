@@ -28,6 +28,7 @@ static void free_expr(IrExpr *e) {
             break;
         case EX_CALL:
             free(e->u.call.owner);
+            free(e->u.call.decl_owner);
             free(e->u.call.name);
             free(e->u.call.desc);
             free(e->u.call.args);
@@ -35,6 +36,11 @@ static void free_expr(IrExpr *e) {
         case EX_STATIC:
         case EX_FIELD:
             free(e->u.field.name);
+            free(e->u.field.owner);
+            free(e->u.field.desc);
+            break;
+        case EX_NEW:
+            free(e->u.new_cls);
             break;
         case EX_CONCAT:
             free(e->u.concat.parts);
@@ -48,7 +54,10 @@ static void free_block(IrBlock *b) {
     if (!b) return;
     for (int i = 0; i < b->count; i++) {
         free(b->items[i].field_name);
+        free(b->items[i].field_desc);
+        free(b->items[i].field_owner);
         b->items[i].field_name = NULL;
+        b->items[i].field_desc = NULL;
         free_block(&b->items[i].then_block);
         free_block(&b->items[i].else_block);
     }
@@ -60,6 +69,7 @@ static void free_block(IrBlock *b) {
 static void free_method(IrMethod *m) {
     if (!m) return;
     free(m->name);
+    free(m->desc);
     for (int i = 0; i < m->param_count; i++) free(m->params[i].name);
     free(m->params);
     for (int i = 0; i < m->locals.max_count && m->locals.names; i++) {
@@ -69,7 +79,10 @@ static void free_method(IrMethod *m) {
     free(m->locals.types);
     for (int i = 0; i < m->stmt_count; i++) {
         free(m->stmts[i].field_name);
+        free(m->stmts[i].field_desc);
+        free(m->stmts[i].field_owner);
         m->stmts[i].field_name = NULL;
+        m->stmts[i].field_desc = NULL;
         free_block(&m->stmts[i].then_block);
         free_block(&m->stmts[i].else_block);
     }
@@ -85,7 +98,10 @@ void ir_free(IrProgram *program) {
     g_expr_cap = 0;
 
     if (program->fields) {
-        for (int i = 0; i < program->field_count; i++) free(program->fields[i].name);
+        for (int i = 0; i < program->field_count; i++) {
+            free(program->fields[i].name);
+            free(program->fields[i].desc);
+        }
         free(program->fields);
     }
     if (program->methods) {
@@ -93,7 +109,9 @@ void ir_free(IrProgram *program) {
         free(program->methods);
     }
     free(program->class_name);
+    free(program->super_name);
     program->class_name = NULL;
+    program->super_name = NULL;
     program->methods = NULL;
     program->method_count = 0;
 }

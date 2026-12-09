@@ -18,7 +18,7 @@ enum {
 /* 每个常量池项一个 invokedynamic 调用点（定义在 vm.c，loader 只负责释放数组） */
 struct CsgCallSite;
 
-typedef struct {
+typedef struct LoadedClass {
     char *name;       /* 二进制名，如 Util */
     ClassFile cf;
     uint8_t *bytes;   /* 原始文件缓冲，随 LoadedClass 释放 */
@@ -26,6 +26,10 @@ typedef struct {
     ClValue *statics; /* 长度 = cf.fields_count；未初始化时为 NULL */
     /* 已链接的 invokedynamic 调用点，长度 = cf.cp_count；懒分配 */
     struct CsgCallSite *call_sites;
+    /* 父类缓存：super_linked 置位后 super 才是「已解析」的结论
+       （NULL 表示父类是 java/lang/Object 或无法解析） */
+    struct LoadedClass *super;
+    int super_linked;
 } LoadedClass;
 
 typedef struct ClassLoader ClassLoader;

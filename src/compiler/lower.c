@@ -33,7 +33,7 @@ static int const_text(const AstExpr *e, const char **out, char *buf, size_t cap)
    拼接满足结合律，左右展开都不改变求值顺序 */
 static int collect_concat(Lower *L, const AstExpr *e, const AstExpr ***list,
                           int *count, int *cap) {
-    if (e->kind == AST_EX_BIN && e->u.bin.op == AST_OP_ADD && e->ty == AST_TY_STRING) {
+    if (e->kind == AST_EX_BIN && e->u.bin.op == AST_OP_ADD && e->ty.kind == AST_TY_STRING) {
         if (collect_concat(L, e->u.bin.lhs, list, count, cap) != 0) return -1;
         return collect_concat(L, e->u.bin.rhs, list, count, cap);
     }
@@ -143,8 +143,58 @@ static void fail_at(Lower *L, int line, int col, const char *msg) {
     L->failed = 1;
 }
 
-static IrType map_type(AstType t) {
-    return (IrType)t;
+static IrType map_type(AstTypeRef t) {
+    return (IrType)t.kind;
+}
+
+/* 类型 → JVM 描述符；类名来自 AstTypeRef.cls */
+static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
+    switch (t.kind) {
+        case AST_TY_INT: return "I";
+        case AST_TY_BOOL: return "Z";
+        case AST_TY_VOID: return "V";
+        case AST_TY_STRING: return "Ljava/lang/String;";
+        case AST_TY_INT_ARRAY: return "[I";
+        case AST_TY_STRING_ARRAY: return "[Ljava/lang/String;";
+        case AST_TY_OBJECT:
+            if (!t.cls) return "Ljava/lang/Object;";
+            snprintf(buf, cap, "L%s;", t.cls);
+            return buf;
+        default: return "I";
+    }
+}
+
+static char *dup_desc(AstTypeRef t) {
+    char buf[256];
+    return dup_text(desc_of(t, buf, sizeof(buf)));
+}
+
+static char *build_method_desc(const AstMethod *m) {
+    char buf[256];
+    size_t need = 3;
+    for (int i = 0; i < m->param_count; i++) {
+        need += strlen(desc_of(m->params[i].type, buf, sizeof(buf)));
+    }
+    need += strlen(desc_of(m->return_type, buf, sizeof(buf)));
+    char *out = malloc(need);
+    if (!out) return NULL;
+    char *q = out;
+    *q++ = '(';
+    for (int i = 0; i < m->param_count; i++) {
+        const char *d = desc_of(m->params[i].type, buf, sizeof(buf));
+        size_t n = strlen(d);
+        memcpy(q, d, n);
+        q += n;
+    }
+    *q++ = ')';
+    {
+        const char *d = desc_of(m->return_type, buf, sizeof(buf));
+        size_t n = strlen(d);
+        memcpy(q, d, n);
+        q += n;
+    }
+    *q = 0;
+    return out;
 }
 
 static IrBinOp map_bin(AstBinOp op) {
@@ -255,6 +305,7 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                 n->u.field.object = obj;
                 n->u.field.name = dup_text(e->u.name.name);
                 n->u.field.type = map_type(e->ty);
+                n->u.field.desc = dup_desc(e->ty);
                 if (!n->u.field.name) {
                     fail_at(L, e->line, e->col, "out of memory");
                     return NULL;
@@ -267,6 +318,7 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                 n->u.field.object = NULL;
                 n->u.field.name = dup_text(e->u.name.name);
                 n->u.field.type = map_type(e->ty);
+                n->u.field.desc = dup_desc(e->ty);
                 if (!n->u.field.name) {
                     fail_at(L, e->line, e->col, "out of memory");
                     return NULL;
@@ -305,7 +357,7 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
         }
         case AST_EX_BIN: {
             /* sema 已判定 String + x 是拼接 */
-            if (e->ty == AST_TY_STRING) return lower_concat(L, e);
+            if (e->ty.kind == AST_TY_STRING) return lower_concat(L, e);
             IrExpr *lhs = lower_expr(L, e->u.bin.lhs);
             if (!lhs) return NULL;
             IrExpr *rhs = lower_expr(L, e->u.bin.rhs);
@@ -345,6 +397,8 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             IrExpr *n = new_ir(EX_CALL);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
             n->u.call.owner = e->u.call.owner ? dup_text(e->u.call.owner) : NULL;
+            n->u.call.decl_owner = e->u.call.decl_owner
+                                       ? dup_text(e->u.call.decl_owner) : NULL;
             n->u.call.name = dup_text(e->u.call.name);
             n->u.call.desc = e->u.call.desc ? dup_text(e->u.call.desc) : NULL;
             if (!n->u.call.name || (e->u.call.owner && !n->u.call.owner) ||
@@ -400,6 +454,11 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
         case AST_EX_NEW_OBJECT: {
             IrExpr *n = new_ir(EX_NEW);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            n->u.new_cls = dup_text(e->ty.cls);
+            if (!n->u.new_cls) {
+                fail_at(L, e->line, e->col, "out of memory");
+                return NULL;
+            }
             return n;
         }
         case AST_EX_FIELD: {
@@ -409,7 +468,10 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
             n->u.field.object = obj;
             n->u.field.name = dup_text(e->u.field.name);
+            n->u.field.owner = e->u.field.decl_owner
+                                   ? dup_text(e->u.field.decl_owner) : NULL;
             n->u.field.type = map_type(e->ty);
+            n->u.field.desc = dup_desc(e->ty);
             if (!n->u.field.name) {
                 fail_at(L, e->line, e->col, "out of memory");
                 return NULL;
@@ -591,6 +653,7 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
                 out->object = obj;
                 out->field_name = dup_text(s->name);
                 out->type = map_type(s->type);
+                out->field_desc = dup_desc(s->type);
                 out->expr = e;
                 if (!out->field_name) {
                     fail_at(L, s->line, s->col, "out of memory");
@@ -602,6 +665,7 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
                 out->kind = ST_STATIC_STORE;
                 out->field_name = dup_text(s->name);
                 out->type = map_type(s->type);
+                out->field_desc = dup_desc(s->type);
                 out->expr = e;
                 if (!out->field_name) {
                     fail_at(L, s->line, s->col, "out of memory");
@@ -628,7 +692,9 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             out->kind = ST_FIELD_STORE;
             out->object = obj;
             out->field_name = dup_text(s->name);
+            out->field_owner = s->field_owner ? dup_text(s->field_owner) : NULL;
             out->type = map_type(s->type);
+            out->field_desc = dup_desc(s->type);
             out->expr = value;
             if (!out->field_name) {
                 fail_at(L, s->line, s->col, "out of memory");
@@ -716,6 +782,11 @@ static int lower_method(Lower *L, const AstMethod *am, IrMethod *m) {
     m->col = am->col;
     m->return_type = map_type(am->return_type);
     m->is_static = am->is_static;
+    m->desc = build_method_desc(am);
+    if (!m->desc) {
+        fail_at(L, am->line, am->col, "out of memory");
+        return -1;
+    }
 
     if (am->param_count > 0) {
         m->params = calloc((size_t)am->param_count, sizeof(IrParam));
@@ -776,17 +847,18 @@ static int lower_method(Lower *L, const AstMethod *am, IrMethod *m) {
     return 0;
 }
 
-int lower_program(const AstProgram *ast, IrProgram *out) {
+int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
     memset(out, 0, sizeof(*out));
     if (!ast) return -1;
 
     Lower L;
     memset(&L, 0, sizeof(L));
-    L.src_name = ast->src_name ? ast->src_name : "<input>";
+    L.src_name = (prog && prog->src_name) ? prog->src_name : "<input>";
 
     out->src_name = L.src_name;
-    out->class_name = dup_text(ast->class_name);
-    if (!out->class_name) return -1;
+    out->class_name = dup_text(ast->name);
+    out->super_name = ast->super_name ? dup_text(ast->super_name) : NULL;
+    if (!out->class_name || (ast->super_name && !out->super_name)) return -1;
 
     if (ast->field_count > 0) {
         out->fields = calloc((size_t)ast->field_count, sizeof(IrField));
@@ -798,6 +870,7 @@ int lower_program(const AstProgram *ast, IrProgram *out) {
         for (int i = 0; i < ast->field_count; i++) {
             out->fields[i].name = dup_text(ast->fields[i].name);
             out->fields[i].type = map_type(ast->fields[i].type);
+            out->fields[i].desc = dup_desc(ast->fields[i].type);
             out->fields[i].is_static = ast->fields[i].is_static;
             if (!out->fields[i].name) {
                 out->field_count = i;
@@ -830,9 +903,10 @@ int lower_program(const AstProgram *ast, IrProgram *out) {
         IrMethod *cm = &out->methods[out->method_count++];
         memset(cm, 0, sizeof(*cm));
         cm->name = dup_text("<clinit>");
+        cm->desc = dup_text("()V");
         cm->return_type = TY_VOID;
         cm->is_static = 1;
-        if (!cm->name) {
+        if (!cm->name || !cm->desc) {
             free(L.marks);
             return -1;
         }
@@ -854,6 +928,7 @@ int lower_program(const AstProgram *ast, IrProgram *out) {
             stmts[nstmt].kind = ST_STATIC_STORE;
             stmts[nstmt].field_name = dup_text(ast->fields[i].name);
             stmts[nstmt].type = map_type(ast->fields[i].type);
+            stmts[nstmt].field_desc = dup_desc(ast->fields[i].type);
             stmts[nstmt].expr = e;
             stmts[nstmt].line = ast->fields[i].line;
             stmts[nstmt].col = ast->fields[i].col;
@@ -873,6 +948,7 @@ int lower_program(const AstProgram *ast, IrProgram *out) {
         IrMethod *im = &out->methods[out->method_count++];
         memset(im, 0, sizeof(*im));
         im->name = dup_text("<init>");
+        im->desc = dup_text("()V");
         im->return_type = TY_VOID;
         im->is_static = 0;
         im->locals.max_count = 1;
@@ -890,7 +966,7 @@ int lower_program(const AstProgram *ast, IrProgram *out) {
             free(L.marks);
             return -1;
         }
-        if (!im->name) {
+        if (!im->name || !im->desc) {
             free(L.marks);
             return -1;
         }
@@ -920,6 +996,7 @@ int lower_program(const AstProgram *ast, IrProgram *out) {
             stmts[nstmt].object = recv;
             stmts[nstmt].field_name = dup_text(ast->fields[i].name);
             stmts[nstmt].type = map_type(ast->fields[i].type);
+            stmts[nstmt].field_desc = dup_desc(ast->fields[i].type);
             stmts[nstmt].expr = e;
             stmts[nstmt].line = ast->fields[i].line;
             stmts[nstmt].col = ast->fields[i].col;

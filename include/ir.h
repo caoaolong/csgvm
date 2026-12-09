@@ -81,6 +81,7 @@ struct IrExpr {
         IrExpr *operand;
         struct {
             char *owner;      /* 限定类名，NULL 表示本类 */
+            char *decl_owner; /* 声明该方法的类：invokevirtual/invokestatic 的目标 */
             char *name;
             char *desc;       /* 方法描述符 */
             IrExpr *receiver; /* 实例调用接收者 */
@@ -93,8 +94,11 @@ struct IrExpr {
         struct {
             IrExpr *object; /* EX_FIELD 接收者；EX_STATIC 为 NULL */
             char *name;
+            char *owner;    /* 字段声明类；NULL 表示本类 */
             IrType type;
+            char *desc;     /* 字段描述符，Lower 按声明类型算出 */
         } field;
+        char *new_cls;      /* EX_NEW：被实例化的类名 */
     } u;
 };
 
@@ -125,6 +129,8 @@ struct IrStmt {
     int line;
     int col;
     char *field_name; /* ST_STATIC_STORE / ST_FIELD_STORE：字段名 */
+    char *field_desc; /* ST_STATIC_STORE / ST_FIELD_STORE：字段描述符 */
+    char *field_owner;/* ST_STATIC_STORE / ST_FIELD_STORE：声明类 */
     IrExpr *expr;
     IrExpr *array;    /* ST_ARRAY_STORE：被写入的数组 */
     IrExpr *index;    /* ST_ARRAY_STORE：下标 */
@@ -155,6 +161,7 @@ typedef struct {
     IrParam *params;
     int param_count;
     int is_static;
+    char *desc;       /* 方法描述符，Lower 按 AST 类型算好 */
     IrLocals locals;
     IrStmt *stmts;
     int stmt_count;
@@ -164,10 +171,12 @@ typedef struct {
     char *name;
     IrType type;
     int is_static;
+    char *desc;       /* 字段描述符 */
 } IrField;
 
 typedef struct {
     char *class_name;
+    char *super_name; /* NULL 表示 java/lang/Object */
     const char *src_name;
     IrField *fields;
     int field_count;

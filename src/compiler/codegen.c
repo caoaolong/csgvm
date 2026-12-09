@@ -447,9 +447,12 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                 emit_expr(e->u.call.args[i], code, env, method);
             }
             if (e->u.call.name && e->u.call.desc) {
-                const char *owner = e->u.call.owner
-                                        ? e->u.call.owner
-                                        : env->program->class_name;
+                /* 目标类：优先用 sema 解析出的声明类，它保证常量池引用可解析 */
+                const char *owner = e->u.call.decl_owner
+                                        ? e->u.call.decl_owner
+                                        : e->u.call.owner
+                                              ? e->u.call.owner
+                                              : env->program->class_name;
                 if (e->u.call.receiver && env->invoke_virtual) {
                     env->invoke_virtual(env->opaque, code, owner, e->u.call.name,
                                         e->u.call.desc);
@@ -479,17 +482,21 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
         }
         case EX_STATIC:
             if (env->getstatic_field && e->u.field.name) {
-                env->getstatic_field(env->opaque, code, env->program->class_name,
+                env->getstatic_field(env->opaque, code,
+                                     e->u.field.owner ? e->u.field.owner
+                                                      : env->program->class_name,
                                      e->u.field.name,
-                                     field_desc(env->program, e->u.field.type));
+                                     e->u.field.desc ? e->u.field.desc
+                                                     : field_desc(env->program, e->u.field.type));
             }
             break;
         case EX_NEW:
-            if (env->new_object) {
-                env->new_object(env->opaque, code, env->program->class_name);
+            /* new 的类是操作数，不再是「本类」：多类编译单元下必须用声明的那个类 */
+            if (env->new_object && e->u.new_cls) {
+                env->new_object(env->opaque, code, e->u.new_cls);
                 buf_u1(code, 0x59); /* dup */
                 if (env->invokespecial) {
-                    env->invokespecial(env->opaque, code, env->program->class_name,
+                    env->invokespecial(env->opaque, code, e->u.new_cls,
                                        "<init>", "()V");
                 }
             }
@@ -497,9 +504,12 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
         case EX_FIELD:
             if (e->u.field.object) emit_expr(e->u.field.object, code, env, method);
             if (env->getfield && e->u.field.name) {
-                env->getfield(env->opaque, code, env->program->class_name,
+                env->getfield(env->opaque, code,
+                              e->u.field.owner ? e->u.field.owner
+                                               : env->program->class_name,
                               e->u.field.name,
-                              field_desc(env->program, e->u.field.type));
+                              e->u.field.desc ? e->u.field.desc
+                                              : field_desc(env->program, e->u.field.type));
             }
             break;
         default:
@@ -568,8 +578,12 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
         case ST_STATIC_STORE: {
             emit_expr(s->expr, code, env, method);
             if (env->putstatic_field && s->field_name) {
-                env->putstatic_field(env->opaque, code, env->program->class_name,
-                                     s->field_name, field_desc(env->program, s->type));
+                env->putstatic_field(env->opaque, code,
+                                     s->field_owner ? s->field_owner
+                                                    : env->program->class_name,
+                                     s->field_name,
+                                     s->field_desc ? s->field_desc
+                                                   : field_desc(env->program, s->type));
             }
             break;
         }
@@ -577,8 +591,12 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             emit_expr(s->object, code, env, method);
             emit_expr(s->expr, code, env, method);
             if (env->putfield && s->field_name) {
-                env->putfield(env->opaque, code, env->program->class_name,
-                              s->field_name, field_desc(env->program, s->type));
+                env->putfield(env->opaque, code,
+                              s->field_owner ? s->field_owner
+                                             : env->program->class_name,
+                              s->field_name,
+                              s->field_desc ? s->field_desc
+                                            : field_desc(env->program, s->type));
             }
             break;
         }
@@ -658,7 +676,11 @@ void cg_emit_stmts(const IrMethod *method, Buffer *code, const CgEnv *env) {
     if (method->name && strcmp(method->name, "<init>") == 0) {
         buf_u1(code, 0x2a); /* aload_0 */
         if (env->invokespecial) {
-            env->invokespecial(env->opaque, code, "java/lang/Object", "<init>", "()V");
+            /* JVMS 4.10.1.9：未初始化对象的 <init> 只能指向本类或直接父类 */
+            const char *super_name = (env->program && env->program->super_name)
+                                         ? env->program->super_name
+                                         : "java/lang/Object";
+            env->invokespecial(env->opaque, code, super_name, "<init>", "()V");
         }
     }
     emit_stmts(method->stmts, method->stmt_count, code, env, method);

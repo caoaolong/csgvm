@@ -102,9 +102,11 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 |--------|--------|------|
 | `0xb2` | getstatic | `System.out` 压 null 占位；用户静态字段先 `ensure_initialized`（触发 `<clinit>`）再按槽位读取 |
 | `0xb3` | putstatic | 仅用户类静态字段，写入前同样保证已初始化 |
-| `0xb4` | getfield | 只在本类字段表中查找，不回溯父类；null 接收者报错 |
+| `0xb4` | getfield | 从对象实际类起**沿父类链**查字段；null 接收者报错 |
 | `0xb5` | putfield | 同上，写入方向 |
-| `0xbb` | new | 只支持用户类；按「非 static 字段声明顺序」分配槽并零初始化，后接 `dup` + `invokespecial <init>` |
+| `0xbb` | new | 按类名加载任意用户类；实例槽位「父类字段在前、子类追加」，引用类型置 null，后接 `dup` + `invokespecial <init>` |
+
+字段槽位公式：`slot = instance_base(声明类) + 该类内部序号`，`instance_base` 是整条父类链的实例字段总数——等价 HotSpot 的字段布局，父类在前，子类追加。静态字段按「声明类」的 `statics` 数组访问，`getstatic`/`putstatic` 触发的初始化也是声明类（JVMS 5.5），不是引用它的类。
 
 实例对象带 `inst_class` 指针指向 `LoadedClass`，字段槽是 `ClValue` 数组；没有对象头、mark word 与哈希码。
 
@@ -112,8 +114,8 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 
 | Opcode | 助记符 | 说明 |
 |--------|--------|------|
-| `0xb6` | invokevirtual | `println` 特判直接打印（int / boolean / String）；其余按常量池 owner 建帧调用，**不查虚表** |
-| `0xb7` | invokespecial | `Object.<init>` 只丢弃接收者；用户 `<init>` 建帧，`locals[0]` 为接收者 |
+| `0xb6` | invokevirtual | `println` 特判直接打印（int / boolean / String）；其余按常量池 owner 建帧调用，方法**沿父类链解析**（JVMS 5.4.3.3），但仍**不按接收者实际类型选实现** |
+| `0xb7` | invokespecial | `Object.<init>` 只丢弃接收者；用户 `<init>` 建帧，`locals[0]` 为接收者；构造器里调的父类 `<init>` 必须是直接父类（JVMS 4.10.1.9） |
 | `0xb8` | invokestatic | 建帧，`locals[0]` 为首个参数；调用前保证目标类已初始化 |
 | `0xba` | invokedynamic | 首次执行时链接（读 `BootstrapMethods` → 引导方法句柄 → 建调用点并缓存），目前支持 `StringConcatFactory.makeConcatWithConstants` / `makeConcat` |
 
@@ -170,7 +172,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 ## 三、与 JVM 的语义差异
 
 1. **没有异常机制。** 所有运行时错误（越界、null、除零、类型不符）都是 `fprintf(stderr, ...)` 后终止进程，没有 `exception_table`、`athrow` 与栈展开。
-2. **没有虚分派。** `invokevirtual` 用常量池里的 owner 静态解析，方法表与继承尚未建立。
+2. **没有虚分派。** 类层次（`extends`、父链字段布局、沿父链的方法解析）已经建立，但 `invokevirtual` 仍按常量池 owner 静态选实现，没有 vtable/itable：父类引用指向子类对象且子类覆写时，调到的还是父类实现。
 3. **只有单字值。** `Value` 是 `int` / `ref` / `null` 的 tagged union，没有 `long`、`float`、`double`，也没有类别 2 的槽位占位规则。
 4. **没有类加载的链接阶段。** `loader.c` 完成读取、解析与 `<clinit>` 初始化，但没有独立的验证 / 准备 / 解析三步，也没有双亲委派（`java/*` 一律拒绝从磁盘加载）。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。

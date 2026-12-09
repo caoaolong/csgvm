@@ -5,15 +5,15 @@
 
 static const char *safe(const char *s) { return s ? s : ""; }
 
-static const char *type_name(AstType t) {
-    switch (t) {
+static const char *type_name(AstTypeRef t) {
+    switch (t.kind) {
         case AST_TY_VOID:         return "void";
         case AST_TY_INT:          return "int";
         case AST_TY_STRING:       return "String";
         case AST_TY_STRING_ARRAY: return "String[]";
         case AST_TY_INT_ARRAY:    return "int[]";
         case AST_TY_BOOL:         return "boolean";
-        case AST_TY_OBJECT:       return "Object";
+        case AST_TY_OBJECT:       return t.cls ? t.cls : "Object";
         default:                  return "unknown";
     }
 }
@@ -272,29 +272,46 @@ static cJSON *method_to_json(const AstMethod *m) {
     return o;
 }
 
+static cJSON *class_to_json(const AstClass *cl) {
+    cJSON *o = cJSON_CreateObject();
+    if (!o) return NULL;
+    cJSON_AddStringToObject(o, "name", safe(cl->name));
+    cJSON_AddStringToObject(o, "super", safe(cl->super_name));
+    cJSON_AddBoolToObject(o, "is_public", cl->is_public ? 1 : 0);
+    cJSON_AddNumberToObject(o, "line", cl->line);
+    cJSON_AddNumberToObject(o, "col", cl->col);
+
+    cJSON *fields = cJSON_CreateArray();
+    for (int i = 0; i < cl->field_count && cl->fields; i++) {
+        const AstField *f = &cl->fields[i];
+        cJSON *fo = cJSON_CreateObject();
+        cJSON_AddStringToObject(fo, "name", safe(f->name));
+        cJSON_AddStringToObject(fo, "type", type_name(f->type));
+        cJSON_AddBoolToObject(fo, "is_static", f->is_static ? 1 : 0);
+        if (f->init) add_expr(fo, "init", f->init);
+        push_item(fields, fo);
+    }
+    cJSON_AddItemToObject(o, "fields", fields);
+
+    cJSON *methods = cJSON_CreateArray();
+    for (int i = 0; i < cl->method_count && cl->methods; i++) {
+        push_item(methods, method_to_json(&cl->methods[i]));
+    }
+    cJSON_AddItemToObject(o, "methods", methods);
+    return o;
+}
+
 char *ast_to_json(const AstProgram *program) {
     if (!program) return NULL;
     cJSON *root = cJSON_CreateObject();
     if (!root) return NULL;
-    cJSON_AddStringToObject(root, "class_name", safe(program->class_name));
     cJSON_AddStringToObject(root, "src_name", safe(program->src_name));
-    cJSON *fields = cJSON_CreateArray();
-    for (int i = 0; i < program->field_count && program->fields; i++) {
-        const AstField *f = &program->fields[i];
-        cJSON *o = cJSON_CreateObject();
-        cJSON_AddStringToObject(o, "name", safe(f->name));
-        cJSON_AddStringToObject(o, "type", type_name(f->type));
-        cJSON_AddBoolToObject(o, "is_static", f->is_static ? 1 : 0);
-        if (f->init) add_expr(o, "init", f->init);
-        push_item(fields, o);
+    cJSON_AddNumberToObject(root, "class_count", program->class_count);
+    cJSON *classes = cJSON_CreateArray();
+    for (int i = 0; i < program->class_count && program->classes; i++) {
+        push_item(classes, class_to_json(&program->classes[i]));
     }
-    cJSON_AddItemToObject(root, "fields", fields);
-    cJSON_AddNumberToObject(root, "method_count", program->method_count);
-    cJSON *methods = cJSON_CreateArray();
-    for (int i = 0; i < program->method_count && program->methods; i++) {
-        push_item(methods, method_to_json(&program->methods[i]));
-    }
-    cJSON_AddItemToObject(root, "methods", methods);
+    cJSON_AddItemToObject(root, "classes", classes);
     char *text = cJSON_Print(root);
     cJSON_Delete(root);
     return text;
