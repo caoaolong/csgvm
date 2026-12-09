@@ -14,10 +14,15 @@ typedef struct {
     int cap;
 } SemaLocals;
 
-/* 类型表的一项：一个已声明的类 */
+/* 类型表的一项：一个已声明的类型（类或接口）。
+   类的 super 指父类，接口的 super 恒为 -1（父接口都记在 ifaces 里），
+   这样「类继承链」与「接口扩展图」两种关系不会混在一起。 */
 typedef struct {
     const AstClass *decl;
-    int super;          /* 父类在表里的下标；-1 表示 java/lang/Object */
+    int super;          /* 父类在表里的下标；-1 表示 java/lang/Object 或接口 */
+    int *ifaces;        /* 直接父接口下标，长度 iface_count */
+    int iface_count;
+    int ifaces_cap;
 } ClassInfo;
 
 typedef struct {
@@ -93,15 +98,35 @@ static int class_index(const Sema *S, const char *name) {
     return -1;
 }
 
-/* src 是否是 dst 的同类或子类（沿 super 链） */
-static int class_is_sub(const Sema *S, int src, int dst) {
+static int class_is_interface(const Sema *S, int ci) {
+    return ci >= 0 && ci < S->class_count && S->classes[ci].decl->is_interface;
+}
+
+/* src 是否是 dst 本身、dst 的子类，或者（传递地）实现了 dst 这个接口。
+   两张图要一起走：先沿 super 链（类继承），再对链上每个类型的直接接口
+   递归——这正是 JLS 4.10.2 的子类型定义。 */
+static int class_is_sub_rec(const Sema *S, int src, int dst, int depth) {
+    if (src < 0 || dst < 0 || depth > 32) return 0;
     int guard = 0;
-    while (src >= 0 && guard <= S->class_count) {
-        if (src == dst) return 1;
-        src = S->classes[src].super;
-        guard++;
+    for (int c = src; c >= 0 && guard++ <= S->class_count;
+         c = S->classes[c].super) {
+        if (c == dst) return 1;
+    }
+    guard = 0;
+    for (int c = src; c >= 0 && guard++ <= S->class_count;
+         c = S->classes[c].super) {
+        for (int k = 0; k < S->classes[c].iface_count; k++) {
+            if (class_is_sub_rec(S, S->classes[c].ifaces[k], dst, depth + 1)) {
+                return 1;
+            }
+        }
     }
     return 0;
+}
+
+/* src 是否是 dst 的同类或子类（含接口实现关系） */
+static int class_is_sub(const Sema *S, int src, int dst) {
+    return class_is_sub_rec(S, src, dst, 0);
 }
 
 /* 两个类是否同一个包。本工程没有 package 声明，所有类都落在默认包里，
@@ -264,26 +289,34 @@ static void locals_free(Sema *S) {
     S->scratch_cap = 0;
 }
 
-/* ---------- 成员查找（沿父类链上溯） ---------- */
+/* ---------- 成员查找（类继承链 + 接口图） ---------- */
 
-static int field_lookup(const Sema *S, const char *cls_name, const char *name,
-                        FieldRef *out) {
-    int ci = class_index(S, cls_name);
-    int guard = 0;
-    while (ci >= 0 && guard++ <= S->class_count) {
-        const AstClass *cl = S->classes[ci].decl;
-        for (int i = 0; i < cl->field_count; i++) {
-            if (cl->fields[i].name && strcmp(cl->fields[i].name, name) == 0) {
-                if (out) {
-                    out->field = &cl->fields[i];
-                    out->owner = cl;
-                }
-                return 1;
+static int field_lookup_walk(const Sema *S, int ci, const char *name,
+                             FieldRef *out, int depth) {
+    if (ci < 0 || depth > 32) return 0;
+    const ClassInfo *info = &S->classes[ci];
+    const AstClass *cl = info->decl;
+    for (int i = 0; i < cl->field_count; i++) {
+        if (cl->fields[i].name && strcmp(cl->fields[i].name, name) == 0) {
+            if (out) {
+                out->field = &cl->fields[i];
+                out->owner = cl;
             }
+            return 1;
         }
-        ci = S->classes[ci].super;
+    }
+    if (field_lookup_walk(S, info->super, name, out, depth + 1)) return 1;
+    /* 接口常量（public static final）会被实现类继承（JLS 8.5） */
+    for (int k = 0; k < info->iface_count; k++) {
+        if (field_lookup_walk(S, info->ifaces[k], name, out, depth + 1)) return 1;
     }
     return 0;
+}
+
+/* 字段查找：本类 → 父类链 → 父接口图 */
+static int field_lookup(const Sema *S, const char *cls_name, const char *name,
+                        FieldRef *out) {
+    return field_lookup_walk(S, class_index(S, cls_name), name, out, 0);
 }
 
 /* 实参能否匹配某个方法的形参表（JLS 15.12.2 适用性判定的简化版） */
@@ -297,48 +330,52 @@ static int params_applicable(const Sema *S, const AstMethod *m, AstExpr **args,
     return 1;
 }
 
-/* 沿父类链查同名方法（JVMS 5.4.3.3）。
-   重载选择按 JLS 15.12：先找形参类型完全适用的；没有再退回「参数个数相同」
-   的那个，让 check_args_against 报出 argument type mismatch；最后才是同名。 */
+/* 方法查找的三种匹配强度（JLS 15.12.2 的简化）：
+   精确适用 > 参数个数相同 > 仅同名（用于给出 argument type mismatch）。 */
+enum { LOOK_EXACT = 0, LOOK_ARITY = 1, LOOK_ANY = 2 };
+
+/* 类型图上的深度优先查找：先本类型，再父类，最后父接口。
+   与 JVMS 5.4.3.3 / 5.4.3.4 的顺序一致——类层次优先于接口。 */
+static int lookup_walk(const Sema *S, int ci, const char *name, AstExpr **args,
+                       int argc, int mode, MethodRef *out, int depth) {
+    if (ci < 0 || depth > 32) return 0;
+    const ClassInfo *info = &S->classes[ci];
+    const AstClass *cl = info->decl;
+    for (int i = 0; i < cl->method_count; i++) {
+        const AstMethod *m = &cl->methods[i];
+        if (!m->name || strcmp(m->name, name) != 0) continue;
+        if (m->is_ctor) continue;
+        int hit;
+        if (mode == LOOK_EXACT) hit = params_applicable(S, m, args, argc);
+        else if (mode == LOOK_ARITY) hit = (m->param_count == argc);
+        else hit = 1;
+        if (hit) {
+            if (out) {
+                out->method = m;
+                out->owner = cl;
+            }
+            return 1;
+        }
+    }
+    if (lookup_walk(S, info->super, name, args, argc, mode, out, depth + 1)) {
+        return 1;
+    }
+    for (int k = 0; k < info->iface_count; k++) {
+        if (lookup_walk(S, info->ifaces[k], name, args, argc, mode, out,
+                        depth + 1)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 沿 super 链与父接口图查同名方法（JVMS 5.4.3.3 + 5.4.3.4）。 */
 static int method_lookup(const Sema *S, const char *cls_name, const char *name,
                          AstExpr **args, int argc, MethodRef *out) {
-    MethodRef arity_match, any;
-    int has_arity = 0, has_any = 0;
     int ci = class_index(S, cls_name);
-    int guard = 0;
-    while (ci >= 0 && guard++ <= S->class_count) {
-        const AstClass *cl = S->classes[ci].decl;
-        for (int i = 0; i < cl->method_count; i++) {
-            const AstMethod *m = &cl->methods[i];
-            if (!m->name || strcmp(m->name, name) != 0) continue;
-            if (m->is_ctor) continue;
-            if (params_applicable(S, m, args, argc)) {
-                if (out) {
-                    out->method = m;
-                    out->owner = cl;
-                }
-                return 1;
-            }
-            if (!has_arity && m->param_count == argc) {
-                arity_match.method = m;
-                arity_match.owner = cl;
-                has_arity = 1;
-            }
-            if (!has_any) {
-                any.method = m;
-                any.owner = cl;
-                has_any = 1;
-            }
-        }
-        ci = S->classes[ci].super;
-    }
-    if (has_arity) {
-        if (out) *out = arity_match;
-        return 1;
-    }
-    if (has_any) {
-        if (out) *out = any;
-        return 1;
+    if (ci < 0) return 0;
+    for (int mode = LOOK_EXACT; mode <= LOOK_ANY; mode++) {
+        if (lookup_walk(S, ci, name, args, argc, mode, out, 0)) return 1;
     }
     return 0;
 }
@@ -374,9 +411,37 @@ static int ctor_lookup(const Sema *S, const char *cls_name, AstExpr **args,
     return 0;
 }
 
+/* 记下一个直接父接口 */
+static int add_class_iface(Sema *S, int ci, int ii) {
+    ClassInfo *info = &S->classes[ci];
+    if (info->iface_count >= info->ifaces_cap) {
+        int cap = info->ifaces_cap ? info->ifaces_cap * 2 : 4;
+        int *tmp = realloc(info->ifaces, (size_t)cap * sizeof(*tmp));
+        if (!tmp) return -1;
+        info->ifaces = tmp;
+        info->ifaces_cap = cap;
+    }
+    info->ifaces[info->iface_count++] = ii;
+    return 0;
+}
+
+/* from 能否沿 super / 父接口走到 target（环检测用） */
+static int type_reaches(const Sema *S, int from, int target, int depth) {
+    if (from < 0 || depth > S->class_count + 2) return 0;
+    if (from == target) return 1;
+    const ClassInfo *ci = &S->classes[from];
+    if (ci->super >= 0 && type_reaches(S, ci->super, target, depth + 1)) return 1;
+    for (int k = 0; k < ci->iface_count; k++) {
+        if (type_reaches(S, ci->ifaces[k], target, depth + 1)) return 1;
+    }
+    return 0;
+}
+
 static int check_class_table(Sema *S, AstProgram *program) {
+    /* 第一遍：解析父类与父接口 */
     for (int i = 0; i < program->class_count; i++) {
         AstClass *cl = &program->classes[i];
+        S->classes[i].super = -1;
         if (cl->super_name) {
             int si = class_index(S, cl->super_name);
             if (si < 0) {
@@ -392,26 +457,158 @@ static int check_class_table(Sema *S, AstProgram *program) {
             } else if (si == i) {
                 fail_at(S, cl->line, cl->col, "class cannot extend itself");
                 return -1;
+            } else if (S->classes[si].decl->is_interface) {
+                fail_at(S, cl->line, cl->col, "no interface expected here");
+                return -1;
             } else {
                 S->classes[i].super = si;
             }
-        } else {
-            S->classes[i].super = -1;
         }
-    }
-    /* 继承环检测 */
-    for (int i = 0; i < program->class_count; i++) {
-        int cur = S->classes[i].super;
-        int steps = 0;
-        while (cur >= 0 && steps <= program->class_count) {
-            if (cur == i) {
-                fail_at(S, program->classes[i].line, program->classes[i].col,
-                        "cyclic inheritance");
+        for (int k = 0; k < cl->iface_count; k++) {
+            int ii = class_index(S, cl->ifaces[k]);
+            if (ii < 0) {
+                char msg[192];
+                snprintf(msg, sizeof(msg), "unknown interface '%s'", cl->ifaces[k]);
+                fail_at(S, cl->line, cl->col, msg);
                 return -1;
             }
-            cur = S->classes[cur].super;
-            steps++;
+            if (!S->classes[ii].decl->is_interface) {
+                fail_at(S, cl->line, cl->col, "interface expected here");
+                return -1;
+            }
+            if (add_class_iface(S, i, ii) != 0) {
+                fail_at(S, cl->line, cl->col, "out of memory");
+                return -1;
+            }
         }
+    }
+    /* 环检测：类继承链、接口扩展图、以及跨两者的环（C implements C） */
+    for (int i = 0; i < program->class_count; i++) {
+        const ClassInfo *ci = &S->classes[i];
+        int cyclic = 0;
+        if (ci->super >= 0 && type_reaches(S, ci->super, i, 0)) cyclic = 1;
+        for (int k = 0; k < ci->iface_count && !cyclic; k++) {
+            if (type_reaches(S, ci->ifaces[k], i, 0)) cyclic = 1;
+        }
+        if (cyclic) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "cyclic inheritance involving %s",
+                     program->classes[i].name);
+            fail_at(S, program->classes[i].line, program->classes[i].col, msg);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* ---------- 抽象方法与接口实现 ---------- */
+
+static const char *ty_display(AstTypeRef t) {
+    switch (t.kind) {
+        case AST_TY_INT: return "int";
+        case AST_TY_BOOL: return "boolean";
+        case AST_TY_STRING: return "String";
+        case AST_TY_INT_ARRAY: return "int[]";
+        case AST_TY_STRING_ARRAY: return "String[]";
+        case AST_TY_OBJECT: return t.cls ? t.cls : "Object";
+        case AST_TY_VOID: default: return "void";
+    }
+}
+
+/* 形如 m(int, String) 的签名文本，用于诊断 */
+static void method_sig_text(const AstMethod *m, char *buf, size_t cap) {
+    size_t n = 0;
+    int w = snprintf(buf, cap, "%s(", m->name ? m->name : "?");
+    if (w > 0) n = (size_t)w;
+    for (int i = 0; i < m->param_count && n + 2 < cap; i++) {
+        w = snprintf(buf + n, cap - n, "%s%s", i ? ", " : "",
+                     ty_display(m->params[i].type));
+        if (w < 0) break;
+        n += (size_t)w;
+    }
+    if (n + 2 <= cap) snprintf(buf + n, cap - n, ")");
+}
+
+static int method_same_signature(const AstMethod *a, const AstMethod *b) {
+    if (!a->name || !b->name || strcmp(a->name, b->name) != 0) return 0;
+    if (a->param_count != b->param_count) return 0;
+    for (int k = 0; k < a->param_count; k++) {
+        if (!ty_same(a->params[k].type, b->params[k].type)) return 0;
+    }
+    return 1;
+}
+
+/* 在类继承链上找 req 的具体实现；抽象声明或 static 都不算实现
+   （JLS 8.4.8.1：抽象的覆写会「挡住」父类的实现）。 */
+static int has_concrete_impl(const Sema *S, int ci, const AstMethod *req) {
+    int guard = 0;
+    for (int c = ci; c >= 0 && guard++ <= S->class_count; c = S->classes[c].super) {
+        const AstClass *cl = S->classes[c].decl;
+        for (int i = 0; i < cl->method_count; i++) {
+            const AstMethod *m = &cl->methods[i];
+            if (!method_same_signature(m, req)) continue;
+            if (m->is_static || m->is_abstract) return 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int check_one_abstract(Sema *S, int ci, const AstClass *decl,
+                              const AstMethod *req) {
+    if (has_concrete_impl(S, ci, req)) return 0;
+    char sig[160];
+    method_sig_text(req, sig, sizeof(sig));
+    char msg[352];
+    snprintf(msg, sizeof(msg),
+             "%s is not abstract and does not override abstract method %s in %s",
+             S->classes[ci].decl->name, sig, decl->name);
+    fail_at(S, req->line, req->col, msg);
+    return -1;
+}
+
+/* 递归检查一个类型的所有（传递）父接口里的抽象方法 */
+static int check_iface_impls(Sema *S, int ci, int from, int depth) {
+    if (from < 0 || depth > 32) return 0;
+    const ClassInfo *info = &S->classes[from];
+    for (int k = 0; k < info->iface_count; k++) {
+        int ii = info->ifaces[k];
+        const AstClass *iface = S->classes[ii].decl;
+        for (int i = 0; i < iface->method_count; i++) {
+            if (!iface->methods[i].is_abstract) continue;
+            if (check_one_abstract(S, ci, iface, &iface->methods[i]) != 0) return -1;
+        }
+        if (check_iface_impls(S, ci, ii, depth + 1) != 0) return -1;
+    }
+    return 0;
+}
+
+/* JLS 8.1.1.1：具体类必须实现所有抽象方法（含自己声明的）。
+   接口与 abstract 类把这件事留给子类，这里直接放过。 */
+static int check_abstract_impl(Sema *S, int ci) {
+    const AstClass *cl = S->classes[ci].decl;
+    if (cl->is_interface || cl->is_abstract) return 0;
+    int guard = 0;
+    for (int c = ci; c >= 0 && guard++ <= S->class_count; c = S->classes[c].super) {
+        const AstClass *k = S->classes[c].decl;
+        for (int i = 0; i < k->method_count; i++) {
+            if (!k->methods[i].is_abstract) continue;
+            if (check_one_abstract(S, ci, k, &k->methods[i]) != 0) return -1;
+        }
+        if (check_iface_impls(S, ci, c, 0) != 0) return -1;
+    }
+    return 0;
+}
+
+/* 接口与抽象类不能实例化（JLS 15.9.1） */
+static int check_instantiable(Sema *S, const char *cls, int line, int col) {
+    int ci = class_index(S, cls);
+    if (ci < 0) return 0;
+    if (S->classes[ci].decl->is_interface || S->classes[ci].decl->is_abstract) {
+        char msg[224];
+        snprintf(msg, sizeof(msg), "%s is abstract; cannot be instantiated", cls);
+        fail_at(S, line, col, msg);
+        return -1;
     }
     return 0;
 }
@@ -521,6 +718,8 @@ static int block_insert_front(Sema *S, AstBlock *b, const AstStmt *s,
 /* 把每个构造器规范化：首句必须是显式构造器调用，否则补一个隐式 super()
    （JLS 8.8.7）。这一步在 resolve 之前完成，之后构造器链就是普通语句。 */
 static int normalize_ctors(Sema *S, AstClass *cl) {
+    /* 接口没有构造器（JLS 9.1.5），不要补 <init> */
+    if (cl->is_interface) return 0;
     if (!has_ctor(cl) && synthesize_default_ctor(S, cl) != 0) return -1;
     for (int i = 0; i < cl->method_count; i++) {
         AstMethod *m = &cl->methods[i];
@@ -818,6 +1017,13 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 e->u.name.is_field = 2;
             } else {
                 e->u.name.is_field = 1;
+                /* 记下声明类：接口常量被实现类继承时，getstatic 的 owner
+                   必须是真正声明它的接口，否则初始化的是错的类型 */
+                e->u.name.owner = dup_text(fr.owner->name);
+                if (!e->u.name.owner) {
+                    fail_at(S, e->line, e->col, "out of memory");
+                    return -1;
+                }
             }
             e->ty = fr.field->type;
             return 0;
@@ -833,12 +1039,38 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 fail_at(S, e->line, e->col, "unknown class in object creation");
                 return -1;
             }
+            if (check_instantiable(S, e->u.new_object.cls, e->line, e->col) != 0) {
+                return -1;
+            }
             for (int i = 0; i < e->u.new_object.arg_count; i++) {
                 if (resolve_expr(S, e->u.new_object.args[i]) != 0) return -1;
             }
             return 0;
         }
         case AST_EX_FIELD: {
+            /* Type.NAME：限定类型名访问静态字段（接口常量也是这条路） */
+            AstExpr *obj = e->u.field.object;
+            if (obj && obj->kind == AST_EX_NAME && obj->u.name.name &&
+                locals_find(&S->locals, obj->u.name.name) < 0 &&
+                class_index(S, obj->u.name.name) >= 0) {
+                FieldRef sfr;
+                if (field_lookup(S, obj->u.name.name, e->u.field.name, &sfr) &&
+                    sfr.field->is_static) {
+                    if (access_check(S, sfr.field->access, sfr.owner->name,
+                                     e->u.field.name, e->line, e->col) != 0) {
+                        return -1;
+                    }
+                    e->u.field.is_static = 1;
+                    free(e->u.field.decl_owner);
+                    e->u.field.decl_owner = dup_text(sfr.owner->name);
+                    if (!e->u.field.decl_owner) {
+                        fail_at(S, e->line, e->col, "out of memory");
+                        return -1;
+                    }
+                    e->ty = sfr.field->type;
+                    return 0;
+                }
+            }
             if (resolve_expr(S, e->u.field.object) != 0) return -1;
             AstTypeRef ot = e->u.field.object->ty;
             FieldRef fr;
@@ -941,6 +1173,25 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             return resolve_expr(S, s->expr);
         }
         case AST_ST_FIELD_STORE: {
+            /* Type.NAME = v：限定类型名写静态字段 */
+            AstExpr *obj = s->object;
+            if (obj && obj->kind == AST_EX_NAME && obj->u.name.name &&
+                locals_find(&S->locals, obj->u.name.name) < 0 &&
+                class_index(S, obj->u.name.name) >= 0) {
+                FieldRef sfr;
+                if (field_lookup(S, obj->u.name.name, s->name, &sfr) &&
+                    sfr.field->is_static) {
+                    if (access_check(S, sfr.field->access, sfr.owner->name,
+                                     s->name, s->line, s->col) != 0) {
+                        return -1;
+                    }
+                    s->name_is_field = 1;
+                    s->field_owner = dup_text(sfr.owner->name);
+                    s->type = sfr.field->type;
+                    s->object = NULL;
+                    return resolve_expr(S, s->expr);
+                }
+            }
             if (resolve_expr(S, s->object) != 0) return -1;
             AstTypeRef ot = s->object->ty;
             FieldRef fr;
@@ -1118,6 +1369,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 if (S->failed) return ast_ty_builtin(AST_TY_VOID);
             }
             const char *cls = e->u.new_object.cls;
+            if (check_instantiable(S, cls, e->line, e->col) != 0) {
+                return ast_ty_builtin(AST_TY_VOID);
+            }
             free(e->u.new_object.desc);
             e->u.new_object.desc = NULL;
             MethodRef mr;
@@ -1150,6 +1404,17 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             /* 类型已由 resolve 填好（直接父类） */
             return e->ty;
         case AST_EX_FIELD: {
+            /* Type.NAME：resolve 期已解析成静态字段访问 */
+            if (e->u.field.is_static) {
+                FieldRef sfr;
+                if (!field_lookup(S, e->u.field.decl_owner, e->u.field.name, &sfr) ||
+                    !sfr.field->is_static) {
+                    fail_at(S, e->line, e->col, "unknown static field");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                e->ty = sfr.field->type;
+                return e->ty;
+            }
             AstTypeRef ot = type_of(S, e->u.field.object);
             if (S->failed) return ast_ty_builtin(AST_TY_VOID);
             FieldRef fr;
@@ -1301,6 +1566,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                         return ast_ty_builtin(AST_TY_VOID);
                     }
                     e->u.call.invoke_kind = AST_CALL_STATIC;
+                    e->u.call.owner_iface = S->classes[oi].decl->is_interface;
                     e->ty = mr.method->return_type;
                     return e->ty;
                 }
@@ -1349,17 +1615,25 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 if (check_call_args(S, e, mr.method) != 0) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
-                e->u.call.decl_owner = dup_text(mr.owner->name);
+                /* super.m() 与 private 方法都是「静态绑定」，
+                   正是 JVM 把 invokespecial 留给它们的原因（JVMS 6.5）。 */
+                int is_special = e->u.call.receiver->kind == AST_EX_SUPER ||
+                                 mr.method->access == AST_ACCESS_PRIVATE;
+                /* JVMS 4.4.2：常量池里的 owner 是「限定类型」（qualifying type），
+                   也就是接收者的静态类型；接口类型必须配 InterfaceMethodref，
+                   所以这里同时决定了发 invokevirtual 还是 invokeinterface。 */
+                e->u.call.decl_owner = dup_text(
+                    is_special ? mr.owner->name
+                               : (rt.cls ? rt.cls : mr.owner->name));
                 e->u.call.desc = build_ast_descriptor(S, mr.method);
                 if (!e->u.call.decl_owner || !e->u.call.desc) {
                     fail_at(S, e->line, e->col, "out of memory");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
-                /* super.m() 与 private 方法都是「静态绑定」，
-                   正是 JVM 把 invokespecial 留给它们的原因（JVMS 6.5）。 */
-                if (e->u.call.receiver->kind == AST_EX_SUPER ||
-                    mr.method->access == AST_ACCESS_PRIVATE) {
+                if (is_special) {
                     e->u.call.invoke_kind = AST_CALL_SPECIAL;
+                } else if (class_is_interface(S, class_index(S, rt.cls))) {
+                    e->u.call.invoke_kind = AST_CALL_INTERFACE;
                 } else {
                     e->u.call.invoke_kind = AST_CALL_VIRTUAL;
                 }
@@ -1391,18 +1665,25 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             if (check_call_args(S, e, mr.method) != 0) {
                 return ast_ty_builtin(AST_TY_VOID);
             }
-            e->u.call.decl_owner = dup_text(mr.owner->name);
+            /* 无限定名调用的接收者是隐式 this，限定类型就是当前类型 */
+            if (mr.method->is_static) {
+                e->u.call.decl_owner = dup_text(mr.owner->name);
+                e->u.call.invoke_kind = AST_CALL_STATIC;
+                e->u.call.owner_iface = mr.owner->is_interface;
+            } else if (mr.method->access == AST_ACCESS_PRIVATE) {
+                e->u.call.decl_owner = dup_text(mr.owner->name);
+                e->u.call.invoke_kind = AST_CALL_SPECIAL;
+            } else {
+                e->u.call.decl_owner = dup_text(S->cls ? S->cls->name
+                                                       : mr.owner->name);
+                e->u.call.invoke_kind = (S->cls && S->cls->is_interface)
+                                            ? AST_CALL_INTERFACE
+                                            : AST_CALL_VIRTUAL;
+            }
             e->u.call.desc = build_ast_descriptor(S, mr.method);
             if (!e->u.call.decl_owner || !e->u.call.desc) {
                 fail_at(S, e->line, e->col, "out of memory");
                 return ast_ty_builtin(AST_TY_VOID);
-            }
-            if (mr.method->is_static) {
-                e->u.call.invoke_kind = AST_CALL_STATIC;
-            } else if (mr.method->access == AST_ACCESS_PRIVATE) {
-                e->u.call.invoke_kind = AST_CALL_SPECIAL;
-            } else {
-                e->u.call.invoke_kind = AST_CALL_VIRTUAL;
             }
             e->ty = mr.method->return_type;
             return e->ty;
@@ -1536,6 +1817,23 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             return 0;
         }
         case AST_ST_FIELD_STORE: {
+            if (s->name_is_field == 1) {
+                /* 静态字段写入：resolve 期已解析出声明类 */
+                FieldRef sfr;
+                if (!field_lookup(S, s->field_owner, s->name, &sfr) ||
+                    !sfr.field->is_static) {
+                    fail_at(S, s->line, s->col, "unknown static field");
+                    return -1;
+                }
+                s->type = sfr.field->type;
+                AstTypeRef got = type_of(S, s->expr);
+                if (S->failed) return -1;
+                if (!ty_assignable(S, s->type, got)) {
+                    fail_at(S, s->line, s->col, "assignment type mismatch");
+                    return -1;
+                }
+                return 0;
+            }
             AstTypeRef ot = type_of(S, s->object);
             if (S->failed) return -1;
             FieldRef fr;
@@ -1803,6 +2101,7 @@ static int stmt_always_returns(const AstStmt *s) {
 static int pass_returns(Sema *S, AstClass *cl) {
     for (int i = 0; i < cl->method_count; i++) {
         AstMethod *m = &cl->methods[i];
+        if (m->is_abstract) continue;   /* 抽象方法没有方法体 */
         if (m->return_type.kind == AST_TY_VOID) continue;
         if (!block_always_returns(&m->body)) {
             fail_at(S, m->line, m->col, "missing return statement");
@@ -1833,6 +2132,10 @@ int sema_analyze(AstProgram *program, const char *classpath) {
     int rc = -1;
     if (check_class_table(&S, program) != 0) goto done;
     if (check_unit_visibility(&S, program) != 0) goto done;
+    /* 具体类必须实现全部抽象方法（含接口里的） */
+    for (int i = 0; i < program->class_count; i++) {
+        if (check_abstract_impl(&S, i) != 0) goto done;
+    }
     /* 构造器链必须先规范化：补默认构造器、补隐式 super()，
        之后 resolve/typecheck 就能把构造器调用当普通语句处理 */
     for (int i = 0; i < program->class_count; i++) {
@@ -1846,6 +2149,7 @@ int sema_analyze(AstProgram *program, const char *classpath) {
     rc = S.failed ? -1 : 0;
 done:
     locals_free(&S);
+    for (int i = 0; i < S.class_count; i++) free(S.classes[i].ifaces);
     free(S.classes);
     return rc;
 }

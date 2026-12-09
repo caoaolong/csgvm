@@ -169,7 +169,10 @@ static cJSON *expr_to_json(const IrExpr *e) {
                                         ? "static"
                                         : e->u.call.invoke_kind == IR_CALL_SPECIAL
                                               ? "special"
-                                              : "virtual");
+                                              : e->u.call.invoke_kind ==
+                                                        IR_CALL_INTERFACE
+                                                    ? "interface"
+                                                    : "virtual");
             cJSON *args = cJSON_CreateArray();
             for (int i = 0; i < e->u.call.arg_count; i++) {
                 IrExpr *arg = e->u.call.args ? e->u.call.args[i] : NULL;
@@ -297,6 +300,7 @@ static cJSON *method_to_json(const IrMethod *m) {
     cJSON_AddNumberToObject(o, "col", m->col);
     cJSON_AddStringToObject(o, "return_type", type_name(m->return_type));
     cJSON_AddBoolToObject(o, "is_static", m->is_static ? 1 : 0);
+    if (m->is_abstract) cJSON_AddBoolToObject(o, "is_abstract", 1);
     cJSON_AddStringToObject(o, "access", access_name(m->access));
 
     cJSON *params = cJSON_CreateArray();
@@ -340,6 +344,14 @@ char *ir_to_json(const IrProgram *program) {
     cJSON *root = cJSON_CreateObject();
     if (!root) return NULL;
     cJSON_AddStringToObject(root, "class_name", safe(program->class_name));
+    cJSON_AddStringToObject(root, "super", safe(program->super_name));
+    if (program->is_interface) cJSON_AddBoolToObject(root, "is_interface", 1);
+    if (program->is_abstract) cJSON_AddBoolToObject(root, "is_abstract", 1);
+    cJSON *ifaces = cJSON_CreateArray();
+    for (int i = 0; i < program->iface_count && program->ifaces; i++) {
+        push_item(ifaces, cJSON_CreateString(program->ifaces[i]));
+    }
+    cJSON_AddItemToObject(root, "interfaces", ifaces);
     cJSON_AddStringToObject(root, "src_name", safe(program->src_name));
     cJSON *fields = cJSON_CreateArray();
     for (int i = 0; i < program->field_count && program->fields; i++) {

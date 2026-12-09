@@ -124,6 +124,8 @@ void ir_free(IrProgram *program) {
     }
     free(program->class_name);
     free(program->super_name);
+    for (int i = 0; i < program->iface_count; i++) free(program->ifaces[i]);
+    free(program->ifaces);
     program->class_name = NULL;
     program->super_name = NULL;
     program->methods = NULL;

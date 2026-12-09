@@ -166,6 +166,7 @@ static const char *opcode_name(uint8_t op) {
         case 0xbb: return "new";
         case 0xb6: return "invokevirtual";
         case 0xb7: return "invokespecial";
+        case 0xb9: return "invokeinterface";
         case 0xba: return "invokedynamic";
         default: return NULL;
     }
@@ -180,6 +181,7 @@ static int operand_len(uint8_t op) {
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
         case 0xa7: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6:
         case 0xb7: case 0xb8: case 0xbb: case 0xbd: return 2;
+        case 0xb9: return 4;   /* index + count + 0 */
         case 0xba: return 4;   /* index + 2 个零字节 */
         default: return 0;
     }
@@ -228,6 +230,20 @@ static void print_code(const ClassFile *cf, const MethodInfo *m) {
                 name2 = cf_utf8(cf, cf->cp[idx].u.class_ref.name_index);
             }
             printf(" ; class %s", name2 ? name2 : "?");
+        }
+        if (op == 0xb9 && n == 4 && cf) {
+            uint16_t idx = rd_u2(m->code + i + 1);
+            const char *name2 = NULL;
+            const char *desc2 = NULL;
+            if (idx > 0 && idx < cf->cp_count && cf->cp[idx].tag == 11) {
+                uint16_t ni = cf->cp[idx].u.ref.name_and_type_index;
+                if (ni > 0 && ni < cf->cp_count && cf->cp[ni].tag == 12) {
+                    name2 = cf_utf8(cf, cf->cp[ni].u.nat.name_index);
+                    desc2 = cf_utf8(cf, cf->cp[ni].u.nat.desc_index);
+                }
+            }
+            printf(" ; #%u:%s:%s, count=%u", idx, name2 ? name2 : "?",
+                   desc2 ? desc2 : "?", m->code[i + 3]);
         }
         if (op == 0xba && n == 4 && cf) {
             uint16_t idx = rd_u2(m->code + i + 1);

@@ -11,10 +11,14 @@ typedef struct {
     void (*push_string)(void *ctx, const char *text, Buffer *code);
     void (*getstatic_out)(void *ctx, Buffer *code);
     void (*invoke_println)(void *ctx, Buffer *code, IrType type);
+    /* owner_iface=1 时用 InterfaceMethodref（接口静态方法，Java 8+） */
     void (*invoke_static)(void *ctx, Buffer *code, const char *owner,
-                          const char *name, const char *desc);
+                          const char *name, const char *desc, int owner_iface);
     void (*invoke_virtual)(void *ctx, Buffer *code, const char *owner,
                            const char *name, const char *desc);
+    /* invokeinterface：count 是参数个数+1（含接收者的局部变量槽数） */
+    void (*invoke_interface)(void *ctx, Buffer *code, const char *owner,
+                             const char *name, const char *desc, int count);
     /* 分配数组：int 元素用 newarray，String 元素需要常量池 class 引用 */
     void (*new_array)(void *ctx, Buffer *code, IrType elem_type);
     void (*getstatic_field)(void *ctx, Buffer *code, const char *owner,

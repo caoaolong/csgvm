@@ -276,6 +276,7 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
         case 0xa7: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6:
         case 0xb7: case 0xb8: case 0xbb: case 0xbd:
             return 3;
+        case 0xb9:   /* invokeinterface：index + count + 0 */
         case 0xba:   /* invokedynamic：index + 两个保留字节 */
             return 5;
         default:
@@ -568,7 +569,7 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (!name) return -1;
             return push(fr, vt_obj(cp->ensure_class(cp, name)));
         }
-        case 0xb6: case 0xb7: case 0xb8: {
+        case 0xb6: case 0xb7: case 0xb8: case 0xb9: {
             uint16_t idx = rd16(code + pc + 1);
             const char *desc = cp_ref_desc(cp, idx);
             if (!desc) return -1;

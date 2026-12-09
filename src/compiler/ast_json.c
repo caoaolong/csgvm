@@ -174,7 +174,10 @@ static cJSON *expr_to_json(const AstExpr *e) {
                                         ? "static"
                                         : e->u.call.invoke_kind == AST_CALL_SPECIAL
                                               ? "special"
-                                              : "virtual");
+                                              : e->u.call.invoke_kind ==
+                                                        AST_CALL_INTERFACE
+                                                    ? "interface"
+                                                    : "virtual");
             cJSON *args = cJSON_CreateArray();
             for (int i = 0; i < e->u.call.arg_count; i++) {
                 AstExpr *arg = e->u.call.args ? e->u.call.args[i] : NULL;
@@ -208,6 +211,10 @@ static cJSON *expr_to_json(const AstExpr *e) {
         case AST_EX_FIELD:
             add_expr(o, "object", e->u.field.object);
             cJSON_AddStringToObject(o, "name", safe(e->u.field.name));
+            if (e->u.field.is_static) {
+                cJSON_AddBoolToObject(o, "static", 1);
+                cJSON_AddStringToObject(o, "owner", safe(e->u.field.decl_owner));
+            }
             break;
         default:
             break;
@@ -301,6 +308,8 @@ static cJSON *method_to_json(const AstMethod *m) {
     cJSON_AddStringToObject(o, "return_type", type_name(m->return_type));
     cJSON_AddBoolToObject(o, "is_static", m->is_static ? 1 : 0);
     cJSON_AddBoolToObject(o, "is_ctor", m->is_ctor ? 1 : 0);
+    if (m->is_abstract) cJSON_AddBoolToObject(o, "is_abstract", 1);
+    if (m->is_default) cJSON_AddBoolToObject(o, "is_default", 1);
     cJSON_AddStringToObject(o, "access", access_name(m->access));
 
     cJSON *params = cJSON_CreateArray();
@@ -321,6 +330,13 @@ static cJSON *class_to_json(const AstClass *cl) {
     if (!o) return NULL;
     cJSON_AddStringToObject(o, "name", safe(cl->name));
     cJSON_AddStringToObject(o, "super", safe(cl->super_name));
+    if (cl->is_interface) cJSON_AddBoolToObject(o, "is_interface", 1);
+    if (cl->is_abstract) cJSON_AddBoolToObject(o, "is_abstract", 1);
+    cJSON *ifaces = cJSON_CreateArray();
+    for (int i = 0; i < cl->iface_count && cl->ifaces; i++) {
+        push_item(ifaces, cJSON_CreateString(cl->ifaces[i]));
+    }
+    cJSON_AddItemToObject(o, "interfaces", ifaces);
     cJSON_AddBoolToObject(o, "is_public", cl->is_public ? 1 : 0);
     cJSON_AddNumberToObject(o, "line", cl->line);
     cJSON_AddNumberToObject(o, "col", cl->col);

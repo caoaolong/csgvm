@@ -316,6 +316,8 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                 IrExpr *n = new_ir(EX_STATIC);
                 if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
                 n->u.field.object = NULL;
+                n->u.field.owner = e->u.name.owner ? dup_text(e->u.name.owner)
+                                                   : NULL;
                 n->u.field.name = dup_text(e->u.name.name);
                 n->u.field.type = map_type(e->ty);
                 n->u.field.desc = dup_desc(e->ty);
@@ -410,6 +412,7 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->u.call.name = dup_text(e->u.call.name);
             n->u.call.desc = e->u.call.desc ? dup_text(e->u.call.desc) : NULL;
             n->u.call.invoke_kind = e->u.call.invoke_kind;
+            n->u.call.owner_iface = e->u.call.owner_iface;
             if (!n->u.call.name || (e->u.call.owner && !n->u.call.owner) ||
                 (e->u.call.desc && !n->u.call.desc)) {
                 fail_at(L, e->line, e->col, "out of memory");
@@ -493,6 +496,22 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             return n;
         }
         case AST_EX_FIELD: {
+            /* Type.NAME：静态字段读取，不需要接收者 */
+            if (e->u.field.is_static) {
+                IrExpr *n = new_ir(EX_STATIC);
+                if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+                n->u.field.object = NULL;
+                n->u.field.owner = e->u.field.decl_owner
+                                       ? dup_text(e->u.field.decl_owner) : NULL;
+                n->u.field.name = dup_text(e->u.field.name);
+                n->u.field.type = map_type(e->ty);
+                n->u.field.desc = dup_desc(e->ty);
+                if (!n->u.field.name) {
+                    fail_at(L, e->line, e->col, "out of memory");
+                    return NULL;
+                }
+                return n;
+            }
             IrExpr *obj = lower_expr(L, e->u.field.object);
             if (!obj) return NULL;
             IrExpr *n = new_ir(EX_FIELD);
@@ -716,6 +735,20 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             return 0;
         }
         case AST_ST_FIELD_STORE: {
+            if (s->name_is_field == 1) {
+                /* Type.NAME = v：静态字段写入，没有接收者 */
+                out->kind = ST_STATIC_STORE;
+                out->field_name = dup_text(s->name);
+                out->field_owner = s->field_owner ? dup_text(s->field_owner) : NULL;
+                out->type = map_type(s->type);
+                out->field_desc = dup_desc(s->type);
+                out->expr = lower_expr(L, s->expr);
+                if (!out->expr || !out->field_name) {
+                    fail_at(L, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                return 0;
+            }
             IrExpr *obj = lower_expr(L, s->object);
             if (!obj) return -1;
             IrExpr *value = lower_expr(L, s->expr);
@@ -898,12 +931,15 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
     m->col = am->col;
     m->return_type = map_type(am->return_type);
     m->is_static = am->is_static;
+    m->is_abstract = am->is_abstract;
     m->access = am->access;
     m->desc = build_method_desc(am);
     if (!m->desc) {
         fail_at(L, am->line, am->col, "out of memory");
         return -1;
     }
+    /* 抽象方法没有方法体：连 locals 都不用建，Code 属性也不会写出 */
+    if (am->is_abstract) return 0;
 
     if (am->param_count > 0) {
         m->params = calloc((size_t)am->param_count, sizeof(IrParam));
@@ -991,7 +1027,22 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
     out->class_name = dup_text(ast->name);
     out->super_name = ast->super_name ? dup_text(ast->super_name) : NULL;
     out->is_public = ast->is_public;
+    out->is_interface = ast->is_interface;
+    /* 接口天然是抽象的（JVMS 4.1：ACC_INTERFACE 必须同时带 ACC_ABSTRACT） */
+    out->is_abstract = ast->is_interface || ast->is_abstract;
     if (!out->class_name || (ast->super_name && !out->super_name)) return -1;
+    if (ast->iface_count > 0) {
+        out->ifaces = calloc((size_t)ast->iface_count, sizeof(*out->ifaces));
+        if (!out->ifaces) return -1;
+        for (int i = 0; i < ast->iface_count; i++) {
+            out->ifaces[i] = dup_text(ast->ifaces[i]);
+            if (!out->ifaces[i]) {
+                out->iface_count = i;
+                return -1;
+            }
+            out->iface_count++;
+        }
+    }
 
     if (ast->field_count > 0) {
         out->fields = calloc((size_t)ast->field_count, sizeof(IrField));

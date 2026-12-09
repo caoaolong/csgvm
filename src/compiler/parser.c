@@ -857,17 +857,29 @@ static AstBlock parse_block(Parser *ps) {
     return b;
 }
 
-/* 跳过修饰符；若见到 static 则 *saw_static=1，并把访问修饰符记进 *access。
-   返回是否跳过了任何修饰符。 */
-static int parse_modifiers(Parser *ps, int *saw_static, int *access) {
+/* 跳过修饰符；把 static/abstract/default/final 与访问修饰符都记下来。
+   abstract 与 default 只对方法有意义（JLS 8.4.3 / 9.4）。 */
+static int parse_modifiers(Parser *ps, int *saw_static, int *access,
+                           int *saw_abstract, int *saw_default,
+                           int *saw_final) {
     int any = 0;
     if (saw_static) *saw_static = 0;
     if (access) *access = AST_ACCESS_PACKAGE;
+    if (saw_abstract) *saw_abstract = 0;
+    if (saw_default) *saw_default = 0;
+    if (saw_final) *saw_final = 0;
     while (cur_is(ps, "public") || cur_is(ps, "private") ||
            cur_is(ps, "protected") || cur_is(ps, "static") ||
-           cur_is(ps, "final")) {
+           cur_is(ps, "final") || cur_is(ps, "abstract") ||
+           cur_is(ps, "default")) {
         if (cur_is(ps, "static")) {
             if (saw_static) *saw_static = 1;
+        } else if (cur_is(ps, "abstract")) {
+            if (saw_abstract) *saw_abstract = 1;
+        } else if (cur_is(ps, "default")) {
+            if (saw_default) *saw_default = 1;
+        } else if (cur_is(ps, "final")) {
+            if (saw_final) *saw_final = 1;
         } else if (access) {
             if (cur_is(ps, "public")) *access = AST_ACCESS_PUBLIC;
             else if (cur_is(ps, "private")) *access = AST_ACCESS_PRIVATE;
@@ -943,14 +955,28 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
     while (!ps->failed && ps->pos < ps->n && !cur_is(ps, "}")) {
         int before = ps->pos;
         int is_static = 0;
+        int is_abstract = 0;
+        int is_default = 0;
+        int is_final = 0;
         int access = AST_ACCESS_PACKAGE;
-        parse_modifiers(ps, &is_static, &access);
+        parse_modifiers(ps, &is_static, &access, &is_abstract, &is_default,
+                        &is_final);
+
+        /* 接口成员隐式 public（JLS 9.3、9.4）：没写访问修饰符时补上 */
+        if (cl->is_interface && access == AST_ACCESS_PACKAGE) {
+            access = AST_ACCESS_PUBLIC;
+        }
 
         /* 构造器：名字与类名相同且紧跟 '('（JLS 8.8）。AST 里统一记为 <init>。 */
         if (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
             strcmp(ps->t[ps->pos].text, cl->name) == 0 &&
             tok_is(ps, ps->pos + 1, "(")) {
             const Token *id = &ps->t[ps->pos];
+            if (cl->is_interface) {
+                fail_at(ps, id->line, id->col,
+                        "invalid method declaration; return type required");
+                break;
+            }
             if (is_static) {
                 fail_at(ps, id->line, id->col, "constructor cannot be static");
                 break;
@@ -1023,6 +1049,39 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             parse_params(ps, m);
             if (ps->failed) break;
 
+            /* 抽象方法与接口方法（JLS 8.4.3、9.4）：
+               - 没有方法体（直接 ';'）→ abstract；类里写这种必须带 abstract 修饰符，
+                 接口里则是默认情形；
+               - default 方法必须有方法体；
+               - 接口里既不是 default 也不是 static 的方法只能是抽象方法。 */
+            if (tok_is(ps, ps->pos, ";")) {
+                if (is_default) {
+                    fail_at(ps, m->line, m->col,
+                            "missing method body, or declare abstract");
+                    break;
+                }
+                if (!cl->is_interface && !is_abstract) {
+                    fail_at(ps, m->line, m->col,
+                            "missing method body, or declare abstract");
+                    break;
+                }
+                ps->pos++;
+                m->is_abstract = 1;
+                continue;
+            }
+            if (is_abstract) {
+                fail_at(ps, m->line, m->col,
+                        cl->is_interface
+                            ? "interface abstract methods cannot have body"
+                            : "abstract methods cannot have a body");
+                break;
+            }
+            if (cl->is_interface && !is_default && !is_static) {
+                fail_at(ps, m->line, m->col,
+                        "interface abstract methods cannot have body");
+                break;
+            }
+            m->is_default = is_default;
             m->body = parse_block(ps);
             continue;
         }
@@ -1048,7 +1107,8 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
         f->line = name_line;
         f->col = name_col;
         f->type = ty;
-        f->is_static = is_static;
+        /* JLS 9.3：接口字段隐式 public static final */
+        f->is_static = cl->is_interface ? 1 : is_static;
         f->access = access;
         f->init = NULL;
         if (accept(ps, "=")) {
@@ -1057,6 +1117,30 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
         }
         expect(ps, ";");
     }
+}
+
+/* 往 cl 的父接口列表追加一个名字 */
+static int add_iface_name(AstClass *cl, const char *name) {
+    char **tmp = realloc(cl->ifaces, (size_t)(cl->iface_count + 1) * sizeof(*tmp));
+    if (!tmp) return -1;
+    cl->ifaces = tmp;
+    cl->ifaces[cl->iface_count] = dup_text(name);
+    if (!cl->ifaces[cl->iface_count]) return -1;
+    cl->iface_count++;
+    return 0;
+}
+
+/* 逗号分隔的简单名列表：A, B, C */
+static int parse_iface_list(Parser *ps, AstClass *cl) {
+    while (!ps->failed && ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
+        if (add_iface_name(cl, ps->t[ps->pos].text) != 0) {
+            fail(ps, "out of memory");
+            return -1;
+        }
+        ps->pos++;
+        if (!accept(ps, ",")) break;
+    }
+    return 0;
 }
 
 int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
@@ -1070,20 +1154,30 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
     ps.p = p;
     ps.failed = 0;
 
-    /* 第 0 遍：先收集所有顶层类声明，使类型与 extends 都支持前向引用
-       （javac 的做法是先建符号表再解析成员） */
+    /* 第 0 遍：先收集所有顶层类型声明（类与接口），使类型、extends 与
+       implements 都支持前向引用（javac 的做法是先建符号表再解析成员） */
     int *braces = NULL;
     int brace_cap = 0;
     for (int i = 0; i + 1 < n && !ps.failed; i++) {
         if (t[i].kind == TK_LITERAL || t[i].kind == TK_EOF) continue;
-        if (strcmp(t[i].text, "class") != 0) continue;
+        int is_iface = strcmp(t[i].text, "interface") == 0;
+        if (!is_iface && strcmp(t[i].text, "class") != 0) continue;
         if (t[i + 1].kind != TK_IDENT) continue;
 
-        int brace = find_tok(t, n, "{", i + 2);
-        if (brace < 0) {
-            fail_at(&ps, t[i].line, t[i].col, "missing class body");
+        /* 关键字前的修饰符：public / abstract / final */
+        int is_public = 0, is_abstract = 0, is_final = 0;
+        for (int k = i - 1; k >= 0 && t[k].kind == TK_IDENT; k--) {
+            if (strcmp(t[k].text, "public") == 0) is_public = 1;
+            else if (strcmp(t[k].text, "abstract") == 0) is_abstract = 1;
+            else if (strcmp(t[k].text, "final") == 0) is_final = 1;
+            else break;
+        }
+        if (is_iface && is_final) {
+            fail_at(&ps, t[i].line, t[i].col,
+                    "illegal combination of modifiers: interface and final");
             break;
         }
+
         AstClass *classes = realloc(p->classes,
                                     (size_t)(p->class_count + 1) * sizeof(*classes));
         if (!classes) {
@@ -1096,8 +1190,9 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
         cl->name = dup_text(t[i + 1].text);
         cl->line = t[i].line;
         cl->col = t[i].col;
-        cl->is_public = i > 0 && t[i - 1].kind != TK_LITERAL &&
-                        strcmp(t[i - 1].text, "public") == 0;
+        cl->is_public = is_public;
+        cl->is_interface = is_iface;
+        cl->is_abstract = is_iface || is_abstract;
         if (!cl->name) {
             fail_at(&ps, t[i].line, t[i].col, "out of memory");
             break;
@@ -1106,13 +1201,31 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
             fail_at(&ps, t[i].line, t[i].col, "duplicate class definition");
             break;
         }
-        if (i + 3 < n && t[i + 2].kind != TK_LITERAL &&
-            strcmp(t[i + 2].text, "extends") == 0 && t[i + 3].kind == TK_IDENT) {
-            cl->super_name = dup_text(t[i + 3].text);
+
+        /* 头部：class C extends S implements I, J / interface I extends A, B */
+        int j = i + 2;
+        if (!is_iface && j + 1 < n && t[j].kind == TK_IDENT &&
+            strcmp(t[j].text, "extends") == 0 && t[j + 1].kind == TK_IDENT) {
+            cl->super_name = dup_text(t[j + 1].text);
             if (!cl->super_name) {
                 fail_at(&ps, t[i].line, t[i].col, "out of memory");
                 break;
             }
+            j += 2;
+        }
+        if (j < n && t[j].kind == TK_IDENT &&
+            ((!is_iface && strcmp(t[j].text, "implements") == 0) ||
+             (is_iface && strcmp(t[j].text, "extends") == 0))) {
+            ps.pos = j + 1;
+            if (parse_iface_list(&ps, cl) != 0) break;
+            j = ps.pos;
+        }
+
+        int brace = find_tok(t, n, "{", j);
+        if (brace < 0) {
+            fail_at(&ps, t[i].line, t[i].col,
+                    is_iface ? "missing interface body" : "missing class body");
+            break;
         }
         p->class_count++;
 

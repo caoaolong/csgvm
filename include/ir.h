@@ -55,9 +55,10 @@ typedef enum {
 
 /* 与 AstCallKind 对齐 */
 typedef enum {
-    IR_CALL_VIRTUAL = 0,
-    IR_CALL_SPECIAL = 1,
-    IR_CALL_STATIC = 2
+    IR_CALL_VIRTUAL = 0,     /* invokevirtual */
+    IR_CALL_SPECIAL = 1,     /* invokespecial */
+    IR_CALL_STATIC = 2,      /* invokestatic */
+    IR_CALL_INTERFACE = 3    /* invokeinterface：接收者静态类型是接口 */
 } IrCallKind;
 
 typedef enum {
@@ -102,7 +103,8 @@ struct IrExpr {
             IrExpr *receiver; /* 实例调用接收者 */
             IrExpr **args;
             int arg_count;
-            int invoke_kind;  /* IrCallKind：virtual / special / static */
+            int invoke_kind;  /* IrCallKind：virtual / special / static / interface */
+            int owner_iface;  /* 1=owner 是接口：静态调用用 InterfaceMethodref */
         } call;
         struct { IrType elem_type; IrExpr *size; } new_array;
         struct { IrExpr *array; IrExpr *index; } at;
@@ -188,6 +190,7 @@ typedef struct {
     IrParam *params;
     int param_count;
     int is_static;
+    int is_abstract;  /* 1=抽象方法：没有 Code 属性 */
     int access;       /* AstAccess：写出 class 文件时的访问标志 */
     char *desc;       /* 方法描述符，Lower 按 AST 类型算好 */
     IrLocals locals;
@@ -206,8 +209,12 @@ typedef struct {
 typedef struct {
     char *class_name;
     char *super_name; /* NULL 表示 java/lang/Object */
+    char **ifaces;    /* 直接父接口（类的 implements / 接口的 extends） */
+    int iface_count;
     const char *src_name;
-    int is_public;    /* 顶层类访问级别：public 或包可见 */
+    int is_public;    /* 顶层类型访问级别：public 或包可见 */
+    int is_interface; /* 1=接口：ACC_INTERFACE | ACC_ABSTRACT，方法默认抽象 */
+    int is_abstract;  /* 1=抽象类：ACC_ABSTRACT */
     IrField *fields;
     int field_count;
     IrMethod *methods;

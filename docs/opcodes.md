@@ -6,11 +6,11 @@
 - 产出：[`src/compiler/codegen.c`](../src/compiler/codegen.c) 与 [`src/classfile/classfile.c`](../src/classfile/classfile.c)
 
 统计：JVMS 定义 **202 条**，本 VM 实现 **81 条**，其中 csgc 会产出 66 条（`nop` 与「读 javac 产物必需」那批不产出）。
-csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.length`、字符串拼接、继承与虚分派、`super` 调用与构造器链一类程序；剩余差异见「未实现」。
+csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.length`、字符串拼接、继承与虚分派、`super` 调用、构造器链、接口与默认方法（`invokeinterface`）一类程序；剩余差异见「未实现」。
 
 ---
 
-## 一、已实现（81 条）
+## 一、已实现（82 条）
 
 ### 常量与栈操作
 
@@ -116,7 +116,8 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 |--------|--------|------|
 | `0xb6` | invokevirtual | `println` 特判直接打印（int / boolean / String）；其余**两步走**：先在常量池点名的类（含父链）里解析（JVMS 5.4.3.3），再**按接收者实际类重新查表选实现**（JVMS 5.4.6），等价 vtable 查表 |
 | `0xb7` | invokespecial | **静态绑定**：不按接收者类型分派。`Object.<init>` 只丢弃接收者；`<init>` 只在点名的类里找（构造器不继承，JLS 8.8）；`super.m()` / private 方法沿点名类的父链解析 |
-| `0xb8` | invokestatic | 建帧，`locals[0]` 为首个参数；调用前保证目标类已初始化 |
+| `0xb8` | invokestatic | 建帧，`locals[0]` 为首个参数；调用前保证目标类已初始化。接口静态方法（Java 8+）同样走这条，引用是 `InterfaceMethodref` |
+| `0xb9` | invokeinterface | 操作数 4 字节：`index` + `count` + `0`。解析从点名的接口出发（含父接口），选择从**接收者实际类**出发，找不到类实现时退到接口的**默认方法**；选到 abstract 报错 |
 | `0xba` | invokedynamic | 首次执行时链接（读 `BootstrapMethods` → 引导方法句柄 → 建调用点并缓存），目前支持 `StringConcatFactory.makeConcatWithConstants` / `makeConcat` |
 
 参数按描述符 `(...)` 倒序弹栈填入 `locals`。`invokevirtual` 命中 static 方法时报错，与 JVM 的校验行为一致。
@@ -129,9 +130,14 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 
 | 指令 | 链接（解析） | 选择（分派） | 编译器什么时候发它 |
 |------|--------------|--------------|--------------------|
-| `invokevirtual` | 常量池 owner 的类层次里找方法，找不到即 `NoSuchMethodError` | 从**接收者实际类**出发向上找最近的非 abstract 实现 | 普通实例方法调用 |
+| `invokevirtual` | 常量池 owner 的类层次里找方法，找不到即 `NoSuchMethodError` | 从**接收者实际类**出发向上找最近的非 abstract 实现 | 普通实例方法调用（接收者静态类型是类） |
 | `invokespecial` | 只在 owner 的类层次里找，之后**直接调用** | 无（静态绑定） | `super.m()`、`private` 方法、`<init>` |
 | `invokestatic` | 同上 | 无 | `static` 方法 |
+| `invokeinterface` | 点名的**接口**及其父接口里找方法（JVMS 5.4.3.4），找不到即 `NoSuchMethodError` | 先按类层次找（等于 vtable），类里没有才找接口的默认方法（等于 itable 的默认实现） | 接收者静态类型是接口 |
+
+`invokeinterface` 与 `invokevirtual` 的唯一差别在**链接起点**：前者从接口出发（只有接口及其父接口的方法表），后者从类出发。两者在运行期的「选择」是同一段代码——`select_impl`：沿接收者的 `inst_class` 找第一个同名同描述符的声明，没有再去接口图里挑非抽象的默认实现。这正是 HotSpot 里 vtable 命中后再查 itable 的顺序，只是本实现每次沿链做符号匹配，不预生成 vtable/itable 数组。
+
+`invokeinterface` 的 `count` 字节是「参数槽数 + 1」（含接收者），JVMS 6.5 要求它与描述符一致，第 4 个字节必须是 0；csgv 两者都校验，不一致直接报错——真实 JVM 由校验器在类加载阶段就拒掉。
 
 `invokevirtual` 的选择从对象里存的 `inst_class` 指针出发，沿 `ensure_super` 链上溯，与 HotSpot 用 `Klass::_secondary_super_cache` / vtable 槽位做的是同一件事；本实现是「每次调用沿链查符号」，没有预生成 vtable 数组，语义等价而常数因子不同。分派前还会校验接收者确实是 owner 的子类型，否则报错——对应 JVM 的 `IncompatibleClassChangeError`。
 
@@ -168,6 +174,46 @@ Vault.java:4: error: reveal() has private access in Vault
 
 本工程没有 `package` 声明，所有类同属默认包，因此包可见与 protected 的「同包」分支恒真——真正会被拒绝的只有 private 跨类访问（含子类访问父类 private，因为 private 不参与继承）。判定结构仍按 JLS 写全（`same_package` / `class_is_sub`），将来引入包时只改 `same_package` 一处。写出 class 文件时按同一套值翻译成 `ACC_PUBLIC` / `ACC_PRIVATE` / `ACC_PROTECTED`（包可见则三个位都不置），`javap -p` 与 javac 的产物逐项一致。
 
+#### 编译器侧：接口与抽象类（JLS 8.1.1 / 9.1）
+
+`interface` 与 `class` 在 AST 里是同一种节点（`AstClass`），靠 `is_interface` /
+`is_abstract` 区分；两者都进入同一张类型表，因此子类型判定只有一条规则：
+「沿 `super` 链走一遍，再对链上每个类型的直接接口递归」（`class_is_sub_rec`），
+这就是 JLS 4.10.2 的子类型定义。`implements` 列表与接口的 `extends` 列表都存在
+`AstClass.ifaces` 里，类的 `super` 与接口的父接口图互不混淆。
+
+编译期要做三件真实编译器必须做的事：
+
+1. **默认方法与显式修饰符**。接口里没有方法体（`;`）的方法就是 `public abstract`；
+   有方法体但没有 `default`/`static` 时报 `interface abstract methods cannot have body`；
+   类里有方法体缺失却没写 `abstract` 时报 `missing method body, or declare abstract`。
+   接口方法隐式 `public`（JLS 9.4），接口字段隐式 `public static final`（JLS 9.3），
+   都在解析阶段补齐，写出时落成 `ACC_PUBLIC` / `ACC_PUBLIC|ACC_STATIC|ACC_FINAL`。
+2. **抽象方法实现检查**（`check_abstract_impl`）。具体类必须为「类继承链上的每个
+   abstract 声明」和「所有传递父接口里的每个 abstract 声明」提供具体实现；抽象声明
+   会挡住父类的实现（`has_concrete_impl` 遇到 `abstract` 直接判定未实现）。诊断措辞
+   与 javac 一致：`KIncomplete is not abstract and does not override abstract method
+   run(int) in KTask`。接口与 `abstract class` 跳过这项检查。
+3. **不能实例化抽象类型**（JLS 15.9.1）：`new` 的目标是接口或 `abstract class` 时报
+   `NShape is abstract; cannot be instantiated`。
+
+类文件侧三处差别：类标志写 `ACC_INTERFACE|ACC_ABSTRACT`（接口不置 `ACC_SUPER`，
+`super_class` 恒为 `Object`）；`interfaces_count` + `interfaces[]` 写直接父接口；
+抽象方法只写方法头、**没有 Code 属性**（JVMS 4.6），因此也不生成 `StackMapTable`。
+
+把接收者的**静态类型**当作常量池 owner（JVMS 4.4.2 的 qualifying type）是同一个
+决定的两面：静态类型是接口 → `invokeinterface` + `InterfaceMethodref`（tag 11），
+是类 → `invokevirtual` + `Methodref`（tag 10）。javac 正是这么做的，例如
+`IShape s; s.area()` 编译成 `invokeinterface IShape.area:()I, count=1`，而
+`IRect r; r.area()` 编译成 `invokevirtual IRect.area:()I`——后者的常量池 owner 是
+`IRect`（哪怕方法真正声明在父类或接口里），由 JVMS 5.4.3.3 的解析顺序去找到它。
+
+接口常量（`int LIMIT = 7;`）与「经类型名访问静态字段」（`CConfig.LIMIT`、
+`CCounter.total = 5`）一起打通：sema 把 `Type.NAME` 解析成「静态字段 + 声明类」，
+Lower 直接落 `getstatic`/`putstatic`，owner 是**声明它的那个接口**——这决定了
+`ensure_initialized` 初始化的是谁（JVMS 5.5），也是接口 `<clinit>` 能跑起来的前提。
+实现类里不加限定地写 `LIMIT` 同样合法：字段查找会沿接口图继承这些常量（JLS 8.5）。
+
 ### 动态调用（invokedynamic）
 
 `0xba` 后面的两个字节按 JVMS 必须为 0，读到非 0 直接报错。相关常量池项解析链是：
@@ -199,7 +245,6 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 | `0xc6`、`0xc7` | ifnull / ifnonnull | 引用判空只能靠 `if_acmp*`（也未实现） |
 | `0xa5`、`0xa6` | if_acmpeq / if_acmpne | 没有引用相等比较 |
 | `0xbf` | athrow | 没有异常抛出（还需异常表与栈展开） |
-| `0xb9` | invokeinterface | 没有接口调用 |
 | `0xc5` | multianewarray | 没有多维数组 |
 | `0x33`–`0x35`、`0x54`–`0x56` | baload/caload/saload、bastore/castore/sastore | 没有 byte/char/short 数组 |
 
@@ -218,10 +263,11 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 ## 三、与 JVM 的语义差异
 
 1. **没有异常机制。** 所有运行时错误（越界、null、除零、类型不符）都是 `fprintf(stderr, ...)` 后终止进程，没有 `exception_table`、`athrow` 与栈展开。
-2. **没有接口与抽象方法。** 类之间的虚分派已经按 JVMS 5.4.6 实现（含 `super`、`private`、构造器的 `invokespecial` 静态绑定），但没有 `interface`/`abstract`，因此没有 itable、默认方法与 `invokeinterface`。也没有 `@Override` 级别的「覆写必须兼容返回类型」检查——覆写判定只按「类层次里同名同描述符」进行。
+2. **接口分派已实现，但还有几处没做。** `interface`/`abstract`、默认方法、`invokeinterface`（JVMS 5.4.3.4 + 5.4.6）都已按规范落地；缺的是 `I.super.m()`（需要 `invokespecial` 指向接口）、接口 `private` 方法（Java 9）、`checkcast`/`instanceof`（因此没有向下转型），以及「多个接口提供同一默认方法时必须覆写」的歧义检查（JLS 9.4.1.3）。覆写判定仍只按「同名 + 同参数类型」进行，没有 `@Override` 级别的返回类型协变检查。
 3. **只有单字值。** `Value` 是 `int` / `ref` / `null` 的 tagged union，没有 `long`、`float`、`double`，也没有类别 2 的槽位占位规则。
 4. **没有类加载的链接阶段。** `loader.c` 完成读取、解析与 `<clinit>` 初始化，但没有独立的验证 / 准备 / 解析三步，也没有双亲委派（`java/*` 一律拒绝从磁盘加载）。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
+6. **常量用 `<clinit>` 而不是 `ConstantValue`。** javac 给 `static final` 常量写 `ConstantValue` 属性，并把使用处直接折成立即数；csgc 一律生成 `<clinit>` 里的 `putstatic`。两者语义相同（都是「类初始化时赋值一次」），但 csgc 的产物会多一次 `getstatic`，且常量在类初始化前读到的是零值。接口常量走同一条路。
 
 ## 四、运行时限制
 
@@ -239,7 +285,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 表的行数应与 VM 的 `case` 分支数一致：
 
 ```sh
-grep -o 'case 0x[0-9a-f][0-9a-f]' src/vm/vm.c | sort -u | wc -l    # 81
+grep -o 'case 0x[0-9a-f][0-9a-f]' src/vm/vm.c | sort -u | wc -l    # 82
 ```
 
 新增指令时同时改四处：`vm.c`（执行）、`csgp.c`（反汇编）、`classfile/stackmap.c`（帧推导，仅当 csgc 会产出该指令）、本文件。

@@ -476,12 +476,19 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                 switch (e->u.call.invoke_kind) {
                     case IR_CALL_STATIC:
                         env->invoke_static(env->opaque, code, owner, e->u.call.name,
-                                           e->u.call.desc);
+                                           e->u.call.desc, e->u.call.owner_iface);
                         break;
                     case IR_CALL_SPECIAL:
                         if (env->invokespecial) {
                             env->invokespecial(env->opaque, code, owner,
                                                e->u.call.name, e->u.call.desc);
+                        }
+                        break;
+                    case IR_CALL_INTERFACE:
+                        if (env->invoke_interface) {
+                            env->invoke_interface(env->opaque, code, owner,
+                                                  e->u.call.name, e->u.call.desc,
+                                                  e->u.call.arg_count + 1);
                         }
                         break;
                     default:

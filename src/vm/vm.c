@@ -678,31 +678,122 @@ static int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc) {
     return init_own_slots(vm, o, lc);
 }
 
-/* 沿父类链查方法（JVMS 5.4.3.3 的方法解析顺序） */
-static LoadedClass *method_owner(Vm *vm, LoadedClass *lc, const char *name,
-                                 const char *desc, const MethodInfo **out) {
-    int guard = 0;
-    LoadedClass *c = lc;
-    while (c && guard++ < 64) {
-        const MethodInfo *m = cf_find_method(&c->cf, name, desc);
-        if (m && m->code) {
+/* 接口列表里的第 i 项解析成 LoadedClass（cf.interfaces[i] 是 Class 下标） */
+static LoadedClass *iface_at(Vm *vm, LoadedClass *lc, int i) {
+    if (!vm->loader || !lc) return NULL;
+    if (i < 0 || (uint16_t)i >= lc->cf.interfaces_count) return NULL;
+    uint16_t ci = lc->cf.interfaces[i];
+    if (ci == 0 || ci >= lc->cf.cp_count || lc->cf.cp[ci].tag != 7) return NULL;
+    const char *name = cf_utf8(&lc->cf, lc->cf.cp[ci].u.class_ref.name_index);
+    if (!name) return NULL;
+    return cl_load(vm->loader, name);
+}
+
+/* 在 lc 的直接父接口（递归下去）里找方法。
+   prefer_concrete=1 时跳过 abstract 声明——用于「挑默认实现」；
+   为 0 时按解析语义返回第一个声明，abstract 也算解析到了。 */
+static LoadedClass *iface_find(Vm *vm, LoadedClass *lc, const char *name,
+                               const char *desc, int prefer_concrete,
+                               const MethodInfo **out, int depth) {
+    if (!lc || depth > 32) return NULL;
+    for (int i = 0; i < (int)lc->cf.interfaces_count; i++) {
+        LoadedClass *iface = iface_at(vm, lc, i);
+        if (!iface) continue;
+        const MethodInfo *m = cf_find_method(&iface->cf, name, desc);
+        if (m && (!prefer_concrete || !(m->access_flags & ACC_ABSTRACT))) {
             if (out) *out = m;
-            return c;
+            return iface;
         }
-        c = ensure_super(vm, c);
+        LoadedClass *r = iface_find(vm, iface, name, desc, prefer_concrete, out,
+                                    depth + 1);
+        if (r) return r;
     }
     return NULL;
 }
 
-/* sub 是否是 sup 的同类或子类。cl_load 按类名缓存，所以指针比较是可靠的。 */
-static int class_is_subtype(Vm *vm, LoadedClass *sub, LoadedClass *sup) {
+/* 类的整条父链上所有直接接口的并集（JVMS 5.4.3.3 第 3 步） */
+static LoadedClass *iface_find_all(Vm *vm, LoadedClass *lc, const char *name,
+                                   const char *desc, int prefer_concrete,
+                                   const MethodInfo **out) {
     int guard = 0;
-    LoadedClass *c = sub;
-    while (c && guard++ < 64) {
-        if (c == sup) return 1;
-        c = ensure_super(vm, c);
+    for (LoadedClass *c = lc; c && guard++ < 64; c = ensure_super(vm, c)) {
+        LoadedClass *r = iface_find(vm, c, name, desc, prefer_concrete, out, 0);
+        if (r) return r;
+    }
+    return NULL;
+}
+
+/* 接口方法解析（JVMS 5.4.3.4）：接口自身 → 父接口 → Object 的公有实例方法。
+   本实现的 Object 没有可调用的用户方法，最后一步省略。 */
+static LoadedClass *iface_resolve(Vm *vm, LoadedClass *iface, const char *name,
+                                  const char *desc, const MethodInfo **out) {
+    const MethodInfo *m = cf_find_method(&iface->cf, name, desc);
+    if (m) {
+        if (out) *out = m;
+        return iface;
+    }
+    return iface_find(vm, iface, name, desc, 0, out, 0);
+}
+
+/* 沿父类链查方法（JVMS 5.4.3.3 的方法解析顺序）：类链优先，再接口。
+   抽象方法也视为「解析成功」——能不能调用由选择阶段判断。 */
+static LoadedClass *method_owner(Vm *vm, LoadedClass *lc, const char *name,
+                                 const char *desc, const MethodInfo **out) {
+    int guard = 0;
+    for (LoadedClass *c = lc; c && guard++ < 64; c = ensure_super(vm, c)) {
+        const MethodInfo *m = cf_find_method(&c->cf, name, desc);
+        if (m) {
+            if (out) *out = m;
+            return c;
+        }
+    }
+    return iface_find_all(vm, lc, name, desc, 0, out);
+}
+
+/* 运行期方法选择（JVMS 5.4.6）：从接收者的实际类出发，
+   先找类层次里最具体的声明（抽象声明也会被选中，随后报 AbstractMethodError），
+   类里都没有才去找接口的默认方法。这等价于 vtable 命中后再查 itable。 */
+static int select_impl(Vm *vm, LoadedClass *cls, const char *name,
+                       const char *desc, LoadedClass **owner_out,
+                       const MethodInfo **out) {
+    int guard = 0;
+    for (LoadedClass *c = cls; c && guard++ < 64; c = ensure_super(vm, c)) {
+        const MethodInfo *m = cf_find_method(&c->cf, name, desc);
+        if (m) {
+            if (owner_out) *owner_out = c;
+            if (out) *out = m;
+            return 1;
+        }
+    }
+    LoadedClass *r = iface_find_all(vm, cls, name, desc, 1, out);
+    if (r) {
+        if (owner_out) *owner_out = r;
+        return 1;
     }
     return 0;
+}
+
+/* lc 或它的任一（传递）父接口是不是 sup */
+static int iface_implements(Vm *vm, LoadedClass *lc, LoadedClass *sup, int depth) {
+    if (!lc || depth > 32) return 0;
+    for (int i = 0; i < (int)lc->cf.interfaces_count; i++) {
+        LoadedClass *iface = iface_at(vm, lc, i);
+        if (!iface) continue;
+        if (iface == sup) return 1;
+        if (iface_implements(vm, iface, sup, depth + 1)) return 1;
+    }
+    LoadedClass *s = ensure_super(vm, lc);
+    return s ? iface_implements(vm, s, sup, depth + 1) : 0;
+}
+
+/* sub 是否是 sup 的同类、子类，或实现了 sup 这个接口。
+   cl_load 按类名缓存，所以指针比较是可靠的。 */
+static int class_is_subtype(Vm *vm, LoadedClass *sub, LoadedClass *sup) {
+    int guard = 0;
+    for (LoadedClass *c = sub; c && guard++ < 64; c = ensure_super(vm, c)) {
+        if (c == sup) return 1;
+    }
+    return iface_implements(vm, sub, sup, 0);
 }
 
 static Obj *instance_of(Vm *vm, const Value *v, const char *opname) {
@@ -1244,9 +1335,9 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 const MethodInfo *callee = NULL;
-                LoadedClass *decl = method_owner(vm, inst->inst_class, name, desc,
-                                                 &callee);
-                if (!decl || !callee || !callee->code) {
+                LoadedClass *decl = NULL;
+                if (!select_impl(vm, inst->inst_class, name, desc, &decl, &callee) ||
+                    !callee || (callee->access_flags & ACC_ABSTRACT) || !callee->code) {
                     fprintf(stderr, "csgv: abstract method %s.%s\n", owner, name);
                     return -1;
                 }
@@ -1302,7 +1393,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     /* super.m() 与 private 方法：静态绑定到点名的类（含父链） */
                     decl = method_owner(vm, lc, name, desc, &callee);
                 }
-                if (!decl) {
+                if (!decl || !callee || !callee->code) {
                     fprintf(stderr, "csgv: unknown special method %s.%s\n", owner, name);
                     return -1;
                 }
@@ -1343,7 +1434,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (ensure_initialized(vm, lc) != 0) return -1;
                 const MethodInfo *callee = NULL;
                 LoadedClass *decl = method_owner(vm, lc, name, desc, &callee);
-                if (!decl) {
+                if (!decl || !callee || !callee->code) {
                     fprintf(stderr, "csgv: unknown static method %s.%s\n",
                             owner, name);
                     return -1;
@@ -1358,6 +1449,75 @@ static int exec_loop(Vm *vm, int min_frames) {
                 Frame nf;
                 memset(&nf, 0, sizeof(nf));
                 for (int i = argc - 1; i >= 0; i--) nf.locals[i] = f->stack[--f->sp];
+                nf.sp = 0;
+                nf.method = callee;
+                nf.clazz = &decl->cf;
+                nf.owner = decl;
+                nf.code = callee->code;
+                nf.code_len = callee->code_len;
+                nf.pc = 0;
+                vm->frames[vm->frame_count++] = nf;
+                break;
+            }
+            case 0xb9: { /* invokeinterface：index + count + 0 */
+                if (f->pc + 4 > f->code_len || !f->clazz || !vm->loader) return -1;
+                uint16_t idx = rd_u2(f->code + f->pc);
+                uint8_t count = f->code[f->pc + 2];
+                f->pc += 4;
+                const char *desc = NULL;
+                const char *name = ref_full(f->clazz, idx, &desc);
+                const char *owner = cf_ref_class_name(f->clazz, idx);
+                if (!name || !desc || !owner) {
+                    fprintf(stderr, "csgv: bad invokeinterface constant\n");
+                    return -1;
+                }
+                int argc = desc_arg_count(desc);
+                if (argc < 0 || count != argc + 1) {
+                    fprintf(stderr,
+                            "csgv: invokeinterface count %u does not match %s\n",
+                            count, desc);
+                    return -1;
+                }
+                if (f->sp < argc + 1) return -1;
+                /* 1) 链接期解析：从点名的接口出发（含父接口） */
+                LoadedClass *iface = cl_load(vm->loader, owner);
+                if (!iface) return -1;
+                const MethodInfo *resolved = NULL;
+                if (!iface_resolve(vm, iface, name, desc, &resolved)) {
+                    fprintf(stderr, "csgv: unknown interface method %s.%s\n",
+                            owner, name);
+                    return -1;
+                }
+                if (resolved->access_flags & ACC_STATIC) {
+                    fprintf(stderr, "csgv: invokeinterface on static method %s.%s\n",
+                            owner, name);
+                    return -1;
+                }
+                /* 2) 运行期选择：接收者的实际类（含接口默认方法） */
+                Value recv = f->stack[f->sp - 1 - argc];
+                Obj *inst = instance_of(vm, &recv, "invokeinterface");
+                if (!inst || !inst->inst_class) return -1;
+                if (!class_is_subtype(vm, inst->inst_class, iface)) {
+                    fprintf(stderr,
+                            "csgv: invokeinterface receiver is not a %s (it is %s)\n",
+                            owner, inst->inst_class->name);
+                    return -1;
+                }
+                const MethodInfo *callee = NULL;
+                LoadedClass *decl = NULL;
+                if (!select_impl(vm, inst->inst_class, name, desc, &decl, &callee) ||
+                    !callee || (callee->access_flags & ACC_ABSTRACT) || !callee->code) {
+                    fprintf(stderr, "csgv: abstract method %s.%s\n", owner, name);
+                    return -1;
+                }
+                if (vm->frame_count >= FRAME_CAP) {
+                    fprintf(stderr, "csgv: call stack overflow\n");
+                    return -1;
+                }
+                Frame nf;
+                memset(&nf, 0, sizeof(nf));
+                for (int i = argc - 1; i >= 0; i--) nf.locals[i + 1] = f->stack[--f->sp];
+                nf.locals[0] = f->stack[--f->sp];
                 nf.sp = 0;
                 nf.method = callee;
                 nf.clazz = &decl->cf;

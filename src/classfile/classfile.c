@@ -70,6 +70,14 @@ static uint16_t cp_methodref(CpItem *cp, int *n, const char *cls, const char *na
     return cp_add(cp, n, 10, ci, ni, NULL);
 }
 
+/* CONSTANT_InterfaceMethodref(11)：invokeinterface 的常量池项 */
+static uint16_t cp_ifacemethodref(CpItem *cp, int *n, const char *cls,
+                                  const char *name, const char *desc) {
+    uint16_t ci = cp_class(cp, n, cls);
+    uint16_t ni = cp_nat(cp, n, name, desc);
+    return cp_add(cp, n, 11, ci, ni, NULL);
+}
+
 static uint16_t cp_string(CpItem *cp, int *n, const char *text) {
     uint16_t si = cp_utf8(cp, n, text);
     return cp_add(cp, n, 8, si, 0, NULL);
@@ -138,6 +146,15 @@ static void emit_method(Buffer *b, uint16_t access, uint16_t name, uint16_t desc
     } else {
         buf_u2(b, 0);
     }
+}
+
+/* 抽象方法/接口方法：只有方法头，没有 Code 属性（JVMS 4.6） */
+static void emit_method_no_code(Buffer *b, uint16_t access, uint16_t name,
+                                uint16_t desc) {
+    buf_u2(b, access);
+    buf_u2(b, name);
+    buf_u2(b, desc);
+    buf_u2(b, 0); /* attributes_count */
 }
 
 /* ---- StackMap 用的常量池适配 ---- */
@@ -264,10 +281,12 @@ static void invoke_println_cb(void *ctx, Buffer *code, IrType type) {
 }
 
 static void invoke_static_cb(void *ctx, Buffer *code, const char *owner,
-                             const char *name, const char *desc) {
+                             const char *name, const char *desc, int owner_iface) {
     CgCtx *c = ctx;
     if (!owner || !name || !desc) return;
-    uint16_t ref = cp_methodref(c->cp, c->n, owner, name, desc);
+    /* 接口静态方法的引用是 InterfaceMethodref（JVMS 4.4.2） */
+    uint16_t ref = owner_iface ? cp_ifacemethodref(c->cp, c->n, owner, name, desc)
+                               : cp_methodref(c->cp, c->n, owner, name, desc);
     buf_u1(code, 0xb8);
     buf_u2(code, ref);
 }
@@ -326,6 +345,21 @@ static void invokevirtual_cb(void *ctx, Buffer *code, const char *owner,
     uint16_t ref = cp_methodref(c->cp, c->n, owner, name, desc);
     buf_u1(code, 0xb6);
     buf_u2(code, ref);
+}
+
+/* invokeinterface：index(2) + count(1) + 0(1)。count 是「参数槽数 + 1」，
+   含接收者；JVMS 6.5 规定它必须与描述符一致，且第 4 个字节恒为 0。 */
+static void invoke_interface_cb(void *ctx, Buffer *code, const char *owner,
+                                const char *name, const char *desc, int count) {
+    CgCtx *c = ctx;
+    if (!owner || !name || !desc) return;
+    uint16_t ref = cp_ifacemethodref(c->cp, c->n, owner, name, desc);
+    if (count < 1) count = 1;
+    if (count > 255) count = 255;
+    buf_u1(code, 0xb9);
+    buf_u2(code, ref);
+    buf_u1(code, (uint8_t)count);
+    buf_u1(code, 0);
 }
 
 static void getfield_cb(void *ctx, Buffer *code, const char *owner,
@@ -445,9 +479,27 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     memset(cp, 0, sizeof(cp));
 
     uint16_t this_class = cp_class(cp, &n, p->class_name);
-    /* 父类来自 AST 的 extends；没有显式父类时按 JVMS 4.1 用 java/lang/Object */
+    /* 父类来自 AST 的 extends；没有显式父类时按 JVMS 4.1 用 java/lang/Object
+       （接口的 super_class 也必须是 Object，父接口写在 interfaces[] 里） */
     uint16_t super_class = cp_class(cp, &n, p->super_name ? p->super_name
                                                           : "java/lang/Object");
+    /* interfaces[] 的 Class 项必须在写常量池之前进池 */
+    uint16_t *iface_cp = NULL;
+    if (p->iface_count > 0) {
+        iface_cp = calloc((size_t)p->iface_count, sizeof(*iface_cp));
+        if (!iface_cp) {
+            for (int i = 1; i < n; i++) free(cp[i].text);
+            return -1;
+        }
+        for (int i = 0; i < p->iface_count; i++) {
+            iface_cp[i] = cp_class(cp, &n, p->ifaces[i]);
+            if (!iface_cp[i]) {
+                free(iface_cp);
+                for (int k = 1; k < n; k++) free(cp[k].text);
+                return -1;
+            }
+        }
+    }
     uint16_t code_attr = cp_utf8(cp, &n, "Code");
     uint16_t smt_attr = cp_utf8(cp, &n, "StackMapTable");
     uint16_t init_name = cp_utf8(cp, &n, "<init>");
@@ -504,6 +556,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     env.new_object = new_object_cb;
     env.invokespecial = invokespecial_cb;
     env.invoke_virtual = invokevirtual_cb;
+    env.invoke_interface = invoke_interface_cb;
     env.getfield = getfield_cb;
     env.putfield = putfield_cb;
     env.invoke_dynamic_concat = invoke_dynamic_concat_cb;
@@ -518,6 +571,13 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
         mname[i] = cp_utf8(cp, &n, m->name);
         mdesc[i] = cp_utf8(cp, &n, desc);
+
+        /* 抽象方法没有 Code 属性：不生成字节码，也不建 StackMapTable */
+        if (m->is_abstract) {
+            mstack[i] = 0;
+            mlocals[i] = 0;
+            continue;
+        }
 
         cg_emit_stmts(m, &codes[i], &env);
         int stack = cg_stmts_stack(m->stmts, m->stmt_count);
@@ -567,6 +627,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
 
     for (int i = 0; i < p->method_count; i++) {
         const IrMethod *m = &p->methods[i];
+        if (m->is_abstract) continue;   /* 没有 Code，也就没有 StackMapTable */
         IrType *entry = NULL;
         int entry_count = m->param_count;
         if ((m->name && strcmp(m->name, "<init>") == 0) || !m->is_static) {
@@ -679,15 +740,29 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
     }
 
-    buf_u2(out, (uint16_t)((p->is_public ? ACC_PUBLIC : 0) | ACC_SUPER));
+    /* JVMS 4.1：接口必须同时带 ACC_INTERFACE 与 ACC_ABSTRACT，且不置 ACC_SUPER；
+       抽象类保留 ACC_SUPER（与 javac 一致） */
+    uint16_t class_flags = (uint16_t)(p->is_public ? ACC_PUBLIC : 0);
+    if (p->is_interface) {
+        class_flags |= ACC_INTERFACE | ACC_ABSTRACT;
+    } else {
+        class_flags |= ACC_SUPER;
+        if (p->is_abstract) class_flags |= ACC_ABSTRACT;
+    }
+    buf_u2(out, class_flags);
     buf_u2(out, this_class);
     buf_u2(out, super_class);
-    buf_u2(out, 0); /* interfaces_count */
+    buf_u2(out, (uint16_t)p->iface_count);
+    for (int i = 0; i < p->iface_count; i++) buf_u2(out, iface_cp[i]);
+    free(iface_cp);
+    iface_cp = NULL;
 
     buf_u2(out, (uint16_t)p->field_count);
     for (int i = 0; i < p->field_count; i++) {
         uint16_t facc = access_bits(p->fields[i].access);
         if (p->fields[i].is_static) facc |= ACC_STATIC;
+        /* JLS 9.3：接口字段是 public static final */
+        if (p->is_interface) facc |= ACC_FINAL;
         buf_u2(out, facc);
         buf_u2(out, fname[i]);
         buf_u2(out, fdesc[i]);
@@ -696,7 +771,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     free(fname);
     free(fdesc);
 
-    int emit_default_init = !ir_has_method(p, "<init>");
+    /* 接口没有构造器（JLS 9.1.5），不补默认 <init> */
+    int emit_default_init = !p->is_interface && !ir_has_method(p, "<init>");
     buf_u2(out, (uint16_t)(p->method_count + (emit_default_init ? 1 : 0)));
 
     if (emit_default_init) {
@@ -715,6 +791,12 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             /* 保持 access_bits 的结果 */
         } else if (p->methods[i].is_static) {
             acc |= ACC_STATIC;
+        }
+        if (p->methods[i].is_abstract) {
+            /* 抽象方法只写方法头，没有 Code 属性（JVMS 4.6） */
+            acc |= ACC_ABSTRACT;
+            emit_method_no_code(out, acc, mname[i], mdesc[i]);
+            continue;
         }
         emit_method(out, acc, mname[i], mdesc[i], code_attr,
                     mstack[i], mlocals[i], codes[i].data, (uint16_t)codes[i].len,
@@ -933,10 +1015,17 @@ int cf_read(const uint8_t *d, size_t len, ClassFile *cf) {
     cf->access_flags = rd_u2(d + p);
     cf->this_class = rd_u2(d + p + 2);
     cf->super_class = rd_u2(d + p + 4);
-    uint16_t interfaces = rd_u2(d + p + 6);
+    cf->interfaces_count = rd_u2(d + p + 6);
     p += 8;
-    if ((size_t)interfaces * 2 > len - p) return -1;
-    p += (size_t)interfaces * 2;
+    if ((size_t)cf->interfaces_count * 2 > len - p) return -1;
+    if (cf->interfaces_count > 0) {
+        cf->interfaces = calloc(cf->interfaces_count, sizeof(*cf->interfaces));
+        if (!cf->interfaces) return -1;
+        for (uint16_t i = 0; i < cf->interfaces_count; i++) {
+            cf->interfaces[i] = rd_u2(d + p + (size_t)i * 2);
+        }
+    }
+    p += (size_t)cf->interfaces_count * 2;
 
     if (p + 2 > len) return -1;
     cf->fields_count = rd_u2(d + p);
@@ -1022,6 +1111,9 @@ int cf_method_handle(const ClassFile *cf, uint16_t index, uint8_t *ref_kind,
 
 void cf_free(ClassFile *cf) {
     if (!cf) return;
+    free(cf->interfaces);
+    cf->interfaces = NULL;
+    cf->interfaces_count = 0;
     free(cf->fields);
     cf->fields = NULL;
     cf->fields_count = 0;

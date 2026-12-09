@@ -19,9 +19,10 @@ typedef enum {
    VIRTUAL 走接收者实际类的动态分派，SPECIAL 静态绑定（super/private/<init>），
    STATIC 走 invokestatic。取值与 IrCallKind 对齐。 */
 typedef enum {
-    AST_CALL_VIRTUAL = 0,
-    AST_CALL_SPECIAL = 1,
-    AST_CALL_STATIC = 2
+    AST_CALL_VIRTUAL = 0,     /* invokevirtual  */
+    AST_CALL_SPECIAL = 1,     /* invokespecial  */
+    AST_CALL_STATIC = 2,      /* invokestatic   */
+    AST_CALL_INTERFACE = 3    /* invokeinterface：接收者静态类型是接口 */
 } AstCallKind;
 
 /* 源码级类型种类；取值与 IrType 对齐，便于 Lower 直接转换 */
@@ -121,6 +122,7 @@ struct AstExpr {
         struct {
             char *name;
             int is_field;   /* sema：0=局部，1=静态字段，2=实例字段（简单名） */
+            char *owner;    /* 静态字段的声明类（sema 填写），可为接口 */
         } name;             /* AST_EX_NAME */
         struct { AstBinOp op; AstExpr *lhs, *rhs; } bin;
         struct { AstCmpOp op; AstExpr *lhs, *rhs; } cmp;
@@ -135,6 +137,7 @@ struct AstExpr {
             AstExpr **args;
             int arg_count;
             int invoke_kind;  /* AstCallKind，sema 填写 */
+            int owner_iface;  /* 1=owner 是接口：静态方法要用 InterfaceMethodref */
         } call;
         struct { AstTypeRef elem_type; AstExpr *size; } new_array;
         struct {
@@ -148,6 +151,7 @@ struct AstExpr {
             AstExpr *object;
             char *name;
             char *decl_owner; /* sema 解析出的字段声明类 */
+            int is_static;    /* 1=Type.NAME 形式的静态字段访问 */
         } field;              /* AST_EX_FIELD */
     } u;
 };
@@ -213,6 +217,8 @@ typedef struct {
     int param_count;
     int is_static;        /* 1=static 方法，0=实例方法 */
     int is_ctor;          /* 1=构造器：名字存为 "<init>"、返回 void */
+    int is_abstract;      /* 1=抽象方法：没有方法体（接口方法默认如此） */
+    int is_default;       /* 1=接口 default 方法：有方法体，可被类继承 */
     int access;           /* AstAccess */
     AstBlock body;
 } AstMethod;
@@ -227,11 +233,16 @@ typedef struct {
     AstExpr *init;        /* 可选初始化表达式 */
 } AstField;
 
-/* 一个顶层类声明。一个编译单元可以有多个（javac 的 CompilationUnit 语义）。 */
+/* 一个顶层类型声明：类或接口。一个编译单元可以有多个（javac 的
+   CompilationUnit 语义），其中最多一个 public。 */
 typedef struct {
     char *name;           /* 二进制名（本工程没有包，等同于简单名） */
-    char *super_name;     /* extends 的类名；NULL 表示 java/lang/Object */
+    char *super_name;     /* class 的 extends；NULL 表示 java/lang/Object */
+    char **ifaces;        /* class 的 implements / interface 的 extends 列表 */
+    int iface_count;
     int is_public;
+    int is_interface;     /* 1=interface 声明 */
+    int is_abstract;      /* 1=abstract class 声明（接口本身天然抽象） */
     int line;
     int col;
     AstField *fields;

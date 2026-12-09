@@ -27,6 +27,7 @@ static void free_expr(AstExpr *e) {
             break;
         case AST_EX_NAME:
             free(e->u.name.name);
+            free(e->u.name.owner);
             break;
         case AST_EX_CALL:
             free(e->u.call.owner);
@@ -115,6 +116,10 @@ void ast_free(AstProgram *program) {
         free(cl->methods);
         free(cl->name);
         free(cl->super_name);
+        for (int i = 0; i < cl->iface_count; i++) free(cl->ifaces[i]);
+        free(cl->ifaces);
+        cl->ifaces = NULL;
+        cl->iface_count = 0;
     }
     free(program->classes);
     program->classes = NULL;

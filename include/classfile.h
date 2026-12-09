@@ -8,7 +8,10 @@
 #define ACC_PRIVATE   0x0002u
 #define ACC_PROTECTED 0x0004u
 #define ACC_STATIC    0x0008u
+#define ACC_FINAL     0x0010u
 #define ACC_SUPER     0x0020u
+#define ACC_INTERFACE 0x0200u
+#define ACC_ABSTRACT  0x0400u
 
 typedef struct {
     uint8_t tag;
@@ -55,6 +58,8 @@ typedef struct {
     uint16_t access_flags;
     uint16_t this_class;
     uint16_t super_class;
+    uint16_t interfaces_count;   /* 直接父接口个数 */
+    uint16_t *interfaces;        /* 每项是 CONSTANT_Class 下标 */
     uint16_t fields_count;
     FieldInfo *fields;
     uint16_t methods_count;
