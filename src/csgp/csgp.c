@@ -87,6 +87,7 @@ static void print_return_type(const char *desc) {
 static const char *opcode_name(uint8_t op) {
     switch (op) {
         case 0x00: return "nop";
+        case 0x01: return "aconst_null";
         case 0x02: return "iconst_m1";
         case 0x03: return "iconst_0";
         case 0x04: return "iconst_1";
@@ -97,6 +98,7 @@ static const char *opcode_name(uint8_t op) {
         case 0x10: return "bipush";
         case 0x11: return "sipush";
         case 0x12: return "ldc";
+        case 0x13: return "ldc_w";
         case 0x15: return "iload";
         case 0x19: return "aload";
         case 0x1a: return "iload_0";
@@ -127,8 +129,13 @@ static const char *opcode_name(uint8_t op) {
         case 0x6c: return "idiv";
         case 0x70: return "irem";
         case 0x74: return "ineg";
+        case 0x84: return "iinc";
         case 0x99: return "ifeq";
         case 0x9a: return "ifne";
+        case 0x9b: return "iflt";
+        case 0x9c: return "ifge";
+        case 0x9d: return "ifgt";
+        case 0x9e: return "ifle";
         case 0x9f: return "if_icmpeq";
         case 0xa0: return "if_icmpne";
         case 0xa1: return "if_icmplt";
@@ -141,9 +148,17 @@ static const char *opcode_name(uint8_t op) {
         case 0xbd: return "anewarray";
         case 0xbe: return "arraylength";
         case 0xac: return "ireturn";
+        case 0xb0: return "areturn";
         case 0xb1: return "return";
         case 0x57: return "pop";
+        case 0x58: return "pop2";
         case 0x59: return "dup";
+        case 0x5a: return "dup_x1";
+        case 0x5b: return "dup_x2";
+        case 0x5c: return "dup2";
+        case 0x5d: return "dup2_x1";
+        case 0x5e: return "dup2_x2";
+        case 0x5f: return "swap";
         case 0xb2: return "getstatic";
         case 0xb3: return "putstatic";
         case 0xb4: return "getfield";
@@ -159,7 +174,8 @@ static int operand_len(uint8_t op) {
     switch (op) {
         case 0x10: case 0x12: case 0x15: case 0x19:
         case 0x36: case 0x3a: case 0xbc: return 1;
-        case 0x11: case 0x99: case 0x9a:
+        case 0x11: case 0x13: case 0x84:
+        case 0x99: case 0x9a: case 0x9b: case 0x9c: case 0x9d: case 0x9e:
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
         case 0xa7: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6:
         case 0xb7: case 0xb8: case 0xbb: case 0xbd: return 2;

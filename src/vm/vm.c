@@ -211,6 +211,10 @@ static int branch_cond(uint8_t op, int32_t a, int32_t b) {
     switch (op) {
         case 0x99: return a == 0;
         case 0x9a: return a != 0;
+        case 0x9b: return a < 0;
+        case 0x9c: return a >= 0;
+        case 0x9d: return a > 0;
+        case 0x9e: return a <= 0;
         case 0x9f: return a == b;
         case 0xa0: return a != b;
         case 0xa1: return a < b;
@@ -368,6 +372,25 @@ static int prepare_statics(LoadedClass *lc) {
     return 0;
 }
 
+/* ldc / ldc_w 共用：把常量池项压栈（int 常量或 String 引用） */
+static int push_ldc(Vm *vm, Frame *f, uint16_t idx) {
+    if (idx == 0 || idx >= f->clazz->cp_count) return -1;
+    CpEntry *e = &f->clazz->cp[idx];
+    if (e->tag == 3) {
+        f->stack[f->sp++] =
+            v_int((int32_t)(((uint32_t)e->u.integer.hi << 16) | e->u.integer.lo));
+        return 0;
+    }
+    if (e->tag == 8) {
+        int handle = intern_string(vm, f->clazz, idx);
+        if (handle < 0) return -1;
+        f->stack[f->sp++] = v_ref(handle);
+        return 0;
+    }
+    fprintf(stderr, "csgv: unsupported ldc constant (tag %d)\n", e->tag);
+    return -1;
+}
+
 static int exec_loop(Vm *vm, int min_frames);
 
 static int ensure_initialized(Vm *vm, LoadedClass *lc) {
@@ -432,6 +455,9 @@ static int exec_loop(Vm *vm, int min_frames) {
         switch (op) {
             case 0x00: /* nop */
                 break;
+            case 0x01: /* aconst_null */
+                f->stack[f->sp++] = v_null();
+                break;
             case 0x02: /* iconst_m1 */
                 f->stack[f->sp++] = v_int(-1);
                 break;
@@ -452,22 +478,18 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = v_int((int16_t)rd_u2(f->code + f->pc));
                 f->pc += 2;
                 break;
-            case 0x12: { /* ldc */
-                if (f->pc + 1 > f->code_len || !f->clazz) return -1;
-                uint16_t idx = f->code[f->pc++];
-                if (idx == 0 || idx >= f->clazz->cp_count) return -1;
-                CpEntry *e = &f->clazz->cp[idx];
-                if (e->tag == 3) {
-                    f->stack[f->sp++] =
-                        v_int((int32_t)(((uint32_t)e->u.integer.hi << 16) | e->u.integer.lo));
-                } else if (e->tag == 8) {
-                    int handle = intern_string(vm, f->clazz, idx);
-                    if (handle < 0) return -1;
-                    f->stack[f->sp++] = v_ref(handle);
+            case 0x12:   /* ldc：1 字节常量池下标 */
+            case 0x13: { /* ldc_w：2 字节常量池下标 */
+                uint16_t idx;
+                if (op == 0x12) {
+                    if (f->pc + 1 > f->code_len) return -1;
+                    idx = f->code[f->pc++];
                 } else {
-                    fprintf(stderr, "csgv: unsupported ldc constant\n");
-                    return -1;
+                    if (f->pc + 2 > f->code_len) return -1;
+                    idx = rd_u2(f->code + f->pc);
+                    f->pc += 2;
                 }
+                if (!f->clazz || push_ldc(vm, f, idx) != 0) return -1;
                 break;
             }
             case 0x15: /* iload */
@@ -534,6 +556,16 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0x4e: /* astore_3 */
                 f->locals[op - 0x4b] = f->stack[--f->sp];
                 break;
+            case 0x84: { /* iinc：局部变量加常量，javac 用它实现 i++ */
+                if (f->pc + 2 > f->code_len) return -1;
+                uint16_t index = f->code[f->pc++];
+                int8_t delta = (int8_t)f->code[f->pc++];
+                if (index >= LOCALS_CAP) return -1;
+                int32_t cur;
+                if (value_as_int(&f->locals[index], &cur)) return -1;
+                f->locals[index] = v_int(cur + delta);
+                break;
+            }
             case 0x4f: /* iastore */
             case 0x53: { /* aastore */
                 if (f->sp < 3) return -1;
@@ -582,7 +614,11 @@ static int exec_loop(Vm *vm, int min_frames) {
                 break;
             }
             case 0x99: /* ifeq */
-            case 0x9a: { /* ifne */
+            case 0x9a: /* ifne */
+            case 0x9b: /* iflt */
+            case 0x9c: /* ifge */
+            case 0x9d: /* ifgt */
+            case 0x9e: { /* ifle */
                 if (f->pc + 2 > f->code_len) return -1;
                 int16_t offset = (int16_t)rd_u2(f->code + f->pc);
                 f->pc += 2;
@@ -869,11 +905,13 @@ static int exec_loop(Vm *vm, int min_frames) {
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
-            case 0xac: { /* ireturn */
+            case 0xac:   /* ireturn */
+            case 0xb0: { /* areturn：返回引用，javac 用于返回 String/对象的方法 */
                 if (f->sp < 1) return -1;
                 Value value = f->stack[--f->sp];
                 if (vm->frame_count == 1) {
-                    if (value.kind == VAL_INT) printf("Result: %d\n", value.data);
+                    if (op == 0xb0) printf("Result: <reference>\n");
+                    else if (value.kind == VAL_INT) printf("Result: %d\n", value.data);
                     else printf("Result: <reference>\n");
                     return 0;
                 }
@@ -886,11 +924,69 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (f->sp < 1) return -1;
                 f->sp--;
                 break;
+            case 0x58: /* pop2：本 VM 没有 long/double，等价于连弹两个 */
+                if (f->sp < 2) return -1;
+                f->sp -= 2;
+                break;
             case 0x59: { /* dup */
                 if (f->sp < 1) return -1;
                 if (f->sp >= STACK_CAP) return -1;
                 f->stack[f->sp] = f->stack[f->sp - 1];
                 f->sp++;
+                break;
+            }
+            case 0x5a: { /* dup_x1 */
+                if (f->sp < 2 || f->sp >= STACK_CAP) return -1;
+                Value v1 = f->stack[f->sp - 1], v2 = f->stack[f->sp - 2];
+                f->stack[f->sp - 2] = v1;
+                f->stack[f->sp - 1] = v2;
+                f->stack[f->sp++] = v1;
+                break;
+            }
+            case 0x5b: { /* dup_x2 */
+                if (f->sp < 3 || f->sp >= STACK_CAP) return -1;
+                Value v1 = f->stack[f->sp - 1];
+                f->stack[f->sp - 1] = f->stack[f->sp - 2];
+                f->stack[f->sp - 2] = f->stack[f->sp - 3];
+                f->stack[f->sp - 3] = v1;
+                f->stack[f->sp++] = v1;
+                break;
+            }
+            case 0x5c: { /* dup2 */
+                if (f->sp < 2 || f->sp + 2 > STACK_CAP) return -1;
+                f->stack[f->sp] = f->stack[f->sp - 2];
+                f->stack[f->sp + 1] = f->stack[f->sp - 1];
+                f->sp += 2;
+                break;
+            }
+            case 0x5d: { /* dup2_x1 */
+                if (f->sp < 3 || f->sp + 2 > STACK_CAP) return -1;
+                Value v1 = f->stack[f->sp - 1], v2 = f->stack[f->sp - 2];
+                f->stack[f->sp - 1] = f->stack[f->sp - 3];
+                f->stack[f->sp - 3] = v2;
+                f->stack[f->sp - 2] = v1;
+                f->stack[f->sp] = v2;
+                f->stack[f->sp + 1] = v1;
+                f->sp += 2;
+                break;
+            }
+            case 0x5e: { /* dup2_x2 */
+                if (f->sp < 4 || f->sp + 2 > STACK_CAP) return -1;
+                Value v1 = f->stack[f->sp - 1], v2 = f->stack[f->sp - 2];
+                f->stack[f->sp - 1] = f->stack[f->sp - 3];
+                f->stack[f->sp - 2] = f->stack[f->sp - 4];
+                f->stack[f->sp - 4] = v2;
+                f->stack[f->sp - 3] = v1;
+                f->stack[f->sp] = v2;
+                f->stack[f->sp + 1] = v1;
+                f->sp += 2;
+                break;
+            }
+            case 0x5f: { /* swap */
+                if (f->sp < 2) return -1;
+                Value t = f->stack[f->sp - 1];
+                f->stack[f->sp - 1] = f->stack[f->sp - 2];
+                f->stack[f->sp - 2] = t;
                 break;
             }
             case 0xbb: { /* new */
@@ -997,15 +1093,18 @@ static int exec_loop(Vm *vm, int min_frames) {
 }
 
 /* 入口帧的参数没有调用者传值 */
-static void init_root_params(Frame *f, const MethodInfo *m, ClassFile *cf) {
+static void init_root_params(Vm *vm, Frame *f, const MethodInfo *m, ClassFile *cf) {
     const char *desc = cf_utf8(cf, m->desc_index);
     const char *p = desc ? strchr(desc, '(') : NULL;
     if (!p) return;
     p++;
     int slot = 0;
     while (*p && *p != ')' && slot < LOCALS_CAP) {
+        int dims = 0;
         int is_ref = 0;
-        while (*p == '[') { p++; is_ref = 1; }
+        char elem = 0;
+        while (*p == '[') { p++; dims++; }
+        elem = *p;
         if (*p == 'L') {
             is_ref = 1;
             while (*p && *p != ';') p++;
@@ -1013,7 +1112,17 @@ static void init_root_params(Frame *f, const MethodInfo *m, ClassFile *cf) {
         } else if (*p) {
             p++;
         }
-        f->locals[slot++] = is_ref ? v_null() : v_int(0);
+        if (dims > 0) {
+            /* 数组参数给空数组而不是 null：java 启动 main 时 args 恒非 null，
+               长度可以是 0，访问 args.length 才是合法的。 */
+            ObjKind kind = elem == 'I' ? OBJ_INT_ARRAY : OBJ_STRING_ARRAY;
+            int h = heap_alloc(vm, kind);
+            if (h < 0) { f->locals[slot++] = v_null(); continue; }
+            vm->heap[h].length = 0;
+            f->locals[slot++] = v_ref(h);
+        } else {
+            f->locals[slot++] = is_ref ? v_null() : v_int(0);
+        }
     }
 }
 
@@ -1097,7 +1206,7 @@ int vm_run_class(const char *classpath, const char *entry, int trace) {
     root->pc = 0;
     root->sp = 0;
     vm.frame_count = 1;
-    init_root_params(root, m, &main_lc->cf);
+    init_root_params(&vm, root, m, &main_lc->cf);
 
     int rc = execute(&vm);
     heap_release(&vm);

@@ -5,27 +5,31 @@
 - 执行：[`src/vm/vm.c`](../src/vm/vm.c) 的 `exec_loop`
 - 产出：[`src/compiler/codegen.c`](../src/compiler/codegen.c) 与 [`src/classfile/classfile.c`](../src/classfile/classfile.c)
 
-统计：JVMS 定义 **202 条**，本 VM 实现 **65 条**，其中 csgc 会产出 64 条（只有 `nop` 不产出）。
-这意味着 csgv 目前只能运行 csgc 自己的产物，读不了 javac 的 class——差异见「未实现」。
+统计：JVMS 定义 **202 条**，本 VM 实现 **80 条**，其中 csgc 会产出 64 条（`nop` 与「读 javac 产物必需」那批不产出）。
+csgv 已经能执行 javac 编译的循环、分支、返回引用与 `args.length` 一类程序；剩余差异见「未实现」。
 
 ---
 
-## 一、已实现（65 条）
+## 一、已实现（80 条）
 
 ### 常量与栈操作
 
 | Opcode | 助记符 | 说明 |
 |--------|--------|------|
 | `0x00` | nop | 空操作；csgc 不产出，保留以对齐 JVMS |
+| `0x01` | aconst_null | 压入 null；csgc 用 `getstatic` 占位 |
 | `0x02` | iconst_m1 | 压入 -1 |
 | `0x03`–`0x08` | iconst_0 … iconst_5 | 压入 0…5；布尔字面量走 `0x03`/`0x04` |
 | `0x10` | bipush | `int8` 立即数 |
 | `0x11` | sipush | `int16` 立即数（大端） |
 | `0x12` | ldc | `u1` 常量池下标；仅 Integer 与 String |
+| `0x13` | ldc_w | 同上，`u2` 常量池下标（javac 在池超过 255 项时使用） |
 | `0x57` | pop | 弹出栈顶一项 |
+| `0x58` | pop2 | 连弹两项（本 VM 无 `long`/`double`，不会遇到类别 2 值） |
 | `0x59` | dup | 复制栈顶一项（用于 `new` 后保留引用） |
+| `0x5a`–`0x5f` | dup_x1 / dup_x2 / dup2 / dup2_x1 / dup2_x2 / swap | 单字语义下按 JVMS 定义实现；类别 2 的变体行为不适用 |
 
-`pop` / `dup` 只处理单字，`long`/`double` 场景需要的 `pop2`、`dup2` 等变体未实现。
+栈操作全部按「单字值」实现：`pop2` 等价于连弹两个，`dup2*` 按两个单字复制。`long`/`double` 本身不在支持范围内。
 
 ### 局部变量
 
@@ -39,6 +43,7 @@
 | `0x3a` | astore | 同上，引用语义 |
 | `0x3b`–`0x3e` | istore_0 … istore_3 | 快表形式 |
 | `0x4b`–`0x4e` | astore_0 … astore_3 | 同上 |
+| `0x84` | iinc | `u1` 槽位 + `int8` 增量；javac 用它实现 `i++` / `i--` |
 
 VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽位，因此 iload 与 aload、istore 与 astore 的实现没有区别，类型检查交给编译器与 StackMapTable。
 
@@ -75,19 +80,21 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 |--------|--------|------|
 | `0x99` | ifeq | 弹出栈顶与 0 比较 |
 | `0x9a` | ifne | 同上 |
+| `0x9b`–`0x9e` | iflt / ifge / ifgt / ifle | 弹出栈顶与 0 比较；javac 判 `x < 0` 走这里 |
 | `0x9f`–`0xa4` | if_icmpeq / ne / lt / ge / gt / le | 弹出两个 int 比较 |
 | `0xa7` | goto | `int16` 偏移；无 `goto_w` |
 
-偏移按 `当前指令起始 pc + offset` 计算，目标必须落在 `[0, code_len)` 内。`iflt`/`ifge`/`ifgt`/`ifle`（与 0 比较的另外四条）未实现——csgc 把比较都编成 `if_icmp*`，所以自己产出的代码不需要它们。
+偏移按 `当前指令起始 pc + offset` 计算，目标必须落在 `[0, code_len)` 内。csgc 把比较都编成 `if_icmp*`，`iflt` 等四条是读 javac 产物时补上的。
 
 ### 返回
 
 | Opcode | 助记符 | 说明 |
 |--------|--------|------|
 | `0xac` | ireturn | 弹出返回值交给调用者；入口帧无调用者时打印 `Result: <v>` 并结束 |
+| `0xb0` | areturn | 返回引用；入口帧无调用者时打印 `Result: <reference>` |
 | `0xb1` | return | 入口帧直接结束进程 |
 
-`areturn`（返回引用）未实现，因此当前无法运行「返回 String / 数组 / 对象」的方法。
+返回引用（String / 数组 / 对象）已支持，javac 编译的 `static String f() { return "hi"; }` 可直接执行。
 
 ### 字段与对象
 
@@ -110,23 +117,13 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 | `0xb8` | invokestatic | 建帧，`locals[0]` 为首个参数；调用前保证目标类已初始化 |
 
 参数按描述符 `(...)` 倒序弹栈填入 `locals`。`invokevirtual` 命中 static 方法时报错，与 JVM 的校验行为一致。
+入口方法（`main`）的数组参数按「空数组」初始化而不是 null——与 `java` 一致：`args` 恒非 null，只是长度为 0，因此 `args.length` 合法。
 
 ---
 
 ## 二、未实现
 
-按「跑通 javac 产物」到「语言能力扩展」排序，前两组是当前最硬的缺口。
-
-### T1 读 javac 产物必需
-
-| Opcode | 助记符 | 缺失后果 |
-|--------|--------|----------|
-| `0x84` | iinc | javac 用 `iinc` 实现 `i++`，缺它就跑不了任何循环计数 |
-| `0xb0` | areturn | 缺它无法运行返回引用类型的方法 |
-| `0x13` | ldc_w | 常量池下标超过 255 时 javac 改用 `u2` 变体；csgc 目前对此直接报错 |
-| `0x9b`–`0x9e` | iflt / ifge / ifgt / ifle | javac 判 `x < 0` 用 `iflt`，不经过 `if_icmp` |
-| `0x01` | aconst_null | javac 用 `aconst_null` 压 null，csgc 用 `getstatic` 占位 |
-| `0x58`、`0x5a`–`0x5f` | pop2 / dup_x1 / dup_x2 / dup2 / swap | javac 的赋值与字段写回依赖双字变体 |
+按「读 javac 产物还缺什么」到「语言能力扩展」排序。
 
 ### T2 语言能力扩展
 
@@ -178,7 +175,7 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 表的行数应与 VM 的 `case` 分支数一致：
 
 ```sh
-grep -o 'case 0x[0-9a-f][0-9a-f]' src/vm/vm.c | sort -u | wc -l    # 65
+grep -o 'case 0x[0-9a-f][0-9a-f]' src/vm/vm.c | sort -u | wc -l    # 80
 ```
 
-新增指令时同时改三处：`vm.c`（执行）、`csgp.c`（反汇编）、`classfile/stackmap.c`（帧推导），并同步本文件。
+新增指令时同时改四处：`vm.c`（执行）、`csgp.c`（反汇编）、`classfile/stackmap.c`（帧推导，仅当 csgc 会产出该指令）、本文件。
