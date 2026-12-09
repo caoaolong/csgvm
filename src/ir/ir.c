@@ -36,6 +36,9 @@ static void free_expr(IrExpr *e) {
         case EX_FIELD:
             free(e->u.field.name);
             break;
+        case EX_CONCAT:
+            free(e->u.concat.parts);
+            break;
         default:
             break;
     }

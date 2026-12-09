@@ -15,12 +15,17 @@ enum {
     CL_INIT_DONE = 2
 };
 
+/* 每个常量池项一个 invokedynamic 调用点（定义在 vm.c，loader 只负责释放数组） */
+struct CsgCallSite;
+
 typedef struct {
     char *name;       /* 二进制名，如 Util */
     ClassFile cf;
     uint8_t *bytes;   /* 原始文件缓冲，随 LoadedClass 释放 */
     int init_state;   /* CL_INIT_* */
     ClValue *statics; /* 长度 = cf.fields_count；未初始化时为 NULL */
+    /* 已链接的 invokedynamic 调用点，长度 = cf.cp_count；懒分配 */
+    struct CsgCallSite *call_sites;
 } LoadedClass;
 
 typedef struct ClassLoader ClassLoader;

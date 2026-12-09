@@ -1,4 +1,5 @@
 #include "lower.h"
+#include "csg.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,111 @@ typedef struct {
 } Lower;
 
 static IrExpr *lower_expr(Lower *L, const AstExpr *e);
+static IrExpr *new_ir(IrExprKind kind);
+static void fail_at(Lower *L, int line, int col, const char *msg);
+
+/* 常量表达式按 JLS 15.29 折叠：这里的 part 若是字面量就能直接算出文本 */
+static int const_text(const AstExpr *e, const char **out, char *buf, size_t cap) {
+    if (e->kind == AST_EX_STRING) { *out = e->u.string; return 0; }
+    if (e->kind == AST_EX_INT) {
+        snprintf(buf, cap, "%d", e->u.int_value);
+        *out = buf;
+        return 0;
+    }
+    if (e->kind == AST_EX_BOOL) { *out = e->u.int_value ? "true" : "false"; return 0; }
+    return -1;
+}
+
+/* 把 a + b + c 摊平成同一调用点的参数序列，与 javac 的 StringConcat 一致：
+   拼接满足结合律，左右展开都不改变求值顺序 */
+static int collect_concat(Lower *L, const AstExpr *e, const AstExpr ***list,
+                          int *count, int *cap) {
+    if (e->kind == AST_EX_BIN && e->u.bin.op == AST_OP_ADD && e->ty == AST_TY_STRING) {
+        if (collect_concat(L, e->u.bin.lhs, list, count, cap) != 0) return -1;
+        return collect_concat(L, e->u.bin.rhs, list, count, cap);
+    }
+    if (*count >= *cap) {
+        int next = *cap ? *cap * 2 : 4;
+        const AstExpr **tmp = realloc((void *)*list, (size_t)next * sizeof(**list));
+        if (!tmp) {
+            fail_at(L, e->line, e->col, "out of memory");
+            return -1;
+        }
+        *list = tmp;
+        *cap = next;
+    }
+    (*list)[(*count)++] = e;
+    return 0;
+}
+
+static IrExpr *lower_concat(Lower *L, const AstExpr *e) {
+    const AstExpr **list = NULL;
+    int count = 0;
+    int cap = 0;
+    if (collect_concat(L, e, &list, &count, &cap) != 0) {
+        free(list);
+        return NULL;
+    }
+
+    /* 全常量的拼接在编译期就是常量，javac 直接落成 ldc "..." */
+    int all_const = 1;
+    for (int i = 0; i < count; i++) {
+        char buf[16];
+        const char *text = NULL;
+        if (const_text(list[i], &text, buf, sizeof(buf)) != 0) { all_const = 0; break; }
+    }
+    if (all_const) {
+        Buffer text;
+        buf_init(&text);
+        for (int i = 0; i < count; i++) {
+            char buf[16];
+            const char *part = NULL;
+            const_text(list[i], &part, buf, sizeof(buf));
+            buf_bytes(&text, (const uint8_t *)part, strlen(part));
+        }
+        IrExpr *n = new_ir(EX_STRING);
+        if (!n) {
+            buf_free(&text);
+            free(list);
+            fail_at(L, e->line, e->col, "out of memory");
+            return NULL;
+        }
+        n->u.string = malloc(text.len + 1);
+        if (!n->u.string) {
+            buf_free(&text);
+            free(list);
+            fail_at(L, e->line, e->col, "out of memory");
+            return NULL;
+        }
+        if (text.len > 0) memcpy(n->u.string, text.data, text.len);
+        n->u.string[text.len] = 0;
+        buf_free(&text);
+        free(list);
+        return n;
+    }
+    IrExpr *n = new_ir(EX_CONCAT);
+    if (!n) {
+        free(list);
+        fail_at(L, e->line, e->col, "out of memory");
+        return NULL;
+    }
+    n->u.concat.parts = calloc((size_t)count, sizeof(IrExpr *));
+    if (!n->u.concat.parts) {
+        free(list);
+        fail_at(L, e->line, e->col, "out of memory");
+        return NULL;
+    }
+    for (int i = 0; i < count; i++) {
+        n->u.concat.parts[i] = lower_expr(L, list[i]);
+        if (!n->u.concat.parts[i]) {
+            free(list);
+            return NULL;
+        }
+        n->u.concat.count++;
+    }
+    free(list);
+    return n;
+}
 static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out);
 static int lower_block(Lower *L, const AstBlock *in, IrBlock *out, int push_scope);
 
@@ -198,6 +304,8 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             return n;
         }
         case AST_EX_BIN: {
+            /* sema 已判定 String + x 是拼接 */
+            if (e->ty == AST_TY_STRING) return lower_concat(L, e);
             IrExpr *lhs = lower_expr(L, e->u.bin.lhs);
             if (!lhs) return NULL;
             IrExpr *rhs = lower_expr(L, e->u.bin.rhs);

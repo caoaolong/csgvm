@@ -650,6 +650,23 @@ static AstType type_of(Sema *S, AstExpr *e) {
             AstType l = type_of(S, e->u.bin.lhs);
             AstType r = type_of(S, e->u.bin.rhs);
             if (S->failed) return AST_TY_VOID;
+            /* 任一侧是 String 时，+ 是拼接（JLS 15.18.1），结果仍是 String */
+            if (l == AST_TY_STRING || r == AST_TY_STRING) {
+                if (e->u.bin.op != AST_OP_ADD) {
+                    fail_at(S, e->line, e->col,
+                            "only + can concatenate strings");
+                    return AST_TY_VOID;
+                }
+                AstType other = (l == AST_TY_STRING) ? r : l;
+                if (other != AST_TY_STRING && other != AST_TY_INT &&
+                    other != AST_TY_BOOL) {
+                    fail_at(S, e->line, e->col,
+                            "string concatenation requires int, boolean, or String operand");
+                    return AST_TY_VOID;
+                }
+                e->ty = AST_TY_STRING;
+                return e->ty;
+            }
             if (l != AST_TY_INT || r != AST_TY_INT) {
                 fail_at(S, e->line, e->col, "arithmetic requires int operands");
                 return AST_TY_VOID;

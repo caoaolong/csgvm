@@ -11,11 +11,14 @@
 typedef struct {
     uint8_t tag;
     union {
-        struct { uint16_t name_index; } class_ref;
-        struct { uint8_t *bytes; uint16_t len; } utf8;
+        struct { uint16_t name_index; } class_ref;   /* 7/8/16/19/20 */
+        struct { uint8_t *bytes; uint16_t len; } utf8; /* 1 */
+        /* 9/10/11 是 class+name_and_type；17/18 的两个 u2 分别是
+           bootstrap_method_attr_index 与 name_and_type_index */
         struct { uint16_t class_index, name_and_type_index; } ref;
         struct { uint16_t name_index, desc_index; } nat;
         struct { uint16_t hi, lo; } integer;
+        struct { uint8_t ref_kind; uint16_t ref_index; } handle; /* 15 */
     } u;
 } CpEntry;
 
@@ -35,6 +38,13 @@ typedef struct {
     uint16_t desc_index;
 } FieldInfo;
 
+/* 类级 BootstrapMethods 属性的一条：引导方法句柄 + 静态参数 */
+typedef struct {
+    uint16_t method_ref;  /* CONSTANT_MethodHandle 下标 */
+    uint16_t arg_count;
+    uint16_t *args;       /* 每个元素是常量池下标 */
+} BootstrapMethod;
+
 typedef struct {
     uint16_t minor;
     uint16_t major;
@@ -47,6 +57,8 @@ typedef struct {
     FieldInfo *fields;
     uint16_t methods_count;
     MethodInfo *methods;
+    uint16_t bootstrap_count;
+    BootstrapMethod *bootstraps;
 } ClassFile;
 
 int cf_write_program(const IrProgram *program, Buffer *out);
@@ -59,5 +71,10 @@ const char *cf_class_name(const ClassFile *cf);
 const char *cf_ref_class_name(const ClassFile *cf, uint16_t index);
 const MethodInfo *cf_find_method(const ClassFile *cf, const char *name, const char *desc);
 const MethodInfo *cf_find_method_named(const ClassFile *cf, const char *name);
+/* BootstrapMethods 属性项；越界或类未带该属性返回 NULL */
+const BootstrapMethod *cf_bootstrap(const ClassFile *cf, uint16_t index);
+/* CONSTANT_MethodHandle 的 reference_kind 与 reference_index */
+int cf_method_handle(const ClassFile *cf, uint16_t index, uint8_t *ref_kind,
+                     uint16_t *ref_index);
 
 #endif

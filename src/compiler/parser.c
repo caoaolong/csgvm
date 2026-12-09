@@ -1,4 +1,5 @@
 #include "parser.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,7 +91,8 @@ static char *decode_string(const char *tok) {
     const char *p = tok;
     if (!p) return NULL;
     if (*p == '"') p++;
-    size_t cap = strlen(p) + 1;
+    /* 转义只会变短，\uXXXX 最多展开成 3 字节的 UTF-8，留 4 字节余量足够 */
+    size_t cap = strlen(p) + 5;
     char *out = malloc(cap);
     if (!out) return NULL;
     size_t k = 0;
@@ -98,10 +100,42 @@ static char *decode_string(const char *tok) {
         if (*p == '"') break;
         if (*p == '\\' && p[1]) {
             p++;
+            if (*p == 'u') {
+                /* \uXXXX：Java 的 Unicode 转义，写成 UTF-8 放进字符串 */
+                unsigned cp = 0;
+                int digits = 0;
+                while (digits < 4 && isxdigit((unsigned char)p[1])) {
+                    char c = p[1];
+                    int v = (c >= '0' && c <= '9') ? c - '0'
+                            : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+                                                     : c - 'A' + 10;
+                    cp = (cp << 4) | (unsigned)v;
+                    p++;
+                    digits++;
+                }
+                if (digits != 4) {
+                    free(out);
+                    return NULL;
+                }
+                if (cp < 0x80) {
+                    out[k++] = (char)cp;
+                } else if (cp < 0x800) {
+                    out[k++] = (char)(0xC0 | (cp >> 6));
+                    out[k++] = (char)(0x80 | (cp & 0x3F));
+                } else {
+                    out[k++] = (char)(0xE0 | (cp >> 12));
+                    out[k++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    out[k++] = (char)(0x80 | (cp & 0x3F));
+                }
+                p++;
+                continue;
+            }
             switch (*p) {
                 case 'n': out[k++] = '\n'; break;
                 case 't': out[k++] = '\t'; break;
                 case 'r': out[k++] = '\r'; break;
+                case 'b': out[k++] = '\b'; break;
+                case 'f': out[k++] = '\f'; break;
                 case '0': out[k++] = '\0'; break;
                 default: out[k++] = *p; break;
             }

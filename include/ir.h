@@ -19,7 +19,8 @@ typedef enum {
     EX_ARRAY_LENGTH,  /* u.operand：array，结果为 int */
     EX_STATIC,        /* 本类静态字段读取：u.field.object == NULL */
     EX_NEW,           /* new 本类：无额外载荷 */
-    EX_FIELD          /* 实例字段读取：u.field.object != NULL */
+    EX_FIELD,         /* 实例字段读取：u.field.object != NULL */
+    EX_CONCAT         /* u.concat：parts 依次拼成 String（invokedynamic） */
 } IrExprKind;
 
 typedef enum {
@@ -88,6 +89,7 @@ struct IrExpr {
         } call;
         struct { IrType elem_type; IrExpr *size; } new_array;
         struct { IrExpr *array; IrExpr *index; } at;
+        struct { IrExpr **parts; int count; } concat;
         struct {
             IrExpr *object; /* EX_FIELD 接收者；EX_STATIC 为 NULL */
             char *name;

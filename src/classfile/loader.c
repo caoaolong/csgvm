@@ -130,6 +130,7 @@ void cl_free(ClassLoader *cl) {
         cf_free(&cl->classes[i].cf);
         free(cl->classes[i].bytes);
         free(cl->classes[i].statics);
+        free(cl->classes[i].call_sites); /* 调用点数据都指向常量池，只需释放数组 */
     }
     free(cl->classes);
     free_roots(cl);

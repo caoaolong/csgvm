@@ -28,6 +28,11 @@ typedef struct {
                      const char *name, const char *desc);
     void (*putfield)(void *ctx, Buffer *code, const char *owner,
                      const char *name, const char *desc);
+    /* 字符串拼接：invokedynamic 到 StringConcatFactory.makeConcatWithConstants。
+       recipe 用 \u0001 占位动态参数；字面量里含 \u0001/\u0002 时改放 consts。 */
+    void (*invoke_dynamic_concat)(void *ctx, Buffer *code, const char *desc,
+                                  const char *recipe, int recipe_len,
+                                  const char *const *consts, int const_count);
 } CgEnv;
 
 void cg_reset_error(void);

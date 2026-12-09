@@ -265,15 +265,19 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
         case 0x4b: case 0x4c: case 0x4d: case 0x4e:
         case 0x4f: case 0x53: case 0x57: case 0x59:
         case 0x60: case 0x64: case 0x68: case 0x6c: case 0x70: case 0x74:
-        case 0xac: case 0xb1: case 0xbe:
+        case 0xac: case 0xb0: case 0xb1: case 0xbe:
             return 1;
         case 0x10: case 0x12: case 0x15: case 0x19: case 0x36: case 0x3a: case 0xbc:
             return 2;
+        case 0x13:   /* ldc_w */
+            return 3;
         case 0x11: case 0x99: case 0x9a:
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
         case 0xa7: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6:
         case 0xb7: case 0xb8: case 0xbb: case 0xbd:
             return 3;
+        case 0xba:   /* invokedynamic：index + 两个保留字节 */
+            return 5;
         default:
             return -1;
     }
@@ -391,6 +395,16 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             fprintf(stderr, "csgc: unsupported ldc cp tag %u\n", tag);
             return -1;
         }
+        case 0x13: {
+            uint16_t idx = rd16(code + pc + 1);
+            uint8_t tag = cp->get_tag(cp, idx);
+            if (tag == 3) return push(fr, vt_int());
+            if (tag == 8) {
+                return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/String")));
+            }
+            fprintf(stderr, "csgc: unsupported ldc_w cp tag %u\n", tag);
+            return -1;
+        }
         case 0x15: {
             uint8_t slot = code[pc + 1];
             if (slot >= fr->max_locals) return -1;
@@ -489,6 +503,10 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
         }
         case 0xac:
             if (pop_expect(fr, VT_INT) != 0) return -1;
+            *no_fallthrough = 1;
+            return 0;
+        case 0xb0: /* areturn：引用返回值 */
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
             *no_fallthrough = 1;
             return 0;
         case 0xb1:
@@ -606,6 +624,25 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
         case 0xbe:
             if (pop_expect(fr, VT_OBJECT) != 0) return -1;
             return push(fr, vt_int());
+        case 0xba: {
+            /* 调用点的类型完全由 InvokeDynamic 的 NameAndType 描述符决定 */
+            uint16_t idx = rd16(code + pc + 1);
+            if (cp->get_tag(cp, idx) != 18) return -1;
+            const char *desc = cp_nat_desc(cp, cp->get_b(cp, idx));
+            if (!desc) return -1;
+            VType args[32], ret;
+            int argc = 0;
+            if (parse_method_desc(cp, desc, args, &argc, &ret) != 0) return -1;
+            for (int i = argc - 1; i >= 0; i--) {
+                if (args[i].tag == VT_INT) {
+                    if (pop_expect(fr, VT_INT) != 0) return -1;
+                } else {
+                    if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+                }
+            }
+            if (ret.tag != VT_TOP) return push(fr, ret);
+            return 0;
+        }
         default:
             fprintf(stderr, "csgc: unknown opcode 0x%02x at pc %u for stack map\n", op, pc);
             return -1;

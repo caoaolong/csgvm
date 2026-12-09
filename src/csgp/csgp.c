@@ -166,6 +166,7 @@ static const char *opcode_name(uint8_t op) {
         case 0xbb: return "new";
         case 0xb6: return "invokevirtual";
         case 0xb7: return "invokespecial";
+        case 0xba: return "invokedynamic";
         default: return NULL;
     }
 }
@@ -179,6 +180,7 @@ static int operand_len(uint8_t op) {
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
         case 0xa7: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6:
         case 0xb7: case 0xb8: case 0xbb: case 0xbd: return 2;
+        case 0xba: return 4;   /* index + 2 个零字节 */
         default: return 0;
     }
 }
@@ -227,6 +229,20 @@ static void print_code(const ClassFile *cf, const MethodInfo *m) {
             }
             printf(" ; class %s", name2 ? name2 : "?");
         }
+        if (op == 0xba && n == 4 && cf) {
+            uint16_t idx = rd_u2(m->code + i + 1);
+            const char *name2 = NULL;
+            const char *desc2 = NULL;
+            if (idx > 0 && idx < cf->cp_count && cf->cp[idx].tag == 18) {
+                uint16_t ni = cf->cp[idx].u.ref.name_and_type_index;
+                if (ni > 0 && ni < cf->cp_count && cf->cp[ni].tag == 12) {
+                    name2 = cf_utf8(cf, cf->cp[ni].u.nat.name_index);
+                    desc2 = cf_utf8(cf, cf->cp[ni].u.nat.desc_index);
+                }
+            }
+            printf(" ; #%u:%s:%s", idx, name2 ? name2 : "?",
+                   desc2 ? desc2 : "?");
+        }
         putchar('\n');
         i += 1u + (unsigned)n;
     }
@@ -255,6 +271,10 @@ static void print_cp(const ClassFile *cf) {
                 printf("    #%-2u tag=%u #%u,#%u\n", i, e->tag,
                        e->u.ref.class_index, e->u.ref.name_and_type_index);
                 break;
+            case 15:
+                printf("    #%-2u MethodHandle kind=%u ref=#%u\n", i,
+                       e->u.handle.ref_kind, e->u.handle.ref_index);
+                break;
             case 0:
                 break;
             default:
@@ -268,6 +288,44 @@ static const char *class_name(const ClassFile *cf, uint16_t index) {
     if (index == 0 || index >= cf->cp_count || cf->cp[index].tag != 7) return "<unknown>";
     const char *name = cf_utf8(cf, cf->cp[index].u.class_ref.name_index);
     return name ? name : "<unknown>";
+}
+
+static void print_bootstraps(const ClassFile *cf) {
+    if (!cf->bootstrap_count) return;
+    printf("  BootstrapMethods:\n");
+    for (uint16_t i = 0; i < cf->bootstrap_count; i++) {
+        const BootstrapMethod *b = &cf->bootstraps[i];
+        uint8_t kind = 0;
+        uint16_t ref = 0;
+        const char *owner = NULL;
+        const char *name = NULL;
+        const char *desc = NULL;
+        if (cf_method_handle(cf, b->method_ref, &kind, &ref) == 0) {
+            if (ref > 0 && ref < cf->cp_count && cf->cp[ref].tag == 10) {
+                uint16_t ni = cf->cp[ref].u.ref.name_and_type_index;
+                if (ni > 0 && ni < cf->cp_count && cf->cp[ni].tag == 12) {
+                    name = cf_utf8(cf, cf->cp[ni].u.nat.name_index);
+                    desc = cf_utf8(cf, cf->cp[ni].u.nat.desc_index);
+                }
+                owner = cf_ref_class_name(cf, ref);
+            }
+        }
+        printf("    %u: kind=%u %s.%s:%s\n", i, kind, owner ? owner : "?",
+               name ? name : "?", desc ? desc : "?");
+        for (uint16_t a = 0; a < b->arg_count; a++) {
+            uint16_t idx = b->args[a];
+            if (idx > 0 && idx < cf->cp_count && cf->cp[idx].tag == 8) {
+                printf("      arg %u: String \"%s\"\n", a,
+                       cf_utf8(cf, cf->cp[idx].u.class_ref.name_index));
+            } else if (idx > 0 && idx < cf->cp_count && cf->cp[idx].tag == 3) {
+                printf("      arg %u: Integer %d\n", a,
+                       (int32_t)(((uint32_t)cf->cp[idx].u.integer.hi << 16) |
+                                 cf->cp[idx].u.integer.lo));
+            } else {
+                printf("      arg %u: #%u\n", a, idx);
+            }
+        }
+    }
 }
 
 int csgp_dump(const char *class_path, int show_code, int show_verbose) {
@@ -289,7 +347,10 @@ int csgp_dump(const char *class_path, int show_code, int show_verbose) {
     printf("  this class: %s\n", class_name(&cf, cf.this_class));
     printf("  super class: %s\n", class_name(&cf, cf.super_class));
 
-    if (show_verbose) print_cp(&cf);
+    if (show_verbose) {
+        print_cp(&cf);
+        print_bootstraps(&cf);
+    }
 
     printf("{\n");
     for (uint16_t i = 0; i < cf.methods_count; i++) {

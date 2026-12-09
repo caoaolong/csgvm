@@ -5,12 +5,12 @@
 - 执行：[`src/vm/vm.c`](../src/vm/vm.c) 的 `exec_loop`
 - 产出：[`src/compiler/codegen.c`](../src/compiler/codegen.c) 与 [`src/classfile/classfile.c`](../src/classfile/classfile.c)
 
-统计：JVMS 定义 **202 条**，本 VM 实现 **80 条**，其中 csgc 会产出 64 条（`nop` 与「读 javac 产物必需」那批不产出）。
-csgv 已经能执行 javac 编译的循环、分支、返回引用与 `args.length` 一类程序；剩余差异见「未实现」。
+统计：JVMS 定义 **202 条**，本 VM 实现 **81 条**，其中 csgc 会产出 66 条（`nop` 与「读 javac 产物必需」那批不产出）。
+csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.length` 与字符串拼接一类程序；剩余差异见「未实现」。
 
 ---
 
-## 一、已实现（80 条）
+## 一、已实现（81 条）
 
 ### 常量与栈操作
 
@@ -115,9 +115,26 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 | `0xb6` | invokevirtual | `println` 特判直接打印（int / boolean / String）；其余按常量池 owner 建帧调用，**不查虚表** |
 | `0xb7` | invokespecial | `Object.<init>` 只丢弃接收者；用户 `<init>` 建帧，`locals[0]` 为接收者 |
 | `0xb8` | invokestatic | 建帧，`locals[0]` 为首个参数；调用前保证目标类已初始化 |
+| `0xba` | invokedynamic | 首次执行时链接（读 `BootstrapMethods` → 引导方法句柄 → 建调用点并缓存），目前支持 `StringConcatFactory.makeConcatWithConstants` / `makeConcat` |
 
 参数按描述符 `(...)` 倒序弹栈填入 `locals`。`invokevirtual` 命中 static 方法时报错，与 JVM 的校验行为一致。
 入口方法（`main`）的数组参数按「空数组」初始化而不是 null——与 `java` 一致：`args` 恒非 null，只是长度为 0，因此 `args.length` 合法。
+
+### 动态调用（invokedynamic）
+
+`0xba` 后面的两个字节按 JVMS 必须为 0，读到非 0 直接报错。相关常量池项解析链是：
+
+```
+CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
+   → CONSTANT_MethodHandle(kind=6 REF_invokeStatic) → CONSTANT_MethodRef → 引导方法
+   → 参数列表（javac 用第 0 个 String 参数承载 recipe）
+```
+
+链接结果按**常量池下标**缓存在 `LoadedClass.call_sites`，与 HotSpot 的 `ConstantPoolCacheEntry` 等价：引导方法只跑一次，之后每次执行都是直接调用目标；链接失败也缓存，不重复报同一份错误。
+
+`makeConcatWithConstants` 的 recipe 按 JDK 规范解释：`\u0001` 占位一个动态参数（按描述符类型转成文本，`int` 用十进制、`boolean` 用 `true`/`false`、引用为 null 时输出 `null`），`\u0002` 占位 `BootstrapMethods` 里的静态常量。recipe 的占位符个数必须与调用点描述符的参数个数、静态常量个数分别相等，否则在链接期报错——与 JDK 抛 `StringConcatException` 的时机一致。
+
+`LambdaMetafactory` 会明确报「not implemented yet」：那需要接口、虚分派与捕获变量，是独立的下一层。
 
 ---
 
@@ -147,7 +164,6 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 | `0xc2`、`0xc3` | monitorenter / monitorexit：synchronized |
 | `0xc8`、`0xc9` | goto_w / jsr_w：超长跳转 |
 | `0xa8`、`0xa9` | jsr / ret：已废弃的子程序跳转 |
-| `0xba` | invokedynamic：lambda 与方法句柄依赖它 |
 
 ---
 

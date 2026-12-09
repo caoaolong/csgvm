@@ -54,6 +54,8 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
             return TY_BOOL;
         case EX_STRING:
             return TY_STRING;
+        case EX_CONCAT:
+            return TY_STRING;
         case EX_LOCAL:
             return e->local_type;   /* 解析期已确定 */
         case EX_NEW_ARRAY:
@@ -163,6 +165,15 @@ int cg_expr_stack(const IrExpr *e) {
         }
         case EX_ARRAY_LENGTH:
             return cg_expr_stack(e->u.operand);
+        case EX_CONCAT: {
+            /* 参数按顺序逐个压栈，峰值是某个前缀的和 */
+            int depth = 0;
+            for (int i = 0; i < e->u.concat.count; i++) {
+                depth += cg_expr_stack(e->u.concat.parts[i]);
+                if (depth > 255) return 255;
+            }
+            return depth > 0 ? depth : 1;
+        }
         default:
             return 0;
     }
@@ -319,6 +330,16 @@ static void emit_bool_value(const IrExpr *e, Buffer *code,
     }
 }
 
+/* 拼接参数的槽位描述符：sema 已限制只能是 int / boolean / String */
+static const char *concat_arg_desc(IrType t) {
+    switch (t) {
+        case TY_INT: return "I";
+        case TY_BOOL: return "Z";
+        case TY_STRING: return "Ljava/lang/String;";
+        default: return NULL;
+    }
+}
+
 static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, const IrMethod *method) {
     if (!e) return;
     switch (e->kind) {
@@ -331,6 +352,65 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
         case EX_STRING:
             env->push_string(env->opaque, e->u.string, code);
             break;
+        case EX_CONCAT: {
+            /* javac 的做法：字符串字面量直接并进 recipe，其余成为 \u0001 参数 */
+            Buffer recipe;
+            char desc[512];
+            size_t at = 1;               /* 已写 '(' */
+            const char *consts[16];
+            int nconst = 0;
+            int bad = 0;
+            desc[0] = '(';
+            buf_init(&recipe);
+            for (int i = 0; i < e->u.concat.count; i++) {
+                const IrExpr *part = e->u.concat.parts[i];
+                if (part->kind == EX_STRING) {
+                    const char *text = part->u.string ? part->u.string : "";
+                    if (strchr(text, '\1') || strchr(text, '\2')) {
+                        /* 字面量本身含占位符：改放引导方法常量，避免与 \u0001 混淆 */
+                        if (nconst >= 16) {
+                            type_error("too many constants in one concatenation");
+                            bad = 1;
+                            break;
+                        }
+                        consts[nconst++] = text;
+                        buf_u1(&recipe, 0x02);
+                    } else {
+                        buf_bytes(&recipe, (const uint8_t *)text, strlen(text));
+                    }
+                    continue;
+                }
+                const char *d = concat_arg_desc(cg_expr_type(part, env->program, method));
+                if (!d) {
+                    type_error("unsupported string concatenation operand");
+                    bad = 1;
+                    break;
+                }
+                size_t dlen = strlen(d);
+                if (at + dlen + 20 >= sizeof(desc)) {
+                    type_error("string concatenation too long");
+                    bad = 1;
+                    break;
+                }
+                memcpy(desc + at, d, dlen);
+                at += dlen;
+                buf_u1(&recipe, 0x01);
+                emit_expr(part, code, env, method);
+            }
+            if (!bad) {
+                desc[at++] = ')';
+                memcpy(desc + at, "Ljava/lang/String;", 18);
+                at += 18;
+                desc[at] = 0;
+                if (env->invoke_dynamic_concat) {
+                    env->invoke_dynamic_concat(env->opaque, code, desc,
+                                               recipe.data ? (const char *)recipe.data : "",
+                                               (int)recipe.len, consts, nconst);
+                }
+            }
+            buf_free(&recipe);
+            break;
+        }
         case EX_LOCAL:
             emit_load(code, e->u.slot, cg_expr_type(e, env->program, method));
             break;
@@ -470,8 +550,13 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             break;
         }
         case ST_RETURN:
+            if (!s->expr) {
+                buf_u1(code, 0xb1); /* void 方法直接 return */
+                break;
+            }
             emit_expr(s->expr, code, env, method);
-            buf_u1(code, 0xac);
+            /* 引用类型返回值必须用 areturn，否则校验器判类型不符 */
+            buf_u1(code, is_ref_type(method->return_type) ? 0xb0 : 0xac);
             break;
         case ST_DECL:
         case ST_ASSIGN: {

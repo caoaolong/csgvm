@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CP_MAX 256
+#define CP_MAX 2048
 
 const char *cf_utf8(const ClassFile *cf, uint16_t index) {
     if (!cf || !cf->cp || index == 0 || index >= cf->cp_count) return NULL;
@@ -73,6 +73,28 @@ static uint16_t cp_methodref(CpItem *cp, int *n, const char *cls, const char *na
 static uint16_t cp_string(CpItem *cp, int *n, const char *text) {
     uint16_t si = cp_utf8(cp, n, text);
     return cp_add(cp, n, 8, si, 0, NULL);
+}
+
+/* 按长度加入字符串常量：recipe 里允许出现 \u0001/\u0002 这类控制字符，
+   只要求调用方保证没有 NUL（CONSTANT_Utf8 的写法限制） */
+static uint16_t cp_string_n(CpItem *cp, int *n, const char *text, size_t len) {
+    char *tmp = malloc(len + 1);
+    if (!tmp) return 0;
+    memcpy(tmp, text, len);
+    tmp[len] = 0;
+    uint16_t idx = cp_string(cp, n, tmp);
+    free(tmp);
+    return idx;
+}
+
+/* CONSTANT_MethodHandle：ref_kind 取 1..9（6 = REF_invokeStatic） */
+static uint16_t cp_method_handle(CpItem *cp, int *n, uint8_t ref_kind, uint16_t ref) {
+    return cp_add(cp, n, 15, ref_kind, ref, NULL);
+}
+
+/* CONSTANT_InvokeDynamic：a = BootstrapMethods 下标，b = NameAndType */
+static uint16_t cp_invoke_dynamic(CpItem *cp, int *n, uint16_t bsm, uint16_t nat) {
+    return cp_add(cp, n, 18, bsm, nat, NULL);
 }
 
 static const char *type_descriptor(IrType type, const char *class_name) {
@@ -192,8 +214,9 @@ static void emit_int_push(CpItem *cp, int *n, Buffer *code, int32_t v) {
         buf_u2(code, (uint16_t)(int16_t)v);
     } else {
         uint16_t idx = cp_add(cp, n, 3, (uint16_t)(v >> 16), (uint16_t)v, NULL);
-        buf_u1(code, 0x12);
-        buf_u1(code, (uint8_t)idx);
+        buf_u1(code, idx > 255 ? 0x13 : 0x12);   /* ldc_w / ldc */
+        if (idx > 255) buf_u2(code, idx);
+        else buf_u1(code, (uint8_t)idx);
     }
 }
 
@@ -205,7 +228,17 @@ typedef struct {
     uint16_t println_int_ref;
     uint16_t println_string_ref;
     uint16_t println_bool_ref;
+    /* BootstrapMethods：invokedynamic 的引导方法表 */
+    struct BootEntry { uint16_t method_ref; uint16_t arg_count; uint16_t *args; } *boots;
+    int boot_count;
+    int boot_cap;
 } CgCtx;
+
+/* Java 9 之后 javac 用 StringConcatFactory 而不是 StringBuilder 拼字符串 */
+#define BSM_CONCAT_DESC                                                        \
+    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;"               \
+    "Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)"      \
+    "Ljava/lang/invoke/CallSite;"
 
 static void push_int_cb(void *ctx, int32_t value, Buffer *code) {
     CgCtx *c = ctx;
@@ -215,12 +248,18 @@ static void push_int_cb(void *ctx, int32_t value, Buffer *code) {
 static void push_string_cb(void *ctx, const char *text, Buffer *code) {
     CgCtx *c = ctx;
     uint16_t idx = cp_string(c->cp, c->n, text);
-    if (!idx || idx > 255) {
-        fprintf(stderr, "csgc: string constant pool index out of range\n");
+    if (!idx) {
+        fprintf(stderr, "csgc: constant pool overflow\n");
         return;
     }
-    buf_u1(code, 0x12);
-    buf_u1(code, (uint8_t)idx);
+    /* 常量池超过 255 后 ldc 的下标放不下，换 ldc_w（javac 同样自动切换） */
+    if (idx > 255) {
+        buf_u1(code, 0x13);
+        buf_u2(code, idx);
+    } else {
+        buf_u1(code, 0x12);
+        buf_u1(code, (uint8_t)idx);
+    }
 }
 
 static void ensure_print_refs(CgCtx *c) {
@@ -333,6 +372,81 @@ static void putfield_cb(void *ctx, Buffer *code, const char *owner,
     buf_u2(code, ref);
 }
 
+/* 登记一条 BootstrapMethods：完全相同的方法句柄 + 参数序列复用同一条 */
+static uint16_t add_bootstrap(CgCtx *c, uint16_t method_ref, uint16_t recipe,
+                              const uint16_t *extra, int extra_count) {
+    for (int i = 0; i < c->boot_count; i++) {
+        struct BootEntry *e = &c->boots[i];
+        if (e->method_ref != method_ref || e->arg_count != (uint16_t)(extra_count + 1))
+            continue;
+        if (e->args[0] != recipe) continue;
+        int same = 1;
+        for (int k = 0; k < extra_count; k++) {
+            if (e->args[k + 1] != extra[k]) { same = 0; break; }
+        }
+        if (same) return (uint16_t)i;
+    }
+    if (c->boot_count >= c->boot_cap) {
+        int cap = c->boot_cap ? c->boot_cap * 2 : 8;
+        void *tmp = realloc(c->boots, (size_t)cap * sizeof(*c->boots));
+        if (!tmp) {
+            fprintf(stderr, "csgc: out of memory in BootstrapMethods\n");
+            return 0;
+        }
+        c->boots = tmp;
+        c->boot_cap = cap;
+    }
+    struct BootEntry *e = &c->boots[c->boot_count];
+    e->method_ref = method_ref;
+    e->arg_count = (uint16_t)(extra_count + 1);
+    e->args = malloc((size_t)e->arg_count * sizeof(uint16_t));
+    if (!e->args) {
+        fprintf(stderr, "csgc: out of memory in BootstrapMethods\n");
+        return 0;
+    }
+    e->args[0] = recipe;
+    for (int k = 0; k < extra_count; k++) e->args[k + 1] = extra[k];
+    return (uint16_t)c->boot_count++;
+}
+
+static void free_boots(CgCtx *c) {
+    for (int i = 0; i < c->boot_count; i++) free(c->boots[i].args);
+    free(c->boots);
+    c->boots = NULL;
+    c->boot_count = 0;
+    c->boot_cap = 0;
+}
+
+/* 字符串拼接 → invokedynamic + StringConcatFactory.makeConcatWithConstants */
+static void invoke_dynamic_concat_cb(void *ctx, Buffer *code, const char *desc,
+                                     const char *recipe, int recipe_len,
+                                     const char *const *consts, int const_count) {
+    CgCtx *c = ctx;
+    if (!desc || !recipe || const_count > 15) {
+        fprintf(stderr, "csgc: invalid string concat call site\n");
+        return;
+    }
+    uint16_t mref = cp_methodref(c->cp, c->n, "java/lang/invoke/StringConcatFactory",
+                                 "makeConcatWithConstants", BSM_CONCAT_DESC);
+    uint16_t handle = cp_method_handle(c->cp, c->n, 6 /* REF_invokeStatic */, mref);
+    uint16_t rcp = cp_string_n(c->cp, c->n, recipe, (size_t)recipe_len);
+    uint16_t extra[15];
+    for (int i = 0; i < const_count; i++) {
+        extra[i] = cp_string(c->cp, c->n, consts[i]);
+    }
+    uint16_t bsm = add_bootstrap(c, handle, rcp, extra, const_count);
+    uint16_t nat = cp_nat(c->cp, c->n, "makeConcatWithConstants", desc);
+    uint16_t indy = cp_invoke_dynamic(c->cp, c->n, bsm, nat);
+    if (!rcp || !indy) {
+        fprintf(stderr, "csgc: constant pool overflow\n");
+        return;
+    }
+    buf_u1(code, 0xba);
+    buf_u2(code, indy);
+    buf_u1(code, 0); /* JVMS：这两个字节必须为 0 */
+    buf_u1(code, 0);
+}
+
 static int ir_has_method(const IrProgram *p, const char *name) {
     if (!p || !name) return 0;
     for (int i = 0; i < p->method_count; i++) {
@@ -353,6 +467,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     uint16_t init_name = cp_utf8(cp, &n, "<init>");
     uint16_t void_desc = cp_utf8(cp, &n, "()V");
     uint16_t init_ref = cp_methodref(cp, &n, "java/lang/Object", "<init>", "()V");
+    /* 类级属性名要在写常量池之前进池 */
+    uint16_t bsm_attr = cp_utf8(cp, &n, "BootstrapMethods");
 
     int count = p->method_count;
     uint16_t *mname = calloc((size_t)count + 1, sizeof(*mname));
@@ -378,6 +494,9 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     cctx.println_int_ref = 0;
     cctx.println_string_ref = 0;
     cctx.println_bool_ref = 0;
+    cctx.boots = NULL;
+    cctx.boot_count = 0;
+    cctx.boot_cap = 0;
 
     cg_reset_error();
     cg_set_source(p->src_name);
@@ -398,6 +517,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     env.invoke_virtual = invokevirtual_cb;
     env.getfield = getfield_cb;
     env.putfield = putfield_cb;
+    env.invoke_dynamic_concat = invoke_dynamic_concat_cb;
 
     for (int i = 0; i < p->method_count; i++) {
         const IrMethod *m = &p->methods[i];
@@ -439,6 +559,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         for (int i = 1; i < n; i++) free(cp[i].text);
         free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
         free(smts); free(smt_lens);
+        free_boots(&cctx);
         return -1;
     }
 
@@ -556,6 +677,10 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             case 7: case 8: case 16: case 19: case 20:
                 buf_u2(out, e->a);
                 break;
+            case 15: /* MethodHandle：reference_kind(u1) + reference_index(u2) */
+                buf_u1(out, (uint8_t)e->a);
+                buf_u2(out, e->b);
+                break;
             default:
                 buf_u2(out, e->a);
                 buf_u2(out, e->b);
@@ -603,7 +728,27 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                     smt_attr, smts[i], smt_lens[i]);
     }
 
-    buf_u2(out, 0); /* attributes_count */
+    /* 类属性：只在真的用了 invokedynamic 时写 BootstrapMethods */
+    if (cctx.boot_count > 0) {
+        uint32_t body = 2;
+        for (int i = 0; i < cctx.boot_count; i++) {
+            body += 4u + (uint32_t)cctx.boots[i].arg_count * 2u;
+        }
+        buf_u2(out, 1);
+        buf_u2(out, bsm_attr);
+        buf_u4(out, body);
+        buf_u2(out, (uint16_t)cctx.boot_count);
+        for (int i = 0; i < cctx.boot_count; i++) {
+            buf_u2(out, cctx.boots[i].method_ref);
+            buf_u2(out, cctx.boots[i].arg_count);
+            for (uint16_t a = 0; a < cctx.boots[i].arg_count; a++) {
+                buf_u2(out, cctx.boots[i].args[a]);
+            }
+        }
+    } else {
+        buf_u2(out, 0);
+    }
+    free_boots(&cctx);
 
     for (int i = 0; i < count; i++) {
         buf_free(&codes[i]);
@@ -678,6 +823,50 @@ static int parse_methods(const uint8_t *d, size_t len, size_t *pos, ClassFile *c
     return 0;
 }
 
+/* 只关心 BootstrapMethods：invokedynamic 的引导方法表，其余类级属性跳过 */
+static int parse_class_attrs(const uint8_t *d, size_t len, size_t *pos, ClassFile *cf) {
+    size_t p = *pos;
+    if (p + 2 > len) return 0; /* 老产物可能没有 attributes_count，容忍 */
+    uint16_t count = rd_u2(d + p);
+    p += 2;
+    for (uint16_t i = 0; i < count; i++) {
+        if (p + 6 > len) return -1;
+        uint16_t aname = rd_u2(d + p);
+        uint32_t alen = rd_u4(d + p + 2);
+        p += 6;
+        if (alen > len - p) return -1;
+        const char *name = cf_utf8(cf, aname);
+        if (name && strcmp(name, "BootstrapMethods") == 0) {
+            if (alen < 2) return -1;
+            const uint8_t *attr = d + p;
+            uint16_t n = rd_u2(attr);
+            cf->bootstraps = calloc(n ? n : 1, sizeof(BootstrapMethod));
+            if (!cf->bootstraps) return -1;
+            size_t q = 2;
+            for (uint16_t b = 0; b < n; b++) {
+                if (q + 4 > alen) return -1;
+                cf->bootstraps[b].method_ref = rd_u2(attr + q);
+                uint16_t argc = rd_u2(attr + q + 2);
+                q += 4;
+                if ((size_t)argc * 2 > alen - q) return -1;
+                if (argc > 0) {
+                    cf->bootstraps[b].args = malloc((size_t)argc * sizeof(uint16_t));
+                    if (!cf->bootstraps[b].args) return -1;
+                    for (uint16_t a = 0; a < argc; a++) {
+                        cf->bootstraps[b].args[a] = rd_u2(attr + q);
+                        q += 2;
+                    }
+                }
+                cf->bootstraps[b].arg_count = argc;
+                cf->bootstrap_count = (uint16_t)(b + 1);
+            }
+        }
+        p += alen;
+    }
+    *pos = p;
+    return 0;
+}
+
 int cf_read(const uint8_t *d, size_t len, ClassFile *cf) {
     memset(cf, 0, sizeof(*cf));
     size_t p = 0;
@@ -738,6 +927,8 @@ int cf_read(const uint8_t *d, size_t len, ClassFile *cf) {
                 break;
             case 15:
                 if (p + 3 > len) return -1;
+                cf->cp[i].u.handle.ref_kind = d[p];
+                cf->cp[i].u.handle.ref_index = rd_u2(d + p + 1);
                 p += 3;
                 break;
             default:
@@ -778,6 +969,7 @@ int cf_read(const uint8_t *d, size_t len, ClassFile *cf) {
         }
     }
     if (parse_methods(d, len, &p, cf) != 0) return -1;
+    if (parse_class_attrs(d, len, &p, cf) != 0) return -1;
     (void)skip_members;
     return 0;
 }
@@ -820,6 +1012,21 @@ const MethodInfo *cf_find_method_named(const ClassFile *cf, const char *name) {
     return NULL;
 }
 
+const BootstrapMethod *cf_bootstrap(const ClassFile *cf, uint16_t index) {
+    if (!cf || !cf->bootstraps || index >= cf->bootstrap_count) return NULL;
+    return &cf->bootstraps[index];
+}
+
+int cf_method_handle(const ClassFile *cf, uint16_t index, uint8_t *ref_kind,
+                     uint16_t *ref_index) {
+    if (!cf || index == 0 || index >= cf->cp_count) return -1;
+    const CpEntry *e = &cf->cp[index];
+    if (e->tag != 15) return -1;
+    if (ref_kind) *ref_kind = e->u.handle.ref_kind;
+    if (ref_index) *ref_index = e->u.handle.ref_index;
+    return 0;
+}
+
 void cf_free(ClassFile *cf) {
     if (!cf) return;
     free(cf->fields);
@@ -834,6 +1041,10 @@ void cf_free(ClassFile *cf) {
     if (cf->methods) {
         for (uint16_t i = 0; i < cf->methods_count; i++) free(cf->methods[i].code);
         free(cf->methods);
+    }
+    if (cf->bootstraps) {
+        for (uint16_t i = 0; i < cf->bootstrap_count; i++) free(cf->bootstraps[i].args);
+        free(cf->bootstraps);
     }
     memset(cf, 0, sizeof(*cf));
 }

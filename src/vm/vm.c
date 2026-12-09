@@ -49,6 +49,7 @@ typedef struct {
     int sp;                    /* 操作数栈顶下标 */
     const MethodInfo *method;  /* 当前正在执行的方法元信息 */
     ClassFile *clazz;          /* 当前方法所属类 */
+    LoadedClass *owner;        /* clazz 对应的已加载类，invokedynamic 的调用点缓存挂在它身上 */
     const uint8_t *code;       /* 方法字节码起始指针 */
     uint32_t code_len;         /* 字节码长度 */
     uint32_t pc;               /* 程序计数器 */
@@ -66,6 +67,7 @@ typedef struct {
     uint8_t kind;
     uint16_t cp_index;    /* OBJ_STRING 的常量池下标，用于去重 */
     const char *text;     /* OBJ_STRING 的文本 */
+    int text_owned;       /* 1 表示 text 是 malloc 出来的（拼接结果），需要释放 */
     int32_t length;       /* 数组长度 */
     int32_t *ints;        /* OBJ_INT_ARRAY 的元素 */
     int32_t *refs;        /* OBJ_STRING_ARRAY 的元素：字符串句柄，-1 表示 null */
@@ -103,9 +105,12 @@ static int heap_alloc(Vm *vm, ObjKind kind) {
 
 static void heap_release(Vm *vm) {
     for (int i = 0; i < vm->heap_count; i++) {
+        if (vm->heap[i].text_owned) free((char *)vm->heap[i].text);
         free(vm->heap[i].ints);
         free(vm->heap[i].refs);
         free(vm->heap[i].slots);
+        vm->heap[i].text = NULL;
+        vm->heap[i].text_owned = 0;
         vm->heap[i].ints = NULL;
         vm->heap[i].refs = NULL;
         vm->heap[i].slots = NULL;
@@ -187,6 +192,293 @@ static const char *ref_full(ClassFile *cf, uint16_t index, const char **desc_out
 
 static const char *ref_name(ClassFile *cf, uint16_t index) {
     return ref_full(cf, index, NULL);
+}
+
+/* ---------------- invokedynamic 调用点 ---------------- */
+
+#define INDY_MAX_ARGS 32
+#define INDY_MAX_CONSTS 16
+
+/* HotSpot 把解析结果缓存在常量池项的 ConstantPoolCacheEntry 里：
+   引导方法只在第一次执行该 invokedynamic 时调用一次，之后直接调用目标。
+   这里按常量池下标缓存，数组挂在 LoadedClass 上，随类一起释放。 */
+struct CsgCallSite {
+    uint8_t state;                 /* INDY_LINK_NONE / OK / BAD */
+    uint8_t kind;                  /* INDY_KIND_* */
+    uint8_t arg_count;
+    char arg_kind[INDY_MAX_ARGS];  /* 'I' int，'Z' boolean，'S' String */
+    const char *recipe;            /* 指向常量池 UTF8，随类存活 */
+    uint16_t recipe_len;
+    const char *kconst[INDY_MAX_CONSTS]; /* recipe 里 \u0002 对应的常量 */
+    uint8_t kconst_count;
+};
+
+enum { INDY_LINK_NONE = 0, INDY_LINK_OK = 1, INDY_LINK_BAD = 2 };
+enum { INDY_KIND_CONCAT_CONST = 1, INDY_KIND_CONCAT = 2 };
+
+/* 分配一个由堆对象拥有的字符串（拼接结果每次都是新对象） */
+static int heap_new_string(Vm *vm, const char *text, size_t len) {
+    int h = heap_alloc(vm, OBJ_STRING);
+    if (h < 0) return -1;
+    char *copy = malloc(len + 1);
+    if (!copy) {
+        fprintf(stderr, "csgv: out of memory\n");
+        return -1;
+    }
+    if (len > 0 && text) memcpy(copy, text, len);
+    copy[len] = 0;
+    vm->heap[h].text = copy;
+    vm->heap[h].text_owned = 1;
+    return h;
+}
+
+/* 按调用点描述符取出参数类型；只接受 int/boolean/String */
+static int parse_indy_desc(const char *desc, char *kinds, int cap) {
+    if (!desc || desc[0] != '(') return -1;
+    const char *p = desc + 1;
+    int n = 0;
+    while (*p && *p != ')') {
+        if (n >= cap) return -1;
+        if (*p == 'I') {
+            kinds[n++] = 'I';
+            p++;
+        } else if (*p == 'Z') {
+            kinds[n++] = 'Z';
+            p++;
+        } else if (*p == 'L') {
+            const char *end = strchr(p, ';');
+            if (!end) return -1;
+            size_t len = (size_t)(end - p) + 1;
+            if (len != 18 || strncmp(p, "Ljava/lang/String;", 18) != 0) {
+                fprintf(stderr, "csgv: invokedynamic: unsupported parameter type %.*s\n",
+                        (int)len, p);
+                return -1;
+            }
+            kinds[n++] = 'S';
+            p = end + 1;
+        } else {
+            fprintf(stderr, "csgv: invokedynamic: unsupported parameter type '%c'\n", *p);
+            return -1;
+        }
+    }
+    if (*p != ')') return -1;
+    return n;
+}
+
+/* String.valueOf 的语义：int 十进制、boolean 小写字面量、null 是 "null" */
+static int append_value(Vm *vm, Buffer *out, const Value *v, char kind) {
+    char tmp[16];
+    if (kind == 'I' || kind == 'Z') {
+        int32_t x;
+        if (value_as_int(v, &x) != 0) return -1;
+        if (kind == 'Z') {
+            const char *s = x ? "true" : "false";
+            buf_bytes(out, (const uint8_t *)s, strlen(s));
+            return 0;
+        }
+        int n = snprintf(tmp, sizeof(tmp), "%d", x);
+        buf_bytes(out, (const uint8_t *)tmp, (size_t)n);
+        return 0;
+    }
+    const char *s = value_as_string(vm, v);
+    if (!s) return -1;
+    buf_bytes(out, (const uint8_t *)s, strlen(s));
+    return 0;
+}
+
+/* makeConcatWithConstants / makeConcat：用描述符 + recipe 建好调用点 */
+static int link_concat(ClassFile *cf, struct CsgCallSite *cs, const char *desc,
+                       const BootstrapMethod *bsm, const char *bsm_name) {
+    int argc = parse_indy_desc(desc, cs->arg_kind, INDY_MAX_ARGS);
+    if (argc < 0) return -1;
+    const char *ret = strchr(desc, ')');
+    if (!ret || strcmp(ret + 1, "Ljava/lang/String;") != 0) {
+        fprintf(stderr, "csgv: invokedynamic: %s must return String\n", bsm_name);
+        return -1;
+    }
+    cs->arg_count = (uint8_t)argc;
+
+    if (strcmp(bsm_name, "makeConcat") == 0) {
+        cs->kind = INDY_KIND_CONCAT;
+        return 0;
+    }
+    if (bsm->arg_count < 1) {
+        fprintf(stderr, "csgv: makeConcatWithConstants needs a recipe argument\n");
+        return -1;
+    }
+    uint16_t ridx = bsm->args[0];
+    if (ridx == 0 || ridx >= cf->cp_count || cf->cp[ridx].tag != 8) {
+        fprintf(stderr, "csgv: makeConcatWithConstants recipe is not a String constant\n");
+        return -1;
+    }
+    cs->recipe = cf_utf8(cf, cf->cp[ridx].u.class_ref.name_index);
+    if (!cs->recipe) return -1;
+    cs->recipe_len = cf->cp[cf->cp[ridx].u.class_ref.name_index].u.utf8.len;
+
+    int holes = 0;
+    int marks = 0;
+    for (uint16_t i = 0; i < cs->recipe_len; i++) {
+        unsigned char b = (unsigned char)cs->recipe[i];
+        if (b == 0x01) holes++;
+        else if (b == 0x02) marks++;
+    }
+    if (holes != argc) {
+        fprintf(stderr,
+                "csgv: invokedynamic: recipe has %d arguments, descriptor has %d\n",
+                holes, argc);
+        return -1;
+    }
+    if (marks != (int)bsm->arg_count - 1) {
+        fprintf(stderr,
+                "csgv: invokedynamic: recipe uses %d constants, bootstrap provides %d\n",
+                marks, (int)bsm->arg_count - 1);
+        return -1;
+    }
+    for (uint16_t i = 1; i < bsm->arg_count; i++) {
+        uint16_t ci = bsm->args[i];
+        if (ci == 0 || ci >= cf->cp_count) return -1;
+        CpEntry *ce = &cf->cp[ci];
+        if (ce->tag != 8) {
+            fprintf(stderr, "csgv: invokedynamic: unsupported bootstrap constant (tag %d)\n",
+                    ce->tag);
+            return -1;
+        }
+        cs->kconst[cs->kconst_count++] = cf_utf8(cf, ce->u.class_ref.name_index);
+    }
+    cs->kind = INDY_KIND_CONCAT_CONST;
+    return 0;
+}
+
+/* 解析一次并缓存：JPMS 的链接语义是「每个常量池项一次引导调用」 */
+static int indy_link(LoadedClass *lc, uint16_t cp_index,
+                     struct CsgCallSite **out) {
+    if (!lc) return -1;
+    ClassFile *cf = &lc->cf;
+    if (!lc->call_sites) {
+        lc->call_sites = calloc(cf->cp_count ? cf->cp_count : 1,
+                                sizeof(struct CsgCallSite));
+        if (!lc->call_sites) {
+            fprintf(stderr, "csgv: out of memory\n");
+            return -1;
+        }
+    }
+    struct CsgCallSite *cs = &lc->call_sites[cp_index];
+    if (cs->state == INDY_LINK_OK) {
+        *out = cs;
+        return 0;
+    }
+    if (cs->state == INDY_LINK_BAD) return -1;
+    cs->state = INDY_LINK_BAD; /* 链接失败不再重试，避免重复报错 */
+
+    if (cp_index == 0 || cp_index >= cf->cp_count) return -1;
+    CpEntry *e = &cf->cp[cp_index];
+    if (e->tag != 18) {
+        fprintf(stderr, "csgv: invokedynamic: bad constant pool entry\n");
+        return -1;
+    }
+    uint16_t nat = e->u.ref.name_and_type_index;
+    if (nat == 0 || nat >= cf->cp_count || cf->cp[nat].tag != 12) {
+        fprintf(stderr, "csgv: invokedynamic: bad name and type entry\n");
+        return -1;
+    }
+    const char *name = cf_utf8(cf, cf->cp[nat].u.nat.name_index);
+    const char *desc = cf_utf8(cf, cf->cp[nat].u.nat.desc_index);
+    if (!desc) {
+        fprintf(stderr, "csgv: invokedynamic: bad descriptor\n");
+        return -1;
+    }
+
+    const BootstrapMethod *bsm = cf_bootstrap(cf, e->u.ref.class_index);
+    if (!bsm) {
+        fprintf(stderr, "csgv: invokedynamic: missing BootstrapMethods entry %u\n",
+                e->u.ref.class_index);
+        return -1;
+    }
+    uint8_t handle_kind = 0;
+    uint16_t handle_ref = 0;
+    if (cf_method_handle(cf, bsm->method_ref, &handle_kind, &handle_ref) != 0) {
+        fprintf(stderr, "csgv: invokedynamic: bad bootstrap method handle\n");
+        return -1;
+    }
+    if (handle_kind != 6 /* REF_invokeStatic */) {
+        fprintf(stderr, "csgv: invokedynamic: bootstrap must be static (kind %u)\n",
+                handle_kind);
+        return -1;
+    }
+    const char *bdesc = NULL;
+    const char *bname = ref_full(cf, handle_ref, &bdesc);
+    const char *bowner = cf_ref_class_name(cf, handle_ref);
+    (void)bdesc;
+    if (!bname || !bowner) {
+        fprintf(stderr, "csgv: invokedynamic: bad bootstrap method reference\n");
+        return -1;
+    }
+
+    if (strcmp(bowner, "java/lang/invoke/StringConcatFactory") == 0 &&
+        (strcmp(bname, "makeConcatWithConstants") == 0 ||
+         strcmp(bname, "makeConcat") == 0)) {
+        if (link_concat(cf, cs, desc, bsm, bname) != 0) return -1;
+        cs->state = INDY_LINK_OK;
+        *out = cs;
+        return 0;
+    }
+    if (strcmp(bowner, "java/lang/invoke/LambdaMetafactory") == 0) {
+        fprintf(stderr, "csgv: lambda via %s.%s is not implemented yet\n", bowner, bname);
+        return -1;
+    }
+    fprintf(stderr, "csgv: unsupported bootstrap method %s.%s (invokedynamic %s)\n",
+            bowner, bname, name ? name : "?");
+    return -1;
+}
+
+/* 执行已链接的调用点：拼接出 String 并压栈 */
+static int indy_invoke(Vm *vm, Frame *f, struct CsgCallSite *cs) {
+    int argc = cs->arg_count;
+    if (argc > 0 && f->sp < argc) return -1;
+    Value argv[INDY_MAX_ARGS];
+    for (int i = argc - 1; i >= 0; i--) argv[i] = f->stack[--f->sp];
+
+    Buffer out;
+    buf_init(&out);
+    if (cs->kind == INDY_KIND_CONCAT) {
+        for (int i = 0; i < argc; i++) {
+            if (append_value(vm, &out, &argv[i], cs->arg_kind[i]) != 0) {
+                buf_free(&out);
+                return -1;
+            }
+        }
+    } else {
+        int arg = 0;
+        int konst = 0;
+        for (uint16_t i = 0; i < cs->recipe_len; i++) {
+            unsigned char b = (unsigned char)cs->recipe[i];
+            if (b == 0x01) {
+                if (arg >= argc ||
+                    append_value(vm, &out, &argv[arg], cs->arg_kind[arg]) != 0) {
+                    buf_free(&out);
+                    return -1;
+                }
+                arg++;
+            } else if (b == 0x02) {
+                if (konst >= cs->kconst_count) {
+                    buf_free(&out);
+                    return -1;
+                }
+                const char *s = cs->kconst[konst] ? cs->kconst[konst] : "";
+                konst++;
+                buf_bytes(&out, (const uint8_t *)s, strlen(s));
+            } else {
+                buf_u1(&out, b);
+            }
+        }
+    }
+
+    int h = heap_new_string(vm, out.data ? (const char *)out.data : "", out.len);
+    buf_free(&out);
+    if (h < 0) return -1;
+    if (f->sp >= STACK_CAP) return -1;
+    f->stack[f->sp++] = v_ref(h);
+    return 0;
 }
 
 static int desc_arg_count(const char *d) {
@@ -412,6 +704,7 @@ static int ensure_initialized(Vm *vm, LoadedClass *lc) {
         memset(&nf, 0, sizeof(nf));
         nf.method = clinit;
         nf.clazz = &lc->cf;
+        nf.owner = lc;
         nf.code = clinit->code;
         nf.code_len = clinit->code_len;
         nf.pc = 0;
@@ -817,6 +1110,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 nf.sp = 0;
                 nf.method = callee;
                 nf.clazz = &lc->cf;
+                nf.owner = lc;
                 nf.code = callee->code;
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
@@ -861,6 +1155,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 nf.sp = 0;
                 nf.method = callee;
                 nf.clazz = &lc->cf;
+                nf.owner = lc;
                 nf.code = callee->code;
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
@@ -899,10 +1194,25 @@ static int exec_loop(Vm *vm, int min_frames) {
                 nf.sp = 0;
                 nf.method = callee;
                 nf.clazz = &lc->cf;
+                nf.owner = lc;
                 nf.code = callee->code;
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
                 vm->frames[vm->frame_count++] = nf;
+                break;
+            }
+            case 0xba: { /* invokedynamic */
+                if (f->pc + 4 > f->code_len || !f->clazz) return -1;
+                uint16_t idx = rd_u2(f->code + f->pc);
+                /* JVMS 6.5：后两个字节必须为 0，留给将来使用 */
+                if (f->code[f->pc + 2] != 0 || f->code[f->pc + 3] != 0) {
+                    fprintf(stderr, "csgv: invokedynamic: nonzero reserved bytes\n");
+                    return -1;
+                }
+                f->pc += 4;
+                struct CsgCallSite *cs = NULL;
+                if (indy_link(f->owner, idx, &cs) != 0) return -1;
+                if (indy_invoke(vm, f, cs) != 0) return -1;
                 break;
             }
             case 0xac:   /* ireturn */
@@ -1201,6 +1511,7 @@ int vm_run_class(const char *classpath, const char *entry, int trace) {
     Frame *root = &vm.frames[0];
     root->method = m;
     root->clazz = &main_lc->cf;
+    root->owner = main_lc;
     root->code = m->code;
     root->code_len = m->code_len;
     root->pc = 0;
