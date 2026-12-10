@@ -120,6 +120,7 @@ static const char *type_descriptor(IrType type, const char *class_name) {
         case TY_BYTE_ARRAY: return "[B";
         case TY_CHAR_ARRAY: return "[C";
         case TY_SHORT_ARRAY: return "[S";
+        case TY_LONG_ARRAY: return "[J";
         case TY_INT_ARRAY2: return "[[I";
         case TY_BYTE_ARRAY2: return "[[B";
         case TY_CHAR_ARRAY2: return "[[C";
@@ -375,6 +376,7 @@ static void new_array_cb(void *ctx, Buffer *code, IrType elem_type, int dims) {
     uint8_t atype = 0;
     switch (elem_type) {
         case TY_INT: atype = 10; break;   /* T_INT */
+        case TY_LONG: atype = 11; break;  /* T_LONG */
         case TY_BYTE: atype = 8; break;   /* T_BYTE */
         case TY_CHAR: atype = 5; break;   /* T_CHAR */
         case TY_SHORT: atype = 9; break;  /* T_SHORT */

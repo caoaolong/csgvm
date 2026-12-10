@@ -107,6 +107,8 @@ static VType ir_to_vt(SmtCp *cp, IrType t) {
             return vt_obj(cp->ensure_class(cp, "[C"));
         case TY_SHORT_ARRAY:
             return vt_obj(cp->ensure_class(cp, "[S"));
+        case TY_LONG_ARRAY:
+            return vt_obj(cp->ensure_class(cp, "[J"));
         case TY_STRING_ARRAY:
             return vt_obj(cp->ensure_class(cp, "[Ljava/lang/String;"));
         case TY_INT_ARRAY2:
@@ -396,11 +398,11 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
         case 0x1a: case 0x1b: case 0x1c: case 0x1d:
         case 0x1e: case 0x1f: case 0x20: case 0x21:
         case 0x2a: case 0x2b: case 0x2c: case 0x2d:
-        case 0x2e: case 0x32: case 0x33: case 0x34: case 0x35:
+        case 0x2e: case 0x2f: case 0x32: case 0x33: case 0x34: case 0x35:
         case 0x3b: case 0x3c: case 0x3d: case 0x3e:
         case 0x3f: case 0x40: case 0x41: case 0x42:
         case 0x4b: case 0x4c: case 0x4d: case 0x4e:
-        case 0x4f: case 0x53: case 0x54: case 0x55: case 0x56:
+        case 0x4f: case 0x50: case 0x53: case 0x54: case 0x55: case 0x56:
         case 0x57: case 0x59:
         case 0x60: case 0x61: case 0x64: case 0x65: case 0x68: case 0x69:
         case 0x6c: case 0x6d: case 0x70: case 0x71: case 0x74: case 0x75:
@@ -607,6 +609,10 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (pop_expect(fr, VT_INT) != 0) return -1;
             if (pop_expect(fr, VT_OBJECT) != 0) return -1;
             return push(fr, vt_int());
+        case 0x2f: /* laload */
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            return push_long(fr);
         case 0x32: { /* aaload */
             if (pop_expect(fr, VT_INT) != 0) return -1;
             if (pop(fr, &tmp) != 0) return -1;
@@ -672,6 +678,11 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
         case 0x55: /* castore */
         case 0x56: /* sastore */
             if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            return 0;
+        case 0x50: /* lastore */
+            if (pop_long(fr) != 0) return -1;
             if (pop_expect(fr, VT_INT) != 0) return -1;
             if (pop_expect(fr, VT_OBJECT) != 0) return -1;
             return 0;
@@ -890,6 +901,7 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (atype == 8) aname = "[B";
             else if (atype == 5) aname = "[C";
             else if (atype == 9) aname = "[S";
+            else if (atype == 11) aname = "[J";
             else if (atype != 10) return -1;
             return push(fr, vt_obj(cp->ensure_class(cp, aname)));
         }

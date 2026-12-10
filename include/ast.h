@@ -46,7 +46,8 @@ typedef enum {
     AST_TY_CHAR_ARRAY2,
     AST_TY_SHORT_ARRAY2,
     AST_TY_STRING_ARRAY2,
-    AST_TY_LONG
+    AST_TY_LONG,
+    AST_TY_LONG_ARRAY
 } AstType;
 
 /* 源码级类型：种类 + 类名。
@@ -74,7 +75,8 @@ static inline AstTypeRef ast_ty_object(const char *cls) {
 static inline int ast_ty_is_array(AstTypeRef t) {
     return t.kind == AST_TY_INT_ARRAY || t.kind == AST_TY_STRING_ARRAY ||
            t.kind == AST_TY_BYTE_ARRAY || t.kind == AST_TY_CHAR_ARRAY ||
-           t.kind == AST_TY_SHORT_ARRAY || t.kind == AST_TY_INT_ARRAY2 ||
+           t.kind == AST_TY_SHORT_ARRAY || t.kind == AST_TY_LONG_ARRAY ||
+           t.kind == AST_TY_INT_ARRAY2 ||
            t.kind == AST_TY_BYTE_ARRAY2 || t.kind == AST_TY_CHAR_ARRAY2 ||
            t.kind == AST_TY_SHORT_ARRAY2 || t.kind == AST_TY_STRING_ARRAY2;
 }
@@ -86,6 +88,7 @@ static inline AstTypeRef ast_ty_element(AstTypeRef t) {
     if (t.kind == AST_TY_CHAR_ARRAY2) return ast_ty_builtin(AST_TY_CHAR_ARRAY);
     if (t.kind == AST_TY_SHORT_ARRAY2) return ast_ty_builtin(AST_TY_SHORT_ARRAY);
     if (t.kind == AST_TY_STRING_ARRAY2) return ast_ty_builtin(AST_TY_STRING_ARRAY);
+    if (t.kind == AST_TY_LONG_ARRAY) return ast_ty_builtin(AST_TY_LONG);
     if (t.kind == AST_TY_INT_ARRAY || t.kind == AST_TY_BYTE_ARRAY ||
         t.kind == AST_TY_CHAR_ARRAY || t.kind == AST_TY_SHORT_ARRAY) {
         return ast_ty_builtin(AST_TY_INT);

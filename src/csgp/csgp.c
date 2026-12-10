@@ -118,6 +118,7 @@ static const char *opcode_name(uint8_t op) {
         case 0x2c: return "aload_2";
         case 0x2d: return "aload_3";
         case 0x2e: return "iaload";
+        case 0x2f: return "laload";
         case 0x32: return "aaload";
         case 0x36: return "istore";
         case 0x37: return "lstore";
@@ -135,6 +136,7 @@ static const char *opcode_name(uint8_t op) {
         case 0x4d: return "astore_2";
         case 0x4e: return "astore_3";
         case 0x4f: return "iastore";
+        case 0x50: return "lastore";
         case 0x53: return "aastore";
         case 0x33: return "baload";
         case 0x34: return "caload";

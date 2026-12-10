@@ -10,6 +10,7 @@ static const char *type_name(AstTypeRef t) {
         case AST_TY_VOID:         return "void";
         case AST_TY_INT:          return "int";
         case AST_TY_LONG:         return "long";
+        case AST_TY_LONG_ARRAY:   return "long[]";
         case AST_TY_STRING:       return "String";
         case AST_TY_STRING_ARRAY: return "String[]";
         case AST_TY_INT_ARRAY:    return "int[]";

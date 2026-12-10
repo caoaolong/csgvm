@@ -252,12 +252,13 @@ static AstExpr *parse_primary(Parser *ps) {
         }
         AstTypeRef elem = ast_ty_builtin(AST_TY_VOID);
         if (accept(ps, "int")) elem = ast_ty_builtin(AST_TY_INT);
+        else if (accept(ps, "long")) elem = ast_ty_builtin(AST_TY_LONG);
         else if (accept(ps, "byte")) elem = ast_ty_builtin(AST_TY_BYTE);
         else if (accept(ps, "char")) elem = ast_ty_builtin(AST_TY_CHAR);
         else if (accept(ps, "short")) elem = ast_ty_builtin(AST_TY_SHORT);
         else if (accept(ps, "String")) elem = ast_ty_builtin(AST_TY_STRING);
         else {
-            fail(ps, "array element type must be int, byte, char, short, or String");
+            fail(ps, "array element type must be int, long, byte, char, short, or String");
             return NULL;
         }
         if (!accept(ps, "[")) {
@@ -272,6 +273,10 @@ static AstExpr *parse_primary(Parser *ps) {
         }
         AstExpr *size2 = NULL;
         if (accept(ps, "[")) {
+            if (elem.kind == AST_TY_LONG) {
+                fail(ps, "long[][] not supported");
+                return NULL;
+            }
             if (accept(ps, "]")) {
                 fail(ps, "jagged array creation not supported");
                 return NULL;
@@ -1364,8 +1369,13 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
     }
     if (accept(ps, "long")) {
         if (accept(ps, "[")) {
-            fail(ps, "long array not supported");
-            return 0;
+            if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
+            if (accept(ps, "[")) {
+                fail(ps, "long[][] not supported");
+                return 0;
+            }
+            *out = ast_ty_builtin(AST_TY_LONG_ARRAY);
+            return 1;
         }
         *out = ast_ty_builtin(AST_TY_LONG);
         return 1;

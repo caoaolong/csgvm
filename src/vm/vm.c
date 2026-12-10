@@ -113,6 +113,7 @@ typedef enum {
     OBJ_BYTE_ARRAY,
     OBJ_CHAR_ARRAY,
     OBJ_SHORT_ARRAY,
+    OBJ_LONG_ARRAY,
     OBJ_STRING_ARRAY,
     OBJ_REF_ARRAY,        /* 二维外层等：refs[] 存子数组句柄 */
     OBJ_INSTANCE
@@ -120,7 +121,8 @@ typedef enum {
 
 static int obj_is_prim_array(uint8_t kind) {
     return kind == OBJ_INT_ARRAY || kind == OBJ_BYTE_ARRAY ||
-           kind == OBJ_CHAR_ARRAY || kind == OBJ_SHORT_ARRAY;
+           kind == OBJ_CHAR_ARRAY || kind == OBJ_SHORT_ARRAY ||
+           kind == OBJ_LONG_ARRAY;
 }
 
 static int obj_is_ref_array(uint8_t kind) {
@@ -134,6 +136,7 @@ typedef struct {
     int text_owned;       /* 1 表示 text 是 malloc 出来的（拼接结果），需要释放 */
     int32_t length;       /* 数组长度 */
     int32_t *ints;        /* 基本类型数组元素（int/byte/char/short，窄类型按槽存扩展值） */
+    int64_t *longs;       /* OBJ_LONG_ARRAY */
     int32_t *refs;        /* OBJ_STRING_ARRAY / OBJ_REF_ARRAY：句柄，-1 表示 null */
     uint8_t elem_kind;    /* OBJ_REF_ARRAY：子元素期望的 ObjKind */
     LoadedClass *inst_class; /* OBJ_INSTANCE 所属类 */
@@ -172,11 +175,13 @@ static void heap_release(Vm *vm) {
     for (int i = 0; i < vm->heap_count; i++) {
         if (vm->heap[i].text_owned) free((char *)vm->heap[i].text);
         free(vm->heap[i].ints);
+        free(vm->heap[i].longs);
         free(vm->heap[i].refs);
         free(vm->heap[i].slots);
         vm->heap[i].text = NULL;
         vm->heap[i].text_owned = 0;
         vm->heap[i].ints = NULL;
+        vm->heap[i].longs = NULL;
         vm->heap[i].refs = NULL;
         vm->heap[i].slots = NULL;
         vm->heap[i].inst_class = NULL;
@@ -1281,6 +1286,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = f->locals[op - 0x2a];
                 break;
             case 0x2e: /* iaload */
+            case 0x2f: /* laload */
             case 0x33: /* baload */
             case 0x34: /* caload */
             case 0x35: /* saload */
@@ -1308,7 +1314,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 } else {
                     ObjKind want = OBJ_INT_ARRAY;
                     const char *what = "iaload";
-                    if (op == 0x33) { want = OBJ_BYTE_ARRAY; what = "baload"; }
+                    if (op == 0x2f) { want = OBJ_LONG_ARRAY; what = "laload"; }
+                    else if (op == 0x33) { want = OBJ_BYTE_ARRAY; what = "baload"; }
                     else if (op == 0x34) { want = OBJ_CHAR_ARRAY; what = "caload"; }
                     else if (op == 0x35) { want = OBJ_SHORT_ARRAY; what = "saload"; }
                     o = array_of(vm, &av, want, what);
@@ -1321,6 +1328,9 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (op == 0x32) {
                     int32_t handle = o->refs[index];
                     f->stack[f->sp++] = handle < 0 ? v_null() : v_ref(handle);
+                } else if (op == 0x2f) {
+                    if (!o->longs) return -1;
+                    if (push_long(f, o->longs[index]) != 0) return -1;
                 } else {
                     int32_t x = o->ints[index];
                     if (op == 0x33) x = (int32_t)(int8_t)x;
@@ -1378,12 +1388,21 @@ static int exec_loop(Vm *vm, int min_frames) {
                 break;
             }
             case 0x4f: /* iastore */
+            case 0x50: /* lastore */
             case 0x54: /* bastore */
             case 0x55: /* castore */
             case 0x56: /* sastore */
             case 0x53: { /* aastore */
-                if (f->sp < 3) return -1;
-                Value val = f->stack[--f->sp];
+                int64_t lval = 0;
+                Value val;
+                memset(&val, 0, sizeof(val));
+                if (op == 0x50) {
+                    if (pop_long(f, &lval) != 0) return -1;
+                } else {
+                    if (f->sp < 1) return -1;
+                    val = f->stack[--f->sp];
+                }
+                if (f->sp < 2) return -1;
                 Value iv = f->stack[--f->sp];
                 Value av = f->stack[--f->sp];
                 int32_t index;
@@ -1406,7 +1425,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 } else {
                     ObjKind want = OBJ_INT_ARRAY;
                     const char *what = "iastore";
-                    if (op == 0x54) { want = OBJ_BYTE_ARRAY; what = "bastore"; }
+                    if (op == 0x50) { want = OBJ_LONG_ARRAY; what = "lastore"; }
+                    else if (op == 0x54) { want = OBJ_BYTE_ARRAY; what = "bastore"; }
                     else if (op == 0x55) { want = OBJ_CHAR_ARRAY; what = "castore"; }
                     else if (op == 0x56) { want = OBJ_SHORT_ARRAY; what = "sastore"; }
                     o = array_of(vm, &av, want, what);
@@ -1438,6 +1458,9 @@ static int exec_loop(Vm *vm, int min_frames) {
                         }
                         o->refs[index] = val.data;
                     }
+                } else if (op == 0x50) {
+                    if (!o->longs) return -1;
+                    o->longs[index] = lval;
                 } else {
                     int32_t x;
                     if (value_as_int(&val, &x)) return -1;
@@ -2251,13 +2274,14 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = v_ref(h);
                 break;
             }
-            case 0xbc: { /* newarray：int/byte/char/short */
+            case 0xbc: { /* newarray：int/long/byte/char/short */
                 if (f->pc + 1 > f->code_len || f->sp < 1) return -1;
                 uint8_t atype = f->code[f->pc++];
                 int32_t len;
                 if (value_as_int(&f->stack[f->sp - 1], &len)) return -1;
                 ObjKind kind = OBJ_FREE;
                 if (atype == 10) kind = OBJ_INT_ARRAY;
+                else if (atype == 11) kind = OBJ_LONG_ARRAY;
                 else if (atype == 8) kind = OBJ_BYTE_ARRAY;
                 else if (atype == 5) kind = OBJ_CHAR_ARRAY;
                 else if (atype == 9) kind = OBJ_SHORT_ARRAY;
@@ -2272,10 +2296,20 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int h = heap_alloc(vm, kind);
                 if (h < 0) return -1;
                 vm->heap[h].length = len;
-                vm->heap[h].ints = calloc((size_t)(len > 0 ? len : 1), sizeof(int32_t));
-                if (!vm->heap[h].ints) {
-                    fprintf(stderr, "csgv: out of memory\n");
-                    return -1;
+                if (kind == OBJ_LONG_ARRAY) {
+                    vm->heap[h].longs =
+                        calloc((size_t)(len > 0 ? len : 1), sizeof(int64_t));
+                    if (!vm->heap[h].longs) {
+                        fprintf(stderr, "csgv: out of memory\n");
+                        return -1;
+                    }
+                } else {
+                    vm->heap[h].ints =
+                        calloc((size_t)(len > 0 ? len : 1), sizeof(int32_t));
+                    if (!vm->heap[h].ints) {
+                        fprintf(stderr, "csgv: out of memory\n");
+                        return -1;
+                    }
                 }
                 f->sp--;
                 f->stack[f->sp++] = v_ref(h);
@@ -2485,9 +2519,18 @@ static void init_root_params(Vm *vm, Frame *f, const MethodInfo *m, ClassFile *c
             else if (elem == 'B') kind = OBJ_BYTE_ARRAY;
             else if (elem == 'C') kind = OBJ_CHAR_ARRAY;
             else if (elem == 'S') kind = OBJ_SHORT_ARRAY;
+            else if (elem == 'J') kind = OBJ_LONG_ARRAY;
             int h = heap_alloc(vm, kind);
             if (h < 0) { f->locals[slot++] = v_null(); continue; }
             vm->heap[h].length = 0;
+            if (kind == OBJ_LONG_ARRAY) {
+                vm->heap[h].longs = calloc(1, sizeof(int64_t));
+                if (!vm->heap[h].longs) {
+                    fprintf(stderr, "csgv: out of memory\n");
+                    f->locals[slot++] = v_null();
+                    continue;
+                }
+            }
             f->locals[slot++] = v_ref(h);
         } else {
             f->locals[slot++] = is_ref ? v_null() : v_int(0);

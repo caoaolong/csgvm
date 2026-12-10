@@ -359,6 +359,7 @@ static const char *ty_desc(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_BYTE_ARRAY: return "[B";
         case AST_TY_CHAR_ARRAY: return "[C";
         case AST_TY_SHORT_ARRAY: return "[S";
+        case AST_TY_LONG_ARRAY: return "[J";
         case AST_TY_STRING_ARRAY: return "[Ljava/lang/String;";
         case AST_TY_INT_ARRAY2: return "[[I";
         case AST_TY_BYTE_ARRAY2: return "[[B";
@@ -687,6 +688,7 @@ static const char *ty_display(AstTypeRef t) {
         case AST_TY_BYTE_ARRAY: return "byte[]";
         case AST_TY_CHAR_ARRAY: return "char[]";
         case AST_TY_SHORT_ARRAY: return "short[]";
+        case AST_TY_LONG_ARRAY: return "long[]";
         case AST_TY_STRING_ARRAY: return "String[]";
         case AST_TY_INT_ARRAY2: return "int[][]";
         case AST_TY_BYTE_ARRAY2: return "byte[][]";
@@ -1145,6 +1147,7 @@ static AstTypeRef ty_from_desc(Sema *S, const char *desc) {
     if (*p == '[' && p[1] == 'B') return ast_ty_builtin(AST_TY_BYTE_ARRAY);
     if (*p == '[' && p[1] == 'C') return ast_ty_builtin(AST_TY_CHAR_ARRAY);
     if (*p == '[' && p[1] == 'S') return ast_ty_builtin(AST_TY_SHORT_ARRAY);
+    if (*p == '[' && p[1] == 'J') return ast_ty_builtin(AST_TY_LONG_ARRAY);
     if (*p == '[' && p[1] == 'L') return ast_ty_builtin(AST_TY_STRING_ARRAY);
     if (*p == 'L') {
         if (strncmp(p, "Ljava/lang/String;", 18) == 0) {
@@ -2278,6 +2281,13 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             switch (e->u.new_array.elem_type.kind) {
                 case AST_TY_INT:
                     e->ty = ast_ty_builtin(is2 ? AST_TY_INT_ARRAY2 : AST_TY_INT_ARRAY);
+                    break;
+                case AST_TY_LONG:
+                    if (is2) {
+                        fail_at(S, e->line, e->col, "long[][] not supported");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    e->ty = ast_ty_builtin(AST_TY_LONG_ARRAY);
                     break;
                 case AST_TY_BYTE:
                     e->ty = ast_ty_builtin(is2 ? AST_TY_BYTE_ARRAY2 : AST_TY_BYTE_ARRAY);

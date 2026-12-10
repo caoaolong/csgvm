@@ -125,6 +125,7 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
             }
             switch (e->u.new_array.elem_type) {
                 case TY_INT: return TY_INT_ARRAY;
+                case TY_LONG: return TY_LONG_ARRAY;
                 case TY_BYTE: return TY_BYTE_ARRAY;
                 case TY_CHAR: return TY_CHAR_ARRAY;
                 case TY_SHORT: return TY_SHORT_ARRAY;
@@ -153,6 +154,7 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     if (*p == '[' && p[1] == 'B') return TY_BYTE_ARRAY;
                     if (*p == '[' && p[1] == 'C') return TY_CHAR_ARRAY;
                     if (*p == '[' && p[1] == 'S') return TY_SHORT_ARRAY;
+                    if (*p == '[' && p[1] == 'J') return TY_LONG_ARRAY;
                     if (*p == '[' && p[1] == 'L') return TY_STRING_ARRAY;
                     if (*p == 'L' && strncmp(p, "Ljava/lang/String;", 18) == 0)
                         return TY_STRING;
@@ -200,6 +202,12 @@ static const char *field_desc(const IrProgram *program, IrType type) {
         case TY_LONG: return "J";
         case TY_BOOL: return "Z";
         case TY_STRING: return "Ljava/lang/String;";
+        case TY_INT_ARRAY: return "[I";
+        case TY_LONG_ARRAY: return "[J";
+        case TY_BYTE_ARRAY: return "[B";
+        case TY_CHAR_ARRAY: return "[C";
+        case TY_SHORT_ARRAY: return "[S";
+        case TY_STRING_ARRAY: return "[Ljava/lang/String;";
         case TY_OBJECT: {
             static char buf[128];
             if (!program || !program->class_name) return "Ljava/lang/Object;";
@@ -327,7 +335,13 @@ int cg_expr_stack(const IrExpr *e) {
             int base = cg_expr_stack(e->u.at.array);
             int nested = base + cg_expr_stack(e->u.at.index);
             if (nested > 255) nested = 255;
-            return base > nested ? base : nested;
+            int out = nested > base ? nested : base;
+            /* long[] 元素结果占 2 槽 */
+            if (e->u.at.array && e->u.at.array->kind == EX_LOCAL &&
+                e->u.at.array->local_type == TY_LONG_ARRAY && out < 2) {
+                out = 2;
+            }
+            return out;
         }
         case EX_ARRAY_LENGTH:
             return cg_expr_stack(e->u.operand);
@@ -915,6 +929,7 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             emit_expr(e->u.at.index, code, env, method);
             uint8_t op = 0x32; /* aaload：引用数组 / 二维外层 */
             if (arr == TY_INT_ARRAY) op = 0x2e;
+            else if (arr == TY_LONG_ARRAY) op = 0x2f; /* laload */
             else if (arr == TY_BYTE_ARRAY) op = 0x33;
             else if (arr == TY_CHAR_ARRAY) op = 0x34;
             else if (arr == TY_SHORT_ARRAY) op = 0x35;
@@ -1347,6 +1362,7 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             emit_expr(s->expr, code, env, method);
             uint8_t op = 0x53; /* aastore */
             if (store_arr == TY_INT_ARRAY) op = 0x4f;
+            else if (store_arr == TY_LONG_ARRAY) op = 0x50; /* lastore */
             else if (store_arr == TY_BYTE_ARRAY) op = 0x54;
             else if (store_arr == TY_CHAR_ARRAY) op = 0x55;
             else if (store_arr == TY_SHORT_ARRAY) op = 0x56;
@@ -1355,7 +1371,9 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
         }
         case ST_EXPR: {
             emit_expr(s->expr, code, env, method);
-            if (cg_expr_type(s->expr, env->program, method) != TY_VOID) buf_u1(code, 0x57);
+            IrType rt = cg_expr_type(s->expr, env->program, method);
+            if (rt == TY_VOID) break;
+            buf_u1(code, rt == TY_LONG ? 0x58 : 0x57); /* pop2 / pop */
             break;
         }
         case ST_SWITCH:

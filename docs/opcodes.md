@@ -58,16 +58,18 @@ VM 用统一的 `Value`（`int` / `long` / `ref` / `null` / `TOP`）表示槽位
 | Opcode | 助记符 | 说明 |
 |--------|--------|------|
 | `0x2e` | iaload | 弹出下标与数组引用；越界、null、非对应数组 kind 均报错 |
+| `0x2f` | laload | `long[]`；压入类别 2（值 + TOP） |
 | `0x33` | baload | `byte[]`；有符号扩展为 int |
 | `0x34` | caload | `char[]`；零扩展为 int |
 | `0x35` | saload | `short[]`；有符号扩展为 int |
 | `0x32` | aaload | 仅 `String[]`；元素为空槽时压入 null |
 | `0x4f` | iastore | 同上，写入方向 |
+| `0x50` | lastore | `long[]` 写入 |
 | `0x54` | bastore | 截断为 `int8` |
 | `0x55` | castore | 截断为 `uint16` |
 | `0x56` | sastore | 截断为 `int16` |
 | `0x53` | aastore | 元素必须是 String 或 null，否则报错 |
-| `0xbc` | newarray | `atype`：5=char、8=byte、9=short、10=int；负长度报错 |
+| `0xbc` | newarray | `atype`：5=char、8=byte、9=short、10=int、11=long；负长度报错 |
 | `0xbd` | anewarray | 只接受 `java/lang/String` |
 | `0xc5` | multianewarray | 矩形二维：`new T[m][n]`；常量池为 `[[I` 等；`dimensions=2` |
 | `0xbe` | arraylength | null 或非数组报错，不再压回数组引用 |
@@ -99,7 +101,7 @@ VM 用统一的 `Value`（`int` / `long` / `ref` / `null` / `TOP`）表示槽位
 | `0x94` | lcmp | 压入 -1/0/1，再接 `if*` |
 | `0xad` | lreturn | 返回 long |
 
-源语言：`long` 局部/参数/返回/字段；字面量须带 `L`/`l`；与 `int` 混用须显式强转。不做 `long[]`、不做 long 参与字符串拼接。
+源语言：`long` 局部/参数/返回/字段与一维 `long[]`；字面量须带 `L`/`l`；与 `int` 混用须显式强转。不做 `long[][]`、不做 long 参与字符串拼接。
 | `0x78` | ishl | 左移；移位量取低 5 位 |
 | `0x7a` | ishr | 算术右移；移位量取低 5 位 |
 | `0x7c` | iushr | 逻辑右移；移位量取低 5 位 |
@@ -374,7 +376,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 | 范围 | 说明 |
 |------|------|
-| `float` / `double` 与部分 long 数组族 | `0x0b`–`0x0f`、`0x17`–`0x18`、`0x22`–`0x29`、`0x2f`–`0x31`、`0x38`–`0x39`、`0x43`–`0x4a`、`0x50`–`0x52`、`0x62`–`0x63`、`0x66`–`0x67`、`0x6a`–`0x6b`、`0x6e`–`0x6f`、`0x72`–`0x73`、`0x76`–`0x77`、`0x86`–`0x93`、`0x95`–`0x98`、`0xae`–`0xaf`；`long[]` 的 `laload`/`lastore`/`newarray` 亦未做 |
+| `float` / `double` 与 `long[][]` | `0x0b`–`0x0f`、`0x17`–`0x18`、`0x22`–`0x29`、`0x30`–`0x31`、`0x38`–`0x39`、`0x43`–`0x4a`、`0x51`–`0x52`、`0x62`–`0x63`、`0x66`–`0x67`、`0x6a`–`0x6b`、`0x6e`–`0x6f`、`0x72`–`0x73`、`0x76`–`0x77`、`0x86`–`0x93`、`0x95`–`0x98`、`0xae`–`0xaf`；二维 `long` 数组未做 |
 | `0xc4` | wide：超过 255 的局部变量槽 |
 | `0xc2`、`0xc3` | monitorenter / monitorexit：synchronized |
 | `0xc8`、`0xc9` | goto_w / jsr_w：超长跳转 |
