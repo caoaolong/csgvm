@@ -104,6 +104,7 @@ static const char *opcode_name(uint8_t op) {
         case 0xb8: return "invokestatic";
         case 0xbc: return "newarray";
         case 0xbd: return "anewarray";
+        case 0xc5: return "multianewarray";
         case 0xbe: return "arraylength";
         case 0xc0: return "checkcast";
         case 0xc1: return "instanceof";
@@ -125,6 +126,8 @@ static int operand_len(uint8_t op) {
         case 0xb7: case 0xb8: case 0xbb: case 0xbd:
         case 0xc0: case 0xc1: case 0xc6: case 0xc7:
             return 2;
+        case 0xc5:
+            return 3; /* index + dimensions */
         default:
             return 0;
     }

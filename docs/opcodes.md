@@ -5,7 +5,7 @@
 - 执行：[`src/vm/vm.c`](../src/vm/vm.c) 的 `exec_loop`
 - 产出：[`src/compiler/codegen.c`](../src/compiler/codegen.c) 与 [`src/classfile/classfile.c`](../src/classfile/classfile.c)
 
-统计：JVMS 定义 **202 条**，本 VM 实现 **103 条**，其中 csgc 会产出含引用比较、try/catch/finally/throw、位运算、窄整数数组在内的常用子集（`nop` 与「读 javac 产物必需」那批不产出）。
+统计：JVMS 定义 **202 条**，本 VM 实现 **104 条**，其中 csgc 会产出含引用比较、try/catch/finally/throw、位运算、窄/二维数组在内的常用子集（`nop` 与「读 javac 产物必需」那批不产出）。
 csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.length`、字符串拼接、继承与虚分派、`super` 调用、构造器链、接口与默认方法（`invokeinterface`）、`I.super.m()` 与接口私有方法一类程序；剩余差异见「未实现」。
 
 ---
@@ -63,11 +63,12 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 | `0x53` | aastore | 元素必须是 String 或 null，否则报错 |
 | `0xbc` | newarray | `atype`：5=char、8=byte、9=short、10=int；负长度报错 |
 | `0xbd` | anewarray | 只接受 `java/lang/String` |
+| `0xc5` | multianewarray | 矩形二维：`new T[m][n]`；常量池为 `[[I` 等；`dimensions=2` |
 | `0xbe` | arraylength | null 或非数组报错，不再压回数组引用 |
 | `0xc0` | checkcast | 引用向下转型；`null` 通过；失败 `stderr` 终止 |
 | `0xc1` | instanceof | 弹出引用、压入 int；`null` 为 0；目标含 `Object`/`String` 特判 |
 
-数组对象落在 VM 堆表（`int[]`/`byte[]`/`char[]`/`short[]`/`String[]`）；栈上窄整数元素一律按 int。没有多维数组。
+数组对象落在 VM 堆表（一维基本/String 数组 + 二维外层 `OBJ_REF_ARRAY`）；栈上窄整数元素一律按 int。支持矩形二维，无锯齿创建与三维。
 
 ### 整数运算
 
@@ -348,12 +349,6 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 ## 二、未实现
 
 按「读 javac 产物还缺什么」到「语言能力扩展」排序。
-
-### T2 语言能力扩展
-
-| Opcode | 助记符 | 缺失后果 |
-|--------|--------|----------|
-| `0xc5` | multianewarray | 没有多维数组 |
 
 ### T3 其它（暂时不影响本课程用例）
 

@@ -19,8 +19,8 @@ typedef struct {
     /* invokeinterface：count 是参数个数+1（含接收者的局部变量槽数） */
     void (*invoke_interface)(void *ctx, Buffer *code, const char *owner,
                              const char *name, const char *desc, int count);
-    /* 分配数组：int 元素用 newarray，String 元素需要常量池 class 引用 */
-    void (*new_array)(void *ctx, Buffer *code, IrType elem_type);
+    /* 分配数组：dims=1 用 newarray/anewarray；dims=2 用 multianewarray */
+    void (*new_array)(void *ctx, Buffer *code, IrType elem_type, int dims);
     void (*getstatic_field)(void *ctx, Buffer *code, const char *owner,
                             const char *name, const char *desc);
     void (*putstatic_field)(void *ctx, Buffer *code, const char *owner,

@@ -97,6 +97,16 @@ static VType ir_to_vt(SmtCp *cp, IrType t) {
             return vt_obj(cp->ensure_class(cp, "[S"));
         case TY_STRING_ARRAY:
             return vt_obj(cp->ensure_class(cp, "[Ljava/lang/String;"));
+        case TY_INT_ARRAY2:
+            return vt_obj(cp->ensure_class(cp, "[[I"));
+        case TY_BYTE_ARRAY2:
+            return vt_obj(cp->ensure_class(cp, "[[B"));
+        case TY_CHAR_ARRAY2:
+            return vt_obj(cp->ensure_class(cp, "[[C"));
+        case TY_SHORT_ARRAY2:
+            return vt_obj(cp->ensure_class(cp, "[[S"));
+        case TY_STRING_ARRAY2:
+            return vt_obj(cp->ensure_class(cp, "[[Ljava/lang/String;"));
         case TY_OBJECT:
             if (cp->this_class && cp->this_class[0]) {
                 return vt_obj(cp->ensure_class(cp, cp->this_class));
@@ -347,6 +357,8 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
             return 2;
         case 0x13:   /* ldc_w */
             return 3;
+        case 0xc5:   /* multianewarray：index + dimensions */
+            return 4;
         case 0x11: case 0x99: case 0x9a:
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
         case 0xa5: case 0xa6:
@@ -522,11 +534,32 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (pop_expect(fr, VT_INT) != 0) return -1;
             if (pop_expect(fr, VT_OBJECT) != 0) return -1;
             return push(fr, vt_int());
-        case 0x32: /* aaload */
+        case 0x32: { /* aaload */
             if (pop_expect(fr, VT_INT) != 0) return -1;
             if (pop(fr, &tmp) != 0) return -1;
             if (tmp.tag != VT_OBJECT && tmp.tag != VT_NULL) return -1;
+            /* 组件类型：[[I → [I；[Ljava/lang/String; → java/lang/String */
+            const char *an = NULL;
+            if (tmp.tag == VT_OBJECT && tmp.cp_index)
+                an = cp->get_utf8(cp, cp->get_a(cp, tmp.cp_index));
+            if (an && an[0] == '[') {
+                const char *comp = an + 1;
+                if (comp[0] == 'L') {
+                    size_t n = strlen(comp);
+                    if (n >= 2 && comp[n - 1] == ';') {
+                        char *name = malloc(n - 1);
+                        if (!name) return -1;
+                        memcpy(name, comp + 1, n - 2);
+                        name[n - 2] = 0;
+                        uint16_t ci = cp->ensure_class(cp, name);
+                        free(name);
+                        return push(fr, vt_obj(ci));
+                    }
+                }
+                return push(fr, vt_obj(cp->ensure_class(cp, comp)));
+            }
             return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/String")));
+        }
         case 0x36: {
             uint8_t slot = code[pc + 1];
             if (pop_expect(fr, VT_INT) != 0) return -1;
@@ -796,6 +829,18 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
                 free(an);
                 return push(fr, vt_obj(ai));
             }
+        }
+        case 0xc5: { /* multianewarray */
+            uint8_t dims = code[pc + 3];
+            for (uint8_t i = 0; i < dims; i++) {
+                if (pop_expect(fr, VT_INT) != 0) return -1;
+            }
+            uint16_t cls = rd16(code + pc + 1);
+            const char *aname = NULL;
+            if (cp->get_tag(cp, cls) == 7)
+                aname = cp->get_utf8(cp, cp->get_a(cp, cls));
+            if (!aname) return -1;
+            return push(fr, vt_obj(cp->ensure_class(cp, aname)));
         }
         case 0xbe:
             if (pop_expect(fr, VT_OBJECT) != 0) return -1;

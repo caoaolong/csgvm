@@ -103,6 +103,15 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
         case EX_LOCAL:
             return e->local_type;   /* 解析期已确定 */
         case EX_NEW_ARRAY:
+            if (e->u.new_array.size2) {
+                switch (e->u.new_array.elem_type) {
+                    case TY_INT: return TY_INT_ARRAY2;
+                    case TY_BYTE: return TY_BYTE_ARRAY2;
+                    case TY_CHAR: return TY_CHAR_ARRAY2;
+                    case TY_SHORT: return TY_SHORT_ARRAY2;
+                    default: return TY_STRING_ARRAY2;
+                }
+            }
             switch (e->u.new_array.elem_type) {
                 case TY_INT: return TY_INT_ARRAY;
                 case TY_BYTE: return TY_BYTE_ARRAY;
@@ -123,6 +132,11 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     if (*p == 'V') return TY_VOID;
                     if (*p == 'I') return TY_INT;
                     if (*p == 'Z') return TY_BOOL;
+                    if (*p == '[' && p[1] == '[' && p[2] == 'I') return TY_INT_ARRAY2;
+                    if (*p == '[' && p[1] == '[' && p[2] == 'B') return TY_BYTE_ARRAY2;
+                    if (*p == '[' && p[1] == '[' && p[2] == 'C') return TY_CHAR_ARRAY2;
+                    if (*p == '[' && p[1] == '[' && p[2] == 'S') return TY_SHORT_ARRAY2;
+                    if (*p == '[' && p[1] == '[' && p[2] == 'L') return TY_STRING_ARRAY2;
                     if (*p == '[' && p[1] == 'I') return TY_INT_ARRAY;
                     if (*p == '[' && p[1] == 'B') return TY_BYTE_ARRAY;
                     if (*p == '[' && p[1] == 'C') return TY_CHAR_ARRAY;
@@ -236,8 +250,13 @@ int cg_expr_stack(const IrExpr *e) {
         }
         case EX_FIELD:
             return cg_expr_stack(e->u.field.object);
-        case EX_NEW_ARRAY:
-            return cg_expr_stack(e->u.new_array.size);
+        case EX_NEW_ARRAY: {
+            int d1 = cg_expr_stack(e->u.new_array.size);
+            if (!e->u.new_array.size2) return d1;
+            int d2 = cg_expr_stack(e->u.new_array.size2);
+            int nested = d2 > 254 ? 255 : d2 + 1;
+            return d1 > nested ? d1 : nested;
+        }
         case EX_ARRAY_LOAD: {
             int base = cg_expr_stack(e->u.at.array);
             int nested = base + cg_expr_stack(e->u.at.index);
@@ -269,9 +288,17 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
         if (s->kind == ST_ARRAY_STORE) {
             int base = cg_expr_stack(s->array);
             int with_index = base + cg_expr_stack(s->index);
-            int with_value = with_index + cg_expr_stack(s->expr);
+            int cur = with_index;
+            if (s->index2) {
+                /* aaload 后栈上剩行引用，再压 index2 */
+                int with_i2 = 1 + cg_expr_stack(s->index2);
+                if (with_i2 > cur) cur = with_i2;
+                cur = cur + cg_expr_stack(s->expr); /* 粗略上界 */
+            } else {
+                cur = with_index + cg_expr_stack(s->expr);
+            }
             if (with_index > depth) depth = with_index;
-            if (with_value > depth) depth = with_value;
+            if (cur > depth) depth = cur;
         }
         if (s->kind == ST_FIELD_STORE) {
             int base = cg_expr_stack(s->object);
@@ -727,14 +754,19 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
         }
         case EX_NEW_ARRAY: {
             emit_expr(e->u.new_array.size, code, env, method);
-            env->new_array(env->opaque, code, e->u.new_array.elem_type);
+            int dims = 1;
+            if (e->u.new_array.size2) {
+                emit_expr(e->u.new_array.size2, code, env, method);
+                dims = 2;
+            }
+            env->new_array(env->opaque, code, e->u.new_array.elem_type, dims);
             break;
         }
         case EX_ARRAY_LOAD: {
             IrType arr = cg_expr_type(e->u.at.array, env->program, method);
             emit_expr(e->u.at.array, code, env, method);
             emit_expr(e->u.at.index, code, env, method);
-            uint8_t op = 0x32; /* aaload */
+            uint8_t op = 0x32; /* aaload：引用数组 / 二维外层 */
             if (arr == TY_INT_ARRAY) op = 0x2e;
             else if (arr == TY_BYTE_ARRAY) op = 0x33;
             else if (arr == TY_CHAR_ARRAY) op = 0x34;
@@ -1142,12 +1174,19 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             IrType arr = cg_expr_type(s->array, env->program, method);
             emit_expr(s->array, code, env, method);
             emit_expr(s->index, code, env, method);
+            IrType store_arr = arr;
+            if (s->index2) {
+                /* a[i][j] = v：先 aaload 取出行 */
+                buf_u1(code, 0x32);
+                emit_expr(s->index2, code, env, method);
+                store_arr = ir_element_type(arr);
+            }
             emit_expr(s->expr, code, env, method);
             uint8_t op = 0x53; /* aastore */
-            if (arr == TY_INT_ARRAY) op = 0x4f;
-            else if (arr == TY_BYTE_ARRAY) op = 0x54;
-            else if (arr == TY_CHAR_ARRAY) op = 0x55;
-            else if (arr == TY_SHORT_ARRAY) op = 0x56;
+            if (store_arr == TY_INT_ARRAY) op = 0x4f;
+            else if (store_arr == TY_BYTE_ARRAY) op = 0x54;
+            else if (store_arr == TY_CHAR_ARRAY) op = 0x55;
+            else if (store_arr == TY_SHORT_ARRAY) op = 0x56;
             buf_u1(code, op);
             break;
         }

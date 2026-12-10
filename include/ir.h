@@ -84,11 +84,21 @@ typedef enum {
     TY_SHORT,
     TY_BYTE_ARRAY,
     TY_CHAR_ARRAY,
-    TY_SHORT_ARRAY
+    TY_SHORT_ARRAY,
+    TY_INT_ARRAY2,
+    TY_BYTE_ARRAY2,
+    TY_CHAR_ARRAY2,
+    TY_SHORT_ARRAY2,
+    TY_STRING_ARRAY2
 } IrType;
 
-/* 数组的元素类型；窄整数数组元素在栈上为 int；非数组返回 TY_VOID */
+/* 数组的元素类型；二维外层元素是一维数组；窄整数一维元素在栈上为 int */
 static inline IrType ir_element_type(IrType type) {
+    if (type == TY_INT_ARRAY2) return TY_INT_ARRAY;
+    if (type == TY_BYTE_ARRAY2) return TY_BYTE_ARRAY;
+    if (type == TY_CHAR_ARRAY2) return TY_CHAR_ARRAY;
+    if (type == TY_SHORT_ARRAY2) return TY_SHORT_ARRAY;
+    if (type == TY_STRING_ARRAY2) return TY_STRING_ARRAY;
     if (type == TY_INT_ARRAY || type == TY_BYTE_ARRAY || type == TY_CHAR_ARRAY ||
         type == TY_SHORT_ARRAY) {
         return TY_INT;
@@ -100,7 +110,9 @@ static inline IrType ir_element_type(IrType type) {
 static inline int ir_is_array(IrType type) {
     return type == TY_INT_ARRAY || type == TY_STRING_ARRAY ||
            type == TY_BYTE_ARRAY || type == TY_CHAR_ARRAY ||
-           type == TY_SHORT_ARRAY;
+           type == TY_SHORT_ARRAY || type == TY_INT_ARRAY2 ||
+           type == TY_BYTE_ARRAY2 || type == TY_CHAR_ARRAY2 ||
+           type == TY_SHORT_ARRAY2 || type == TY_STRING_ARRAY2;
 }
 
 /* 字符串字段由 IR 拥有，ir_free 统一释放 */
@@ -131,7 +143,11 @@ struct IrExpr {
             int invoke_kind;  /* IrCallKind：virtual / special / static / interface */
             int owner_iface;  /* 1=owner 是接口：静态调用用 InterfaceMethodref */
         } call;
-        struct { IrType elem_type; IrExpr *size; } new_array;
+        struct {
+            IrType elem_type;
+            IrExpr *size;
+            IrExpr *size2; /* 非 NULL 表示二维 multianewarray */
+        } new_array;
         struct { IrExpr *array; IrExpr *index; } at;
         struct { IrExpr *operand; char *type_name; } typeop; /* INSTANCEOF / CAST */
         struct { IrExpr **parts; int count; } concat;
@@ -201,6 +217,7 @@ struct IrStmt {
     IrExpr *expr;
     IrExpr *array;    /* ST_ARRAY_STORE：被写入的数组 */
     IrExpr *index;    /* ST_ARRAY_STORE：下标 */
+    IrExpr *index2;   /* ST_ARRAY_STORE：二维元素写入的第二下标；NULL=一维 */
     IrExpr *object;   /* ST_FIELD_STORE：接收者 */
     /* ST_CTOR_CALL */
     char *ctor_owner; /* 目标类：this(...) 是本类，super(...) 是直接父类 */

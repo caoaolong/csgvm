@@ -40,7 +40,12 @@ typedef enum {
     AST_TY_SHORT,
     AST_TY_BYTE_ARRAY,
     AST_TY_CHAR_ARRAY,
-    AST_TY_SHORT_ARRAY
+    AST_TY_SHORT_ARRAY,
+    AST_TY_INT_ARRAY2,
+    AST_TY_BYTE_ARRAY2,
+    AST_TY_CHAR_ARRAY2,
+    AST_TY_SHORT_ARRAY2,
+    AST_TY_STRING_ARRAY2
 } AstType;
 
 /* 源码级类型：种类 + 类名。
@@ -68,11 +73,18 @@ static inline AstTypeRef ast_ty_object(const char *cls) {
 static inline int ast_ty_is_array(AstTypeRef t) {
     return t.kind == AST_TY_INT_ARRAY || t.kind == AST_TY_STRING_ARRAY ||
            t.kind == AST_TY_BYTE_ARRAY || t.kind == AST_TY_CHAR_ARRAY ||
-           t.kind == AST_TY_SHORT_ARRAY;
+           t.kind == AST_TY_SHORT_ARRAY || t.kind == AST_TY_INT_ARRAY2 ||
+           t.kind == AST_TY_BYTE_ARRAY2 || t.kind == AST_TY_CHAR_ARRAY2 ||
+           t.kind == AST_TY_SHORT_ARRAY2 || t.kind == AST_TY_STRING_ARRAY2;
 }
 
-/* 数组的元素类型；窄整数数组元素在源语言层视为 int；非数组返回 VOID */
+/* 数组的元素类型；二维外层元素是一维数组；窄整数一维元素视为 int；非数组返回 VOID */
 static inline AstTypeRef ast_ty_element(AstTypeRef t) {
+    if (t.kind == AST_TY_INT_ARRAY2) return ast_ty_builtin(AST_TY_INT_ARRAY);
+    if (t.kind == AST_TY_BYTE_ARRAY2) return ast_ty_builtin(AST_TY_BYTE_ARRAY);
+    if (t.kind == AST_TY_CHAR_ARRAY2) return ast_ty_builtin(AST_TY_CHAR_ARRAY);
+    if (t.kind == AST_TY_SHORT_ARRAY2) return ast_ty_builtin(AST_TY_SHORT_ARRAY);
+    if (t.kind == AST_TY_STRING_ARRAY2) return ast_ty_builtin(AST_TY_STRING_ARRAY);
     if (t.kind == AST_TY_INT_ARRAY || t.kind == AST_TY_BYTE_ARRAY ||
         t.kind == AST_TY_CHAR_ARRAY || t.kind == AST_TY_SHORT_ARRAY) {
         return ast_ty_builtin(AST_TY_INT);
@@ -166,7 +178,11 @@ struct AstExpr {
             int invoke_kind;  /* AstCallKind，sema 填写 */
             int owner_iface;  /* 1=owner 是接口：静态方法要用 InterfaceMethodref */
         } call;
-        struct { AstTypeRef elem_type; AstExpr *size; } new_array;
+        struct {
+            AstTypeRef elem_type;
+            AstExpr *size;
+            AstExpr *size2; /* 非 NULL 表示 new T[m][n] 二维 */
+        } new_array;
         struct {
             char *cls;        /* 被实例化的类 */
             char *desc;       /* 构造器描述符，sema 按实参选定后填写 */
@@ -236,6 +252,7 @@ struct AstStmt {
     int name_is_field;    /* ASSIGN：0=局部，1=静态字段，2=实例字段（sema 填写） */
     AstExpr *expr;        /* 右值 / 条件 / return / print / call */
     AstExpr *index;       /* ARRAY_STORE 下标 */
+    AstExpr *index2;      /* ARRAY_STORE：a[i][j]=v 的第二维；NULL 表示一维 */
     AstExpr *object;      /* FIELD_STORE 接收者 */
     /* AST_ST_CTOR_CALL：super(...) 或 this(...) */
     int is_super;         /* 1=super(...)，0=this(...) */

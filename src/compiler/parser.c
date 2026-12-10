@@ -267,11 +267,25 @@ static AstExpr *parse_primary(Parser *ps) {
             fail(ps, "expected ']' after array size");
             return NULL;
         }
+        AstExpr *size2 = NULL;
+        if (accept(ps, "[")) {
+            if (accept(ps, "]")) {
+                fail(ps, "jagged array creation not supported");
+                return NULL;
+            }
+            size2 = parse_expr(ps);
+            if (ps->failed) return NULL;
+            if (!accept(ps, "]")) {
+                fail(ps, "expected ']' after array size");
+                return NULL;
+            }
+        }
         AstExpr *e = new_node(AST_EX_NEW_ARRAY);
         if (!e) { fail(ps, "out of memory"); return NULL; }
         mark_pos(e, t);
         e->u.new_array.elem_type = elem;
         e->u.new_array.size = size;
+        e->u.new_array.size2 = size2;
         return e;
     }
     if (cur_is(ps, "null")) {
@@ -958,7 +972,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         return;
     }
 
-    /* a[i] = v：语法上保留名字，类型与 slot 交给 Lower */
+    /* a[i] = v 或 a[i][j] = v：语法上保留名字，类型与 slot 交给 Lower */
     if (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
         tok_is(ps, ps->pos + 1, "[")) {
         const char *name = ps->t[ps->pos].text;
@@ -966,6 +980,12 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         AstExpr *index = parse_expr(ps);
         if (ps->failed) return;
         if (!accept(ps, "]")) { fail(ps, "expected ']'"); return; }
+        AstExpr *index2 = NULL;
+        if (accept(ps, "[")) {
+            index2 = parse_expr(ps);
+            if (ps->failed) return;
+            if (!accept(ps, "]")) { fail(ps, "expected ']'"); return; }
+        }
         if (!accept(ps, "=")) { fail(ps, "expected '=' in array assignment"); return; }
         AstExpr *value = parse_expr(ps);
         if (ps->failed) return;
@@ -975,6 +995,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         out->name = dup_text(name);
         if (!out->name) { fail(ps, "out of memory"); return; }
         out->index = index;
+        out->index2 = index2;
         out->expr = value;
         return;
     }
@@ -1258,38 +1279,47 @@ static int parse_modifiers(Parser *ps, int *saw_static, int *access,
     return any;
 }
 
-static int parse_narrow_array_type(Parser *ps, AstTypeRef *out, AstType arr_kind) {
+/* 已吃掉首个 '['：解析 ] 以及可选的第二层 [] */
+static int finish_array_dims(Parser *ps, AstTypeRef *out, AstType one, AstType two) {
+    if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
+    if (accept(ps, "[")) {
+        if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
+        *out = ast_ty_builtin(two);
+    } else {
+        *out = ast_ty_builtin(one);
+    }
+    return 1;
+}
+
+static int parse_narrow_array_type(Parser *ps, AstTypeRef *out, AstType one, AstType two) {
     if (!accept(ps, "[")) {
         fail(ps, "byte/char/short only supported as array type");
         return 0;
     }
-    if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
-    *out = ast_ty_builtin(arr_kind);
-    return 1;
+    return finish_array_dims(ps, out, one, two);
 }
 
 static int parse_type(Parser *ps, AstTypeRef *out) {
     if (accept(ps, "int")) {
         if (accept(ps, "[")) {
-            if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
-            *out = ast_ty_builtin(AST_TY_INT_ARRAY);
-        } else {
-            *out = ast_ty_builtin(AST_TY_INT);
+            return finish_array_dims(ps, out, AST_TY_INT_ARRAY, AST_TY_INT_ARRAY2);
         }
+        *out = ast_ty_builtin(AST_TY_INT);
         return 1;
     }
-    if (accept(ps, "byte")) return parse_narrow_array_type(ps, out, AST_TY_BYTE_ARRAY);
-    if (accept(ps, "char")) return parse_narrow_array_type(ps, out, AST_TY_CHAR_ARRAY);
-    if (accept(ps, "short")) return parse_narrow_array_type(ps, out, AST_TY_SHORT_ARRAY);
+    if (accept(ps, "byte"))
+        return parse_narrow_array_type(ps, out, AST_TY_BYTE_ARRAY, AST_TY_BYTE_ARRAY2);
+    if (accept(ps, "char"))
+        return parse_narrow_array_type(ps, out, AST_TY_CHAR_ARRAY, AST_TY_CHAR_ARRAY2);
+    if (accept(ps, "short"))
+        return parse_narrow_array_type(ps, out, AST_TY_SHORT_ARRAY, AST_TY_SHORT_ARRAY2);
     if (accept(ps, "boolean")) { *out = ast_ty_builtin(AST_TY_BOOL); return 1; }
     if (accept(ps, "void")) { *out = ast_ty_builtin(AST_TY_VOID); return 1; }
     if (accept(ps, "String")) {
         if (accept(ps, "[")) {
-            if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
-            *out = ast_ty_builtin(AST_TY_STRING_ARRAY);
-        } else {
-            *out = ast_ty_builtin(AST_TY_STRING);
+            return finish_array_dims(ps, out, AST_TY_STRING_ARRAY, AST_TY_STRING_ARRAY2);
         }
+        *out = ast_ty_builtin(AST_TY_STRING);
         return 1;
     }
     /* 引用类型：本编译单元里声明过的类（含前向引用） */

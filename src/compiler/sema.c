@@ -346,6 +346,11 @@ static const char *ty_desc(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_CHAR_ARRAY: return "[C";
         case AST_TY_SHORT_ARRAY: return "[S";
         case AST_TY_STRING_ARRAY: return "[Ljava/lang/String;";
+        case AST_TY_INT_ARRAY2: return "[[I";
+        case AST_TY_BYTE_ARRAY2: return "[[B";
+        case AST_TY_CHAR_ARRAY2: return "[[C";
+        case AST_TY_SHORT_ARRAY2: return "[[S";
+        case AST_TY_STRING_ARRAY2: return "[[Ljava/lang/String;";
         case AST_TY_OBJECT:
             if (!t.cls) return "Ljava/lang/Object;";
             snprintf(buf, cap, "L%s;", t.cls);
@@ -668,6 +673,11 @@ static const char *ty_display(AstTypeRef t) {
         case AST_TY_CHAR_ARRAY: return "char[]";
         case AST_TY_SHORT_ARRAY: return "short[]";
         case AST_TY_STRING_ARRAY: return "String[]";
+        case AST_TY_INT_ARRAY2: return "int[][]";
+        case AST_TY_BYTE_ARRAY2: return "byte[][]";
+        case AST_TY_CHAR_ARRAY2: return "char[][]";
+        case AST_TY_SHORT_ARRAY2: return "short[][]";
+        case AST_TY_STRING_ARRAY2: return "String[][]";
         case AST_TY_OBJECT: return t.cls ? t.cls : "Object";
         case AST_TY_VOID: default: return "void";
     }
@@ -1110,6 +1120,11 @@ static AstTypeRef ty_from_desc(Sema *S, const char *desc) {
     if (*p == 'V') return ast_ty_builtin(AST_TY_VOID);
     if (*p == 'I') return ast_ty_builtin(AST_TY_INT);
     if (*p == 'Z') return ast_ty_builtin(AST_TY_BOOL);
+    if (*p == '[' && p[1] == '[' && p[2] == 'I') return ast_ty_builtin(AST_TY_INT_ARRAY2);
+    if (*p == '[' && p[1] == '[' && p[2] == 'B') return ast_ty_builtin(AST_TY_BYTE_ARRAY2);
+    if (*p == '[' && p[1] == '[' && p[2] == 'C') return ast_ty_builtin(AST_TY_CHAR_ARRAY2);
+    if (*p == '[' && p[1] == '[' && p[2] == 'S') return ast_ty_builtin(AST_TY_SHORT_ARRAY2);
+    if (*p == '[' && p[1] == '[' && p[2] == 'L') return ast_ty_builtin(AST_TY_STRING_ARRAY2);
     if (*p == '[' && p[1] == 'I') return ast_ty_builtin(AST_TY_INT_ARRAY);
     if (*p == '[' && p[1] == 'B') return ast_ty_builtin(AST_TY_BYTE_ARRAY);
     if (*p == '[' && p[1] == 'C') return ast_ty_builtin(AST_TY_CHAR_ARRAY);
@@ -1435,7 +1450,9 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             }
             return 0;
         case AST_EX_NEW_ARRAY:
-            return resolve_expr(S, e->u.new_array.size);
+            if (resolve_expr(S, e->u.new_array.size) != 0) return -1;
+            if (e->u.new_array.size2) return resolve_expr(S, e->u.new_array.size2);
+            return 0;
         case AST_EX_ARRAY_LOAD:
             if (resolve_expr(S, e->u.at.array) != 0) return -1;
             return resolve_expr(S, e->u.at.index);
@@ -1542,7 +1559,15 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
                 return -1;
             }
             s->type = ast_ty_element(arr);
+            if (s->index2) {
+                if (!ast_ty_is_array(s->type)) {
+                    fail_at(S, s->line, s->col, "too many array dimensions in assignment");
+                    return -1;
+                }
+                s->type = ast_ty_element(s->type);
+            }
             if (resolve_expr(S, s->index) != 0) return -1;
+            if (s->index2 && resolve_expr(S, s->index2) != 0) return -1;
             return resolve_expr(S, s->expr);
         }
         case AST_ST_BREAK:
@@ -2171,12 +2196,31 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 fail_at(S, e->line, e->col, "array size must be int");
                 return ast_ty_builtin(AST_TY_VOID);
             }
+            if (e->u.new_array.size2) {
+                AstTypeRef s2 = type_of(S, e->u.new_array.size2);
+                if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+                if (s2.kind != AST_TY_INT) {
+                    fail_at(S, e->line, e->col, "array size must be int");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+            }
+            int is2 = e->u.new_array.size2 != NULL;
             switch (e->u.new_array.elem_type.kind) {
-                case AST_TY_INT: e->ty = ast_ty_builtin(AST_TY_INT_ARRAY); break;
-                case AST_TY_BYTE: e->ty = ast_ty_builtin(AST_TY_BYTE_ARRAY); break;
-                case AST_TY_CHAR: e->ty = ast_ty_builtin(AST_TY_CHAR_ARRAY); break;
-                case AST_TY_SHORT: e->ty = ast_ty_builtin(AST_TY_SHORT_ARRAY); break;
-                case AST_TY_STRING: e->ty = ast_ty_builtin(AST_TY_STRING_ARRAY); break;
+                case AST_TY_INT:
+                    e->ty = ast_ty_builtin(is2 ? AST_TY_INT_ARRAY2 : AST_TY_INT_ARRAY);
+                    break;
+                case AST_TY_BYTE:
+                    e->ty = ast_ty_builtin(is2 ? AST_TY_BYTE_ARRAY2 : AST_TY_BYTE_ARRAY);
+                    break;
+                case AST_TY_CHAR:
+                    e->ty = ast_ty_builtin(is2 ? AST_TY_CHAR_ARRAY2 : AST_TY_CHAR_ARRAY);
+                    break;
+                case AST_TY_SHORT:
+                    e->ty = ast_ty_builtin(is2 ? AST_TY_SHORT_ARRAY2 : AST_TY_SHORT_ARRAY);
+                    break;
+                case AST_TY_STRING:
+                    e->ty = ast_ty_builtin(is2 ? AST_TY_STRING_ARRAY2 : AST_TY_STRING_ARRAY);
+                    break;
                 default:
                     fail_at(S, e->line, e->col, "unsupported array element type");
                     return ast_ty_builtin(AST_TY_VOID);
@@ -2376,11 +2420,26 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 return -1;
             }
             s->type = ast_ty_element(arr);
+            if (s->index2) {
+                if (!ast_ty_is_array(s->type)) {
+                    fail_at(S, s->line, s->col, "too many array dimensions in assignment");
+                    return -1;
+                }
+                s->type = ast_ty_element(s->type);
+            }
             AstTypeRef index_t = type_of(S, s->index);
             if (S->failed) return -1;
             if (index_t.kind != AST_TY_INT) {
                 fail_at(S, s->line, s->col, "array index must be int");
                 return -1;
+            }
+            if (s->index2) {
+                AstTypeRef i2 = type_of(S, s->index2);
+                if (S->failed) return -1;
+                if (i2.kind != AST_TY_INT) {
+                    fail_at(S, s->line, s->col, "array index must be int");
+                    return -1;
+                }
             }
             AstTypeRef val = type_of(S, s->expr);
             if (S->failed) return -1;

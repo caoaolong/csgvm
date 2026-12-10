@@ -159,6 +159,11 @@ static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_CHAR_ARRAY: return "[C";
         case AST_TY_SHORT_ARRAY: return "[S";
         case AST_TY_STRING_ARRAY: return "[Ljava/lang/String;";
+        case AST_TY_INT_ARRAY2: return "[[I";
+        case AST_TY_BYTE_ARRAY2: return "[[B";
+        case AST_TY_CHAR_ARRAY2: return "[[C";
+        case AST_TY_SHORT_ARRAY2: return "[[S";
+        case AST_TY_STRING_ARRAY2: return "[[Ljava/lang/String;";
         case AST_TY_OBJECT:
             if (!t.cls) return "Ljava/lang/Object;";
             snprintf(buf, cap, "L%s;", t.cls);
@@ -450,10 +455,16 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
         case AST_EX_NEW_ARRAY: {
             IrExpr *size = lower_expr(L, e->u.new_array.size);
             if (!size) return NULL;
+            IrExpr *size2 = NULL;
+            if (e->u.new_array.size2) {
+                size2 = lower_expr(L, e->u.new_array.size2);
+                if (!size2) return NULL;
+            }
             IrExpr *n = new_ir(EX_NEW_ARRAY);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
             n->u.new_array.elem_type = map_type(e->u.new_array.elem_type);
             n->u.new_array.size = size;
+            n->u.new_array.size2 = size2;
             return n;
         }
         case AST_EX_ARRAY_LOAD: {
@@ -919,6 +930,11 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
 
             IrExpr *index = lower_expr(L, s->index);
             if (!index) return -1;
+            IrExpr *index2 = NULL;
+            if (s->index2) {
+                index2 = lower_expr(L, s->index2);
+                if (!index2) return -1;
+            }
             IrExpr *value = lower_expr(L, s->expr);
             if (!value) return -1;
 
@@ -927,6 +943,7 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             out->type = map_type(s->type);
             out->array = arr;
             out->index = index;
+            out->index2 = index2;
             out->expr = value;
             return 0;
         }

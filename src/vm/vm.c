@@ -64,12 +64,17 @@ typedef enum {
     OBJ_CHAR_ARRAY,
     OBJ_SHORT_ARRAY,
     OBJ_STRING_ARRAY,
+    OBJ_REF_ARRAY,        /* 二维外层等：refs[] 存子数组句柄 */
     OBJ_INSTANCE
 } ObjKind;
 
 static int obj_is_prim_array(uint8_t kind) {
     return kind == OBJ_INT_ARRAY || kind == OBJ_BYTE_ARRAY ||
            kind == OBJ_CHAR_ARRAY || kind == OBJ_SHORT_ARRAY;
+}
+
+static int obj_is_ref_array(uint8_t kind) {
+    return kind == OBJ_STRING_ARRAY || kind == OBJ_REF_ARRAY;
 }
 
 typedef struct {
@@ -79,7 +84,8 @@ typedef struct {
     int text_owned;       /* 1 表示 text 是 malloc 出来的（拼接结果），需要释放 */
     int32_t length;       /* 数组长度 */
     int32_t *ints;        /* 基本类型数组元素（int/byte/char/short，窄类型按槽存扩展值） */
-    int32_t *refs;        /* OBJ_STRING_ARRAY 的元素：字符串句柄，-1 表示 null */
+    int32_t *refs;        /* OBJ_STRING_ARRAY / OBJ_REF_ARRAY：句柄，-1 表示 null */
+    uint8_t elem_kind;    /* OBJ_REF_ARRAY：子元素期望的 ObjKind */
     LoadedClass *inst_class; /* OBJ_INSTANCE 所属类 */
     ClValue *slots;       /* OBJ_INSTANCE 非 static 字段槽 */
     int slot_count;
@@ -952,7 +958,7 @@ static int value_instanceof(Vm *vm, const Value *val, const char *target) {
         return strcmp(target, "java/lang/Object") == 0 ||
                strcmp(target, "java/lang/String") == 0;
     }
-    if (obj_is_prim_array(o->kind) || o->kind == OBJ_STRING_ARRAY) {
+    if (obj_is_prim_array(o->kind) || obj_is_ref_array(o->kind)) {
         return strcmp(target, "java/lang/Object") == 0;
     }
     return 0;
@@ -1163,14 +1169,25 @@ static int exec_loop(Vm *vm, int min_frames) {
                                               vm_alloc_exception(vm, "NullPointerException"),
                                               at);
                 }
-                ObjKind want = OBJ_STRING_ARRAY;
-                const char *what = "aaload";
-                if (op == 0x2e) { want = OBJ_INT_ARRAY; what = "iaload"; }
-                else if (op == 0x33) { want = OBJ_BYTE_ARRAY; what = "baload"; }
-                else if (op == 0x34) { want = OBJ_CHAR_ARRAY; what = "caload"; }
-                else if (op == 0x35) { want = OBJ_SHORT_ARRAY; what = "saload"; }
-                Obj *o = array_of(vm, &av, want, what);
-                if (!o) return -1;
+                Obj *o = heap_get(vm, av.data);
+                if (!o) {
+                    fprintf(stderr, "csgv: invalid reference value in aload\n");
+                    return -1;
+                }
+                if (op == 0x32) {
+                    if (!obj_is_ref_array(o->kind)) {
+                        fprintf(stderr, "csgv: array type mismatch in aaload\n");
+                        return -1;
+                    }
+                } else {
+                    ObjKind want = OBJ_INT_ARRAY;
+                    const char *what = "iaload";
+                    if (op == 0x33) { want = OBJ_BYTE_ARRAY; what = "baload"; }
+                    else if (op == 0x34) { want = OBJ_CHAR_ARRAY; what = "caload"; }
+                    else if (op == 0x35) { want = OBJ_SHORT_ARRAY; what = "saload"; }
+                    o = array_of(vm, &av, want, what);
+                    if (!o) return -1;
+                }
                 if (index < 0 || index >= o->length) {
                     return throw_exception_at(
                         vm, vm_alloc_exception(vm, "ArrayIndexOutOfBoundsException"), at);
@@ -1233,14 +1250,25 @@ static int exec_loop(Vm *vm, int min_frames) {
                                               vm_alloc_exception(vm, "NullPointerException"),
                                               at);
                 }
-                ObjKind want = OBJ_STRING_ARRAY;
-                const char *what = "aastore";
-                if (op == 0x4f) { want = OBJ_INT_ARRAY; what = "iastore"; }
-                else if (op == 0x54) { want = OBJ_BYTE_ARRAY; what = "bastore"; }
-                else if (op == 0x55) { want = OBJ_CHAR_ARRAY; what = "castore"; }
-                else if (op == 0x56) { want = OBJ_SHORT_ARRAY; what = "sastore"; }
-                Obj *o = array_of(vm, &av, want, what);
-                if (!o) return -1;
+                Obj *o = heap_get(vm, av.data);
+                if (!o) {
+                    fprintf(stderr, "csgv: invalid reference value in astore\n");
+                    return -1;
+                }
+                if (op == 0x53) {
+                    if (!obj_is_ref_array(o->kind)) {
+                        fprintf(stderr, "csgv: array type mismatch in aastore\n");
+                        return -1;
+                    }
+                } else {
+                    ObjKind want = OBJ_INT_ARRAY;
+                    const char *what = "iastore";
+                    if (op == 0x54) { want = OBJ_BYTE_ARRAY; what = "bastore"; }
+                    else if (op == 0x55) { want = OBJ_CHAR_ARRAY; what = "castore"; }
+                    else if (op == 0x56) { want = OBJ_SHORT_ARRAY; what = "sastore"; }
+                    o = array_of(vm, &av, want, what);
+                    if (!o) return -1;
+                }
                 if (index < 0 || index >= o->length) {
                     return throw_exception_at(
                         vm, vm_alloc_exception(vm, "ArrayIndexOutOfBoundsException"), at);
@@ -1250,9 +1278,20 @@ static int exec_loop(Vm *vm, int min_frames) {
                         o->refs[index] = -1;
                     } else {
                         Obj *so = heap_get(vm, val.data);
-                        if (!so || so->kind != OBJ_STRING) {
-                            fprintf(stderr, "csgv: aastore requires a String element\n");
+                        if (!so) {
+                            fprintf(stderr, "csgv: aastore bad element\n");
                             return -1;
+                        }
+                        if (o->kind == OBJ_STRING_ARRAY) {
+                            if (so->kind != OBJ_STRING) {
+                                fprintf(stderr, "csgv: aastore requires a String element\n");
+                                return -1;
+                            }
+                        } else if (o->kind == OBJ_REF_ARRAY) {
+                            if (so->kind != o->elem_kind) {
+                                fprintf(stderr, "csgv: aastore array element kind mismatch\n");
+                                return -1;
+                            }
                         }
                         o->refs[index] = val.data;
                     }
@@ -1958,6 +1997,73 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = v_ref(h);
                 break;
             }
+            case 0xc5: { /* multianewarray：范围 A 仅 dims=2 */
+                if (f->pc + 3 > f->code_len || f->sp < 2 || !f->clazz) return -1;
+                uint16_t cls = rd_u2(f->code + f->pc);
+                f->pc += 2;
+                uint8_t dimensions = f->code[f->pc++];
+                if (dimensions != 2) {
+                    fprintf(stderr, "csgv: multianewarray dims=%u not supported\n", dimensions);
+                    return -1;
+                }
+                const char *cls_name = cp_class_utf8(f->clazz, cls);
+                ObjKind inner = OBJ_FREE;
+                if (cls_name && strcmp(cls_name, "[[I") == 0) inner = OBJ_INT_ARRAY;
+                else if (cls_name && strcmp(cls_name, "[[B") == 0) inner = OBJ_BYTE_ARRAY;
+                else if (cls_name && strcmp(cls_name, "[[C") == 0) inner = OBJ_CHAR_ARRAY;
+                else if (cls_name && strcmp(cls_name, "[[S") == 0) inner = OBJ_SHORT_ARRAY;
+                else if (cls_name && strcmp(cls_name, "[[Ljava/lang/String;") == 0)
+                    inner = OBJ_STRING_ARRAY;
+                else {
+                    fprintf(stderr, "csgv: unsupported multianewarray class %s\n",
+                            cls_name ? cls_name : "?");
+                    return -1;
+                }
+                int32_t d1, d0;
+                if (value_as_int(&f->stack[f->sp - 1], &d1) ||
+                    value_as_int(&f->stack[f->sp - 2], &d0)) {
+                    return -1;
+                }
+                if (d0 < 0 || d1 < 0) {
+                    fprintf(stderr, "csgv: negative array size\n");
+                    return -1;
+                }
+                int outer_h = heap_alloc(vm, OBJ_REF_ARRAY);
+                if (outer_h < 0) return -1;
+                vm->heap[outer_h].length = d0;
+                vm->heap[outer_h].elem_kind = (uint8_t)inner;
+                vm->heap[outer_h].refs =
+                    malloc((size_t)(d0 > 0 ? d0 : 1) * sizeof(int32_t));
+                if (!vm->heap[outer_h].refs) {
+                    fprintf(stderr, "csgv: out of memory\n");
+                    return -1;
+                }
+                for (int32_t i = 0; i < d0; i++) {
+                    int ih = heap_alloc(vm, inner);
+                    if (ih < 0) return -1;
+                    vm->heap[ih].length = d1;
+                    if (inner == OBJ_STRING_ARRAY) {
+                        vm->heap[ih].refs =
+                            malloc((size_t)(d1 > 0 ? d1 : 1) * sizeof(int32_t));
+                        if (!vm->heap[ih].refs) {
+                            fprintf(stderr, "csgv: out of memory\n");
+                            return -1;
+                        }
+                        for (int32_t j = 0; j < d1; j++) vm->heap[ih].refs[j] = -1;
+                    } else {
+                        vm->heap[ih].ints =
+                            calloc((size_t)(d1 > 0 ? d1 : 1), sizeof(int32_t));
+                        if (!vm->heap[ih].ints) {
+                            fprintf(stderr, "csgv: out of memory\n");
+                            return -1;
+                        }
+                    }
+                    vm->heap[outer_h].refs[i] = ih;
+                }
+                f->sp -= 2;
+                f->stack[f->sp++] = v_ref(outer_h);
+                break;
+            }
             case 0xbd: { /* anewarray：只支持 String 元素 */
                 if (f->pc + 2 > f->code_len || f->sp < 1 || !f->clazz) return -1;
                 uint16_t cls = rd_u2(f->code + f->pc);
@@ -1999,7 +2105,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                                               at);
                 }
                 Obj *o = heap_get(vm, av.data);
-                if (!o || (!obj_is_prim_array(o->kind) && o->kind != OBJ_STRING_ARRAY)) {
+                if (!o || (!obj_is_prim_array(o->kind) && !obj_is_ref_array(o->kind))) {
                     fprintf(stderr, "csgv: arraylength on non-array value\n");
                     return -1;
                 }
