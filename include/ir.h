@@ -20,7 +20,10 @@ typedef enum {
     EX_STATIC,        /* 本类静态字段读取：u.field.object == NULL */
     EX_NEW,           /* new 本类：无额外载荷 */
     EX_FIELD,         /* 实例字段读取：u.field.object != NULL */
-    EX_CONCAT         /* u.concat：parts 依次拼成 String（invokedynamic） */
+    EX_CONCAT,        /* u.concat：parts 依次拼成 String（invokedynamic） */
+    EX_INSTANCEOF,    /* u.typeop：operand + 目标类二进制名 */
+    EX_CAST,          /* u.typeop：operand + 目标类二进制名 */
+    EX_NULL           /* aconst_null */
 } IrExprKind;
 
 typedef enum {
@@ -108,6 +111,7 @@ struct IrExpr {
         } call;
         struct { IrType elem_type; IrExpr *size; } new_array;
         struct { IrExpr *array; IrExpr *index; } at;
+        struct { IrExpr *operand; char *type_name; } typeop; /* INSTANCEOF / CAST */
         struct { IrExpr **parts; int count; } concat;
         struct {
             IrExpr *object; /* EX_FIELD 接收者；EX_STATIC 为 NULL */
@@ -137,7 +141,9 @@ typedef enum {
     ST_ARRAY_STORE,   /* array[index] = expr */
     ST_STATIC_STORE,  /* 本类静态字段写入：field_name + expr */
     ST_FIELD_STORE,   /* 实例字段写入：object + field_name + expr */
-    ST_CTOR_CALL      /* 构造器链：aload_0 + args + invokespecial <init> */
+    ST_CTOR_CALL,     /* 构造器链：aload_0 + args + invokespecial <init> */
+    ST_SWITCH,
+    ST_BREAK
 } IrStmtKind;
 
 typedef struct IrStmt IrStmt;
@@ -145,6 +151,12 @@ typedef struct {
     IrStmt *items;
     int count;
 } IrBlock;
+
+typedef struct {
+    int32_t value;
+    int is_default;
+    IrBlock body;
+} IrSwitchCase;
 
 struct IrStmt {
     IrStmtKind kind;
@@ -166,6 +178,9 @@ struct IrStmt {
     int arg_count;
     IrBlock then_block;
     IrBlock else_block;
+    /* ST_SWITCH */
+    IrSwitchCase *cases;
+    int case_count;
 };
 
 typedef struct {

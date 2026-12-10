@@ -16,6 +16,7 @@ void buf_u1(Buffer *b, uint8_t v);
 void buf_u2(Buffer *b, uint16_t v);
 void buf_patch_u2(Buffer *b, size_t pos, uint16_t v);
 void buf_u4(Buffer *b, uint32_t v);
+void buf_patch_u4(Buffer *b, size_t pos, uint32_t v);
 void buf_bytes(Buffer *b, const uint8_t *p, size_t n);
 void buf_utf8(Buffer *b, const char *s);
 void buf_free(Buffer *b);

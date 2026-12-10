@@ -108,7 +108,10 @@ typedef enum {
     AST_EX_NEW_OBJECT,     /* new Foo(args)：载荷见 u.new_object */
     AST_EX_FIELD,          /* obj.field 实例字段读取 */
     AST_EX_SUPER,          /* super：以父类类型看待的 this，用于 super.m() */
-    AST_EX_IFACE_SUPER     /* I.super：同上，但限定类型是接口（JLS 15.12.1） */
+    AST_EX_IFACE_SUPER,    /* I.super：同上，但限定类型是接口（JLS 15.12.1） */
+    AST_EX_INSTANCEOF,     /* operand instanceof TypeName */
+    AST_EX_CAST,           /* (TypeName) operand */
+    AST_EX_NULL            /* null 字面量 */
 } AstExprKind;
 
 typedef struct AstExpr AstExpr;
@@ -148,6 +151,7 @@ struct AstExpr {
             int arg_count;
         } new_object;
         struct { AstExpr *array; AstExpr *index; } at;
+        struct { AstExpr *operand; char *type_name; } typeop; /* INSTANCEOF / CAST */
         struct {
             AstExpr *object;
             char *name;
@@ -170,7 +174,9 @@ typedef enum {
     AST_ST_EXPR,
     AST_ST_ARRAY_STORE,
     AST_ST_FIELD_STORE,    /* obj.field = expr */
-    AST_ST_CTOR_CALL       /* 显式构造器调用 super(...) / this(...)，必须是构造器首句 */
+    AST_ST_CTOR_CALL,      /* 显式构造器调用 super(...) / this(...)，必须是构造器首句 */
+    AST_ST_SWITCH,
+    AST_ST_BREAK
 } AstStmtKind;
 
 typedef struct AstStmt AstStmt;
@@ -178,6 +184,14 @@ typedef struct {
     AstStmt *items;
     int count;
 } AstBlock;
+
+typedef struct {
+    int32_t value;       /* case 常量；default 不用 */
+    int is_default;      /* 1=default 臂 */
+    AstBlock body;       /* 该标签后的语句，直到下一个 case/default/} */
+    int line;
+    int col;
+} AstSwitchCase;
 
 struct AstStmt {
     AstStmtKind kind;
@@ -203,6 +217,10 @@ struct AstStmt {
     AstExpr *for_cond;    /* 可选；NULL 表示恒真 */
     AstStmt *for_update;  /* 可选 */
     AstBlock for_body;
+    /* AST_ST_SWITCH */
+    AstSwitchCase *cases;
+    int case_count;
+    /* AST_ST_BREAK：无载荷 */
 };
 
 typedef struct {

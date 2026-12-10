@@ -864,6 +864,38 @@ static int class_is_subtype(Vm *vm, LoadedClass *sub, LoadedClass *sup) {
     return iface_implements(vm, sub, sup, 0);
 }
 
+static const char *cp_class_utf8(const ClassFile *cf, uint16_t index) {
+    if (!cf || index == 0 || index >= cf->cp_count) return NULL;
+    CpEntry *e = &cf->cp[index];
+    if (e->tag != 7) return NULL;
+    return cf_utf8(cf, e->u.class_ref.name_index);
+}
+
+/* instanceof / checkcast：目标为 java/lang/Object、java/lang/String 时不强依赖 cl_load */
+static int value_instanceof(Vm *vm, const Value *val, const char *target) {
+    if (!target || val->kind == VAL_NULL) return 0;
+    if (val->kind != VAL_REF) return 0;
+    Obj *o = heap_get(vm, val->data);
+    if (!o) return 0;
+    if (o->kind == OBJ_INSTANCE && o->inst_class) {
+        if (cl_is_bootstrap_name(target)) {
+            if (strcmp(target, "java/lang/Object") == 0) return 1;
+            return 0;
+        }
+        LoadedClass *lc = cl_load(vm->loader, target);
+        if (!lc) return 0;
+        return class_is_subtype(vm, o->inst_class, lc);
+    }
+    if (o->kind == OBJ_STRING) {
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/lang/String") == 0;
+    }
+    if (o->kind == OBJ_INT_ARRAY || o->kind == OBJ_STRING_ARRAY) {
+        return strcmp(target, "java/lang/Object") == 0;
+    }
+    return 0;
+}
+
 static Obj *instance_of(Vm *vm, const Value *v, const char *opname) {
     if (v->kind == VAL_NULL) {
         fprintf(stderr, "csgv: null pointer in %s\n", opname ? opname : "instance op");
@@ -1192,6 +1224,49 @@ static int exec_loop(Vm *vm, int min_frames) {
                     if (target < 0 || (uint32_t)target >= f->code_len) return -1;
                     f->pc = (uint32_t)target;
                 }
+                break;
+            }
+            case 0xaa:   /* tableswitch */
+            case 0xab: { /* lookupswitch */
+                if (f->sp < 1) return -1;
+                int32_t key;
+                if (value_as_int(&f->stack[--f->sp], &key)) return -1;
+                uint32_t sw_pc = at;
+                uint32_t pad = (4 - ((sw_pc + 1) % 4)) % 4;
+                if (f->pc + pad + 12 > f->code_len) return -1;
+                const uint8_t *base = f->code + f->pc + pad;
+                int32_t def = (int32_t)rd_u4(base);
+                int32_t jump = def;
+                if (op == 0xaa) {
+                    int32_t low = (int32_t)rd_u4(base + 4);
+                    int32_t high = (int32_t)rd_u4(base + 8);
+                    if (key >= low && key <= high) {
+                        const uint8_t *tab = base + 12;
+                        int32_t off =
+                            (int32_t)rd_u4(tab + (size_t)(key - low) * 4);
+                        jump = off;
+                    }
+                } else {
+                    int32_t npairs = (int32_t)rd_u4(base + 4);
+                    const uint8_t *pairs = base + 8;
+                    int32_t lo = 0, hi = npairs - 1;
+                    int found = 0;
+                    while (lo <= hi) {
+                        int32_t mid = lo + (hi - lo) / 2;
+                        int32_t match = (int32_t)rd_u4(pairs + (size_t)mid * 8);
+                        if (match == key) {
+                            jump = (int32_t)rd_u4(pairs + (size_t)mid * 8 + 4);
+                            found = 1;
+                            break;
+                        }
+                        if (match < key) lo = mid + 1;
+                        else hi = mid - 1;
+                    }
+                    if (!found) jump = def;
+                }
+                int32_t target = (int32_t)sw_pc + jump;
+                if (target < 0 || (uint32_t)target >= f->code_len) return -1;
+                f->pc = (uint32_t)target;
                 break;
             }
             case 0xa7: { /* goto */
@@ -1788,6 +1863,38 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 f->stack[f->sp - 1] = v_int(o->length);
+                break;
+            }
+            case 0xc0: { /* checkcast */
+                if (f->pc + 2 > f->code_len || f->sp < 1 || !f->clazz) return -1;
+                uint16_t idx = rd_u2(f->code + f->pc);
+                f->pc += 2;
+                const char *target = cp_class_utf8(f->clazz, idx);
+                if (!target) {
+                    fprintf(stderr, "csgv: bad checkcast constant\n");
+                    return -1;
+                }
+                Value *top = &f->stack[f->sp - 1];
+                if (top->kind == VAL_NULL) break;
+                if (!value_instanceof(vm, top, target)) {
+                    fprintf(stderr, "csgv: class cast error: cannot cast to %s\n",
+                            target);
+                    return -1;
+                }
+                break;
+            }
+            case 0xc1: { /* instanceof */
+                if (f->pc + 2 > f->code_len || f->sp < 1 || !f->clazz) return -1;
+                uint16_t idx = rd_u2(f->code + f->pc);
+                f->pc += 2;
+                const char *target = cp_class_utf8(f->clazz, idx);
+                if (!target) {
+                    fprintf(stderr, "csgv: bad instanceof constant\n");
+                    return -1;
+                }
+                Value val = f->stack[--f->sp];
+                int yes = value_instanceof(vm, &val, target);
+                f->stack[f->sp++] = v_int(yes ? 1 : 0);
                 break;
             }
             default:

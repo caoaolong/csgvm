@@ -1,4 +1,5 @@
 #include "stackmap.h"
+#include "csg.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -164,6 +165,71 @@ static int16_t rd16s(const uint8_t *p) {
     return (int16_t)rd16(p);
 }
 
+static int32_t rd32s(const uint8_t *p) {
+    return (int32_t)rd_u4(p);
+}
+
+static int switch_padding(uint32_t switch_pc) {
+    return (int)((4 - ((switch_pc + 1) % 4)) % 4);
+}
+
+#define SMT_MAX_BRANCHES 512
+
+static int tableswitch_insn_len(const uint8_t *code, uint32_t code_len, uint32_t pc) {
+    int pad = switch_padding(pc);
+    if (pc + 1 + (uint32_t)pad + 12 > code_len) return -1;
+    int32_t low = rd32s(code + pc + 1 + (uint32_t)pad + 4);
+    int32_t high = rd32s(code + pc + 1 + (uint32_t)pad + 8);
+    if (low > high) return -1;
+    int64_t n = (int64_t)high - (int64_t)low + 1;
+    if (n < 0 || n > 0x100000) return -1;
+    int64_t total = 1 + pad + 12 + n * 4;
+    if ((int64_t)pc + total > (int64_t)code_len) return -1;
+    return (int)total;
+}
+
+static int lookupswitch_insn_len(const uint8_t *code, uint32_t code_len, uint32_t pc) {
+    int pad = switch_padding(pc);
+    if (pc + 1 + (uint32_t)pad + 8 > code_len) return -1;
+    int32_t npairs = rd32s(code + pc + 1 + (uint32_t)pad + 4);
+    if (npairs < 0 || npairs > 0x100000) return -1;
+    int64_t total = 1 + pad + 8 + (int64_t)npairs * 8;
+    if ((int64_t)pc + total > (int64_t)code_len) return -1;
+    return (int)total;
+}
+
+static void switch_collect_targets(const uint8_t *code, uint32_t code_len, uint32_t pc,
+                                   uint8_t *is_target) {
+    uint8_t op = code[pc];
+    int pad = switch_padding(pc);
+    const uint8_t *base = code + pc + 1 + (uint32_t)pad;
+    if (op == 0xaa) {
+        if (tableswitch_insn_len(code, code_len, pc) < 0) return;
+        int32_t def = rd32s(base);
+        int32_t low = rd32s(base + 4);
+        int32_t high = rd32s(base + 8);
+        int32_t dest = (int32_t)pc + def;
+        if (dest >= 0 && (uint32_t)dest < code_len) is_target[dest] = 1;
+        int64_t n = (int64_t)high - (int64_t)low + 1;
+        const uint8_t *tab = base + 12;
+        for (int64_t i = 0; i < n; i++) {
+            dest = (int32_t)pc + rd32s(tab + (size_t)i * 4);
+            if (dest >= 0 && (uint32_t)dest < code_len) is_target[dest] = 1;
+        }
+    } else if (op == 0xab) {
+        if (lookupswitch_insn_len(code, code_len, pc) < 0) return;
+        int32_t def = rd32s(base);
+        int32_t npairs = rd32s(base + 4);
+        int32_t dest = (int32_t)pc + def;
+        if (dest >= 0 && (uint32_t)dest < code_len) is_target[dest] = 1;
+        const uint8_t *pairs = base + 8;
+        for (int32_t i = 0; i < npairs; i++) {
+            dest = (int32_t)pc + rd32s(pairs + (size_t)i * 8 + 4);
+            if (dest >= 0 && (uint32_t)dest < code_len) is_target[dest] = 1;
+        }
+    }
+}
+
 /* 解析字段/方法描述符中的一个类型；*p 前进。返回 0 成功 */
 static int parse_field_type(SmtCp *cp, const char **p, VType *out) {
     const char *s = *p;
@@ -257,6 +323,7 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
     if (pc >= code_len) return -1;
     uint8_t op = code[pc];
     switch (op) {
+        case 0x01:
         case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
         case 0x1a: case 0x1b: case 0x1c: case 0x1d:
         case 0x2a: case 0x2b: case 0x2c: case 0x2d:
@@ -275,10 +342,15 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
         case 0xa7: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6:
         case 0xb7: case 0xb8: case 0xbb: case 0xbd:
+        case 0xc0: case 0xc1:
             return 3;
         case 0xb9:   /* invokeinterface：index + count + 0 */
         case 0xba:   /* invokedynamic：index + 两个保留字节 */
             return 5;
+        case 0xaa:
+            return tableswitch_insn_len(code, code_len, pc);
+        case 0xab:
+            return lookupswitch_insn_len(code, code_len, pc);
         default:
             return -1;
     }
@@ -322,6 +394,8 @@ static int collect_targets(const uint8_t *code, uint32_t code_len, uint8_t *is_t
                 return -1;
             }
             is_target[dest] = 1;
+        } else if (op == 0xaa || op == 0xab) {
+            switch_collect_targets(code, code_len, pc, is_target);
         }
         pc += (uint32_t)len;
     }
@@ -372,14 +446,21 @@ static TargetFrame *find_target(TargetFrame *tf, int tf_count, uint32_t pc) {
 }
 
 static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_t pc,
-                      Frame *fr, int *no_fallthrough, uint32_t *branch_to, int *has_branch) {
+                      Frame *fr, int *no_fallthrough,
+                      uint32_t *branches, int *branch_count, int branch_cap) {
     *no_fallthrough = 0;
-    *has_branch = 0;
+    *branch_count = 0;
     if (pc >= code_len) return -1;
     uint8_t op = code[pc];
     VType tmp;
 
     switch (op) {
+        case 0x01: {
+            VType n;
+            n.tag = VT_NULL;
+            n.cp_index = 0;
+            return push(fr, n);
+        }
         case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
             return push(fr, vt_int());
         case 0x10:
@@ -485,20 +566,68 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             return push(fr, vt_int());
         case 0x99: case 0x9a: {
             if (pop_expect(fr, VT_INT) != 0) return -1;
-            *has_branch = 1;
-            *branch_to = (uint32_t)((int32_t)pc + (int32_t)rd16s(code + pc + 1));
+            if (*branch_count < branch_cap) {
+                branches[(*branch_count)++] =
+                    (uint32_t)((int32_t)pc + (int32_t)rd16s(code + pc + 1));
+            }
             return 0;
         }
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4: {
             if (pop_expect(fr, VT_INT) != 0) return -1;
             if (pop_expect(fr, VT_INT) != 0) return -1;
-            *has_branch = 1;
-            *branch_to = (uint32_t)((int32_t)pc + (int32_t)rd16s(code + pc + 1));
+            if (*branch_count < branch_cap) {
+                branches[(*branch_count)++] =
+                    (uint32_t)((int32_t)pc + (int32_t)rd16s(code + pc + 1));
+            }
             return 0;
         }
         case 0xa7: {
-            *has_branch = 1;
-            *branch_to = (uint32_t)((int32_t)pc + (int32_t)rd16s(code + pc + 1));
+            if (*branch_count < branch_cap) {
+                branches[(*branch_count)++] =
+                    (uint32_t)((int32_t)pc + (int32_t)rd16s(code + pc + 1));
+            }
+            *no_fallthrough = 1;
+            return 0;
+        }
+        case 0xaa: {
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            int pad = switch_padding(pc);
+            const uint8_t *base = code + pc + 1 + (uint32_t)pad;
+            int32_t def = rd32s(base);
+            int32_t low = rd32s(base + 4);
+            int32_t high = rd32s(base + 8);
+            int32_t dest = (int32_t)pc + def;
+            if (*branch_count < branch_cap && dest >= 0 && (uint32_t)dest < code_len) {
+                branches[(*branch_count)++] = (uint32_t)dest;
+            }
+            int64_t n = (int64_t)high - (int64_t)low + 1;
+            const uint8_t *tab = base + 12;
+            for (int64_t i = 0; i < n; i++) {
+                dest = (int32_t)pc + rd32s(tab + (size_t)i * 4);
+                if (*branch_count < branch_cap && dest >= 0 && (uint32_t)dest < code_len) {
+                    branches[(*branch_count)++] = (uint32_t)dest;
+                }
+            }
+            *no_fallthrough = 1;
+            return 0;
+        }
+        case 0xab: {
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            int pad = switch_padding(pc);
+            const uint8_t *base = code + pc + 1 + (uint32_t)pad;
+            int32_t def = rd32s(base);
+            int32_t npairs = rd32s(base + 4);
+            int32_t dest = (int32_t)pc + def;
+            if (*branch_count < branch_cap && dest >= 0 && (uint32_t)dest < code_len) {
+                branches[(*branch_count)++] = (uint32_t)dest;
+            }
+            const uint8_t *pairs = base + 8;
+            for (int32_t i = 0; i < npairs; i++) {
+                dest = (int32_t)pc + rd32s(pairs + (size_t)i * 8 + 4);
+                if (*branch_count < branch_cap && dest >= 0 && (uint32_t)dest < code_len) {
+                    branches[(*branch_count)++] = (uint32_t)dest;
+                }
+            }
             *no_fallthrough = 1;
             return 0;
         }
@@ -625,6 +754,19 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
         case 0xbe:
             if (pop_expect(fr, VT_OBJECT) != 0) return -1;
             return push(fr, vt_int());
+        case 0xc0: {
+            uint16_t cls = rd16(code + pc + 1);
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            const char *name = NULL;
+            if (cp->get_tag(cp, cls) == 7)
+                name = cp->get_utf8(cp, cp->get_a(cp, cls));
+            if (!name) return -1;
+            return push(fr, vt_obj(cp->ensure_class(cp, name)));
+        }
+        case 0xc1: {
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            return push(fr, vt_int());
+        }
         case 0xba: {
             /* 调用点的类型完全由 InvokeDynamic 的 NameAndType 描述符决定 */
             uint16_t idx = rd16(code + pc + 1);
@@ -670,14 +812,18 @@ static int process_block(SmtCp *cp, const uint8_t *code, uint32_t code_len,
             return 0;
         }
 
-        int no_ft = 0, has_br = 0;
-        uint32_t br_to = 0;
-        if (apply_insn(cp, code, code_len, pc, &fr, &no_ft, &br_to, &has_br) != 0) return -1;
+        int no_ft = 0;
+        uint32_t br_list[SMT_MAX_BRANCHES];
+        int br_n = 0;
+        if (apply_insn(cp, code, code_len, pc, &fr, &no_ft, br_list, &br_n,
+                       SMT_MAX_BRANCHES) != 0)
+            return -1;
 
         int len = insn_length(code, code_len, pc);
         if (len < 0) return -1;
 
-        if (has_br) {
+        for (int bi = 0; bi < br_n; bi++) {
+            uint32_t br_to = br_list[bi];
             if (br_to == 0) {
                 if (!frame_equal(entry_frame, &fr)) {
                     fprintf(stderr, "csgc: stack map conflict branching to pc 0\n");

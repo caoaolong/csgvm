@@ -73,6 +73,8 @@ static const char *opcode_name(uint8_t op) {
         case 0xa2: return "if_icmpge";
         case 0xa3: return "if_icmpgt";
         case 0xa4: return "if_icmple";
+        case 0xaa: return "tableswitch";
+        case 0xab: return "lookupswitch";
         case 0xa7: return "goto";
         case 0xac: return "ireturn";
         case 0xb1: return "return";
@@ -89,6 +91,8 @@ static const char *opcode_name(uint8_t op) {
         case 0xbc: return "newarray";
         case 0xbd: return "anewarray";
         case 0xbe: return "arraylength";
+        case 0xc0: return "checkcast";
+        case 0xc1: return "instanceof";
         default:   return NULL;
     }
 }
@@ -102,10 +106,33 @@ static int operand_len(uint8_t op) {
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
         case 0xa7: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6:
         case 0xb7: case 0xb8: case 0xbb: case 0xbd:
+        case 0xc0: case 0xc1:
             return 2;
         default:
             return 0;
     }
+}
+
+static int insn_advance(const MethodInfo *m, uint32_t pc) {
+    if (!m || !m->code || pc >= m->code_len) return 0;
+    uint8_t op = m->code[pc];
+    if (op == 0xaa || op == 0xab) {
+        uint32_t pad = (4 - ((pc + 1) % 4)) % 4;
+        if (pc + 1 + pad + 8 > m->code_len) return 1;
+        const uint8_t *base = m->code + pc + 1 + pad;
+        if (op == 0xaa) {
+            if (pc + 1 + pad + 12 > m->code_len) return 1;
+            int32_t low = (int32_t)rd_u4(base + 4);
+            int32_t high = (int32_t)rd_u4(base + 8);
+            int64_t n = (int64_t)high - (int64_t)low + 1;
+            if (n < 0 || n > 0x100000) return 1;
+            return 1 + (int)pad + 12 + (int)(n * 4);
+        }
+        int32_t npairs = (int32_t)rd_u4(base + 4);
+        if (npairs < 0) return 1;
+        return 1 + (int)pad + 8 + (int)npairs * 8;
+    }
+    return 1 + operand_len(op);
 }
 
 static void push_item(cJSON *arr, cJSON *item) {
@@ -193,7 +220,9 @@ static cJSON *code_to_json(const MethodInfo *m) {
         }
         cJSON_AddItemToObject(ins, "operands", ops);
         push_item(arr, ins);
-        i += 1u + (unsigned)n;
+        int adv = insn_advance(m, i);
+        if (adv <= 0) adv = 1;
+        i += (uint32_t)adv;
     }
     return arr;
 }

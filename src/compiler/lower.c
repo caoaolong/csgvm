@@ -530,6 +530,26 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             }
             return n;
         }
+        case AST_EX_NULL: {
+            IrExpr *n = new_ir(EX_NULL);
+            if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            return n;
+        }
+        case AST_EX_INSTANCEOF:
+        case AST_EX_CAST: {
+            IrExpr *op = lower_expr(L, e->u.typeop.operand);
+            if (!op) return NULL;
+            IrExpr *n = new_ir(e->kind == AST_EX_INSTANCEOF ? EX_INSTANCEOF : EX_CAST);
+            if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            n->u.typeop.operand = op;
+            n->u.typeop.type_name = e->u.typeop.type_name
+                                        ? dup_text(e->u.typeop.type_name) : NULL;
+            if (e->u.typeop.type_name && !n->u.typeop.type_name) {
+                fail_at(L, e->line, e->col, "out of memory");
+                return NULL;
+            }
+            return n;
+        }
     }
     fail_at(L, e->line, e->col, "unsupported expression");
     return NULL;
@@ -676,6 +696,31 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             if (lower_block(L, &s->then_block, &out->then_block, 1) != 0) return -1;
             return 0;
         }
+        case AST_ST_SWITCH: {
+            IrExpr *sel = lower_expr(L, s->expr);
+            if (!sel) return -1;
+            out->kind = ST_SWITCH;
+            out->expr = sel;
+            out->case_count = s->case_count;
+            if (s->case_count > 0) {
+                out->cases = calloc((size_t)s->case_count, sizeof(IrSwitchCase));
+                if (!out->cases) {
+                    fail_at(L, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                for (int i = 0; i < s->case_count; i++) {
+                    out->cases[i].value = s->cases[i].value;
+                    out->cases[i].is_default = s->cases[i].is_default;
+                    if (lower_block(L, &s->cases[i].body, &out->cases[i].body, 1) != 0) {
+                        return -1;
+                    }
+                }
+            }
+            return 0;
+        }
+        case AST_ST_BREAK:
+            out->kind = ST_BREAK;
+            return 0;
         case AST_ST_BLOCK: {
             out->kind = ST_BLOCK;
             if (lower_block(L, &s->then_block, &out->then_block, 1) != 0) return -1;

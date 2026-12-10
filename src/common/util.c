@@ -47,6 +47,14 @@ void buf_u4(Buffer *b, uint32_t v) {
     buf_put(b, (uint8_t)v);
 }
 
+void buf_patch_u4(Buffer *b, size_t pos, uint32_t v) {
+    if (pos + 4 > b->len) return;
+    b->data[pos] = (uint8_t)(v >> 24);
+    b->data[pos + 1] = (uint8_t)(v >> 16);
+    b->data[pos + 2] = (uint8_t)(v >> 8);
+    b->data[pos + 3] = (uint8_t)v;
+}
+
 void buf_bytes(Buffer *b, const uint8_t *p, size_t n) {
     buf_reserve(b, n);
     memcpy(b->data + b->len, p, n);

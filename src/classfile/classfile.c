@@ -329,6 +329,22 @@ static void new_object_cb(void *ctx, Buffer *code, const char *class_name) {
     buf_u2(code, cls);
 }
 
+static void checkcast_cb(void *ctx, Buffer *code, const char *binary_name) {
+    CgCtx *c = ctx;
+    if (!binary_name) return;
+    uint16_t cls = cp_class(c->cp, c->n, binary_name);
+    buf_u1(code, 0xc0);
+    buf_u2(code, cls);
+}
+
+static void instanceof_cb(void *ctx, Buffer *code, const char *binary_name) {
+    CgCtx *c = ctx;
+    if (!binary_name) return;
+    uint16_t cls = cp_class(c->cp, c->n, binary_name);
+    buf_u1(code, 0xc1);
+    buf_u2(code, cls);
+}
+
 /* invokespecial：index 是 Methodref，或者当 owner 是接口时是
    InterfaceMethodref（I.super.m()，JVMS 4.4.2） */
 static void invokespecial_cb(void *ctx, Buffer *code, const char *owner,
@@ -564,6 +580,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     env.getfield = getfield_cb;
     env.putfield = putfield_cb;
     env.invoke_dynamic_concat = invoke_dynamic_concat_cb;
+    env.checkcast = checkcast_cb;
+    env.instanceof_cls = instanceof_cb;
 
     for (int i = 0; i < p->method_count; i++) {
         const IrMethod *m = &p->methods[i];

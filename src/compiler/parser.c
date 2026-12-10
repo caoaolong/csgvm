@@ -30,9 +30,19 @@ typedef struct {
 
 static void parse_stmt(Parser *ps, AstStmt *out);
 static AstBlock parse_block(Parser *ps);
+static int parse_case_const(Parser *ps, int32_t *out);
+static AstBlock parse_switch_body(Parser *ps);
+static void parse_switch(Parser *ps, AstStmt *out);
 static AstExpr *parse_expr(Parser *ps);
 static int parse_type(Parser *ps, AstTypeRef *out);
 static void parse_for(Parser *ps, AstStmt *out);
+
+/* instanceof / 强转右侧的类型名：本单元类 + String + Object */
+static int parser_is_type_name(const Parser *ps, const char *name) {
+    if (!name) return 0;
+    if (strcmp(name, "String") == 0 || strcmp(name, "Object") == 0) return 1;
+    return ast_find_class(ps->p, name) != NULL;
+}
 
 static int tok_is(const Parser *ps, int i, const char *s) {
     return i >= 0 && i < ps->n && ps->t[i].kind != TK_LITERAL &&
@@ -253,10 +263,11 @@ static AstExpr *parse_primary(Parser *ps) {
         e->u.new_array.size = size;
         return e;
     }
-    if (accept(ps, "(")) {
-        AstExpr *e = parse_expr(ps);
-        if (ps->failed) return NULL;
-        expect(ps, ")");
+    if (cur_is(ps, "null")) {
+        AstExpr *e = new_node(AST_EX_NULL);
+        if (!e) { fail(ps, "out of memory"); return NULL; }
+        mark_pos(e, cur_tok(ps));
+        ps->pos++;
         return e;
     }
     if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_LITERAL &&
@@ -437,6 +448,31 @@ static AstExpr *parse_unary(Parser *ps) {
         return e;
     }
     if (accept(ps, "+")) return parse_unary(ps);
+    if (accept(ps, "(")) {
+        if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+            parser_is_type_name(ps, ps->t[ps->pos].text) &&
+            tok_is(ps, ps->pos + 1, ")")) {
+            const char *tname = ps->t[ps->pos].text;
+            ps->pos++;
+            if (!accept(ps, ")")) {
+                fail(ps, "expected ')' after cast type");
+                return NULL;
+            }
+            AstExpr *operand = parse_unary(ps);
+            if (!operand) return NULL;
+            AstExpr *e = new_node(AST_EX_CAST);
+            if (!e) { fail(ps, "out of memory"); return NULL; }
+            mark_pos(e, t);
+            e->u.typeop.type_name = dup_text(tname);
+            if (!e->u.typeop.type_name) { fail(ps, "out of memory"); return NULL; }
+            e->u.typeop.operand = operand;
+            return e;
+        }
+        AstExpr *e = parse_expr(ps);
+        if (ps->failed) return NULL;
+        expect(ps, ")");
+        return e;
+    }
     return parse_postfix(ps);
 }
 
@@ -474,6 +510,28 @@ static AstExpr *parse_add(Parser *ps) {
 static AstExpr *parse_cmp(Parser *ps) {
     AstExpr *e = parse_add(ps);
     while (!ps->failed) {
+        if (cur_is(ps, "instanceof")) {
+            const Token *kw = cur_tok(ps);
+            ps->pos++;
+            if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+                fail(ps, "expected type name after instanceof");
+                return NULL;
+            }
+            const char *tname = ps->t[ps->pos].text;
+            if (!parser_is_type_name(ps, tname)) {
+                fail(ps, "unknown type in instanceof");
+                return NULL;
+            }
+            ps->pos++;
+            AstExpr *n = new_node(AST_EX_INSTANCEOF);
+            if (!n) { fail(ps, "out of memory"); return NULL; }
+            mark_pos(n, kw);
+            n->u.typeop.operand = e;
+            n->u.typeop.type_name = dup_text(tname);
+            if (!n->u.typeop.type_name) { fail(ps, "out of memory"); return NULL; }
+            e = n;
+            continue;
+        }
         AstCmpOp op;
         if (accept2(ps, "<", "=")) op = AST_CMP_LE;
         else if (accept2(ps, ">", "=")) op = AST_CMP_GE;
@@ -589,6 +647,18 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         accept(ps, ";");
         out->kind = AST_ST_RETURN;
         out->expr = e;
+        return;
+    }
+
+    if (cur_is(ps, "break")) {
+        ps->pos++;
+        accept(ps, ";");
+        out->kind = AST_ST_BREAK;
+        return;
+    }
+
+    if (cur_is(ps, "switch")) {
+        parse_switch(ps, out);
         return;
     }
 
@@ -837,6 +907,111 @@ static void parse_for(Parser *ps, AstStmt *out) {
     out->for_cond = cond;
     out->for_update = update;
     out->for_body = body;
+}
+
+static int parse_case_const(Parser *ps, int32_t *out) {
+    int neg = 0;
+    if (cur_is(ps, "-")) {
+        neg = 1;
+        ps->pos++;
+    }
+    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_NUMBER) {
+        fail(ps, "expected integer constant in case label");
+        return -1;
+    }
+    long v = strtol(ps->t[ps->pos].text, NULL, 10);
+    ps->pos++;
+    if (neg) v = -v;
+    *out = (int32_t)v;
+    return 0;
+}
+
+/* switch 块内语句：直到下一个 case/default/} */
+static AstBlock parse_switch_body(Parser *ps) {
+    AstBlock b;
+    b.items = NULL;
+    b.count = 0;
+    int cap = 0;
+
+    while (!ps->failed && ps->pos < ps->n && !cur_is(ps, "}")) {
+        if (cur_is(ps, "case") || cur_is(ps, "default")) break;
+        if (accept(ps, ";")) continue;
+        int before = ps->pos;
+        AstStmt s;
+        parse_stmt(ps, &s);
+        if (ps->failed) break;
+        if (ps->pos == before) {
+            fail(ps, "unexpected token");
+            break;
+        }
+        if (b.count >= cap) {
+            cap = cap ? cap * 2 : 4;
+            AstStmt *tmp = realloc(b.items, (size_t)cap * sizeof(AstStmt));
+            if (!tmp) {
+                fail(ps, "out of memory");
+                break;
+            }
+            b.items = tmp;
+        }
+        b.items[b.count++] = s;
+    }
+    return b;
+}
+
+static void parse_switch(Parser *ps, AstStmt *out) {
+    ps->pos++;
+    expect(ps, "(");
+    AstExpr *sel = parse_expr(ps);
+    if (ps->failed) return;
+    expect(ps, ")");
+    expect(ps, "{");
+    out->kind = AST_ST_SWITCH;
+    out->expr = sel;
+    out->cases = NULL;
+    out->case_count = 0;
+    int cap = 0;
+    int seen_default = 0;
+
+    while (!ps->failed && ps->pos < ps->n && !cur_is(ps, "}")) {
+        const Token *t = cur_tok(ps);
+        if (!cur_is(ps, "case") && !cur_is(ps, "default")) {
+            fail(ps, "expected case or default in switch");
+            return;
+        }
+        if (out->case_count >= cap) {
+            cap = cap ? cap * 2 : 8;
+            AstSwitchCase *tmp = realloc(out->cases, (size_t)cap * sizeof(AstSwitchCase));
+            if (!tmp) {
+                fail(ps, "out of memory");
+                return;
+            }
+            out->cases = tmp;
+        }
+        AstSwitchCase *c = &out->cases[out->case_count];
+        memset(c, 0, sizeof(*c));
+        c->line = t->line;
+        c->col = t->col;
+
+        if (cur_is(ps, "default")) {
+            if (seen_default) {
+                fail(ps, "duplicate default label in switch");
+                return;
+            }
+            seen_default = 1;
+            ps->pos++;
+            c->is_default = 1;
+            expect(ps, ":");
+            c->body = parse_switch_body(ps);
+            out->case_count++;
+            continue;
+        }
+        ps->pos++; /* case */
+        if (parse_case_const(ps, &c->value) != 0) return;
+        expect(ps, ":");
+        c->body = parse_switch_body(ps);
+        out->case_count++;
+    }
+    expect(ps, "}");
 }
 
 static AstBlock parse_block(Parser *ps) {

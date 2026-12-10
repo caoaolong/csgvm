@@ -48,6 +48,10 @@ static void free_expr(AstExpr *e) {
             free(e->u.new_object.desc);
             free(e->u.new_object.args);
             break;
+        case AST_EX_INSTANCEOF:
+        case AST_EX_CAST:
+            free(e->u.typeop.type_name);
+            break;
         default:
             break;
     }
@@ -89,6 +93,14 @@ static void free_stmt(AstStmt *s) {
             s->for_update = NULL;
         }
         free_block(&s->for_body);
+    }
+    if (s->kind == AST_ST_SWITCH && s->cases) {
+        for (int i = 0; i < s->case_count; i++) {
+            free_block(&s->cases[i].body);
+        }
+        free(s->cases);
+        s->cases = NULL;
+        s->case_count = 0;
     }
 }
 

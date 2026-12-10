@@ -1,6 +1,17 @@
 #include "codegen.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+typedef struct {
+    size_t *break_patches;
+    int break_n;
+    int break_cap;
+} CgSwitchFrame;
+
+#define CG_SWITCH_MAX 32
+static CgSwitchFrame cg_sw_stack[CG_SWITCH_MAX];
+static int cg_sw_depth;
 
 static int g_error;
 static const char *g_src = "<input>";
@@ -92,6 +103,16 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
             return e->u.field.type;
         case EX_NEW:
             return TY_OBJECT;
+        case EX_NULL:
+            return TY_OBJECT;
+        case EX_INSTANCEOF:
+            return TY_BOOL;
+        case EX_CAST:
+            if (e->u.typeop.type_name &&
+                strcmp(e->u.typeop.type_name, "java/lang/String") == 0) {
+                return TY_STRING;
+            }
+            return TY_OBJECT;
         default:
             return TY_VOID;
     }
@@ -119,7 +140,12 @@ int cg_expr_stack(const IrExpr *e) {
         case EX_STRING:
         case EX_LOCAL:
         case EX_BOOL:
+        case EX_NULL:
             return 1;
+        case EX_INSTANCEOF:
+            return cg_expr_stack(e->u.typeop.operand);
+        case EX_CAST:
+            return cg_expr_stack(e->u.typeop.operand);
         case EX_NEG:
         case EX_NOT:
             return cg_expr_stack(e->u.operand);
@@ -221,6 +247,14 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
             if (body > depth) depth = body;
             if (alt > depth) depth = alt;
         }
+        if (s->kind == ST_SWITCH) {
+            int sel = cg_expr_stack(s->expr);
+            if (sel > depth) depth = sel;
+            for (int j = 0; j < s->case_count; j++) {
+                int b = cg_stmts_stack(s->cases[j].body.items, s->cases[j].body.count);
+                if (b > depth) depth = b;
+            }
+        }
         if (depth > max) max = depth;
     }
     return max;
@@ -237,9 +271,24 @@ static int stmt_always_returns(const IrStmt *s) {
         case ST_BLOCK:
             return cg_stmts_always_return(s->then_block.items, s->then_block.count);
         case ST_WHILE:
-            /* 语言目前没有 break/continue，字面 true 的循环不会走到块末尾。
-               等实现 break 后，这里必须重新判定。 */
+            /* 语言目前没有 break/continue，字面 true 的循环不会走到块末尾。 */
             if (s->expr && s->expr->kind == EX_BOOL && s->expr->u.int_value == 1) return 1;
+            return 0;
+        case ST_SWITCH: {
+            int has_default = 0;
+            for (int i = 0; i < s->case_count; i++) {
+                if (s->cases[i].is_default) has_default = 1;
+            }
+            if (!has_default) return 0;
+            for (int i = 0; i < s->case_count; i++) {
+                if (!cg_stmts_always_return(s->cases[i].body.items,
+                                            s->cases[i].body.count)) {
+                    return 0;
+                }
+            }
+            return 1;
+        }
+        case ST_BREAK:
             return 0;
         default:
             return 0;
@@ -283,9 +332,65 @@ static size_t emit_cond(Buffer *code, uint8_t op) {
     return code->len - 2;
 }
 
+static void cg_add_break_patch(Buffer *code) {
+    if (cg_sw_depth <= 0) return;
+    CgSwitchFrame *f = &cg_sw_stack[cg_sw_depth - 1];
+    size_t at = emit_cond(code, 0xa7);
+    if (f->break_n >= f->break_cap) {
+        int cap = f->break_cap ? f->break_cap * 2 : 4;
+        size_t *tmp = realloc(f->break_patches, (size_t)cap * sizeof(*tmp));
+        if (!tmp) return;
+        f->break_patches = tmp;
+        f->break_cap = cap;
+    }
+    f->break_patches[f->break_n++] = at;
+}
+
 static void patch(Buffer *code, size_t at, size_t target) {
     long offset = (long)target - (long)(at - 1);
     buf_patch_u2(code, at, (uint16_t)(int16_t)offset);
+}
+
+static void patch_s4(Buffer *code, size_t pos, int32_t rel) {
+    buf_patch_u4(code, pos, (uint32_t)rel);
+}
+
+static int switch_pad_bytes(uint32_t switch_pc) {
+    return (int)((4 - ((switch_pc + 1) % 4)) % 4);
+}
+
+static void cg_push_switch(void) {
+    if (cg_sw_depth < CG_SWITCH_MAX) {
+        CgSwitchFrame *f = &cg_sw_stack[cg_sw_depth++];
+        f->break_patches = NULL;
+        f->break_n = 0;
+        f->break_cap = 0;
+    }
+}
+
+static void cg_pop_switch(Buffer *code, size_t exit_pc) {
+    if (cg_sw_depth <= 0) return;
+    CgSwitchFrame *f = &cg_sw_stack[--cg_sw_depth];
+    for (int i = 0; i < f->break_n; i++) {
+        patch(code, f->break_patches[i], exit_pc);
+    }
+    free(f->break_patches);
+    f->break_patches = NULL;
+    f->break_n = 0;
+    f->break_cap = 0;
+}
+
+typedef struct {
+    int32_t value;
+    int index;
+} SwitchKey;
+
+static int switch_key_cmp(const void *a, const void *b) {
+    const SwitchKey *x = a;
+    const SwitchKey *y = b;
+    if (x->value < y->value) return -1;
+    if (x->value > y->value) return 1;
+    return 0;
 }
 
 static uint8_t cmp_true_op(IrCmpOp op) {
@@ -556,6 +661,21 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                                               : field_desc(env->program, e->u.field.type));
             }
             break;
+        case EX_NULL:
+            buf_u1(code, 0x01);
+            break;
+        case EX_INSTANCEOF:
+            emit_expr(e->u.typeop.operand, code, env, method);
+            if (env->instanceof_cls && e->u.typeop.type_name) {
+                env->instanceof_cls(env->opaque, code, e->u.typeop.type_name);
+            }
+            break;
+        case EX_CAST:
+            emit_expr(e->u.typeop.operand, code, env, method);
+            if (env->checkcast && e->u.typeop.type_name) {
+                env->checkcast(env->opaque, code, e->u.typeop.type_name);
+            }
+            break;
         default:
             break;
     }
@@ -590,6 +710,180 @@ static size_t emit_branch(const IrExpr *cond, int when_true, Buffer *code,
 
 static void emit_stmts(const IrStmt *stmts, int count, Buffer *code,
                        const CgEnv *env, const IrMethod *method);
+
+static void emit_switch(const IrStmt *s, Buffer *code,
+                        const CgEnv *env, const IrMethod *method) {
+    const IrSwitchCase *cases = s->cases;
+    int ncase = s->case_count;
+    int nc = 0;
+    int def_idx = -1;
+    for (int i = 0; i < ncase; i++) {
+        if (cases[i].is_default) {
+            def_idx = i;
+        } else {
+            nc++;
+        }
+    }
+
+    emit_expr(s->expr, code, env, method);
+
+    cg_push_switch();
+
+    if (nc == 0) {
+        buf_u1(code, 0x57); /* pop：仅 default 或空 switch */
+        size_t *case_pc = NULL;
+        if (ncase > 0) {
+            case_pc = malloc((size_t)ncase * sizeof(size_t));
+            for (int i = 0; i < ncase; i++) {
+                case_pc[i] = code->len;
+                emit_stmts(cases[i].body.items, cases[i].body.count, code, env, method);
+            }
+        }
+        size_t exit_pc = code->len;
+        cg_pop_switch(code, exit_pc);
+        free(case_pc);
+        return;
+    }
+
+    SwitchKey *keys = malloc((size_t)nc * sizeof(SwitchKey));
+    if (!keys) {
+        type_error("out of memory");
+        cg_pop_switch(code, code->len);
+        return;
+    }
+    int ki = 0;
+    int32_t lo = 0, hi = 0;
+    for (int i = 0; i < ncase; i++) {
+        if (cases[i].is_default) continue;
+        if (ki == 0) {
+            lo = hi = cases[i].value;
+        } else {
+            if (cases[i].value < lo) lo = cases[i].value;
+            if (cases[i].value > hi) hi = cases[i].value;
+        }
+        keys[ki].value = cases[i].value;
+        keys[ki].index = i;
+        ki++;
+    }
+
+    int use_table = 0;
+    if (nc >= 1) {
+        int64_t span = (int64_t)hi - (int64_t)lo + 1;
+        if (span > 0 && span <= (int64_t)nc * 2) use_table = 1;
+    }
+
+    size_t switch_pc = code->len;
+    buf_u1(code, use_table ? (uint8_t)0xaa : (uint8_t)0xab);
+    int pad = switch_pad_bytes((uint32_t)switch_pc);
+    for (int p = 0; p < pad; p++) buf_u1(code, 0);
+
+    size_t default_at = code->len;
+    buf_u4(code, 0);
+    size_t body_start = 0;
+
+    if (use_table) {
+        buf_u4(code, (uint32_t)lo);
+        buf_u4(code, (uint32_t)hi);
+        int32_t nslots = hi - lo + 1;
+        size_t *slot_at = malloc((size_t)nslots * sizeof(size_t));
+        if (!slot_at) {
+            type_error("out of memory");
+            free(keys);
+            cg_pop_switch(code, code->len);
+            return;
+        }
+        for (int32_t s = 0; s < nslots; s++) {
+            slot_at[s] = code->len;
+            buf_u4(code, 0);
+        }
+        body_start = code->len;
+        size_t *entry_pc = malloc((size_t)ncase * sizeof(size_t));
+        if (!entry_pc) {
+            free(slot_at);
+            free(keys);
+            type_error("out of memory");
+            cg_pop_switch(code, code->len);
+            return;
+        }
+        for (int i = 0; i < ncase; i++) {
+            entry_pc[i] = code->len;
+            emit_stmts(cases[i].body.items, cases[i].body.count, code, env, method);
+        }
+        size_t exit_pc = code->len;
+        size_t def_pc = (def_idx >= 0) ? entry_pc[def_idx] : exit_pc;
+        patch_s4(code, default_at, (int32_t)((int64_t)def_pc - (int64_t)switch_pc));
+
+        for (int i = 0; i < ncase; i++) {
+            if (cases[i].is_default) continue;
+            int32_t slot = cases[i].value - lo;
+            if (slot >= 0 && slot < nslots) {
+                patch_s4(code, slot_at[slot],
+                         (int32_t)((int64_t)entry_pc[i] - (int64_t)switch_pc));
+            }
+        }
+        for (int32_t s = 0; s < nslots; s++) {
+            uint32_t cur = rd_u4(code->data + slot_at[s]);
+            if (cur == 0) {
+                patch_s4(code, slot_at[s],
+                         (int32_t)((int64_t)def_pc - (int64_t)switch_pc));
+            }
+        }
+        cg_pop_switch(code, exit_pc);
+        free(slot_at);
+        free(entry_pc);
+        free(keys);
+        return;
+    }
+
+    /* lookupswitch */
+    qsort(keys, (size_t)nc, sizeof(SwitchKey), switch_key_cmp);
+    size_t npairs_at = code->len;
+    buf_u4(code, (uint32_t)nc);
+    size_t *match_at = malloc((size_t)nc * sizeof(size_t));
+    size_t *off_at = malloc((size_t)nc * sizeof(size_t));
+    if (!match_at || !off_at) {
+        free(match_at);
+        free(off_at);
+        free(keys);
+        type_error("out of memory");
+        cg_pop_switch(code, code->len);
+        return;
+    }
+    for (int i = 0; i < nc; i++) {
+        match_at[i] = code->len;
+        buf_u4(code, (uint32_t)keys[i].value);
+        off_at[i] = code->len;
+        buf_u4(code, 0);
+    }
+    body_start = code->len;
+    size_t *entry_pc = malloc((size_t)ncase * sizeof(size_t));
+    if (!entry_pc) {
+        free(match_at);
+        free(off_at);
+        free(keys);
+        type_error("out of memory");
+        cg_pop_switch(code, code->len);
+        return;
+    }
+    for (int i = 0; i < ncase; i++) {
+        entry_pc[i] = code->len;
+        emit_stmts(cases[i].body.items, cases[i].body.count, code, env, method);
+    }
+    size_t exit_pc = code->len;
+    size_t def_pc = (def_idx >= 0) ? entry_pc[def_idx] : exit_pc;
+    patch_s4(code, default_at, (int32_t)((int64_t)def_pc - (int64_t)switch_pc));
+    for (int i = 0; i < nc; i++) {
+        int idx = keys[i].index;
+        patch_s4(code, off_at[i], (int32_t)((int64_t)entry_pc[idx] - (int64_t)switch_pc));
+    }
+    cg_pop_switch(code, exit_pc);
+    free(match_at);
+    free(off_at);
+    free(entry_pc);
+    free(keys);
+    (void)body_start;
+    (void)npairs_at;
+}
 
 static void emit_stmt(const IrStmt *s, Buffer *code,
                       const CgEnv *env, const IrMethod *method) {
@@ -712,6 +1006,12 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             if (cg_expr_type(s->expr, env->program, method) != TY_VOID) buf_u1(code, 0x57);
             break;
         }
+        case ST_SWITCH:
+            emit_switch(s, code, env, method);
+            break;
+        case ST_BREAK:
+            cg_add_break_patch(code);
+            break;
         default:
             break;
     }

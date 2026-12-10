@@ -39,6 +39,8 @@ typedef struct {
     void (*invoke_dynamic_concat)(void *ctx, Buffer *code, const char *desc,
                                   const char *recipe, int recipe_len,
                                   const char *const *consts, int const_count);
+    void (*checkcast)(void *ctx, Buffer *code, const char *binary_name);
+    void (*instanceof_cls)(void *ctx, Buffer *code, const char *binary_name);
 } CgEnv;
 
 void cg_reset_error(void);

@@ -47,6 +47,10 @@ static void free_expr(IrExpr *e) {
         case EX_CONCAT:
             free(e->u.concat.parts);
             break;
+        case EX_INSTANCEOF:
+        case EX_CAST:
+            free(e->u.typeop.type_name);
+            break;
         default:
             break;
     }
@@ -68,6 +72,12 @@ static void free_block(IrBlock *b) {
         b->items[i].args = NULL;
         free_block(&b->items[i].then_block);
         free_block(&b->items[i].else_block);
+        if (b->items[i].kind == ST_SWITCH && b->items[i].cases) {
+            for (int j = 0; j < b->items[i].case_count; j++) {
+                free_block(&b->items[i].cases[j].body);
+            }
+            free(b->items[i].cases);
+        }
     }
     free(b->items);
     b->items = NULL;
@@ -99,6 +109,12 @@ static void free_method(IrMethod *m) {
         m->stmts[i].args = NULL;
         free_block(&m->stmts[i].then_block);
         free_block(&m->stmts[i].else_block);
+        if (m->stmts[i].kind == ST_SWITCH && m->stmts[i].cases) {
+            for (int j = 0; j < m->stmts[i].case_count; j++) {
+                free_block(&m->stmts[i].cases[j].body);
+            }
+            free(m->stmts[i].cases);
+        }
     }
     free(m->stmts);
 }

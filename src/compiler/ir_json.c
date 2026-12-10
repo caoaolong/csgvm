@@ -46,6 +46,10 @@ static const char *expr_kind_name(IrExprKind k) {
         case EX_STATIC:       return "EX_STATIC";
         case EX_NEW:          return "EX_NEW";
         case EX_FIELD:        return "EX_FIELD";
+        case EX_INSTANCEOF:   return "EX_INSTANCEOF";
+        case EX_CAST:         return "EX_CAST";
+        case EX_NULL:         return "EX_NULL";
+        case EX_CONCAT:       return "EX_CONCAT";
         default:              return "UNKNOWN";
     }
 }
@@ -64,6 +68,8 @@ static const char *stmt_kind_name(IrStmtKind k) {
         case ST_STATIC_STORE: return "ST_STATIC_STORE";
         case ST_FIELD_STORE:  return "ST_FIELD_STORE";
         case ST_CTOR_CALL:    return "ST_CTOR_CALL";
+        case ST_SWITCH:       return "ST_SWITCH";
+        case ST_BREAK:        return "ST_BREAK";
         default:              return "UNKNOWN";
     }
 }
@@ -216,6 +222,13 @@ static cJSON *expr_to_json(const IrExpr *e) {
             cJSON_AddStringToObject(o, "name", safe(e->u.field.name));
             cJSON_AddStringToObject(o, "type", type_name(e->u.field.type));
             break;
+        case EX_INSTANCEOF:
+        case EX_CAST:
+            add_expr(o, "operand", e->u.typeop.operand);
+            cJSON_AddStringToObject(o, "type_name", safe(e->u.typeop.type_name));
+            break;
+        case EX_NULL:
+            break;
         default:
             break;
     }
@@ -278,6 +291,24 @@ static cJSON *stmt_to_json(const IrStmt *s) {
             cJSON_AddStringToObject(o, "type", type_name(s->type));
             add_expr(o, "expr", s->expr);
             break;
+        case ST_BREAK:
+            break;
+        case ST_SWITCH: {
+            add_expr(o, "selector", s->expr);
+            cJSON *cases = cJSON_CreateArray();
+            for (int i = 0; i < s->case_count; i++) {
+                cJSON *c = cJSON_CreateObject();
+                if (s->cases[i].is_default) {
+                    cJSON_AddBoolToObject(c, "default", 1);
+                } else {
+                    cJSON_AddNumberToObject(c, "value", s->cases[i].value);
+                }
+                cJSON_AddItemToObject(c, "body", block_to_json(&s->cases[i].body));
+                push_item(cases, c);
+            }
+            cJSON_AddItemToObject(o, "cases", cases);
+            break;
+        }
         case ST_CTOR_CALL: {
             cJSON_AddStringToObject(o, "owner", safe(s->ctor_owner));
             if (s->ctor_desc) {

@@ -50,6 +50,7 @@ typedef struct {
     char **scratch;             /* 外部描述符解析出的类名，分析结束时统一释放 */
     int scratch_count;
     int scratch_cap;
+    int switch_depth;
     int failed;
 } Sema;
 
@@ -183,14 +184,58 @@ static int ty_same(AstTypeRef a, AstTypeRef b) {    if (a.kind != b.kind) return
     return strcmp(a.cls, b.cls) == 0;
 }
 
+static int is_ref_type(AstTypeRef t) {
+    return t.kind == AST_TY_STRING || t.kind == AST_TY_OBJECT || ast_ty_is_array(t);
+}
+
 /* 赋值兼容性（JLS 5.2 的简化版）：int/boolean 互通，引用类型按子类关系 */
 static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     if (is_int_type(dst) && is_int_type(src)) return 1;
     if (ty_same(dst, src)) return 1;
+    /* null 字面量（bottom：OBJECT 且 cls==NULL）可赋给任意引用类型 */
+    if (src.kind == AST_TY_OBJECT && !src.cls && is_ref_type(dst)) return 1;
     if (dst.kind == AST_TY_OBJECT && src.kind == AST_TY_OBJECT) {
         int d = class_index(S, dst.cls);
         int s = class_index(S, src.cls);
         if (d >= 0 && s >= 0) return class_is_sub(S, s, d);
+    }
+    return 0;
+}
+
+static AstTypeRef ast_ty_from_binary(const char *bin) {
+    if (bin && strcmp(bin, "java/lang/String") == 0)
+        return ast_ty_builtin(AST_TY_STRING);
+    return ast_ty_object(bin);
+}
+
+/* 把源码类型名规范成二进制类名，写入 *out（malloc） */
+static int resolve_binary_type_name(Sema *S, const char *src, int line, int col,
+                                    char **out) {
+    const char *bin = NULL;
+    if (!src) {
+        fail_at(S, line, col, "missing type name");
+        return -1;
+    }
+    if (strcmp(src, "String") == 0) bin = "java/lang/String";
+    else if (strcmp(src, "Object") == 0) bin = "java/lang/Object";
+    else {
+        int ci = class_index(S, src);
+        if (ci >= 0) bin = S->classes[ci].decl->name;
+        else {
+            char path[512];
+            if (cl_find_class_file(S->classpath, src, path, sizeof(path)) != 0) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "unknown type '%s'", src);
+                fail_at(S, line, col, msg);
+                return -1;
+            }
+            bin = src;
+        }
+    }
+    *out = dup_text(bin);
+    if (!*out) {
+        fail_at(S, line, col, "out of memory");
+        return -1;
     }
     return 0;
 }
@@ -1130,6 +1175,21 @@ static int resolve_expr(Sema *S, AstExpr *e) {
         case AST_EX_STRING:
             e->ty = ast_ty_builtin(AST_TY_STRING);
             return 0;
+        case AST_EX_NULL:
+            e->ty = ast_ty_object(NULL);
+            return 0;
+        case AST_EX_INSTANCEOF:
+        case AST_EX_CAST: {
+            if (resolve_expr(S, e->u.typeop.operand) != 0) return -1;
+            char *bin = NULL;
+            if (resolve_binary_type_name(S, e->u.typeop.type_name, e->line, e->col,
+                                         &bin) != 0) {
+                return -1;
+            }
+            free(e->u.typeop.type_name);
+            e->u.typeop.type_name = bin;
+            return 0;
+        }
         case AST_EX_NAME: {
             int idx = locals_find(&S->locals, e->u.name.name);
             if (idx >= 0) {
@@ -1374,6 +1434,23 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             if (resolve_expr(S, s->index) != 0) return -1;
             return resolve_expr(S, s->expr);
         }
+        case AST_ST_BREAK:
+            if (S->switch_depth <= 0) {
+                fail_at(S, s->line, s->col, "break statement not inside switch");
+                return -1;
+            }
+            return 0;
+        case AST_ST_SWITCH:
+            if (resolve_expr(S, s->expr) != 0) return -1;
+            S->switch_depth++;
+            for (int i = 0; i < s->case_count; i++) {
+                if (resolve_block(S, &s->cases[i].body, 1) != 0) {
+                    S->switch_depth--;
+                    return -1;
+                }
+            }
+            S->switch_depth--;
+            return 0;
         case AST_ST_IF:
             if (resolve_expr(S, s->expr) != 0) return -1;
             if (resolve_block(S, &s->then_block, 1) != 0) return -1;
@@ -1940,6 +2017,32 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             e->ty = ast_ty_builtin(AST_TY_INT);
             return e->ty;
         }
+        case AST_EX_NULL:
+            e->ty = ast_ty_object(NULL);
+            return e->ty;
+        case AST_EX_INSTANCEOF: {
+            AstTypeRef ot = type_of(S, e->u.typeop.operand);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (!is_ref_type(ot) &&
+                !(ot.kind == AST_TY_OBJECT && !ot.cls)) {
+                fail_at(S, e->line, e->col,
+                        "instanceof requires reference operand");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            e->ty = ast_ty_builtin(AST_TY_BOOL);
+            return e->ty;
+        }
+        case AST_EX_CAST: {
+            AstTypeRef ot = type_of(S, e->u.typeop.operand);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (!is_ref_type(ot) &&
+                !(ot.kind == AST_TY_OBJECT && !ot.cls)) {
+                fail_at(S, e->line, e->col, "cast requires reference operand");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            e->ty = ast_ty_from_binary(e->u.typeop.type_name);
+            return e->ty;
+        }
         default:
             fail_at(S, e->line, e->col, "unsupported expression");
             return ast_ty_builtin(AST_TY_VOID);
@@ -2176,6 +2279,41 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             }
             return 0;
         }
+        case AST_ST_BREAK:
+            if (S->switch_depth <= 0) {
+                fail_at(S, s->line, s->col, "break statement not inside switch");
+                return -1;
+            }
+            return 0;
+        case AST_ST_SWITCH: {
+            AstTypeRef st = type_of(S, s->expr);
+            if (S->failed) return -1;
+            if (!is_int_type(st)) {
+                fail_at(S, s->line, s->col, "switch selector must be int or boolean");
+                return -1;
+            }
+            for (int i = 0; i < s->case_count; i++) {
+                if (!s->cases[i].is_default) {
+                    for (int j = i + 1; j < s->case_count; j++) {
+                        if (!s->cases[j].is_default &&
+                            s->cases[j].value == s->cases[i].value) {
+                            fail_at(S, s->cases[j].line, s->cases[j].col,
+                                    "duplicate case label");
+                            return -1;
+                        }
+                    }
+                }
+            }
+            S->switch_depth++;
+            for (int i = 0; i < s->case_count; i++) {
+                if (typecheck_block(S, &s->cases[i].body, 1) != 0) {
+                    S->switch_depth--;
+                    return -1;
+                }
+            }
+            S->switch_depth--;
+            return 0;
+        }
         case AST_ST_IF:
             type_of(S, s->expr);
             if (S->failed) return -1;
@@ -2306,6 +2444,19 @@ static int stmt_always_returns(const AstStmt *s) {
             if (!s->for_cond) return 1;
             if (s->for_cond->kind == AST_EX_BOOL && s->for_cond->u.int_value == 1)
                 return 1;
+            return 0;
+        case AST_ST_SWITCH: {
+            int has_default = 0;
+            for (int i = 0; i < s->case_count; i++) {
+                if (s->cases[i].is_default) has_default = 1;
+            }
+            if (!has_default) return 0;
+            for (int i = 0; i < s->case_count; i++) {
+                if (!block_always_returns(&s->cases[i].body)) return 0;
+            }
+            return 1;
+        }
+        case AST_ST_BREAK:
             return 0;
         default:
             return 0;
