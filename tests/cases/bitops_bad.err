@@ -1,1 +1,1 @@
-arithmetic requires int operands
+bitwise requires matching int or long operands

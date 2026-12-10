@@ -95,16 +95,24 @@ static const char *opcode_name(uint8_t op) {
         case 0x06: return "iconst_3";
         case 0x07: return "iconst_4";
         case 0x08: return "iconst_5";
+        case 0x09: return "lconst_0";
+        case 0x0a: return "lconst_1";
         case 0x10: return "bipush";
         case 0x11: return "sipush";
         case 0x12: return "ldc";
         case 0x13: return "ldc_w";
+        case 0x14: return "ldc2_w";
         case 0x15: return "iload";
+        case 0x16: return "lload";
         case 0x19: return "aload";
         case 0x1a: return "iload_0";
         case 0x1b: return "iload_1";
         case 0x1c: return "iload_2";
         case 0x1d: return "iload_3";
+        case 0x1e: return "lload_0";
+        case 0x1f: return "lload_1";
+        case 0x20: return "lload_2";
+        case 0x21: return "lload_3";
         case 0x2a: return "aload_0";
         case 0x2b: return "aload_1";
         case 0x2c: return "aload_2";
@@ -112,11 +120,16 @@ static const char *opcode_name(uint8_t op) {
         case 0x2e: return "iaload";
         case 0x32: return "aaload";
         case 0x36: return "istore";
+        case 0x37: return "lstore";
         case 0x3a: return "astore";
         case 0x3b: return "istore_0";
         case 0x3c: return "istore_1";
         case 0x3d: return "istore_2";
         case 0x3e: return "istore_3";
+        case 0x3f: return "lstore_0";
+        case 0x40: return "lstore_1";
+        case 0x41: return "lstore_2";
+        case 0x42: return "lstore_3";
         case 0x4b: return "astore_0";
         case 0x4c: return "astore_1";
         case 0x4d: return "astore_2";
@@ -130,18 +143,33 @@ static const char *opcode_name(uint8_t op) {
         case 0x55: return "castore";
         case 0x56: return "sastore";
         case 0x60: return "iadd";
+        case 0x61: return "ladd";
         case 0x64: return "isub";
+        case 0x65: return "lsub";
         case 0x68: return "imul";
+        case 0x69: return "lmul";
         case 0x6c: return "idiv";
+        case 0x6d: return "ldiv";
         case 0x70: return "irem";
+        case 0x71: return "lrem";
         case 0x74: return "ineg";
+        case 0x75: return "lneg";
         case 0x78: return "ishl";
+        case 0x79: return "lshl";
         case 0x7a: return "ishr";
+        case 0x7b: return "lshr";
         case 0x7c: return "iushr";
+        case 0x7d: return "lushr";
         case 0x7e: return "iand";
+        case 0x7f: return "land";
         case 0x80: return "ior";
+        case 0x81: return "lor";
         case 0x82: return "ixor";
+        case 0x83: return "lxor";
         case 0x84: return "iinc";
+        case 0x85: return "i2l";
+        case 0x88: return "l2i";
+        case 0x94: return "lcmp";
         case 0x99: return "ifeq";
         case 0x9a: return "ifne";
         case 0x9b: return "iflt";
@@ -169,6 +197,7 @@ static const char *opcode_name(uint8_t op) {
         case 0xc6: return "ifnull";
         case 0xc7: return "ifnonnull";
         case 0xac: return "ireturn";
+        case 0xad: return "lreturn";
         case 0xb0: return "areturn";
         case 0xb1: return "return";
         case 0x57: return "pop";
@@ -195,9 +224,9 @@ static const char *opcode_name(uint8_t op) {
 
 static int operand_len(uint8_t op) {
     switch (op) {
-        case 0x10: case 0x12: case 0x15: case 0x19:
-        case 0x36: case 0x3a: case 0xbc: return 1;
-        case 0x11: case 0x13: case 0x84:
+        case 0x10: case 0x12: case 0x15: case 0x16: case 0x19:
+        case 0x36: case 0x37: case 0x3a: case 0xbc: return 1;
+        case 0x11: case 0x13: case 0x14: case 0x84:
         case 0x99: case 0x9a: case 0x9b: case 0x9c: case 0x9d: case 0x9e:
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
         case 0xa5: case 0xa6:

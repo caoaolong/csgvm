@@ -151,6 +151,7 @@ static IrType map_type(AstTypeRef t) {
 static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
     switch (t.kind) {
         case AST_TY_INT: return "I";
+        case AST_TY_LONG: return "J";
         case AST_TY_BOOL: return "Z";
         case AST_TY_VOID: return "V";
         case AST_TY_STRING: return "Ljava/lang/String;";
@@ -237,7 +238,7 @@ static void scope_pop(Lower *L) {
 /* 反向扫描：内层作用域的同名变量优先，实现遮蔽语义 */
 static int locals_find(IrLocals *l, const char *name) {
     for (int i = l->count - 1; i >= 0; i--) {
-        if (strcmp(l->names[i], name) == 0) return l->base + i;
+        if (l->names[i] && strcmp(l->names[i], name) == 0) return l->base + i;
     }
     return -1;
 }
@@ -250,27 +251,40 @@ static IrExpr *this_local_expr(Lower *L, int line, int col) {
     return n;
 }
 
+static int locals_ensure(Lower *L, int need, int line, int col) {
+    IrLocals *l = &L->method->locals;
+    if (l->count + need <= l->cap) return 0;
+    int cap = l->cap ? l->cap * 2 : 8;
+    while (cap < l->count + need) cap *= 2;
+    char **names = realloc(l->names, (size_t)cap * sizeof(*names));
+    if (!names) { fail_at(L, line, col, "out of memory"); return -1; }
+    l->names = names;
+    IrType *types = realloc(l->types, (size_t)cap * sizeof(*types));
+    if (!types) { fail_at(L, line, col, "out of memory"); return -1; }
+    l->types = types;
+    for (int i = l->cap; i < cap; i++) l->names[i] = NULL;
+    l->cap = cap;
+    return 0;
+}
+
 static int locals_add(Lower *L, const char *name, IrType type, int line, int col) {
     IrLocals *l = &L->method->locals;
-    /* 同作用域重定义已由 sema 拒绝；此处只分配 slot */
-    if (l->count >= l->cap) {
-        int cap = l->cap ? l->cap * 2 : 8;
-        char **names = realloc(l->names, (size_t)cap * sizeof(*names));
-        if (!names) { fail_at(L, line, col, "out of memory"); return -1; }
-        l->names = names;
-        IrType *types = realloc(l->types, (size_t)cap * sizeof(*types));
-        if (!types) { fail_at(L, line, col, "out of memory"); return -1; }
-        l->types = types;
-        for (int i = l->cap; i < cap; i++) l->names[i] = NULL;
-        l->cap = cap;
-    }
+    /* 同作用域重定义已由 sema 拒绝；此处只分配 slot。long 再占一格 TOP。 */
+    int width = ir_type_slots(type);
+    if (locals_ensure(L, width, line, col) != 0) return -1;
     free(l->names[l->count]);
     l->names[l->count] = dup_text(name);
     if (!l->names[l->count]) { fail_at(L, line, col, "out of memory"); return -1; }
     l->types[l->count] = type;
+    int slot = l->base + l->count;
     l->count++;
+    if (width == 2) {
+        l->names[l->count] = NULL;
+        l->types[l->count] = TY_VOID; /* 类别 2 的第二槽：StackMap 记为 TOP */
+        l->count++;
+    }
     if (l->count > l->max_count) l->max_count = l->count;
-    return l->base + l->count - 1;
+    return slot;
 }
 
 static int block_append(IrBlock *b, const IrStmt *s) {
@@ -288,6 +302,12 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             IrExpr *n = new_ir(EX_INT);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
             n->u.int_value = e->u.int_value;
+            return n;
+        }
+        case AST_EX_LONG: {
+            IrExpr *n = new_ir(EX_LONG);
+            if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            n->u.long_value = e->u.long_value;
             return n;
         }
         case AST_EX_BOOL: {
@@ -356,6 +376,13 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                 if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
                 n->u.int_value =
                     (int32_t)(0u - (uint32_t)e->u.operand->u.int_value);
+                return n;
+            }
+            if (e->u.operand && e->u.operand->kind == AST_EX_LONG) {
+                IrExpr *n = new_ir(EX_LONG);
+                if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+                n->u.long_value =
+                    (int64_t)(0ull - (uint64_t)e->u.operand->u.long_value);
                 return n;
             }
             IrExpr *op = lower_expr(L, e->u.operand);
@@ -1089,7 +1116,10 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
     }
 
     m->locals.base = 0;
-    int local_slots = am->param_count + (am->is_static ? 0 : 1);
+    int local_slots = am->is_static ? 0 : 1;
+    for (int i = 0; i < m->param_count; i++) {
+        local_slots += ir_type_slots(m->params[i].type);
+    }
     m->locals.count = local_slots;
     m->locals.max_count = local_slots;
     m->locals.cap = local_slots > 0 ? local_slots : 1;
@@ -1115,6 +1145,10 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
             return -1;
         }
         m->locals.types[slot++] = m->params[i].type;
+        if (ir_type_slots(m->params[i].type) == 2) {
+            m->locals.names[slot] = NULL;
+            m->locals.types[slot++] = TY_VOID;
+        }
     }
 
     L->method = m;

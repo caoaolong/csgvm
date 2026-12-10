@@ -3,11 +3,22 @@
 
 #include "classfile.h"
 
-/* 静态字段槽（与 ClassFile.fields 下标对齐） */
+/* 静态/实例字段槽：类别 2（long）占连续两槽，第二槽 kind=TOP */
 typedef struct {
-    uint8_t kind;     /* 0=int, 1=ref, 2=null */
-    int32_t data;
+    uint8_t kind;     /* 0=int, 1=ref, 2=null, 3=long, 4=top */
+    union {
+        int32_t data;
+        int64_t ldata;
+    };
 } ClValue;
+
+enum {
+    CL_VAL_INT = 0,
+    CL_VAL_REF = 1,
+    CL_VAL_NULL = 2,
+    CL_VAL_LONG = 3,
+    CL_VAL_TOP = 4
+};
 
 enum {
     CL_INIT_NONE = 0,

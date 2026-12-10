@@ -2,6 +2,7 @@
 #include "codegen.h"
 #include "codegen.h"
 #include "stackmap.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,7 @@ typedef struct {
     uint16_t a;
     uint16_t b;
     char *text;
+    int64_t i64; /* CONSTANT_Long */
 } CpItem;
 
 static uint16_t cp_add(CpItem *cp, int *n, uint8_t tag, uint16_t a, uint16_t b, const char *text) {
@@ -35,6 +37,7 @@ static uint16_t cp_add(CpItem *cp, int *n, uint8_t tag, uint16_t a, uint16_t b, 
     e->a = a;
     e->b = b;
     e->text = NULL;
+    e->i64 = 0;
     if (text) {
         size_t len = strlen(text) + 1;
         e->text = malloc(len);
@@ -109,6 +112,7 @@ static uint16_t cp_invoke_dynamic(CpItem *cp, int *n, uint16_t bsm, uint16_t nat
 static const char *type_descriptor(IrType type, const char *class_name) {
     switch (type) {
         case TY_INT: return "I";
+        case TY_LONG: return "J";
         case TY_BOOL: return "Z";
         case TY_STRING: return "Ljava/lang/String;";
         case TY_STRING_ARRAY: return "[Ljava/lang/String;";
@@ -211,6 +215,41 @@ static uint16_t smt_ensure_class(SmtCp *cp, const char *binary_name) {
     return cp_class(u->cp, u->n, binary_name);
 }
 
+static uint16_t cp_long(CpItem *cp, int *n, int64_t v) {
+    for (int i = 1; i < *n; i++) {
+        if (cp[i].tag == 5 && cp[i].i64 == v) return (uint16_t)i;
+    }
+    if (*n + 1 >= CP_MAX) return 0;
+    uint16_t idx = (uint16_t)(*n)++;
+    cp[idx].tag = 5;
+    cp[idx].a = 0;
+    cp[idx].b = 0;
+    cp[idx].text = NULL;
+    cp[idx].i64 = v;
+    /* JVMS：Long/Double 占两项，下一槽空着 */
+    cp[*n].tag = 0;
+    cp[*n].a = 0;
+    cp[*n].b = 0;
+    cp[*n].text = NULL;
+    cp[*n].i64 = 0;
+    (*n)++;
+    return idx;
+}
+
+static void emit_long_push(CpItem *cp, int *n, Buffer *code, int64_t v) {
+    if (v == 0) {
+        buf_u1(code, 0x09); /* lconst_0 */
+        return;
+    }
+    if (v == 1) {
+        buf_u1(code, 0x0a); /* lconst_1 */
+        return;
+    }
+    uint16_t idx = cp_long(cp, n, v);
+    buf_u1(code, 0x14); /* ldc2_w */
+    buf_u2(code, idx);
+}
+
 static void emit_int_push(CpItem *cp, int *n, Buffer *code, int32_t v) {
     if (v >= -1 && v <= 5) {
         buf_u1(code, v == -1 ? 0x02 : (uint8_t)(0x03 + v));
@@ -234,6 +273,7 @@ typedef struct {
     const char *class_name;
     uint16_t field_ref;
     uint16_t println_int_ref;
+    uint16_t println_long_ref;
     uint16_t println_string_ref;
     uint16_t println_bool_ref;
     /* BootstrapMethods：invokedynamic 的引导方法表 */
@@ -251,6 +291,11 @@ typedef struct {
 static void push_int_cb(void *ctx, int32_t value, Buffer *code) {
     CgCtx *c = ctx;
     emit_int_push(c->cp, c->n, code, value);
+}
+
+static void push_long_cb(void *ctx, int64_t value, Buffer *code) {
+    CgCtx *c = ctx;
+    emit_long_push(c->cp, c->n, code, value);
 }
 
 static void push_string_cb(void *ctx, const char *text, Buffer *code) {
@@ -274,6 +319,7 @@ static void ensure_print_refs(CgCtx *c) {
     if (!c->field_ref) {
         c->field_ref = cp_fieldref(c->cp, c->n, "java/lang/System", "out", "Ljava/io/PrintStream;");
         c->println_int_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(I)V");
+        c->println_long_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(J)V");
         c->println_string_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println",
                                              "(Ljava/lang/String;)V");
         c->println_bool_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(Z)V");
@@ -291,7 +337,8 @@ static void invoke_println_cb(void *ctx, Buffer *code, IrType type) {
     CgCtx *c = ctx;
     ensure_print_refs(c);
     uint16_t ref = c->println_int_ref;
-    if (type == TY_STRING) ref = c->println_string_ref;
+    if (type == TY_LONG) ref = c->println_long_ref;
+    else if (type == TY_STRING) ref = c->println_string_ref;
     else if (type == TY_BOOL) ref = c->println_bool_ref;
     buf_u1(code, 0xb6);
     buf_u2(code, ref);
@@ -602,6 +649,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     cctx.class_name = p->class_name;
     cctx.field_ref = 0;
     cctx.println_int_ref = 0;
+    cctx.println_long_ref = 0;
     cctx.println_string_ref = 0;
     cctx.println_bool_ref = 0;
     cctx.boots = NULL;
@@ -615,6 +663,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     env.opaque = &cctx;
     env.program = p;
     env.push_int = push_int_cb;
+    env.push_long = push_long_cb;
     env.push_string = push_string_cb;
     env.getstatic_out = getstatic_out_cb;
     env.invoke_println = invoke_println_cb;
@@ -715,9 +764,13 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         const IrMethod *m = &p->methods[i];
         if (m->is_abstract) continue;   /* 没有 Code，也就没有 StackMapTable */
         IrType *entry = NULL;
-        int entry_count = m->param_count;
-        if ((m->name && strcmp(m->name, "<init>") == 0) || !m->is_static) {
-            entry_count = 1 + m->param_count;
+        int entry_count = 0;
+        int has_this = (m->name && strcmp(m->name, "<init>") == 0) || !m->is_static;
+        if (has_this) entry_count++;
+        for (int k = 0; k < m->param_count; k++) {
+            entry_count += ir_type_slots(m->params[k].type);
+        }
+        if (entry_count > 0) {
             entry = malloc((size_t)entry_count * sizeof(*entry));
             if (!entry) {
                 for (int j = 0; j < count; j++) {
@@ -729,23 +782,14 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                 free(smts); free(smt_lens);
                 return -1;
             }
-            entry[0] = TY_OBJECT;
+            int at = 0;
+            if (has_this) entry[at++] = TY_OBJECT;
             for (int k = 0; k < m->param_count; k++) {
-                entry[k + 1] = m->params[k].type;
-            }
-        } else if (m->param_count > 0) {
-            entry = malloc((size_t)m->param_count * sizeof(*entry));
-            if (!entry) {
-                for (int j = 0; j < count; j++) {
-                    buf_free(&codes[j]);
-                    free(smts[j]);
+                entry[at++] = m->params[k].type;
+                if (ir_type_slots(m->params[k].type) == 2) {
+                    entry[at++] = TY_VOID; /* TOP */
                 }
-                for (int j = 1; j < n; j++) free(cp[j].text);
-                free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
-                free(smts); free(smt_lens);
-                return -1;
             }
-            for (int k = 0; k < m->param_count; k++) entry[k] = m->params[k].type;
         }
         uint16_t handler_buf[64];
         int handler_n = 0;
@@ -810,13 +854,13 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                 buf_u2(out, e->a);
                 buf_u2(out, e->b);
                 break;
-            case 5: case 6:
-                buf_u2(out, e->a);
-                buf_u2(out, e->b);
-                buf_u2(out, 0);
-                buf_u2(out, 0);
+            case 5: case 6: {
+                uint64_t bits = (uint64_t)e->i64;
+                buf_u4(out, (uint32_t)(bits >> 32));
+                buf_u4(out, (uint32_t)bits);
                 i++;
                 break;
+            }
             case 7: case 8: case 16: case 19: case 20:
                 buf_u2(out, e->a);
                 break;
@@ -1102,6 +1146,8 @@ int cf_read(const uint8_t *d, size_t len, ClassFile *cf) {
                 break;
             case 5: case 6:
                 if (p + 8 > len) return -1;
+                cf->cp[i].u.lval.hi = rd_u4(d + p);
+                cf->cp[i].u.lval.lo = rd_u4(d + p + 4);
                 p += 8;
                 i++;
                 break;

@@ -2,8 +2,10 @@
 #include "classfile.h"
 #include "csg.h"
 #include "loader.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
 #define STACK_CAP 256
@@ -14,18 +16,37 @@
 typedef enum {
     VAL_INT = 0,
     VAL_REF = 1,
-    VAL_NULL = 2
+    VAL_NULL = 2,
+    VAL_LONG = 3,
+    VAL_TOP = 4
 } ValueKind;
 
 typedef struct {
     uint8_t kind;
-    int32_t data;
+    union {
+        int32_t data;
+        int64_t ldata;
+    };
 } Value;
 
 static Value v_int(int32_t x) {
     Value v;
     v.kind = VAL_INT;
     v.data = x;
+    return v;
+}
+
+static Value v_long(int64_t x) {
+    Value v;
+    v.kind = VAL_LONG;
+    v.ldata = x;
+    return v;
+}
+
+static Value v_top(void) {
+    Value v;
+    v.kind = VAL_TOP;
+    v.data = 0;
     return v;
 }
 
@@ -55,6 +76,35 @@ typedef struct {
     uint32_t pc;               /* 程序计数器 */
     uint32_t caller_at;        /* 调用本帧的 invoke 指令 pc（栈展开用） */
 } Frame;
+
+static int push_long(Frame *f, int64_t x) {
+    if (f->sp + 2 > STACK_CAP) return -1;
+    f->stack[f->sp++] = v_long(x);
+    f->stack[f->sp++] = v_top();
+    return 0;
+}
+
+static int pop_long(Frame *f, int64_t *out) {
+    if (f->sp < 2) return -1;
+    Value top = f->stack[--f->sp];
+    Value v = f->stack[--f->sp];
+    if (top.kind != VAL_TOP || v.kind != VAL_LONG) return -1;
+    if (out) *out = v.ldata;
+    return 0;
+}
+
+static int store_long_local(Frame *f, int slot, int64_t x) {
+    if (slot < 0 || slot + 1 >= LOCALS_CAP) return -1;
+    f->locals[slot] = v_long(x);
+    f->locals[slot + 1] = v_top();
+    return 0;
+}
+
+static int load_long_local(Frame *f, int slot) {
+    if (slot < 0 || slot + 1 >= LOCALS_CAP) return -1;
+    if (f->locals[slot].kind != VAL_LONG) return -1;
+    return push_long(f, f->locals[slot].ldata);
+}
 
 typedef enum {
     OBJ_FREE = 0,
@@ -496,22 +546,37 @@ static int indy_invoke(Vm *vm, Frame *f, struct CsgCallSite *cs) {
     return 0;
 }
 
-static int desc_arg_count(const char *d) {
-    int count = 0;
+/* 参数占用的局部/栈槽数：J 占 2 */
+static int desc_arg_slots(const char *d) {
+    int slots = 0;
     const char *p = d ? strchr(d, '(') : NULL;
     if (!p) return 0;
     p++;
     while (*p && *p != ')') {
+        if (*p == 'J' || *p == 'D') {
+            slots += 2;
+            p++;
+            continue;
+        }
         while (*p == '[') p++;
         if (*p == 'L') {
             while (*p && *p != ';') p++;
             if (*p == ';') p++;
+            slots += 1;
         } else if (*p) {
             p++;
+            slots += 1;
         }
-        count++;
     }
-    return count;
+    return slots;
+}
+
+static int desc_is_long(const char *desc) {
+    return desc && desc[0] == 'J';
+}
+
+static int desc_slot_width(const char *desc) {
+    return desc_is_long(desc) ? 2 : 1;
 }
 
 static int branch_cond(uint8_t op, int32_t a, int32_t b) {
@@ -634,7 +699,9 @@ static int static_slot_index(const ClassFile *cf, int field_index) {
     if (!cf || field_index < 0) return -1;
     int slot = 0;
     for (uint16_t i = 0; (int)i < field_index; i++) {
-        if (cf->fields[i].access_flags & ACC_STATIC) slot++;
+        if (!(cf->fields[i].access_flags & ACC_STATIC)) continue;
+        const char *d = cf_utf8(cf, cf->fields[i].desc_index);
+        slot += desc_slot_width(d);
     }
     return field_is_static(cf, field_index) ? slot : -1;
 }
@@ -644,16 +711,31 @@ static int instance_slot_index(const ClassFile *cf, int field_index) {
     if (field_is_static(cf, field_index)) return -1;
     int slot = 0;
     for (uint16_t i = 0; (int)i < field_index; i++) {
-        if (!(cf->fields[i].access_flags & ACC_STATIC)) slot++;
+        if (cf->fields[i].access_flags & ACC_STATIC) continue;
+        const char *d = cf_utf8(cf, cf->fields[i].desc_index);
+        slot += desc_slot_width(d);
     }
     return slot;
 }
 
-static int count_instance_fields(const ClassFile *cf) {
+static int count_instance_slots(const ClassFile *cf) {
     int n = 0;
     if (!cf) return 0;
     for (uint16_t i = 0; i < cf->fields_count; i++) {
-        if (!(cf->fields[i].access_flags & ACC_STATIC)) n++;
+        if (cf->fields[i].access_flags & ACC_STATIC) continue;
+        const char *d = cf_utf8(cf, cf->fields[i].desc_index);
+        n += desc_slot_width(d);
+    }
+    return n;
+}
+
+static int count_static_slots(const ClassFile *cf) {
+    int n = 0;
+    if (!cf) return 0;
+    for (uint16_t i = 0; i < cf->fields_count; i++) {
+        if (!(cf->fields[i].access_flags & ACC_STATIC)) continue;
+        const char *d = cf_utf8(cf, cf->fields[i].desc_index);
+        n += desc_slot_width(d);
     }
     return n;
 }
@@ -692,13 +774,13 @@ static int field_find_chain(Vm *vm, LoadedClass *lc, const char *name,
     return -1;
 }
 
-/* 父类链占用的实例槽数：父类字段在前，子类追加 */
+/* 父类链占用的实例槽数：父类字段在前，子类追加（long 占 2） */
 static int instance_base(Vm *vm, LoadedClass *lc) {
     int total = 0;
     int guard = 0;
     LoadedClass *s = ensure_super(vm, lc);
     while (s && guard++ < 64) {
-        total += count_instance_fields(&s->cf);
+        total += count_instance_slots(&s->cf);
         s = ensure_super(vm, s);
     }
     return total;
@@ -715,7 +797,14 @@ static int init_own_slots(Vm *vm, Obj *o, LoadedClass *lc) {
         const char *desc = cf_utf8(cf, cf->fields[fi].desc_index);
         o->slots[si].kind = VAL_INT;
         o->slots[si].data = 0;
-        if (desc && (desc[0] == 'L' || desc[0] == '[')) {
+        if (desc_is_long(desc)) {
+            o->slots[si].kind = VAL_LONG;
+            o->slots[si].ldata = 0;
+            if (si + 1 < o->slot_count) {
+                o->slots[si + 1].kind = VAL_TOP;
+                o->slots[si + 1].data = 0;
+            }
+        } else if (desc && (desc[0] == 'L' || desc[0] == '[')) {
             o->slots[si].kind = VAL_NULL;
             o->slots[si].data = 0;
         }
@@ -724,7 +813,7 @@ static int init_own_slots(Vm *vm, Obj *o, LoadedClass *lc) {
 }
 
 static int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc) {
-    int n = instance_base(vm, lc) + count_instance_fields(&lc->cf);
+    int n = instance_base(vm, lc) + count_instance_slots(&lc->cf);
     o->slot_count = n;
     if (n <= 0) {
         o->slots = NULL;
@@ -984,10 +1073,7 @@ static Obj *instance_of(Vm *vm, const Value *v, const char *opname) {
 static int prepare_statics(LoadedClass *lc) {
     if (!lc) return -1;
     if (lc->statics) return 0;
-    int nstatic = 0;
-    for (uint16_t i = 0; i < lc->cf.fields_count; i++) {
-        if (lc->cf.fields[i].access_flags & ACC_STATIC) nstatic++;
-    }
+    int nstatic = count_static_slots(&lc->cf);
     if (nstatic == 0) {
         lc->statics = NULL;
         return 0;
@@ -1005,7 +1091,14 @@ static int prepare_statics(LoadedClass *lc) {
         if (!(lc->cf.fields[i].access_flags & ACC_STATIC)) continue;
         int si = static_slot_index(&lc->cf, (int)i);
         const char *desc = cf_utf8(&lc->cf, lc->cf.fields[i].desc_index);
-        if (desc && (desc[0] == 'L' || desc[0] == '[')) {
+        if (desc_is_long(desc)) {
+            lc->statics[si].kind = VAL_LONG;
+            lc->statics[si].ldata = 0;
+            if (si + 1 < nstatic) {
+                lc->statics[si + 1].kind = VAL_TOP;
+                lc->statics[si + 1].data = 0;
+            }
+        } else if (desc && (desc[0] == 'L' || desc[0] == '[')) {
             lc->statics[si].kind = VAL_NULL;
             lc->statics[si].data = 0;
         }
@@ -1111,6 +1204,12 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0x08: /* iconst_5 */
                 f->stack[f->sp++] = v_int((int32_t)(op - 0x03));
                 break;
+            case 0x09: /* lconst_0 */
+                if (push_long(f, 0) != 0) return -1;
+                break;
+            case 0x0a: /* lconst_1 */
+                if (push_long(f, 1) != 0) return -1;
+                break;
             case 0x10: /* bipush */
                 if (f->pc + 1 > f->code_len) return -1;
                 f->stack[f->sp++] = v_int((int8_t)f->code[f->pc++]);
@@ -1134,6 +1233,21 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (!f->clazz || push_ldc(vm, f, idx) != 0) return -1;
                 break;
             }
+            case 0x14: { /* ldc2_w：CONSTANT_Long */
+                if (f->pc + 2 > f->code_len || !f->clazz) return -1;
+                uint16_t idx = rd_u2(f->code + f->pc);
+                f->pc += 2;
+                if (idx == 0 || idx >= f->clazz->cp_count) return -1;
+                CpEntry *e = &f->clazz->cp[idx];
+                if (e->tag != 5) {
+                    fprintf(stderr, "csgv: ldc2_w expects CONSTANT_Long\n");
+                    return -1;
+                }
+                int64_t lv = ((int64_t)(uint64_t)e->u.lval.hi << 32) |
+                             (int64_t)(uint64_t)e->u.lval.lo;
+                if (push_long(f, lv) != 0) return -1;
+                break;
+            }
             case 0x15: /* iload */
             case 0x19: { /* aload */
                 if (f->pc + 1 > f->code_len) return -1;
@@ -1142,11 +1256,23 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = f->locals[index];
                 break;
             }
+            case 0x16: { /* lload */
+                if (f->pc + 1 > f->code_len) return -1;
+                uint16_t index = f->code[f->pc++];
+                if (load_long_local(f, (int)index) != 0) return -1;
+                break;
+            }
             case 0x1a: /* iload_0 */
             case 0x1b: /* iload_1 */
             case 0x1c: /* iload_2 */
             case 0x1d: /* iload_3 */
                 f->stack[f->sp++] = f->locals[op - 0x1a];
+                break;
+            case 0x1e: /* lload_0 */
+            case 0x1f: /* lload_1 */
+            case 0x20: /* lload_2 */
+            case 0x21: /* lload_3 */
+                if (load_long_local(f, op - 0x1e) != 0) return -1;
                 break;
             case 0x2a: /* aload_0 */
             case 0x2b: /* aload_1 */
@@ -1212,12 +1338,29 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->locals[index] = f->stack[--f->sp];
                 break;
             }
+            case 0x37: { /* lstore */
+                if (f->pc + 1 > f->code_len) return -1;
+                uint16_t index = f->code[f->pc++];
+                int64_t lv;
+                if (pop_long(f, &lv) != 0) return -1;
+                if (store_long_local(f, (int)index, lv) != 0) return -1;
+                break;
+            }
             case 0x3b: /* istore_0 */
             case 0x3c: /* istore_1 */
             case 0x3d: /* istore_2 */
             case 0x3e: /* istore_3 */
                 f->locals[op - 0x3b] = f->stack[--f->sp];
                 break;
+            case 0x3f: /* lstore_0 */
+            case 0x40: /* lstore_1 */
+            case 0x41: /* lstore_2 */
+            case 0x42: { /* lstore_3 */
+                int64_t lv;
+                if (pop_long(f, &lv) != 0) return -1;
+                if (store_long_local(f, op - 0x3f, lv) != 0) return -1;
+                break;
+            }
             case 0x4b: /* astore_0 */
             case 0x4c: /* astore_1 */
             case 0x4d: /* astore_2 */
@@ -1318,11 +1461,84 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0x82: /* ixor */
                 if (binary_int(vm, f, op, at) != 0) return -1;
                 break;
+            case 0x61: /* ladd */
+            case 0x65: /* lsub */
+            case 0x69: /* lmul */
+            case 0x6d: /* ldiv */
+            case 0x71: /* lrem */
+            case 0x7f: /* land */
+            case 0x81: /* lor */
+            case 0x83: { /* lxor */
+                int64_t b, a;
+                if (pop_long(f, &b) != 0 || pop_long(f, &a) != 0) return -1;
+                int64_t r = 0;
+                if (op == 0x61) r = a + b;
+                else if (op == 0x65) r = a - b;
+                else if (op == 0x69) r = a * b;
+                else if (op == 0x6d || op == 0x71) {
+                    if (b == 0) {
+                        return throw_exception_at(
+                            vm, vm_alloc_exception(vm, "ArithmeticException"), at);
+                    }
+                    /* LONG_MIN / -1 按 JVM 规则保持 LONG_MIN；% 为 0 */
+                    if (a == INT64_MIN && b == -1) {
+                        r = (op == 0x6d) ? a : 0;
+                    } else {
+                        r = (op == 0x6d) ? (a / b) : (a % b);
+                    }
+                } else if (op == 0x7f) r = a & b;
+                else if (op == 0x81) r = a | b;
+                else r = a ^ b;
+                if (push_long(f, r) != 0) return -1;
+                break;
+            }
+            case 0x79: /* lshl */
+            case 0x7b: /* lshr */
+            case 0x7d: { /* lushr */
+                if (f->sp < 1) return -1;
+                int32_t dist;
+                if (value_as_int(&f->stack[--f->sp], &dist)) return -1;
+                int64_t a;
+                if (pop_long(f, &a) != 0) return -1;
+                unsigned s = (unsigned)dist & 63u;
+                int64_t r;
+                if (op == 0x79) r = (int64_t)((uint64_t)a << s);
+                else if (op == 0x7b) r = a >> s;
+                else r = (int64_t)((uint64_t)a >> s);
+                if (push_long(f, r) != 0) return -1;
+                break;
+            }
             case 0x74: { /* ineg */
                 if (f->sp < 1) return -1;
                 int32_t x;
                 if (value_as_int(&f->stack[f->sp - 1], &x)) return -1;
                 f->stack[f->sp - 1] = v_int((int32_t)(0u - (uint32_t)x));
+                break;
+            }
+            case 0x75: { /* lneg */
+                int64_t x;
+                if (pop_long(f, &x) != 0) return -1;
+                if (push_long(f, (int64_t)(0ull - (uint64_t)x)) != 0) return -1;
+                break;
+            }
+            case 0x85: { /* i2l */
+                if (f->sp < 1) return -1;
+                int32_t x;
+                if (value_as_int(&f->stack[--f->sp], &x)) return -1;
+                if (push_long(f, (int64_t)x) != 0) return -1;
+                break;
+            }
+            case 0x88: { /* l2i */
+                int64_t x;
+                if (pop_long(f, &x) != 0) return -1;
+                f->stack[f->sp++] = v_int((int32_t)x);
+                break;
+            }
+            case 0x94: { /* lcmp */
+                int64_t b, a;
+                if (pop_long(f, &b) != 0 || pop_long(f, &a) != 0) return -1;
+                int32_t r = (a > b) ? 1 : ((a < b) ? -1 : 0);
+                f->stack[f->sp++] = v_int(r);
                 break;
             }
             case 0x99: /* ifeq */
@@ -1471,19 +1687,25 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int ss = static_slot_index(&decl->cf, fi);
                 if (ss < 0) return -1;
                 ClValue *sv = &decl->statics[ss];
-                if (sv->kind == VAL_INT) f->stack[f->sp++] = v_int(sv->data);
-                else if (sv->kind == VAL_REF) f->stack[f->sp++] = v_ref(sv->data);
-                else f->stack[f->sp++] = v_null();
+                if (sv->kind == VAL_LONG) {
+                    if (push_long(f, sv->ldata) != 0) return -1;
+                } else if (sv->kind == VAL_INT) {
+                    f->stack[f->sp++] = v_int(sv->data);
+                } else if (sv->kind == VAL_REF) {
+                    f->stack[f->sp++] = v_ref(sv->data);
+                } else {
+                    f->stack[f->sp++] = v_null();
+                }
                 break;
             }
             case 0xb3: { /* putstatic */
                 if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
                 f->pc += 2;
-                if (f->sp < 1) return -1;
-                Value val = f->stack[--f->sp];
                 const char *name = ref_name(f->clazz, idx);
                 const char *owner = cf_ref_class_name(f->clazz, idx);
+                const char *fdesc = NULL;
+                (void)ref_full(f->clazz, idx, &fdesc);
                 if (!name || !owner) {
                     fprintf(stderr, "csgv: bad putstatic constant\n");
                     return -1;
@@ -1502,8 +1724,21 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (!decl->statics) return -1;
                 int ss = static_slot_index(&decl->cf, fi);
                 if (ss < 0) return -1;
-                decl->statics[ss].kind = val.kind;
-                decl->statics[ss].data = val.data;
+                const char *desc = cf_utf8(&decl->cf, decl->cf.fields[fi].desc_index);
+                if (desc_is_long(desc)) {
+                    int64_t lv;
+                    if (pop_long(f, &lv) != 0) return -1;
+                    decl->statics[ss].kind = VAL_LONG;
+                    decl->statics[ss].ldata = lv;
+                    decl->statics[ss + 1].kind = VAL_TOP;
+                    decl->statics[ss + 1].data = 0;
+                } else {
+                    if (f->sp < 1) return -1;
+                    Value val = f->stack[--f->sp];
+                    decl->statics[ss].kind = val.kind;
+                    decl->statics[ss].data = val.data;
+                }
+                (void)fdesc;
                 break;
             }
             case 0xb4: { /* getfield */
@@ -1545,9 +1780,15 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
                 if (si < 0 || !inst->slots) return -1;
                 ClValue *sv = &inst->slots[si];
-                if (sv->kind == VAL_INT) f->stack[f->sp++] = v_int(sv->data);
-                else if (sv->kind == VAL_REF) f->stack[f->sp++] = v_ref(sv->data);
-                else f->stack[f->sp++] = v_null();
+                if (sv->kind == VAL_LONG) {
+                    if (push_long(f, sv->ldata) != 0) return -1;
+                } else if (sv->kind == VAL_INT) {
+                    f->stack[f->sp++] = v_int(sv->data);
+                } else if (sv->kind == VAL_REF) {
+                    f->stack[f->sp++] = v_ref(sv->data);
+                } else {
+                    f->stack[f->sp++] = v_null();
+                }
                 break;
             }
             case 0xb5: { /* putfield */
@@ -1559,11 +1800,31 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->pc += 2;
                 const char *name = ref_name(f->clazz, idx);
                 const char *owner = cf_ref_class_name(f->clazz, idx);
+                const char *fdesc = NULL;
+                (void)ref_full(f->clazz, idx, &fdesc);
                 if (!name || !owner) {
                     fprintf(stderr, "csgv: bad putfield constant\n");
                     return -1;
                 }
-                Value val = f->stack[--f->sp];
+                /* 先解析字段以知道是否 long，再按宽度弹栈 */
+                LoadedClass *lc0 = cl_load(vm->loader, owner);
+                if (!lc0) return -1;
+                LoadedClass *decl0 = NULL;
+                int fi0 = -1;
+                if (field_find_chain(vm, lc0, name, &decl0, &fi0) != 0 ||
+                    field_is_static(&decl0->cf, fi0)) {
+                    fprintf(stderr, "csgv: unknown instance field '%s'\n", name ? name : "?");
+                    return -1;
+                }
+                const char *desc = cf_utf8(&decl0->cf, decl0->cf.fields[fi0].desc_index);
+                int64_t lv = 0;
+                Value val;
+                memset(&val, 0, sizeof(val));
+                if (desc_is_long(desc)) {
+                    if (pop_long(f, &lv) != 0) return -1;
+                } else {
+                    val = f->stack[--f->sp];
+                }
                 Value recv = f->stack[--f->sp];
                 if (recv.kind == VAL_NULL) {
                     return throw_exception_at(vm,
@@ -1573,23 +1834,24 @@ static int exec_loop(Vm *vm, int min_frames) {
                 Obj *inst = instance_of(vm, &recv, "putfield");
                 if (!inst || !inst->inst_class) return -1;
                 /* 同 getfield：按点名类解析，super.x = v 才写父类那个槽 */
-                LoadedClass *lc = cl_load(vm->loader, owner);
-                if (!lc) return -1;
-                if (!class_is_subtype(vm, inst->inst_class, lc)) {
+                if (!class_is_subtype(vm, inst->inst_class, lc0)) {
                     fprintf(stderr, "csgv: putfield receiver is not a %s\n", owner);
                     return -1;
                 }
-                LoadedClass *decl = NULL;
-                int fi = -1;
-                if (field_find_chain(vm, lc, name, &decl, &fi) != 0 ||
-                    field_is_static(&decl->cf, fi)) {
-                    fprintf(stderr, "csgv: unknown instance field '%s'\n", name ? name : "?");
-                    return -1;
-                }
+                LoadedClass *decl = decl0;
+                int fi = fi0;
                 int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
                 if (si < 0 || !inst->slots) return -1;
-                inst->slots[si].kind = val.kind;
-                inst->slots[si].data = val.data;
+                if (desc_is_long(desc)) {
+                    inst->slots[si].kind = VAL_LONG;
+                    inst->slots[si].ldata = lv;
+                    inst->slots[si + 1].kind = VAL_TOP;
+                    inst->slots[si + 1].data = 0;
+                } else {
+                    inst->slots[si].kind = val.kind;
+                    inst->slots[si].data = val.data;
+                }
+                (void)fdesc;
                 break;
             }
             case 0xb6: { /* invokevirtual */
@@ -1604,23 +1866,33 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 if (strcmp(name, "println") == 0) {
-                    if (f->sp < 2) return -1;
-                    Value value = f->stack[--f->sp];
-                    f->sp--;
-                    if (desc && strstr(desc, "Ljava/lang/String;")) {
-                        const char *text = value_as_string(vm, &value);
-                        if (!text) return -1;
-                        printf("%s\n", text);
+                    if (desc && strstr(desc, "(J)")) {
+                        int64_t lv;
+                        if (pop_long(f, &lv) != 0) return -1;
+                        if (f->sp < 1) return -1;
+                        f->sp--; /* PrintStream */
+                        printf("%" PRId64 "\n", lv);
                     } else {
-                        int32_t x;
-                        if (value_as_int(&value, &x)) return -1;
-                        if (desc && strstr(desc, "(Z)")) printf("%s\n", x ? "true" : "false");
-                        else printf("%d\n", x);
+                        if (f->sp < 2) return -1;
+                        Value value = f->stack[--f->sp];
+                        f->sp--;
+                        if (desc && strstr(desc, "Ljava/lang/String;")) {
+                            const char *text = value_as_string(vm, &value);
+                            if (!text) return -1;
+                            printf("%s\n", text);
+                        } else {
+                            int32_t x;
+                            if (value_as_int(&value, &x)) return -1;
+                            if (desc && strstr(desc, "(Z)"))
+                                printf("%s\n", x ? "true" : "false");
+                            else
+                                printf("%d\n", x);
+                        }
                     }
                     break;
                 }
                 if (!desc || !owner || !vm->loader) return -1;
-                int argc = desc_arg_count(desc);
+                int argc = desc_arg_slots(desc);
                 if (f->sp < argc + 1) return -1;
                 /* 1) 链接期解析：常量池点名的类（含父链）里必须有这个方法 */
                 LoadedClass *named = cl_load(vm->loader, owner);
@@ -1712,7 +1984,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 if (ensure_initialized(vm, decl) != 0) return -1;
-                int argc = desc_arg_count(desc);
+                int argc = desc_arg_slots(desc);
                 if (f->sp < argc + 1) return -1;
                 if (vm->frame_count >= FRAME_CAP) {
                     fprintf(stderr, "csgv: call stack overflow\n");
@@ -1755,7 +2027,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 if (ensure_initialized(vm, decl) != 0) return -1;
-                int argc = desc_arg_count(desc);
+                int argc = desc_arg_slots(desc);
                 if (f->sp < argc) return -1;
                 if (vm->frame_count >= FRAME_CAP) {
                     fprintf(stderr, "csgv: call stack overflow\n");
@@ -1787,7 +2059,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: bad invokeinterface constant\n");
                     return -1;
                 }
-                int argc = desc_arg_count(desc);
+                int argc = desc_arg_slots(desc);
                 if (argc < 0 || count != argc + 1) {
                     fprintf(stderr,
                             "csgv: invokeinterface count %u does not match %s\n",
@@ -1857,6 +2129,18 @@ static int exec_loop(Vm *vm, int min_frames) {
                 struct CsgCallSite *cs = NULL;
                 if (indy_link(f->owner, idx, &cs) != 0) return -1;
                 if (indy_invoke(vm, f, cs) != 0) return -1;
+                break;
+            }
+            case 0xad: { /* lreturn */
+                int64_t lv;
+                if (pop_long(f, &lv) != 0) return -1;
+                if (vm->frame_count == 1) {
+                    printf("Result: %" PRId64 "\n", lv);
+                    return 0;
+                }
+                vm->frame_count--;
+                Frame *caller = &vm->frames[vm->frame_count - 1];
+                if (push_long(caller, lv) != 0) return -1;
                 break;
             }
             case 0xac:   /* ireturn */

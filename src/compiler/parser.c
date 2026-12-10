@@ -1,7 +1,10 @@
 #include "parser.h"
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
 static AstExpr *new_node(AstExprKind kind) {
@@ -306,10 +309,43 @@ static AstExpr *parse_primary(Parser *ps) {
         return e;
     }
     if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_NUMBER) {
+        const char *text = ps->t[ps->pos].text;
+        size_t len = strlen(text);
+        int is_long = 0;
+        if (len > 0 && (text[len - 1] == 'L' || text[len - 1] == 'l')) {
+            is_long = 1;
+            len--;
+        }
+        if (len == 0 || len >= 64) {
+            fail(ps, "invalid integer literal");
+            return NULL;
+        }
+        char buf[64];
+        memcpy(buf, text, len);
+        buf[len] = 0;
+        char *endp = NULL;
+        errno = 0;
+        long long v = strtoll(buf, &endp, 10);
+        if (errno == ERANGE || endp == buf || *endp != '\0') {
+            fail(ps, "invalid integer literal");
+            return NULL;
+        }
+        if (is_long) {
+            AstExpr *e = new_node(AST_EX_LONG);
+            if (!e) { fail(ps, "out of memory"); return NULL; }
+            mark_pos(e, &ps->t[ps->pos]);
+            e->u.long_value = (int64_t)v;
+            ps->pos++;
+            return e;
+        }
+        if (v < (long long)INT32_MIN || v > (long long)INT32_MAX) {
+            fail(ps, "integer literal too large for int; use L suffix for long");
+            return NULL;
+        }
         AstExpr *e = new_node(AST_EX_INT);
         if (!e) { fail(ps, "out of memory"); return NULL; }
         mark_pos(e, &ps->t[ps->pos]);
-        e->u.int_value = (int32_t)strtol(ps->t[ps->pos].text, NULL, 10);
+        e->u.int_value = (int32_t)v;
         ps->pos++;
         return e;
     }
@@ -483,6 +519,24 @@ static AstExpr *parse_unary(Parser *ps) {
     }
     if (accept(ps, "+")) return parse_unary(ps);
     if (accept(ps, "(")) {
+        /* 基本类型强转：(int) / (long) */
+        if ((cur_is(ps, "int") || cur_is(ps, "long")) && tok_is(ps, ps->pos + 1, ")")) {
+            const char *tname = ps->t[ps->pos].text;
+            ps->pos++;
+            if (!accept(ps, ")")) {
+                fail(ps, "expected ')' after cast type");
+                return NULL;
+            }
+            AstExpr *operand = parse_unary(ps);
+            if (!operand) return NULL;
+            AstExpr *e = new_node(AST_EX_CAST);
+            if (!e) { fail(ps, "out of memory"); return NULL; }
+            mark_pos(e, t);
+            e->u.typeop.type_name = dup_text(tname);
+            if (!e->u.typeop.type_name) { fail(ps, "out of memory"); return NULL; }
+            e->u.typeop.operand = operand;
+            return e;
+        }
         if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
             parser_is_type_name(ps, ps->t[ps->pos].text) &&
             tok_is(ps, ps->pos + 1, ")")) {
@@ -908,7 +962,8 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         return;
     }
 
-    if (cur_is(ps, "int") || cur_is(ps, "boolean") || cur_is(ps, "String") ||
+    if (cur_is(ps, "int") || cur_is(ps, "long") || cur_is(ps, "boolean") ||
+        cur_is(ps, "String") ||
         cur_is(ps, "byte") || cur_is(ps, "char") || cur_is(ps, "short") ||
         (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
          ps->t[ps->pos + 1].kind == TK_IDENT)) {
@@ -1305,6 +1360,14 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
             return finish_array_dims(ps, out, AST_TY_INT_ARRAY, AST_TY_INT_ARRAY2);
         }
         *out = ast_ty_builtin(AST_TY_INT);
+        return 1;
+    }
+    if (accept(ps, "long")) {
+        if (accept(ps, "[")) {
+            fail(ps, "long array not supported");
+            return 0;
+        }
+        *out = ast_ty_builtin(AST_TY_LONG);
         return 1;
     }
     if (accept(ps, "byte"))

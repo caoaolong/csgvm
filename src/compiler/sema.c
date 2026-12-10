@@ -64,6 +64,18 @@ static int is_int_type(AstTypeRef t) {
     return t.kind == AST_TY_INT || t.kind == AST_TY_BOOL;
 }
 
+static int is_long_type(AstTypeRef t) {
+    return t.kind == AST_TY_LONG;
+}
+
+static int is_shift_op(AstBinOp op) {
+    return op == AST_OP_SHL || op == AST_OP_SHR || op == AST_OP_USHR;
+}
+
+static int is_bit_op(AstBinOp op) {
+    return op == AST_OP_AND || op == AST_OP_OR || op == AST_OP_XOR || is_shift_op(op);
+}
+
 /* ---------- 字符串与类型表 ---------- */
 
 static char *dup_text(const char *s) {
@@ -286,6 +298,7 @@ static int is_ref_type(AstTypeRef t) {
 /* 赋值兼容性（JLS 5.2 的简化版）：int/boolean 互通，引用类型按子类关系 */
 static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     if (is_int_type(dst) && is_int_type(src)) return 1;
+    if (is_long_type(dst) && is_long_type(src)) return 1;
     if (ty_same(dst, src)) return 1;
     /* null 字面量（bottom：OBJECT 且 cls==NULL）可赋给任意引用类型 */
     if (src.kind == AST_TY_OBJECT && !src.cls && is_ref_type(dst)) return 1;
@@ -338,6 +351,7 @@ static int resolve_binary_type_name(Sema *S, const char *src, int line, int col,
 static const char *ty_desc(AstTypeRef t, char *buf, size_t cap) {
     switch (t.kind) {
         case AST_TY_INT: return "I";
+        case AST_TY_LONG: return "J";
         case AST_TY_BOOL: return "Z";
         case AST_TY_VOID: return "V";
         case AST_TY_STRING: return "Ljava/lang/String;";
@@ -666,6 +680,7 @@ static int check_class_table(Sema *S, AstProgram *program) {
 static const char *ty_display(AstTypeRef t) {
     switch (t.kind) {
         case AST_TY_INT: return "int";
+        case AST_TY_LONG: return "long";
         case AST_TY_BOOL: return "boolean";
         case AST_TY_STRING: return "String";
         case AST_TY_INT_ARRAY: return "int[]";
@@ -1119,6 +1134,7 @@ static AstTypeRef ty_from_desc(Sema *S, const char *desc) {
     p++;
     if (*p == 'V') return ast_ty_builtin(AST_TY_VOID);
     if (*p == 'I') return ast_ty_builtin(AST_TY_INT);
+    if (*p == 'J') return ast_ty_builtin(AST_TY_LONG);
     if (*p == 'Z') return ast_ty_builtin(AST_TY_BOOL);
     if (*p == '[' && p[1] == '[' && p[2] == 'I') return ast_ty_builtin(AST_TY_INT_ARRAY2);
     if (*p == '[' && p[1] == '[' && p[2] == 'B') return ast_ty_builtin(AST_TY_BYTE_ARRAY2);
@@ -1288,6 +1304,9 @@ static int resolve_expr(Sema *S, AstExpr *e) {
         case AST_EX_INT:
             e->ty = ast_ty_builtin(AST_TY_INT);
             return 0;
+        case AST_EX_LONG:
+            e->ty = ast_ty_builtin(AST_TY_LONG);
+            return 0;
         case AST_EX_BOOL:
             e->ty = ast_ty_builtin(AST_TY_BOOL);
             return 0;
@@ -1297,8 +1316,24 @@ static int resolve_expr(Sema *S, AstExpr *e) {
         case AST_EX_NULL:
             e->ty = ast_ty_object(NULL);
             return 0;
-        case AST_EX_INSTANCEOF:
         case AST_EX_CAST: {
+            if (resolve_expr(S, e->u.typeop.operand) != 0) return -1;
+            /* 基本类型强转保留 "int"/"long"；引用强转规范成二进制名 */
+            if (e->u.typeop.type_name &&
+                (strcmp(e->u.typeop.type_name, "int") == 0 ||
+                 strcmp(e->u.typeop.type_name, "long") == 0)) {
+                return 0;
+            }
+            char *bin = NULL;
+            if (resolve_binary_type_name(S, e->u.typeop.type_name, e->line, e->col,
+                                         &bin) != 0) {
+                return -1;
+            }
+            free(e->u.typeop.type_name);
+            e->u.typeop.type_name = bin;
+            return 0;
+        }
+        case AST_EX_INSTANCEOF: {
             if (resolve_expr(S, e->u.typeop.operand) != 0) return -1;
             char *bin = NULL;
             if (resolve_binary_type_name(S, e->u.typeop.type_name, e->line, e->col,
@@ -1794,6 +1829,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
         case AST_EX_INT:
             e->ty = ast_ty_builtin(AST_TY_INT);
             return e->ty;
+        case AST_EX_LONG:
+            e->ty = ast_ty_builtin(AST_TY_LONG);
+            return e->ty;
         case AST_EX_BOOL:
             e->ty = ast_ty_builtin(AST_TY_BOOL);
             return e->ty;
@@ -1926,8 +1964,12 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
         case AST_EX_NEG: {
             AstTypeRef t = type_of(S, e->u.operand);
             if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (t.kind == AST_TY_LONG) {
+                e->ty = ast_ty_builtin(AST_TY_LONG);
+                return e->ty;
+            }
             if (t.kind != AST_TY_INT) {
-                fail_at(S, e->line, e->col, "unary minus requires int");
+                fail_at(S, e->line, e->col, "unary minus requires int or long");
                 return ast_ty_builtin(AST_TY_VOID);
             }
             e->ty = ast_ty_builtin(AST_TY_INT);
@@ -1970,8 +2012,32 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 e->ty = ast_ty_builtin(AST_TY_STRING);
                 return e->ty;
             }
+            /* 移位：左操作数 int/long，右操作数必须是 int */
+            if (is_shift_op(e->u.bin.op)) {
+                if (r.kind != AST_TY_INT) {
+                    fail_at(S, e->line, e->col, "shift count requires int");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                if (l.kind == AST_TY_LONG) {
+                    e->ty = ast_ty_builtin(AST_TY_LONG);
+                    return e->ty;
+                }
+                if (l.kind != AST_TY_INT) {
+                    fail_at(S, e->line, e->col, "shift requires int or long left operand");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                e->ty = ast_ty_builtin(AST_TY_INT);
+                return e->ty;
+            }
+            if (l.kind == AST_TY_LONG && r.kind == AST_TY_LONG) {
+                e->ty = ast_ty_builtin(AST_TY_LONG);
+                return e->ty;
+            }
             if (l.kind != AST_TY_INT || r.kind != AST_TY_INT) {
-                fail_at(S, e->line, e->col, "arithmetic requires int operands");
+                fail_at(S, e->line, e->col,
+                        is_bit_op(e->u.bin.op)
+                            ? "bitwise requires matching int or long operands"
+                            : "arithmetic requires matching int or long operands");
                 return ast_ty_builtin(AST_TY_VOID);
             }
             e->ty = ast_ty_builtin(AST_TY_INT);
@@ -1997,8 +2063,12 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
             }
+            if (is_long_type(l) && is_long_type(r)) {
+                e->ty = ast_ty_builtin(AST_TY_BOOL);
+                return e->ty;
+            }
             if (!is_int_type(l) || !is_int_type(r)) {
-                fail_at(S, e->line, e->col, "comparison requires numeric operands");
+                fail_at(S, e->line, e->col, "comparison requires matching numeric operands");
                 return ast_ty_builtin(AST_TY_VOID);
             }
             e->ty = ast_ty_builtin(AST_TY_BOOL);
@@ -2271,6 +2341,24 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
         case AST_EX_CAST: {
             AstTypeRef ot = type_of(S, e->u.typeop.operand);
             if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (e->u.typeop.type_name &&
+                strcmp(e->u.typeop.type_name, "long") == 0) {
+                if (ot.kind != AST_TY_INT && ot.kind != AST_TY_LONG) {
+                    fail_at(S, e->line, e->col, "cannot cast to long");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                e->ty = ast_ty_builtin(AST_TY_LONG);
+                return e->ty;
+            }
+            if (e->u.typeop.type_name &&
+                strcmp(e->u.typeop.type_name, "int") == 0) {
+                if (ot.kind != AST_TY_LONG && ot.kind != AST_TY_INT) {
+                    fail_at(S, e->line, e->col, "cannot cast to int");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                e->ty = ast_ty_builtin(AST_TY_INT);
+                return e->ty;
+            }
             if (!is_ref_type(ot) &&
                 !(ot.kind == AST_TY_OBJECT && !ot.cls)) {
                 fail_at(S, e->line, e->col, "cast requires reference operand");
@@ -2291,9 +2379,11 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
         case AST_ST_PRINT: {
             AstTypeRef t = type_of(S, s->expr);
             if (S->failed) return -1;
-            if (t.kind != AST_TY_INT && t.kind != AST_TY_BOOL &&
+            if (t.kind != AST_TY_INT && t.kind != AST_TY_LONG &&
+                t.kind != AST_TY_BOOL &&
                 t.kind != AST_TY_STRING && t.kind != AST_TY_OBJECT) {
-                fail_at(S, s->line, s->col, "println requires int, boolean or String");
+                fail_at(S, s->line, s->col,
+                        "println requires int, long, boolean or String");
                 return -1;
             }
             return 0;

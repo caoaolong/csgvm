@@ -8,6 +8,7 @@ typedef struct {
     void *opaque;
     const IrProgram *program;
     void (*push_int)(void *ctx, int32_t value, Buffer *code);
+    void (*push_long)(void *ctx, int64_t value, Buffer *code);
     void (*push_string)(void *ctx, const char *text, Buffer *code);
     void (*getstatic_out)(void *ctx, Buffer *code);
     void (*invoke_println)(void *ctx, Buffer *code, IrType type);

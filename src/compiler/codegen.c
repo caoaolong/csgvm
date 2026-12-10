@@ -87,10 +87,21 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
     if (!e) return TY_VOID;
     switch (e->kind) {
         case EX_INT:
-        case EX_BIN:
-        case EX_NEG:
         case EX_BITNOT:
             return TY_INT;
+        case EX_LONG:
+            return TY_LONG;
+        case EX_NEG: {
+            IrType t = cg_expr_type(e->u.operand, program, method);
+            return t == TY_LONG ? TY_LONG : TY_INT;
+        }
+        case EX_BIN: {
+            IrType lt = cg_expr_type(e->u.bin.lhs, program, method);
+            if (e->u.bin.op == OP_SHL || e->u.bin.op == OP_SHR || e->u.bin.op == OP_USHR) {
+                return lt == TY_LONG ? TY_LONG : TY_INT;
+            }
+            return lt == TY_LONG ? TY_LONG : TY_INT;
+        }
         case EX_BOOL:
         case EX_NOT:
         case EX_LOGIC:
@@ -131,6 +142,7 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     p++;
                     if (*p == 'V') return TY_VOID;
                     if (*p == 'I') return TY_INT;
+                    if (*p == 'J') return TY_LONG;
                     if (*p == 'Z') return TY_BOOL;
                     if (*p == '[' && p[1] == '[' && p[2] == 'I') return TY_INT_ARRAY2;
                     if (*p == '[' && p[1] == '[' && p[2] == 'B') return TY_BYTE_ARRAY2;
@@ -165,6 +177,14 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
             return TY_BOOL;
         case EX_CAST:
             if (e->u.typeop.type_name &&
+                strcmp(e->u.typeop.type_name, "long") == 0) {
+                return TY_LONG;
+            }
+            if (e->u.typeop.type_name &&
+                strcmp(e->u.typeop.type_name, "int") == 0) {
+                return TY_INT;
+            }
+            if (e->u.typeop.type_name &&
                 strcmp(e->u.typeop.type_name, "java/lang/String") == 0) {
                 return TY_STRING;
             }
@@ -177,6 +197,7 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
 static const char *field_desc(const IrProgram *program, IrType type) {
     switch (type) {
         case TY_INT: return "I";
+        case TY_LONG: return "J";
         case TY_BOOL: return "Z";
         case TY_STRING: return "Ljava/lang/String;";
         case TY_OBJECT: {
@@ -189,19 +210,55 @@ static const char *field_desc(const IrProgram *program, IrType type) {
     }
 }
 
+/* 无 program 时粗算表达式结果槽宽（类别 2 = 2） */
+static int rough_result_slots(const IrExpr *e) {
+    if (!e) return 1;
+    switch (e->kind) {
+        case EX_LONG:
+            return 2;
+        case EX_LOCAL:
+            return ir_type_slots(e->local_type);
+        case EX_STATIC:
+        case EX_FIELD:
+            return ir_type_slots(e->u.field.type);
+        case EX_NEG:
+            return rough_result_slots(e->u.operand);
+        case EX_BIN:
+            return rough_result_slots(e->u.bin.lhs);
+        case EX_CAST:
+            if (e->u.typeop.type_name && strcmp(e->u.typeop.type_name, "long") == 0)
+                return 2;
+            return 1;
+        case EX_CALL:
+            if (e->u.call.desc) {
+                const char *p = strchr(e->u.call.desc, ')');
+                if (p && p[1] == 'J') return 2;
+            }
+            return 1;
+        default:
+            return 1;
+    }
+}
+
 int cg_expr_stack(const IrExpr *e) {
     if (!e) return 0;
     switch (e->kind) {
         case EX_INT:
         case EX_STRING:
-        case EX_LOCAL:
         case EX_BOOL:
         case EX_NULL:
             return 1;
+        case EX_LONG:
+            return 2;
+        case EX_LOCAL:
+            return ir_type_slots(e->local_type);
         case EX_INSTANCEOF:
             return cg_expr_stack(e->u.typeop.operand);
-        case EX_CAST:
-            return cg_expr_stack(e->u.typeop.operand);
+        case EX_CAST: {
+            int d = cg_expr_stack(e->u.typeop.operand);
+            int out = rough_result_slots(e);
+            return d > out ? d : out;
+        }
         case EX_NEG:
         case EX_NOT:
             return cg_expr_stack(e->u.operand);
@@ -215,7 +272,8 @@ int cg_expr_stack(const IrExpr *e) {
             const IrExpr *rhs = e->kind == EX_BIN ? e->u.bin.rhs : e->u.cmp.rhs;
             int left = cg_expr_stack(lhs);
             int right = cg_expr_stack(rhs);
-            int nested = right > 254 ? 255 : right + 1;
+            int left_slots = rough_result_slots(lhs);
+            int nested = right > 254 - left_slots ? 255 : right + left_slots;
             return left > nested ? left : nested;
         }
         case EX_LOGIC: {
@@ -228,28 +286,36 @@ int cg_expr_stack(const IrExpr *e) {
         }
         case EX_CALL: {
             int max = e->u.call.receiver ? cg_expr_stack(e->u.call.receiver) : 0;
+            int used = e->u.call.receiver ? 1 : 0;
             for (int i = 0; i < e->u.call.arg_count; i++) {
-                int depth = cg_expr_stack(e->u.call.args[i]) + i +
-                            (e->u.call.receiver ? 1 : 0);
+                int depth = used + cg_expr_stack(e->u.call.args[i]);
                 if (depth > 255) depth = 255;
                 if (depth > max) max = depth;
+                used += rough_result_slots(e->u.call.args[i]);
             }
+            int ret = rough_result_slots(e);
+            if (ret > max) max = ret;
             return max > 0 ? max : 1;
         }
         case EX_STATIC:
-            return 1;
+            return ir_type_slots(e->u.field.type);
         case EX_NEW: {
             /* new + dup 之后逐个压入实参 */
             int depth = 2;
+            int used = 2;
             for (int i = 0; i < e->u.new_object.arg_count; i++) {
-                int d = depth + cg_expr_stack(e->u.new_object.args[i]);
+                int d = used + cg_expr_stack(e->u.new_object.args[i]);
                 if (d > 255) d = 255;
                 if (d > depth) depth = d;
+                used += rough_result_slots(e->u.new_object.args[i]);
             }
             return depth;
         }
-        case EX_FIELD:
-            return cg_expr_stack(e->u.field.object);
+        case EX_FIELD: {
+            int base = cg_expr_stack(e->u.field.object);
+            int out = ir_type_slots(e->u.field.type);
+            return base > out ? base : out;
+        }
         case EX_NEW_ARRAY: {
             int d1 = cg_expr_stack(e->u.new_array.size);
             if (!e->u.new_array.size2) return d1;
@@ -395,6 +461,17 @@ int cg_stmts_always_return(const IrStmt *stmts, int count) {
 }
 
 static void emit_load(Buffer *code, int slot, IrType type) {
+    if (type == TY_LONG) {
+        if (slot >= 0 && slot <= 3) {
+            buf_u1(code, (uint8_t)(0x1e + slot)); /* lload_0..3 */
+        } else if (slot >= 0 && slot <= 255) {
+            buf_u1(code, 0x16); /* lload */
+            buf_u1(code, (uint8_t)slot);
+        } else {
+            type_error("local slot out of range");
+        }
+        return;
+    }
     if (slot >= 0 && slot <= 3) {
         buf_u1(code, (uint8_t)((is_ref_type(type) ? 0x2a : 0x1a) + slot));
     } else if (slot >= 0 && slot <= 255) {
@@ -406,6 +483,17 @@ static void emit_load(Buffer *code, int slot, IrType type) {
 }
 
 static void emit_store(Buffer *code, int slot, IrType type) {
+    if (type == TY_LONG) {
+        if (slot >= 0 && slot <= 3) {
+            buf_u1(code, (uint8_t)(0x3f + slot)); /* lstore_0..3 */
+        } else if (slot >= 0 && slot <= 255) {
+            buf_u1(code, 0x37); /* lstore */
+            buf_u1(code, (uint8_t)slot);
+        } else {
+            type_error("local slot out of range");
+        }
+        return;
+    }
     if (slot >= 0 && slot <= 3) {
         buf_u1(code, (uint8_t)((is_ref_type(type) ? 0x4b : 0x3b) + slot));
     } else if (slot >= 0 && slot <= 255) {
@@ -414,6 +502,23 @@ static void emit_store(Buffer *code, int slot, IrType type) {
     } else {
         type_error("local slot out of range");
     }
+}
+
+/* long 比较：lcmp 后用 ifge/ifle/...；映射到与 if_icmp* 同语义的 if* */
+static uint8_t lcmp_branch_op(IrCmpOp op, int when_true) {
+    switch (op) {
+        case CMP_EQ: return when_true ? 0x99 : 0x9a; /* ifeq / ifne */
+        case CMP_NE: return when_true ? 0x9a : 0x99;
+        case CMP_LT: return when_true ? 0x9b : 0x9c; /* iflt / ifge */
+        case CMP_GE: return when_true ? 0x9c : 0x9b;
+        case CMP_GT: return when_true ? 0x9d : 0x9e; /* ifgt / ifle */
+        case CMP_LE: return when_true ? 0x9e : 0x9d;
+        default: return 0x99;
+    }
+}
+
+static uint8_t lcmp_true_op(IrCmpOp op) {
+    return lcmp_branch_op(op, 1);
 }
 
 static void emit_expr(const IrExpr *e, Buffer *code, const CgEnv *env, const IrMethod *method);
@@ -550,7 +655,15 @@ static void emit_bool_value(const IrExpr *e, Buffer *code,
             emit_expr(e->u.cmp.lhs, code, env, method);
             emit_expr(e->u.cmp.rhs, code, env, method);
             {
-                size_t true_at = emit_cond(code, cmp_true_op(e->u.cmp.op));
+                IrType lt = cg_expr_type(e->u.cmp.lhs, env->program, method);
+                uint8_t hop;
+                if (lt == TY_LONG) {
+                    buf_u1(code, 0x94); /* lcmp */
+                    hop = lcmp_true_op(e->u.cmp.op);
+                } else {
+                    hop = cmp_true_op(e->u.cmp.op);
+                }
+                size_t true_at = emit_cond(code, hop);
                 buf_u1(code, 0x03);
                 size_t end_at = emit_cond(code, 0xa7);
                 patch(code, true_at, code->len);
@@ -601,6 +714,9 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
     switch (e->kind) {
         case EX_INT:
             env->push_int(env->opaque, e->u.int_value, code);
+            break;
+        case EX_LONG:
+            if (env->push_long) env->push_long(env->opaque, e->u.long_value, code);
             break;
         case EX_BOOL:
             buf_u1(code, e->u.int_value ? 0x04 : 0x03);
@@ -673,7 +789,9 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
         case EX_NEG:
             /* 类型已由 sema 核定 */
             emit_expr(e->u.operand, code, env, method);
-            buf_u1(code, 0x74);
+            buf_u1(code, cg_expr_type(e->u.operand, env->program, method) == TY_LONG
+                             ? 0x75   /* lneg */
+                             : 0x74); /* ineg */
             break;
         case EX_BITNOT:
             /* ~x ≡ x ^ -1 */
@@ -685,24 +803,27 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
         case EX_LOGIC:
             emit_bool_value(e, code, env, method);
             break;
-        case EX_BIN:
+        case EX_BIN: {
+            IrType lt = cg_expr_type(e->u.bin.lhs, env->program, method);
+            int is_long = (lt == TY_LONG);
             emit_expr(e->u.bin.lhs, code, env, method);
             emit_expr(e->u.bin.rhs, code, env, method);
             switch (e->u.bin.op) {
-                case OP_ADD: buf_u1(code, 0x60); break;
-                case OP_SUB: buf_u1(code, 0x64); break;
-                case OP_MUL: buf_u1(code, 0x68); break;
-                case OP_DIV: buf_u1(code, 0x6c); break;
-                case OP_REM: buf_u1(code, 0x70); break;
-                case OP_AND: buf_u1(code, 0x7e); break;
-                case OP_OR: buf_u1(code, 0x80); break;
-                case OP_XOR: buf_u1(code, 0x82); break;
-                case OP_SHL: buf_u1(code, 0x78); break;
-                case OP_SHR: buf_u1(code, 0x7a); break;
-                case OP_USHR: buf_u1(code, 0x7c); break;
+                case OP_ADD: buf_u1(code, is_long ? 0x61 : 0x60); break;
+                case OP_SUB: buf_u1(code, is_long ? 0x65 : 0x64); break;
+                case OP_MUL: buf_u1(code, is_long ? 0x69 : 0x68); break;
+                case OP_DIV: buf_u1(code, is_long ? 0x6d : 0x6c); break;
+                case OP_REM: buf_u1(code, is_long ? 0x71 : 0x70); break;
+                case OP_AND: buf_u1(code, is_long ? 0x7f : 0x7e); break;
+                case OP_OR: buf_u1(code, is_long ? 0x81 : 0x80); break;
+                case OP_XOR: buf_u1(code, is_long ? 0x83 : 0x82); break;
+                case OP_SHL: buf_u1(code, is_long ? 0x79 : 0x78); break;
+                case OP_SHR: buf_u1(code, is_long ? 0x7b : 0x7a); break;
+                case OP_USHR: buf_u1(code, is_long ? 0x7d : 0x7c); break;
                 default: break;
             }
             break;
+        }
         case EX_CMP:
             emit_bool_value(e, code, env, method);
             break;
@@ -737,9 +858,35 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                         break;
                     case IR_CALL_INTERFACE:
                         if (env->invoke_interface) {
+                            /* count = 参数槽数 + 1（接收者）；J 占 2 槽 */
+                            int slots = 1;
+                            if (e->u.call.desc) {
+                                const char *p = strchr(e->u.call.desc, '(');
+                                if (p) {
+                                    p++;
+                                    while (*p && *p != ')') {
+                                        if (*p == 'J' || *p == 'D') {
+                                            slots += 2;
+                                            p++;
+                                            continue;
+                                        }
+                                        while (*p == '[') p++;
+                                        if (*p == 'L') {
+                                            while (*p && *p != ';') p++;
+                                            if (*p == ';') p++;
+                                            slots += 1;
+                                        } else if (*p) {
+                                            p++;
+                                            slots += 1;
+                                        }
+                                    }
+                                }
+                            } else {
+                                slots = e->u.call.arg_count + 1;
+                            }
                             env->invoke_interface(env->opaque, code, owner,
                                                   e->u.call.name, e->u.call.desc,
-                                                  e->u.call.arg_count + 1);
+                                                  slots);
                         }
                         break;
                     default:
@@ -825,12 +972,22 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                 env->instanceof_cls(env->opaque, code, e->u.typeop.type_name);
             }
             break;
-        case EX_CAST:
+        case EX_CAST: {
+            IrType ot = cg_expr_type(e->u.typeop.operand, env->program, method);
             emit_expr(e->u.typeop.operand, code, env, method);
+            if (e->u.typeop.type_name && strcmp(e->u.typeop.type_name, "long") == 0) {
+                if (ot != TY_LONG) buf_u1(code, 0x85); /* i2l */
+                break;
+            }
+            if (e->u.typeop.type_name && strcmp(e->u.typeop.type_name, "int") == 0) {
+                if (ot == TY_LONG) buf_u1(code, 0x88); /* l2i */
+                break;
+            }
             if (env->checkcast && e->u.typeop.type_name) {
                 env->checkcast(env->opaque, code, e->u.typeop.type_name);
             }
             break;
+        }
         default:
             break;
     }
@@ -877,10 +1034,14 @@ static size_t emit_branch(const IrExpr *cond, int when_true, Buffer *code,
             emit_expr(rhs, code, env, method);
             return emit_cond(code, want_eq ? 0xa5 : 0xa6);
         }
-        emit_expr(cond->u.cmp.lhs, code, env, method);
-        emit_expr(cond->u.cmp.rhs, code, env, method);
-        return emit_cond(code, cmp_branch_opcode(cond->u.cmp.op, when_true));
-    }
+            emit_expr(cond->u.cmp.lhs, code, env, method);
+            emit_expr(cond->u.cmp.rhs, code, env, method);
+            if (cg_expr_type(cond->u.cmp.lhs, env->program, method) == TY_LONG) {
+                buf_u1(code, 0x94); /* lcmp */
+                return emit_cond(code, lcmp_branch_op(cond->u.cmp.op, when_true));
+            }
+            return emit_cond(code, cmp_branch_opcode(cond->u.cmp.op, when_true));
+        }
     emit_bool_value(cond, code, env, method);
     return emit_cond(code, when_true ? 0x9a : 0x99);
 }
@@ -1081,7 +1242,9 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             }
             emit_expr(s->expr, code, env, method);
             /* 引用类型返回值必须用 areturn，否则校验器判类型不符 */
-            buf_u1(code, is_ref_type(method->return_type) ? 0xb0 : 0xac);
+            if (is_ref_type(method->return_type)) buf_u1(code, 0xb0);
+            else if (method->return_type == TY_LONG) buf_u1(code, 0xad); /* lreturn */
+            else buf_u1(code, 0xac); /* ireturn */
             break;
         case ST_DECL:
         case ST_ASSIGN: {

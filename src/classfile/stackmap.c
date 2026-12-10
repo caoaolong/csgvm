@@ -6,6 +6,9 @@
 
 #define VT_TOP 0
 #define VT_INT 1
+#define VT_FLOAT 2
+#define VT_DOUBLE 3
+#define VT_LONG 4
 #define VT_NULL 5
 #define VT_OBJECT 7
 
@@ -40,6 +43,13 @@ static VType vt_top(void) {
 static VType vt_int(void) {
     VType t;
     t.tag = VT_INT;
+    t.cp_index = 0;
+    return t;
+}
+
+static VType vt_long(void) {
+    VType t;
+    t.tag = VT_LONG;
     t.cp_index = 0;
     return t;
 }
@@ -85,6 +95,8 @@ static VType ir_to_vt(SmtCp *cp, IrType t) {
         case TY_INT:
         case TY_BOOL:
             return vt_int();
+        case TY_LONG:
+            return vt_long();
         case TY_STRING:
             return vt_obj(cp->ensure_class(cp, "java/lang/String"));
         case TY_INT_ARRAY:
@@ -174,6 +186,40 @@ static int pop_expect(Frame *f, uint8_t tag) {
     return 0;
 }
 
+static int push_long(Frame *f) {
+    if (push(f, vt_long()) != 0) return -1;
+    return push(f, vt_top());
+}
+
+static int pop_long(Frame *f) {
+    if (pop_expect(f, VT_TOP) != 0) return -1;
+    return pop_expect(f, VT_LONG);
+}
+
+static int store_long_local(Frame *f, int slot) {
+    if (pop_long(f) != 0) return -1;
+    if (slot < 0 || slot + 1 >= f->max_locals) return -1;
+    f->locals[slot] = vt_long();
+    f->locals[slot + 1] = vt_top();
+    return 0;
+}
+
+static int load_long_local(Frame *f, int slot) {
+    if (slot < 0 || slot + 1 >= f->max_locals) return -1;
+    return push_long(f);
+}
+
+static int push_cat(Frame *f, VType t) {
+    if (t.tag == VT_LONG) return push_long(f);
+    return push(f, t);
+}
+
+static int pop_cat(Frame *f, VType expect) {
+    if (expect.tag == VT_LONG) return pop_long(f);
+    if (expect.tag == VT_INT) return pop_expect(f, VT_INT);
+    return pop_expect(f, VT_OBJECT);
+}
+
 static uint16_t rd16(const uint8_t *p) {
     return (uint16_t)((p[0] << 8) | p[1]);
 }
@@ -256,7 +302,11 @@ static int parse_field_type(SmtCp *cp, const char **p, VType *out) {
             *out = vt_int();
             (*p)++;
             return 0;
-        case 'F': case 'D': case 'J':
+        case 'J':
+            *out = vt_long();
+            (*p)++;
+            return 0;
+        case 'F': case 'D':
             return -1; /* 不支持 */
         case 'V':
             *out = vt_top();
@@ -342,24 +392,32 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
     switch (op) {
         case 0x01:
         case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
+        case 0x09: case 0x0a:
         case 0x1a: case 0x1b: case 0x1c: case 0x1d:
+        case 0x1e: case 0x1f: case 0x20: case 0x21:
         case 0x2a: case 0x2b: case 0x2c: case 0x2d:
         case 0x2e: case 0x32: case 0x33: case 0x34: case 0x35:
         case 0x3b: case 0x3c: case 0x3d: case 0x3e:
+        case 0x3f: case 0x40: case 0x41: case 0x42:
         case 0x4b: case 0x4c: case 0x4d: case 0x4e:
         case 0x4f: case 0x53: case 0x54: case 0x55: case 0x56:
         case 0x57: case 0x59:
-        case 0x60: case 0x64: case 0x68: case 0x6c: case 0x70: case 0x74:
-        case 0x78: case 0x7a: case 0x7c: case 0x7e: case 0x80: case 0x82:
-        case 0xac: case 0xb0: case 0xb1: case 0xbe: case 0xbf:
+        case 0x60: case 0x61: case 0x64: case 0x65: case 0x68: case 0x69:
+        case 0x6c: case 0x6d: case 0x70: case 0x71: case 0x74: case 0x75:
+        case 0x78: case 0x79: case 0x7a: case 0x7b: case 0x7c: case 0x7d:
+        case 0x7e: case 0x7f: case 0x80: case 0x81: case 0x82: case 0x83:
+        case 0x85: case 0x88: case 0x94:
+        case 0xac: case 0xad: case 0xb0: case 0xb1: case 0xbe: case 0xbf:
             return 1;
-        case 0x10: case 0x12: case 0x15: case 0x19: case 0x36: case 0x3a: case 0xbc:
+        case 0x10: case 0x12: case 0x15: case 0x16: case 0x19:
+        case 0x36: case 0x37: case 0x3a: case 0xbc:
             return 2;
         case 0x13:   /* ldc_w */
+        case 0x14:   /* ldc2_w */
             return 3;
         case 0xc5:   /* multianewarray：index + dimensions */
             return 4;
-        case 0x11: case 0x99: case 0x9a:
+        case 0x11: case 0x99: case 0x9a: case 0x9b: case 0x9c: case 0x9d: case 0x9e:
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
         case 0xa5: case 0xa6:
         case 0xa7: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6:
@@ -485,10 +543,19 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
         }
         case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
             return push(fr, vt_int());
+        case 0x09: case 0x0a: /* lconst_0/1 */
+            return push_long(fr);
         case 0x10:
             return push(fr, vt_int());
         case 0x11:
             return push(fr, vt_int());
+        case 0x14: { /* ldc2_w：CONSTANT_Long */
+            uint16_t idx = rd16(code + pc + 1);
+            uint8_t tag = cp->get_tag(cp, idx);
+            if (tag == 5) return push_long(fr);
+            fprintf(stderr, "csgc: unsupported ldc2_w cp tag %u\n", tag);
+            return -1;
+        }
         case 0x12: {
             uint8_t idx = code[pc + 1];
             uint8_t tag = cp->get_tag(cp, idx);
@@ -514,6 +581,10 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (slot >= fr->max_locals) return -1;
             return push(fr, fr->locals[slot].tag == VT_TOP ? vt_int() : fr->locals[slot]);
         }
+        case 0x16: {
+            uint8_t slot = code[pc + 1];
+            return load_long_local(fr, slot);
+        }
         case 0x19: {
             uint8_t slot = code[pc + 1];
             if (slot >= fr->max_locals) return -1;
@@ -523,6 +594,8 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             int slot = op - 0x1a;
             return push(fr, fr->locals[slot].tag == VT_TOP ? vt_int() : fr->locals[slot]);
         }
+        case 0x1e: case 0x1f: case 0x20: case 0x21: /* lload_0..3 */
+            return load_long_local(fr, op - 0x1e);
         case 0x2a: case 0x2b: case 0x2c: case 0x2d: {
             int slot = op - 0x2a;
             return push(fr, fr->locals[slot]);
@@ -567,6 +640,10 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             fr->locals[slot] = vt_int();
             return 0;
         }
+        case 0x37: {
+            uint8_t slot = code[pc + 1];
+            return store_long_local(fr, slot);
+        }
         case 0x3a: {
             uint8_t slot = code[pc + 1];
             if (pop(fr, &tmp) != 0) return -1;
@@ -581,6 +658,8 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             fr->locals[slot] = vt_int();
             return 0;
         }
+        case 0x3f: case 0x40: case 0x41: case 0x42: /* lstore_0..3 */
+            return store_long_local(fr, op - 0x3f);
         case 0x4b: case 0x4c: case 0x4d: case 0x4e: {
             int slot = op - 0x4b;
             if (pop(fr, &tmp) != 0) return -1;
@@ -611,10 +690,32 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (pop_expect(fr, VT_INT) != 0) return -1;
             if (pop_expect(fr, VT_INT) != 0) return -1;
             return push(fr, vt_int());
+        case 0x61: case 0x65: case 0x69: case 0x6d: case 0x71:
+        case 0x7f: case 0x81: case 0x83: /* long 二元算术/位运算 */
+            if (pop_long(fr) != 0) return -1;
+            if (pop_long(fr) != 0) return -1;
+            return push_long(fr);
+        case 0x79: case 0x7b: case 0x7d: /* lshl/lshr/lushr：右操作数是 int */
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (pop_long(fr) != 0) return -1;
+            return push_long(fr);
         case 0x74:
             if (pop_expect(fr, VT_INT) != 0) return -1;
             return push(fr, vt_int());
-        case 0x99: case 0x9a: {
+        case 0x75: /* lneg */
+            if (pop_long(fr) != 0) return -1;
+            return push_long(fr);
+        case 0x85: /* i2l */
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            return push_long(fr);
+        case 0x88: /* l2i */
+            if (pop_long(fr) != 0) return -1;
+            return push(fr, vt_int());
+        case 0x94: /* lcmp */
+            if (pop_long(fr) != 0) return -1;
+            if (pop_long(fr) != 0) return -1;
+            return push(fr, vt_int());
+        case 0x99: case 0x9a: case 0x9b: case 0x9c: case 0x9d: case 0x9e: {
             if (pop_expect(fr, VT_INT) != 0) return -1;
             if (*branch_count < branch_cap) {
                 branches[(*branch_count)++] =
@@ -702,6 +803,10 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (pop_expect(fr, VT_INT) != 0) return -1;
             *no_fallthrough = 1;
             return 0;
+        case 0xad: /* lreturn */
+            if (pop_long(fr) != 0) return -1;
+            *no_fallthrough = 1;
+            return 0;
         case 0xb0: /* areturn：引用返回值 */
             if (pop_expect(fr, VT_OBJECT) != 0) return -1;
             *no_fallthrough = 1;
@@ -721,7 +826,7 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             const char *p = desc;
             VType ft;
             if (parse_field_type(cp, &p, &ft) != 0) return -1;
-            return push(fr, ft);
+            return push_cat(fr, ft);
         }
         case 0xb3: {
             uint16_t idx = rd16(code + pc + 1);
@@ -730,12 +835,7 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             const char *p = desc;
             VType ft;
             if (parse_field_type(cp, &p, &ft) != 0) return -1;
-            if (ft.tag == VT_INT) {
-                if (pop_expect(fr, VT_INT) != 0) return -1;
-            } else {
-                if (pop_expect(fr, VT_OBJECT) != 0) return -1;
-            }
-            return 0;
+            return pop_cat(fr, ft);
         }
         case 0xb4: {
             uint16_t idx = rd16(code + pc + 1);
@@ -745,7 +845,7 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             VType ft;
             if (parse_field_type(cp, &p, &ft) != 0) return -1;
             if (pop_expect(fr, VT_OBJECT) != 0) return -1;
-            return push(fr, ft);
+            return push_cat(fr, ft);
         }
         case 0xb5: {
             uint16_t idx = rd16(code + pc + 1);
@@ -754,11 +854,7 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             const char *p = desc;
             VType ft;
             if (parse_field_type(cp, &p, &ft) != 0) return -1;
-            if (ft.tag == VT_INT) {
-                if (pop_expect(fr, VT_INT) != 0) return -1;
-            } else {
-                if (pop_expect(fr, VT_OBJECT) != 0) return -1;
-            }
+            if (pop_cat(fr, ft) != 0) return -1;
             if (pop_expect(fr, VT_OBJECT) != 0) return -1;
             return 0;
         }
@@ -778,17 +874,13 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             int argc = 0;
             if (parse_method_desc(cp, desc, args, &argc, &ret) != 0) return -1;
             for (int i = argc - 1; i >= 0; i--) {
-                if (args[i].tag == VT_INT) {
-                    if (pop_expect(fr, VT_INT) != 0) return -1;
-                } else {
-                    if (pop_expect(fr, VT_OBJECT) != 0) return -1;
-                }
+                if (pop_cat(fr, args[i]) != 0) return -1;
             }
             if (op != 0xb8) {
                 /* invokevirtual / special：弹出接收者 */
                 if (pop_expect(fr, VT_OBJECT) != 0) return -1;
             }
-            if (ret.tag != VT_TOP) return push(fr, ret);
+            if (ret.tag != VT_TOP) return push_cat(fr, ret);
             return 0;
         }
         case 0xbc: {

@@ -23,6 +23,7 @@ typedef struct {
         struct { uint16_t class_index, name_and_type_index; } ref;
         struct { uint16_t name_index, desc_index; } nat;
         struct { uint16_t hi, lo; } integer;
+        struct { uint32_t hi, lo; } lval; /* CONSTANT_Long(5)：高/低 32 位 */
         struct { uint8_t ref_kind; uint16_t ref_index; } handle; /* 15 */
     } u;
 } CpEntry;

@@ -110,6 +110,8 @@ int lex_source(const char *src, const char *src_name, TokenList *out) {
         if (isdigit((unsigned char)*lx.p)) {
             const char *start = lx.p;
             while (isdigit((unsigned char)*lx.p)) advance(&lx);
+            /* 可选 L/l 后缀：long 字面量（词法保留在 token 文本里） */
+            if (*lx.p == 'L' || *lx.p == 'l') advance(&lx);
             if (push(&lx, TK_NUMBER, start, (size_t)(lx.p - start), line, col) != 0) {
                 failed = 1;
                 break;

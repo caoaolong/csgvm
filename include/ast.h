@@ -45,7 +45,8 @@ typedef enum {
     AST_TY_BYTE_ARRAY2,
     AST_TY_CHAR_ARRAY2,
     AST_TY_SHORT_ARRAY2,
-    AST_TY_STRING_ARRAY2
+    AST_TY_STRING_ARRAY2,
+    AST_TY_LONG
 } AstType;
 
 /* 源码级类型：种类 + 类名。
@@ -123,6 +124,7 @@ typedef enum {
 
 typedef enum {
     AST_EX_INT,
+    AST_EX_LONG,          /* long 字面量（带 L/l 后缀） */
     AST_EX_STRING,
     AST_EX_NAME,          /* 标识符，尚未绑定 slot */
     AST_EX_BIN,
@@ -153,6 +155,7 @@ struct AstExpr {
     AstTypeRef ty;        /* 语义分析填写；Parser 置 VOID（new 会先填类名） */
     union {
         int32_t int_value;
+        int64_t long_value;
         char *string;       /* 已解码的字符串字面量 */
         struct {
             char *name;
