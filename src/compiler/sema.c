@@ -130,6 +130,101 @@ static int class_is_sub(const Sema *S, int src, int dst) {
     return class_is_sub_rec(S, src, dst, 0);
 }
 
+static int read_bytes_file(const char *path, uint8_t **out, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return -1;
+    }
+    long n = ftell(f);
+    if (n < 0) {
+        fclose(f);
+        return -1;
+    }
+    rewind(f);
+    uint8_t *p = malloc((size_t)n + 1);
+    if (!p) {
+        fclose(f);
+        return -1;
+    }
+    if (fread(p, 1, (size_t)n, f) != (size_t)n) {
+        free(p);
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    p[n] = 0;
+    if (out_len) *out_len = (size_t)n;
+    *out = p;
+    return 0;
+}
+
+static int classpath_super_name(const Sema *S, const char *name, char *buf, size_t cap) {
+    if (!name || !buf || cap == 0) return -1;
+    int ci = class_index(S, name);
+    if (ci >= 0) {
+        const ClassInfo *c = &S->classes[ci];
+        if (c->decl->super_name) {
+            snprintf(buf, cap, "%s", c->decl->super_name);
+            return 0;
+        }
+        if (c->super >= 0 && S->classes[c->super].decl->name) {
+            snprintf(buf, cap, "%s", S->classes[c->super].decl->name);
+            return 0;
+        }
+        return -1;
+    }
+    char path[512];
+    if (cl_find_class_file(S->classpath, name, path, sizeof(path)) != 0) return -1;
+    uint8_t *data = NULL;
+    size_t len = 0;
+    if (read_bytes_file(path, &data, &len) != 0) return -1;
+    ClassFile cf;
+    memset(&cf, 0, sizeof(cf));
+    if (cf_read(data, len, &cf) != 0) {
+        free(data);
+        return -1;
+    }
+    free(data);
+    if (cf.super_class == 0) {
+        cf_free(&cf);
+        return -1;
+    }
+    const char *sup = cf_utf8(&cf, cf.cp[cf.super_class].u.class_ref.name_index);
+    if (!sup) {
+        cf_free(&cf);
+        return -1;
+    }
+    snprintf(buf, cap, "%s", sup);
+    cf_free(&cf);
+    return 0;
+}
+
+static int binary_is_subtype_named(const Sema *S, const char *src, const char *dst,
+                                   int depth) {
+    if (!src || !dst || depth > 32) return 0;
+    if (strcmp(src, dst) == 0) return 1;
+    int si = class_index(S, src);
+    int di = class_index(S, dst);
+    if (si >= 0 && di >= 0) return class_is_sub(S, si, di);
+    char sup[128];
+    if (classpath_super_name(S, src, sup, sizeof(sup)) != 0) return 0;
+    return binary_is_subtype_named(S, sup, dst, depth + 1);
+}
+
+static int is_ref_type(AstTypeRef t);
+
+static int type_is_throwable(Sema *S, AstTypeRef t) {
+    if (!is_ref_type(t)) return 0;
+    if (t.kind != AST_TY_OBJECT || !t.cls) return 0;
+    if (class_index(S, t.cls) < 0) {
+        char path[512];
+        if (cl_find_class_file(S->classpath, t.cls, path, sizeof(path)) != 0) return 0;
+    }
+    return binary_is_subtype_named(S, t.cls, "Throwable", 0);
+}
+
 /* 两个类是否同一个包。本工程没有 package 声明，所有类都落在默认包里，
    所以这里恒为真；保留这个函数是为了让 JLS 6.6 的判定结构完整可读。 */
 static int same_package(const char *a, const char *b) {
@@ -1235,12 +1330,18 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             e->ty = ast_ty_object(e->u.iface_super);
             return 0;
         case AST_EX_NEW_OBJECT: {
-            if (!e->u.new_object.cls ||
-                class_index(S, e->u.new_object.cls) < 0) {
+            const char *cls = e->u.new_object.cls;
+            if (!cls) {
                 fail_at(S, e->line, e->col, "unknown class in object creation");
                 return -1;
             }
-            if (check_instantiable(S, e->u.new_object.cls, e->line, e->col) != 0) {
+            if (class_index(S, cls) < 0) {
+                char path[512];
+                if (cl_find_class_file(S->classpath, cls, path, sizeof(path)) != 0) {
+                    fail_at(S, e->line, e->col, "unknown class in object creation");
+                    return -1;
+                }
+            } else if (check_instantiable(S, cls, e->line, e->col) != 0) {
                 return -1;
             }
             for (int i = 0; i < e->u.new_object.arg_count; i++) {
@@ -1488,6 +1589,28 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             scope_pop(S);
             return 0;
         }
+        case AST_ST_THROW:
+            return resolve_expr(S, s->expr);
+        case AST_ST_TRY:
+            if (resolve_block(S, &s->try_block, 1) != 0) return -1;
+            for (int i = 0; i < s->catch_count; i++) {
+                AstCatch *c = &s->catches[i];
+                if (scope_push(S, S->locals.count) != 0) {
+                    fail_at(S, c->line, c->col, "out of memory");
+                    return -1;
+                }
+                AstTypeRef ety = ast_ty_object(c->type_name);
+                if (locals_add(S, c->var_name, ety, c->line, c->col) < 0) {
+                    scope_pop(S);
+                    return -1;
+                }
+                if (resolve_block(S, &c->body, 0) != 0) {
+                    scope_pop(S);
+                    return -1;
+                }
+                scope_pop(S);
+            }
+            return 0;
         default:
             fail_at(S, s->line, s->col, "unsupported statement");
             return -1;
@@ -1651,28 +1774,52 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             }
             free(e->u.new_object.desc);
             e->u.new_object.desc = NULL;
-            MethodRef mr;
-            if (!cls || !ctor_lookup(S, cls, e->u.new_object.args,
-                                     e->u.new_object.arg_count, &mr)) {
-                char msg[192];
-                snprintf(msg, sizeof(msg), "no suitable constructor in '%s'",
-                         cls ? cls : "?");
-                fail_at(S, e->line, e->col, msg);
-                return ast_ty_builtin(AST_TY_VOID);
-            }
-            if (access_check(S, mr.method->access, mr.owner->name, cls,
-                             e->line, e->col) != 0) {
-                return ast_ty_builtin(AST_TY_VOID);
-            }
-            if (check_args_against(S, e->u.new_object.args,
-                                   e->u.new_object.arg_count, mr.method,
-                                   e->line, e->col) != 0) {
-                return ast_ty_builtin(AST_TY_VOID);
-            }
-            e->u.new_object.desc = build_ast_descriptor(S, mr.method);
-            if (!e->u.new_object.desc) {
-                fail_at(S, e->line, e->col, "out of memory");
-                return ast_ty_builtin(AST_TY_VOID);
+            if (class_index(S, cls) < 0) {
+                char *desc = NULL;
+                AstTypeRef ret = ast_ty_builtin(AST_TY_VOID);
+                int arity = -1;
+                if (resolve_external_method(S, cls, "<init>", &desc, &ret, &arity) !=
+                        0 ||
+                    arity != e->u.new_object.arg_count) {
+                    free(desc);
+                    char msg[192];
+                    snprintf(msg, sizeof(msg), "no suitable constructor in '%s'",
+                             cls ? cls : "?");
+                    fail_at(S, e->line, e->col, msg);
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                for (int i = 0; i < e->u.new_object.arg_count; i++) {
+                    type_of(S, e->u.new_object.args[i]);
+                    if (S->failed) {
+                        free(desc);
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                }
+                e->u.new_object.desc = desc;
+            } else {
+                MethodRef mr;
+                if (!cls || !ctor_lookup(S, cls, e->u.new_object.args,
+                                         e->u.new_object.arg_count, &mr)) {
+                    char msg[192];
+                    snprintf(msg, sizeof(msg), "no suitable constructor in '%s'",
+                             cls ? cls : "?");
+                    fail_at(S, e->line, e->col, msg);
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                if (access_check(S, mr.method->access, mr.owner->name, cls,
+                                 e->line, e->col) != 0) {
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                if (check_args_against(S, e->u.new_object.args,
+                                       e->u.new_object.arg_count, mr.method,
+                                       e->line, e->col) != 0) {
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                e->u.new_object.desc = build_ast_descriptor(S, mr.method);
+                if (!e->u.new_object.desc) {
+                    fail_at(S, e->line, e->col, "out of memory");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
             }
             e->ty = ast_ty_object(cls);
             return e->ty;
@@ -1787,6 +1934,22 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             AstTypeRef l = type_of(S, e->u.cmp.lhs);
             AstTypeRef r = type_of(S, e->u.cmp.rhs);
             if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            e->u.cmp.is_ref = 0;
+            /* == / !=：两端皆引用（含 null）→ 引用比较；否则须数值 */
+            if (e->u.cmp.op == AST_CMP_EQ || e->u.cmp.op == AST_CMP_NE) {
+                int lref = is_ref_type(l) || (l.kind == AST_TY_OBJECT && !l.cls);
+                int rref = is_ref_type(r) || (r.kind == AST_TY_OBJECT && !r.cls);
+                if (lref && rref) {
+                    e->u.cmp.is_ref = 1;
+                    e->ty = ast_ty_builtin(AST_TY_BOOL);
+                    return e->ty;
+                }
+                if (lref || rref) {
+                    fail_at(S, e->line, e->col,
+                            "comparison between reference and numeric types");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+            }
             if (!is_int_type(l) || !is_int_type(r)) {
                 fail_at(S, e->line, e->col, "comparison requires numeric operands");
                 return ast_ty_builtin(AST_TY_VOID);
@@ -2314,6 +2477,44 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             S->switch_depth--;
             return 0;
         }
+        case AST_ST_THROW: {
+            AstTypeRef t = type_of(S, s->expr);
+            if (S->failed) return -1;
+            if (!is_ref_type(t)) {
+                fail_at(S, s->line, s->col, "throw expression must be a reference type");
+                return -1;
+            }
+            if (!type_is_throwable(S, t)) {
+                fail_at(S, s->line, s->col, "throw expression must be a Throwable subtype");
+                return -1;
+            }
+            return 0;
+        }
+        case AST_ST_TRY: {
+            if (typecheck_block(S, &s->try_block, 1) != 0) return -1;
+            for (int i = 0; i < s->catch_count; i++) {
+                AstCatch *c = &s->catches[i];
+                AstTypeRef ety = ast_ty_object(c->type_name);
+                if (!type_is_throwable(S, ety)) {
+                    fail_at(S, c->line, c->col, "catch type must be a Throwable subtype");
+                    return -1;
+                }
+                if (scope_push(S, S->locals.count) != 0) {
+                    fail_at(S, c->line, c->col, "out of memory");
+                    return -1;
+                }
+                if (locals_add(S, c->var_name, ety, c->line, c->col) < 0) {
+                    scope_pop(S);
+                    return -1;
+                }
+                if (typecheck_block(S, &c->body, 0) != 0) {
+                    scope_pop(S);
+                    return -1;
+                }
+                scope_pop(S);
+            }
+            return 0;
+        }
         case AST_ST_IF:
             type_of(S, s->expr);
             if (S->failed) return -1;
@@ -2458,6 +2659,8 @@ static int stmt_always_returns(const AstStmt *s) {
         }
         case AST_ST_BREAK:
             return 0;
+        case AST_ST_THROW:
+            return 1;
         default:
             return 0;
     }

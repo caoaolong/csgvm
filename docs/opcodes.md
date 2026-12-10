@@ -5,12 +5,12 @@
 - 执行：[`src/vm/vm.c`](../src/vm/vm.c) 的 `exec_loop`
 - 产出：[`src/compiler/codegen.c`](../src/compiler/codegen.c) 与 [`src/classfile/classfile.c`](../src/classfile/classfile.c)
 
-统计：JVMS 定义 **202 条**，本 VM 实现 **85 条**，其中 csgc 会产出 70 条（`nop` 与「读 javac 产物必需」那批不产出）。
+统计：JVMS 定义 **202 条**，本 VM 实现 **91 条**，其中 csgc 会产出含引用比较、try/catch/throw 在内的常用子集（`nop` 与「读 javac 产物必需」那批不产出）。
 csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.length`、字符串拼接、继承与虚分派、`super` 调用、构造器链、接口与默认方法（`invokeinterface`）、`I.super.m()` 与接口私有方法一类程序；剩余差异见「未实现」。
 
 ---
 
-## 一、已实现（86 条）
+## 一、已实现（91 条）
 
 ### 常量与栈操作
 
@@ -84,11 +84,13 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 | `0x9a` | ifne | 同上 |
 | `0x9b`–`0x9e` | iflt / ifge / ifgt / ifle | 弹出栈顶与 0 比较；javac 判 `x < 0` 走这里 |
 | `0x9f`–`0xa4` | if_icmpeq / ne / lt / ge / gt / le | 弹出两个 int 比较 |
+| `0xa5`、`0xa6` | if_acmpeq / if_acmpne | 弹出两个引用比较（同引用或皆 null） |
+| `0xc6`、`0xc7` | ifnull / ifnonnull | 弹出一个引用；`== null` / `!= null` |
 | `0xa7` | goto | `int16` 偏移；无 `goto_w` |
 | `0xaa` | tableswitch | `int` 选择子；操作数 4 字节对齐；`(hi-lo+1)` 个 `s4` 偏移相对 **tableswitch 操作码** |
 | `0xab` | lookupswitch | 同上；`npairs` 个 `(match, offset)`，`match` 升序 |
 
-偏移按 `当前指令起始 pc + offset` 计算，目标必须落在 `[0, code_len)` 内。csgc 把比较都编成 `if_icmp*`，`iflt` 等四条是读 javac 产物时补上的。csgc 对 `switch`：选择子为 `int`/`boolean`（按 int），case 为整型常量；`(hi-lo+1) <= case数*2` 时用 `tableswitch`，否则 `lookupswitch`；`break` 编成 `goto` 到 switch 出口。
+偏移按 `当前指令起始 pc + offset` 计算，目标必须落在 `[0, code_len)` 内。数值比较走 `if_icmp*`；引用 `==`/`!=` 走 `if_acmp*`；一端为 `null` 字面量时走 `ifnull`/`ifnonnull`。`iflt` 等四条主要服务读 javac 产物。csgc 对 `switch`：选择子为 `int`/`boolean`（按 int），case 为整型常量；`(hi-lo+1) <= case数*2` 时用 `tableswitch`，否则 `lookupswitch`；`break` 编成 `goto` 到 switch 出口。
 
 ### 返回
 
@@ -100,13 +102,21 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 
 返回引用（String / 数组 / 对象）已支持，javac 编译的 `static String f() { return "hi"; }` 可直接执行。
 
+### 异常
+
+| Opcode | 助记符 | 说明 |
+|--------|--------|------|
+| `0xbf` | athrow | 弹出栈顶引用并栈展开；按 `exception_table` 匹配 handler，未捕获则向 stderr 打印异常类名并以非 0 退出 |
+
+csgc 支持 `try` / `catch` / `throw`（无 `finally`、无 checked throws）。`Code` 属性写出真实 `exception_table`；除零、null 字段/数组、越界、`checkcast` 失败等内建错误会构造 `rt/` 下的默认包异常类并走同一抛送路径。
+
 ### 字段与对象
 
 | Opcode | 助记符 | 说明 |
 |--------|--------|------|
 | `0xb2` | getstatic | `System.out` 压 null 占位；用户静态字段先 `ensure_initialized`（触发 `<clinit>`）再按槽位读取 |
 | `0xb3` | putstatic | 仅用户类静态字段，写入前同样保证已初始化 |
-| `0xb4` | getfield | 从**常量池点名的类**起沿父类链查字段（JVMS 5.4.3.2），再按声明类算槽位；`super.x` 因此拿到父类那个被遮蔽的字段。null 接收者报错 |
+| `0xb4` | getfield | 从**常量池点名的类**起沿父类链查字段（JVMS 5.4.3.2），再按声明类算槽位；`super.x` 因此拿到父类那个被遮蔽的字段。null 接收者抛 `NullPointerException` |
 | `0xb5` | putfield | 同上，写入方向 |
 | `0xbb` | new | 按类名加载任意用户类；实例槽位「父类字段在前、子类追加」，引用类型置 null，后接 `dup` + `invokespecial <init>` |
 
@@ -331,9 +341,6 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 | Opcode | 助记符 | 缺失后果 |
 |--------|--------|----------|
-| `0xc6`、`0xc7` | ifnull / ifnonnull | 引用判空只能靠 `if_acmp*`（也未实现） |
-| `0xa5`、`0xa6` | if_acmpeq / if_acmpne | 没有引用相等比较 |
-| `0xbf` | athrow | 没有异常抛出（还需异常表与栈展开） |
 | `0xc5` | multianewarray | 没有多维数组 |
 | `0x33`–`0x35`、`0x54`–`0x56` | baload/caload/saload、bastore/castore/sastore | 没有 byte/char/short 数组 |
 
@@ -351,7 +358,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 ## 三、与 JVM 的语义差异
 
-1. **没有异常机制。** 所有运行时错误（越界、null、除零、类型不符）都是 `fprintf(stderr, ...)` 后终止进程，没有 `exception_table`、`athrow` 与栈展开。
+1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/throw 与部分内建异常；无 `finally`、无 synchronized 与 JNI 异常约定。
 2. **接口与转型语义已补齐。** `checkcast`/`instanceof` 覆盖本单元类与 `String`/`Object`；`interface`/`abstract`、默认方法、`I.super.m()`、`invokeinterface` 与默认方法冲突检查等均已落地。仍缺数组类型目标的 `instanceof`、接口的 sealed/record 一类新语法。覆写判定只按「同名 + 同参数类型」；默认方法冲突只报第一对冲突的接口。
 3. **只有单字值。** `Value` 是 `int` / `ref` / `null` 的 tagged union，没有 `long`、`float`、`double`，也没有类别 2 的槽位占位规则。
 4. **没有类加载的链接阶段。** `loader.c` 完成读取、解析与 `<clinit>` 初始化，但没有独立的验证 / 准备 / 解析三步，也没有双亲委派（`java/*` 一律拒绝从磁盘加载）。

@@ -75,8 +75,9 @@ static int vt_merge(VType *dst, VType src) {
         return 1;
     }
     if (src.tag == VT_NULL && dst->tag == VT_OBJECT) return 0;
-    /* 不同引用类型 / int vs ref：本子集不做继承 lub，直接失败 */
-    return -1;
+    /* 不同引用类型 / int vs ref：汇合点放宽为 TOP（try/catch 汇合常见） */
+    *dst = vt_top();
+    return 1;
 }
 
 static VType ir_to_vt(SmtCp *cp, IrType t) {
@@ -332,7 +333,7 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
         case 0x4b: case 0x4c: case 0x4d: case 0x4e:
         case 0x4f: case 0x53: case 0x57: case 0x59:
         case 0x60: case 0x64: case 0x68: case 0x6c: case 0x70: case 0x74:
-        case 0xac: case 0xb0: case 0xb1: case 0xbe:
+        case 0xac: case 0xb0: case 0xb1: case 0xbe: case 0xbf:
             return 1;
         case 0x10: case 0x12: case 0x15: case 0x19: case 0x36: case 0x3a: case 0xbc:
             return 2;
@@ -340,9 +341,10 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
             return 3;
         case 0x11: case 0x99: case 0x9a:
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
+        case 0xa5: case 0xa6:
         case 0xa7: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6:
         case 0xb7: case 0xb8: case 0xbb: case 0xbd:
-        case 0xc0: case 0xc1:
+        case 0xc0: case 0xc1: case 0xc6: case 0xc7:
             return 3;
         case 0xb9:   /* invokeinterface：index + count + 0 */
         case 0xba:   /* invokedynamic：index + 两个保留字节 */
@@ -382,7 +384,7 @@ static int collect_targets(const uint8_t *code, uint32_t code_len, uint8_t *is_t
         int len = insn_length(code, code_len, pc);
         uint8_t op = code[pc];
         if (op == 0x99 || op == 0x9a || op == 0xa7 ||
-            (op >= 0x9f && op <= 0xa4)) {
+            (op >= 0x9f && op <= 0xa6) || op == 0xc6 || op == 0xc7) {
             int16_t off = rd16s(code + pc + 1);
             int32_t dest = (int32_t)pc + (int32_t)off;
             if (dest < 0 || (uint32_t)dest >= code_len || !is_start[dest]) {
@@ -581,6 +583,23 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             }
             return 0;
         }
+        case 0xa5: case 0xa6: {
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            if (*branch_count < branch_cap) {
+                branches[(*branch_count)++] =
+                    (uint32_t)((int32_t)pc + (int32_t)rd16s(code + pc + 1));
+            }
+            return 0;
+        }
+        case 0xc6: case 0xc7: {
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            if (*branch_count < branch_cap) {
+                branches[(*branch_count)++] =
+                    (uint32_t)((int32_t)pc + (int32_t)rd16s(code + pc + 1));
+            }
+            return 0;
+        }
         case 0xa7: {
             if (*branch_count < branch_cap) {
                 branches[(*branch_count)++] =
@@ -640,6 +659,11 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             *no_fallthrough = 1;
             return 0;
         case 0xb1:
+            *no_fallthrough = 1;
+            return 0;
+        case 0xbf: /* athrow */
+            if (pop(fr, &tmp) != 0) return -1;
+            if (tmp.tag != VT_OBJECT && tmp.tag != VT_NULL) return -1;
             *no_fallthrough = 1;
             return 0;
         case 0xb2: {
@@ -875,6 +899,7 @@ static int cmp_u32(const void *a, const void *b) {
 int smt_build(const uint8_t *code, uint32_t code_len,
               uint16_t max_stack, uint16_t max_locals,
               const IrType *entry_locals, int entry_local_count,
+              const uint16_t *handler_pcs, int handler_count,
               SmtCp *cp,
               uint8_t **out_attr, uint32_t *out_len) {
     (void)max_stack;
@@ -889,6 +914,12 @@ int smt_build(const uint8_t *code, uint32_t code_len,
     if (collect_targets(code, code_len, is_target) != 0) {
         free(is_target);
         return -1;
+    }
+    if (handler_pcs && handler_count > 0) {
+        for (int h = 0; h < handler_count; h++) {
+            uint32_t hp = handler_pcs[h];
+            if (hp < code_len) is_target[hp] = 1;
+        }
     }
 
     int any_target = 0;
@@ -917,6 +948,25 @@ int smt_build(const uint8_t *code, uint32_t code_len,
     if (!tf) {
         free(is_target);
         return -1;
+    }
+
+    if (handler_pcs && handler_count > 0) {
+        Frame hf = entry;
+        hf.sp = 0;
+        uint16_t thr = cp->ensure_class(cp, "Throwable");
+        if (thr == 0 || push(&hf, vt_obj(thr)) != 0) {
+            free(tf);
+            free(is_target);
+            return -1;
+        }
+        for (int h = 0; h < handler_count; h++) {
+            if (install_target(tf, &tf_count, handler_pcs[h], &hf, work_pcs, &work_n,
+                               1024) != 0) {
+                free(tf);
+                free(is_target);
+                return -1;
+            }
+        }
     }
 
     if (process_block(cp, code, code_len, is_target, 0, entry,

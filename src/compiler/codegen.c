@@ -18,6 +18,38 @@ static const char *g_src = "<input>";
 static int g_line = 0;
 static int g_col = 0;
 
+static CgExceptionEntry *g_exc;
+static int g_exc_n;
+static int g_exc_cap;
+
+static void type_error(const char *msg);
+
+void cg_exc_reset(void) { g_exc_n = 0; }
+
+void cg_exc_push(uint16_t start_pc, uint16_t end_pc, uint16_t handler_pc,
+                 uint16_t catch_type) {
+    if (g_exc_n >= g_exc_cap) {
+        int cap = g_exc_cap ? g_exc_cap * 2 : 8;
+        CgExceptionEntry *tmp = realloc(g_exc, (size_t)cap * sizeof(*tmp));
+        if (!tmp) {
+            type_error("out of memory");
+            return;
+        }
+        g_exc = tmp;
+        g_exc_cap = cap;
+    }
+    g_exc[g_exc_n].start_pc = start_pc;
+    g_exc[g_exc_n].end_pc = end_pc;
+    g_exc[g_exc_n].handler_pc = handler_pc;
+    g_exc[g_exc_n].catch_type = catch_type;
+    g_exc_n++;
+}
+
+const CgExceptionEntry *cg_exc_entries(int *count) {
+    if (count) *count = g_exc_n;
+    return g_exc;
+}
+
 void cg_reset_error(void) { g_error = 0; }
 int cg_had_error(void) { return g_error; }
 void cg_set_source(const char *src_name) {
@@ -241,11 +273,22 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
                 if (cur > depth) depth = cur;
             }
         }
-        if (s->kind == ST_IF || s->kind == ST_WHILE || s->kind == ST_BLOCK) {
+        if (s->kind == ST_IF || s->kind == ST_WHILE || s->kind == ST_BLOCK ||
+            s->kind == ST_TRY) {
             int body = cg_stmts_stack(s->then_block.items, s->then_block.count);
             int alt = cg_stmts_stack(s->else_block.items, s->else_block.count);
             if (body > depth) depth = body;
             if (alt > depth) depth = alt;
+            if (s->kind == ST_TRY) {
+                for (int j = 0; j < s->catch_count; j++) {
+                    int cb = cg_stmts_stack(s->catches[j].body.items, s->catches[j].body.count);
+                    if (cb > depth) depth = cb;
+                }
+            }
+        }
+        if (s->kind == ST_THROW && s->expr) {
+            int te = cg_expr_stack(s->expr);
+            if (te > depth) depth = te;
         }
         if (s->kind == ST_SWITCH) {
             int sel = cg_expr_stack(s->expr);
@@ -290,6 +333,8 @@ static int stmt_always_returns(const IrStmt *s) {
         }
         case ST_BREAK:
             return 0;
+        case ST_THROW:
+            return 1;
         default:
             return 0;
     }
@@ -414,6 +459,47 @@ static void emit_bool_value(const IrExpr *e, Buffer *code,
             buf_u1(code, e->u.int_value ? 0x04 : 0x03);
             break;
         case EX_CMP:
+            if (e->u.cmp.is_ref) {
+                /* 引用比较 / 判空 → 布尔 0/1 */
+                const IrExpr *lhs = e->u.cmp.lhs;
+                const IrExpr *rhs = e->u.cmp.rhs;
+                int eq = (e->u.cmp.op == CMP_EQ);
+                if (lhs && lhs->kind == EX_NULL && rhs && rhs->kind == EX_NULL) {
+                    buf_u1(code, eq ? 0x04 : 0x03);
+                    break;
+                }
+                if (lhs && lhs->kind == EX_NULL) {
+                    emit_expr(rhs, code, env, method);
+                    size_t true_at = emit_cond(code, eq ? 0xc6 : 0xc7); /* ifnull / ifnonnull */
+                    buf_u1(code, 0x03);
+                    size_t end_at = emit_cond(code, 0xa7);
+                    patch(code, true_at, code->len);
+                    buf_u1(code, 0x04);
+                    patch(code, end_at, code->len);
+                    break;
+                }
+                if (rhs && rhs->kind == EX_NULL) {
+                    emit_expr(lhs, code, env, method);
+                    size_t true_at = emit_cond(code, eq ? 0xc6 : 0xc7);
+                    buf_u1(code, 0x03);
+                    size_t end_at = emit_cond(code, 0xa7);
+                    patch(code, true_at, code->len);
+                    buf_u1(code, 0x04);
+                    patch(code, end_at, code->len);
+                    break;
+                }
+                emit_expr(lhs, code, env, method);
+                emit_expr(rhs, code, env, method);
+                {
+                    size_t true_at = emit_cond(code, eq ? 0xa5 : 0xa6); /* if_acmpeq / ne */
+                    buf_u1(code, 0x03);
+                    size_t end_at = emit_cond(code, 0xa7);
+                    patch(code, true_at, code->len);
+                    buf_u1(code, 0x04);
+                    patch(code, end_at, code->len);
+                }
+                break;
+            }
             emit_expr(e->u.cmp.lhs, code, env, method);
             emit_expr(e->u.cmp.rhs, code, env, method);
             {
@@ -700,6 +786,28 @@ static uint8_t cmp_branch_opcode(IrCmpOp op, int when_true) {
 static size_t emit_branch(const IrExpr *cond, int when_true, Buffer *code,
                           const CgEnv *env, const IrMethod *method) {
     if (cond && cond->kind == EX_CMP) {
+        if (cond->u.cmp.is_ref) {
+            const IrExpr *lhs = cond->u.cmp.lhs;
+            const IrExpr *rhs = cond->u.cmp.rhs;
+            int eq = (cond->u.cmp.op == CMP_EQ);
+            /* when_true=0 时翻转相等语义 */
+            int want_eq = when_true ? eq : !eq;
+            if (lhs && lhs->kind == EX_NULL && rhs && rhs->kind == EX_NULL) {
+                emit_bool_value(cond, code, env, method);
+                return emit_cond(code, when_true ? 0x9a : 0x99);
+            }
+            if (lhs && lhs->kind == EX_NULL) {
+                emit_expr(rhs, code, env, method);
+                return emit_cond(code, want_eq ? 0xc6 : 0xc7);
+            }
+            if (rhs && rhs->kind == EX_NULL) {
+                emit_expr(lhs, code, env, method);
+                return emit_cond(code, want_eq ? 0xc6 : 0xc7);
+            }
+            emit_expr(lhs, code, env, method);
+            emit_expr(rhs, code, env, method);
+            return emit_cond(code, want_eq ? 0xa5 : 0xa6);
+        }
         emit_expr(cond->u.cmp.lhs, code, env, method);
         emit_expr(cond->u.cmp.rhs, code, env, method);
         return emit_cond(code, cmp_branch_opcode(cond->u.cmp.op, when_true));
@@ -1012,6 +1120,55 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
         case ST_BREAK:
             cg_add_break_patch(code);
             break;
+        case ST_THROW:
+            emit_expr(s->expr, code, env, method);
+            buf_u1(code, 0xbf); /* athrow */
+            break;
+        case ST_TRY: {
+            uint16_t try_start = (uint16_t)code->len;
+            emit_stmts(s->then_block.items, s->then_block.count, code, env, method);
+            uint16_t try_end = (uint16_t)code->len;
+            int try_dies = cg_stmts_always_return(s->then_block.items, s->then_block.count);
+            size_t try_exit_goto = 0;
+            int has_try_exit = 0;
+            if (!try_dies) {
+                try_exit_goto = emit_cond(code, 0xa7);
+                has_try_exit = 1;
+            }
+            size_t *catch_gotos = NULL;
+            int catch_goto_n = 0;
+            int catch_goto_cap = 0;
+            for (int i = 0; i < s->catch_count; i++) {
+                const IrCatch *c = &s->catches[i];
+                uint16_t handler_pc = (uint16_t)code->len;
+                uint16_t catch_type = 0;
+                if (env->class_cp_index && c->type_name) {
+                    catch_type = env->class_cp_index(env->opaque, c->type_name);
+                }
+                cg_exc_push(try_start, try_end, handler_pc, catch_type);
+                emit_store(code, c->slot, TY_OBJECT);
+                emit_stmts(c->body.items, c->body.count, code, env, method);
+                if (!cg_stmts_always_return(c->body.items, c->body.count)) {
+                    if (catch_goto_n >= catch_goto_cap) {
+                        int ncap = catch_goto_cap ? catch_goto_cap * 2 : 4;
+                        size_t *tmp = realloc(catch_gotos, (size_t)ncap * sizeof(*tmp));
+                        if (!tmp) {
+                            type_error("out of memory");
+                            free(catch_gotos);
+                            break;
+                        }
+                        catch_gotos = tmp;
+                        catch_goto_cap = ncap;
+                    }
+                    catch_gotos[catch_goto_n++] = emit_cond(code, 0xa7);
+                }
+            }
+            size_t exit_pc = code->len;
+            if (has_try_exit) patch(code, try_exit_goto, exit_pc);
+            for (int g = 0; g < catch_goto_n; g++) patch(code, catch_gotos[g], exit_pc);
+            free(catch_gotos);
+            break;
+        }
         default:
             break;
     }

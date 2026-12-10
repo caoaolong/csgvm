@@ -142,6 +142,8 @@ static const char *opcode_name(uint8_t op) {
         case 0xa2: return "if_icmpge";
         case 0xa3: return "if_icmpgt";
         case 0xa4: return "if_icmple";
+        case 0xa5: return "if_acmpeq";
+        case 0xa6: return "if_acmpne";
         case 0xaa: return "tableswitch";
         case 0xab: return "lookupswitch";
         case 0xa7: return "goto";
@@ -151,6 +153,8 @@ static const char *opcode_name(uint8_t op) {
         case 0xbe: return "arraylength";
         case 0xc0: return "checkcast";
         case 0xc1: return "instanceof";
+        case 0xc6: return "ifnull";
+        case 0xc7: return "ifnonnull";
         case 0xac: return "ireturn";
         case 0xb0: return "areturn";
         case 0xb1: return "return";
@@ -183,8 +187,10 @@ static int operand_len(uint8_t op) {
         case 0x11: case 0x13: case 0x84:
         case 0x99: case 0x9a: case 0x9b: case 0x9c: case 0x9d: case 0x9e:
         case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
+        case 0xa5: case 0xa6:
         case 0xa7: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6:
-        case 0xb7: case 0xb8: case 0xbb: case 0xbd: return 2;
+        case 0xb7: case 0xb8: case 0xbb: case 0xbd:
+        case 0xc0: case 0xc1: case 0xc6: case 0xc7: return 2;
         case 0xb9: return 4;   /* index + count + 0 */
         case 0xba: return 4;   /* index + 2 个零字节 */
         default: return 0;
@@ -215,7 +221,8 @@ static int insn_advance(const MethodInfo *m, uint32_t pc) {
 
 static int is_branch(uint8_t op) {
     return op == 0x99 || op == 0x9a ||
-           (op >= 0x9f && op <= 0xa4) || op == 0xa7;
+           (op >= 0x9f && op <= 0xa6) || op == 0xa7 ||
+           op == 0xc6 || op == 0xc7;
 }
 
 static void print_code(const ClassFile *cf, const MethodInfo *m) {

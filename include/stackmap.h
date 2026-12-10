@@ -22,6 +22,7 @@ struct SmtCp {
 int smt_build(const uint8_t *code, uint32_t code_len,
               uint16_t max_stack, uint16_t max_locals,
               const IrType *entry_locals, int entry_local_count,
+              const uint16_t *handler_pcs, int handler_count,
               SmtCp *cp,
               uint8_t **out_attr, uint32_t *out_len);
 

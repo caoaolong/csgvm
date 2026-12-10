@@ -28,6 +28,10 @@ typedef struct {
 } CpEntry;
 
 typedef struct {
+    uint16_t start_pc, end_pc, handler_pc, catch_type; /* catch_type=0 表示 finally/任意 */
+} ExceptionEntry;
+
+typedef struct {
     uint16_t access_flags;
     uint16_t name_index;
     uint16_t desc_index;
@@ -35,6 +39,8 @@ typedef struct {
     uint16_t max_locals;
     uint8_t *code;
     uint32_t code_len;
+    ExceptionEntry *exceptions;
+    uint16_t exception_count;
 } MethodInfo;
 
 typedef struct {

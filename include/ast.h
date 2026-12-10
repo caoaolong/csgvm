@@ -129,7 +129,11 @@ struct AstExpr {
             char *owner;    /* 静态字段的声明类（sema 填写），可为接口 */
         } name;             /* AST_EX_NAME */
         struct { AstBinOp op; AstExpr *lhs, *rhs; } bin;
-        struct { AstCmpOp op; AstExpr *lhs, *rhs; } cmp;
+        struct {
+            AstCmpOp op;
+            AstExpr *lhs, *rhs;
+            int is_ref;       /* sema：1=引用比较（==/!=），0=数值比较 */
+        } cmp;
         struct { AstLogicOp op; AstExpr *lhs, *rhs; } logic;
         AstExpr *operand;
         struct {
@@ -176,7 +180,9 @@ typedef enum {
     AST_ST_FIELD_STORE,    /* obj.field = expr */
     AST_ST_CTOR_CALL,      /* 显式构造器调用 super(...) / this(...)，必须是构造器首句 */
     AST_ST_SWITCH,
-    AST_ST_BREAK
+    AST_ST_BREAK,
+    AST_ST_TRY,    /* try_block + catches */
+    AST_ST_THROW   /* expr */
 } AstStmtKind;
 
 typedef struct AstStmt AstStmt;
@@ -184,6 +190,14 @@ typedef struct {
     AstStmt *items;
     int count;
 } AstBlock;
+
+typedef struct {
+    char *type_name;  /* catch 类型简单名 */
+    char *var_name;   /* 绑定变量 */
+    AstBlock body;
+    int line;
+    int col;
+} AstCatch;
 
 typedef struct {
     int32_t value;       /* case 常量；default 不用 */
@@ -220,6 +234,10 @@ struct AstStmt {
     /* AST_ST_SWITCH */
     AstSwitchCase *cases;
     int case_count;
+    /* AST_ST_TRY */
+    AstBlock try_block;
+    AstCatch *catches;
+    int catch_count;
     /* AST_ST_BREAK：无载荷 */
 };
 

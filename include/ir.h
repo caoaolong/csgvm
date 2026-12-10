@@ -95,7 +95,11 @@ struct IrExpr {
         char *string;
         int slot;
         struct { IrBinOp op; IrExpr *lhs, *rhs; } bin;
-        struct { IrCmpOp op; IrExpr *lhs, *rhs; } cmp;
+        struct {
+            IrCmpOp op;
+            IrExpr *lhs, *rhs;
+            int is_ref;       /* 1=引用比较 / 判空，0=数值比较 */
+        } cmp;
         struct { IrLogicOp op; IrExpr *lhs, *rhs; } logic;
         IrExpr *operand;
         struct {
@@ -143,7 +147,9 @@ typedef enum {
     ST_FIELD_STORE,   /* 实例字段写入：object + field_name + expr */
     ST_CTOR_CALL,     /* 构造器链：aload_0 + args + invokespecial <init> */
     ST_SWITCH,
-    ST_BREAK
+    ST_BREAK,
+    ST_TRY,
+    ST_THROW
 } IrStmtKind;
 
 typedef struct IrStmt IrStmt;
@@ -151,6 +157,13 @@ typedef struct {
     IrStmt *items;
     int count;
 } IrBlock;
+
+typedef struct {
+    char *type_name;
+    char *var_name;
+    IrBlock body;
+    int slot; /* catch 变量局部槽 */
+} IrCatch;
 
 typedef struct {
     int32_t value;
@@ -181,6 +194,9 @@ struct IrStmt {
     /* ST_SWITCH */
     IrSwitchCase *cases;
     int case_count;
+    /* ST_TRY */
+    IrCatch *catches;
+    int catch_count;
 };
 
 typedef struct {

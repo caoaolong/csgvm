@@ -223,15 +223,14 @@ static AstExpr *parse_primary(Parser *ps) {
         ps->pos++;
         /* new Foo(args)：任意本编译单元里声明的类；new int|String[n]：数组 */
         if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
-            ast_find_class(ps->p, ps->t[ps->pos].text) &&
             tok_is(ps, ps->pos + 1, "(")) {
-            const AstClass *cl = ast_find_class(ps->p, ps->t[ps->pos].text);
+            const char *cls_name = ps->t[ps->pos].text;
             ps->pos++;
             AstExpr *e = new_node(AST_EX_NEW_OBJECT);
             if (!e) { fail(ps, "out of memory"); return NULL; }
             mark_pos(e, t);
-            e->ty = ast_ty_object(cl->name);
-            e->u.new_object.cls = dup_text(cl->name);
+            e->ty = ast_ty_object(cls_name);
+            e->u.new_object.cls = dup_text(cls_name);
             if (!e->u.new_object.cls) { fail(ps, "out of memory"); return NULL; }
             if (parse_arg_list(ps, &e->u.new_object.args,
                                &e->u.new_object.arg_count) != 0) {
@@ -688,6 +687,79 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
                 out->else_block = parse_block(ps);
             }
         }
+        return;
+    }
+
+    if (cur_is(ps, "throw")) {
+        ps->pos++;
+        AstExpr *e = parse_expr(ps);
+        if (ps->failed) return;
+        accept(ps, ";");
+        out->kind = AST_ST_THROW;
+        out->expr = e;
+        return;
+    }
+
+    if (cur_is(ps, "try")) {
+        ps->pos++;
+        out->kind = AST_ST_TRY;
+        out->try_block = parse_block(ps);
+        if (ps->failed) return;
+        int cap = 4;
+        int n = 0;
+        AstCatch *catches = calloc((size_t)cap, sizeof(AstCatch));
+        if (!catches) {
+            fail(ps, "out of memory");
+            return;
+        }
+        while (accept(ps, "catch")) {
+            expect(ps, "(");
+            AstTypeRef ty;
+            if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+                fail(ps, "expected exception type in catch");
+                free(catches);
+                return;
+            }
+            ty = ast_ty_object(ps->t[ps->pos].text);
+            ps->pos++;
+            if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+                fail(ps, "expected catch variable name");
+                free(catches);
+                return;
+            }
+            const char *vname = ps->t[ps->pos].text;
+            int cline = ps->t[ps->pos].line;
+            int ccol = ps->t[ps->pos].col;
+            ps->pos++;
+            expect(ps, ")");
+            if (n >= cap) {
+                cap *= 2;
+                AstCatch *tmp = realloc(catches, (size_t)cap * sizeof(AstCatch));
+                if (!tmp) {
+                    fail(ps, "out of memory");
+                    free(catches);
+                    return;
+                }
+                catches = tmp;
+            }
+            catches[n].type_name = dup_text(ty.cls);
+            catches[n].var_name = dup_text(vname);
+            catches[n].line = cline;
+            catches[n].col = ccol;
+            catches[n].body = parse_block(ps);
+            if (ps->failed || !catches[n].type_name || !catches[n].var_name) {
+                free(catches);
+                return;
+            }
+            n++;
+        }
+        if (n == 0) {
+            fail(ps, "try requires at least one catch");
+            free(catches);
+            return;
+        }
+        out->catches = catches;
+        out->catch_count = n;
         return;
     }
 

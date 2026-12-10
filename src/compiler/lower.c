@@ -389,6 +389,7 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->u.cmp.op = map_cmp(e->u.cmp.op);
             n->u.cmp.lhs = lhs;
             n->u.cmp.rhs = rhs;
+            n->u.cmp.is_ref = e->u.cmp.is_ref;
             return n;
         }
         case AST_EX_LOGIC: {
@@ -721,6 +722,49 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
         case AST_ST_BREAK:
             out->kind = ST_BREAK;
             return 0;
+        case AST_ST_THROW: {
+            IrExpr *e = lower_expr(L, s->expr);
+            if (!e) return -1;
+            out->kind = ST_THROW;
+            out->expr = e;
+            return 0;
+        }
+        case AST_ST_TRY: {
+            if (lower_block(L, &s->try_block, &out->then_block, 1) != 0) return -1;
+            out->kind = ST_TRY;
+            out->catch_count = s->catch_count;
+            out->catches = calloc((size_t)s->catch_count, sizeof(IrCatch));
+            if (!out->catches) {
+                fail_at(L, s->line, s->col, "out of memory");
+                return -1;
+            }
+            for (int i = 0; i < s->catch_count; i++) {
+                AstCatch *ac = &s->catches[i];
+                out->catches[i].type_name = dup_text(ac->type_name);
+                out->catches[i].var_name = dup_text(ac->var_name);
+                if (!out->catches[i].type_name || !out->catches[i].var_name) {
+                    fail_at(L, ac->line, ac->col, "out of memory");
+                    return -1;
+                }
+                int mark = L->method->locals.count;
+                if (scope_push(L, mark) != 0) {
+                    fail_at(L, ac->line, ac->col, "out of memory");
+                    return -1;
+                }
+                int slot = locals_add(L, ac->var_name, TY_OBJECT, ac->line, ac->col);
+                if (slot < 0) {
+                    scope_pop(L);
+                    return -1;
+                }
+                out->catches[i].slot = slot;
+                if (lower_block(L, &ac->body, &out->catches[i].body, 0) != 0) {
+                    scope_pop(L);
+                    return -1;
+                }
+                scope_pop(L);
+            }
+            return 0;
+        }
         case AST_ST_BLOCK: {
             out->kind = ST_BLOCK;
             if (lower_block(L, &s->then_block, &out->then_block, 1) != 0) return -1;

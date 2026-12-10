@@ -53,6 +53,7 @@ typedef struct {
     const uint8_t *code;       /* 方法字节码起始指针 */
     uint32_t code_len;         /* 字节码长度 */
     uint32_t pc;               /* 程序计数器 */
+    uint32_t caller_at;        /* 调用本帧的 invoke 指令 pc（栈展开用） */
 } Frame;
 
 typedef enum {
@@ -163,7 +164,7 @@ static int intern_string(Vm *vm, ClassFile *cf, uint16_t cp_index) {
 /* 取数组对象并校验类型：null、非数组、元素类型不符分别报错 */
 static Obj *array_of(Vm *vm, const Value *v, ObjKind want, const char *what) {
     if (v->kind == VAL_NULL) {
-        fprintf(stderr, "csgv: null array reference in %s\n", what);
+        (void)what;
         return NULL;
     }
     Obj *o = heap_get(vm, v->data);
@@ -517,7 +518,54 @@ static int branch_cond(uint8_t op, int32_t a, int32_t b) {
     }
 }
 
-static int binary_int(Frame *f, uint8_t op) {
+static int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc);
+static int value_instanceof(Vm *vm, const Value *val, const char *target);
+static const char *cp_class_utf8(const ClassFile *cf, uint16_t index);
+
+static Value vm_alloc_exception(Vm *vm, const char *class_name) {
+    if (!vm || !vm->loader || !class_name) return v_null();
+    LoadedClass *lc = cl_load(vm->loader, class_name);
+    if (!lc) return v_null();
+    int h = heap_alloc(vm, OBJ_INSTANCE);
+    if (h < 0) return v_null();
+    vm->heap[h].inst_class = lc;
+    if (init_instance_slots(vm, &vm->heap[h], lc) != 0) return v_null();
+    return v_ref(h);
+}
+
+static int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc) {
+    uint32_t pc = throw_pc;
+    while (vm->frame_count > 0) {
+        Frame *f = &vm->frames[vm->frame_count - 1];
+        const MethodInfo *m = f->method;
+        if (m && m->exceptions && m->exception_count > 0 && f->clazz) {
+            for (uint16_t i = 0; i < m->exception_count; i++) {
+                ExceptionEntry *e = &m->exceptions[i];
+                if (pc < e->start_pc || pc >= e->end_pc) continue;
+                if (e->catch_type != 0) {
+                    const char *catch_name = cp_class_utf8(f->clazz, e->catch_type);
+                    if (!catch_name || !value_instanceof(vm, &exc, catch_name)) continue;
+                }
+                f->sp = 0;
+                f->stack[f->sp++] = exc;
+                f->pc = e->handler_pc;
+                return 0;
+            }
+        }
+        if (vm->frame_count <= 1) break;
+        pc = f->caller_at;
+        vm->frame_count--;
+    }
+    const char *ename = "Throwable";
+    if (exc.kind == VAL_REF) {
+        Obj *o = heap_get(vm, exc.data);
+        if (o && o->inst_class && o->inst_class->name) ename = o->inst_class->name;
+    }
+    fprintf(stderr, "%s\n", ename);
+    return -1;
+}
+
+static int binary_int(Vm *vm, Frame *f, uint8_t op, uint32_t at) {
     if (f->sp < 2) return -1;
     Value bv = f->stack[--f->sp];
     Value av = f->stack[--f->sp];
@@ -530,15 +578,15 @@ static int binary_int(Frame *f, uint8_t op) {
         case 0x68: r = a * b; break;
         case 0x6c:
             if (b == 0) {
-                fprintf(stderr, "csgv: arithmetic exception: / by zero\n");
-                return -1;
+                return throw_exception_at(vm, vm_alloc_exception(vm, "ArithmeticException"),
+                                        at);
             }
             r = (a == INT32_MIN && b == -1) ? INT32_MIN : a / b;
             break;
         case 0x70:
             if (b == 0) {
-                fprintf(stderr, "csgv: arithmetic exception: / by zero\n");
-                return -1;
+                return throw_exception_at(vm, vm_alloc_exception(vm, "ArithmeticException"),
+                                        at);
             }
             r = (a == INT32_MIN && b == -1) ? 0 : a % b;
             break;
@@ -1094,13 +1142,17 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int32_t index;
                 if (value_as_int(&iv, &index)) return -1;
                 int want_int = (op == 0x2e);
+                if (av.kind == VAL_NULL) {
+                    return throw_exception_at(vm,
+                                              vm_alloc_exception(vm, "NullPointerException"),
+                                              at);
+                }
                 Obj *o = array_of(vm, &av, want_int ? OBJ_INT_ARRAY : OBJ_STRING_ARRAY,
                                   want_int ? "iaload" : "aaload");
                 if (!o) return -1;
                 if (index < 0 || index >= o->length) {
-                    fprintf(stderr, "csgv: array index out of bounds: %d (length %d)\n",
-                            index, o->length);
-                    return -1;
+                    return throw_exception_at(
+                        vm, vm_alloc_exception(vm, "ArrayIndexOutOfBoundsException"), at);
                 }
                 if (want_int) {
                     f->stack[f->sp++] = v_int(o->ints[index]);
@@ -1149,13 +1201,17 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int32_t index;
                 if (value_as_int(&iv, &index)) return -1;
                 int want_int = (op == 0x4f);
+                if (av.kind == VAL_NULL) {
+                    return throw_exception_at(vm,
+                                              vm_alloc_exception(vm, "NullPointerException"),
+                                              at);
+                }
                 Obj *o = array_of(vm, &av, want_int ? OBJ_INT_ARRAY : OBJ_STRING_ARRAY,
                                   want_int ? "iastore" : "aastore");
                 if (!o) return -1;
                 if (index < 0 || index >= o->length) {
-                    fprintf(stderr, "csgv: array index out of bounds: %d (length %d)\n",
-                            index, o->length);
-                    return -1;
+                    return throw_exception_at(
+                        vm, vm_alloc_exception(vm, "ArrayIndexOutOfBoundsException"), at);
                 }
                 if (want_int) {
                     int32_t x;
@@ -1178,7 +1234,7 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0x68: /* imul */
             case 0x6c: /* idiv */
             case 0x70: /* irem */
-                if (binary_int(f, op) != 0) return -1;
+                if (binary_int(vm, f, op, at) != 0) return -1;
                 break;
             case 0x74: { /* ineg */
                 if (f->sp < 1) return -1;
@@ -1220,6 +1276,28 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (value_as_int(&f->stack[--f->sp], &b)) return -1;
                 if (value_as_int(&f->stack[--f->sp], &a)) return -1;
                 if (branch_cond(op, a, b)) {
+                    int32_t target = (int32_t)at + offset;
+                    if (target < 0 || (uint32_t)target >= f->code_len) return -1;
+                    f->pc = (uint32_t)target;
+                }
+                break;
+            }
+            case 0xa5: /* if_acmpeq */
+            case 0xa6: { /* if_acmpne */
+                if (f->pc + 2 > f->code_len) return -1;
+                int16_t offset = (int16_t)rd_u2(f->code + f->pc);
+                f->pc += 2;
+                if (f->sp < 2) return -1;
+                Value bv = f->stack[--f->sp];
+                Value av = f->stack[--f->sp];
+                int same = 0;
+                if (av.kind == VAL_NULL && bv.kind == VAL_NULL) {
+                    same = 1;
+                } else if (av.kind == VAL_REF && bv.kind == VAL_REF &&
+                           av.data == bv.data) {
+                    same = 1;
+                }
+                if ((op == 0xa5 && same) || (op == 0xa6 && !same)) {
                     int32_t target = (int32_t)at + offset;
                     if (target < 0 || (uint32_t)target >= f->code_len) return -1;
                     f->pc = (uint32_t)target;
@@ -1360,6 +1438,11 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 Value recv = f->stack[--f->sp];
+                if (recv.kind == VAL_NULL) {
+                    return throw_exception_at(vm,
+                                              vm_alloc_exception(vm, "NullPointerException"),
+                                              at);
+                }
                 Obj *inst = instance_of(vm, &recv, "getfield");
                 if (!inst || !inst->inst_class) return -1;
                 /* JVMS 5.4.3.2：字段解析从常量池点名的类开始，而不是接收者的
@@ -1400,6 +1483,11 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 Value val = f->stack[--f->sp];
                 Value recv = f->stack[--f->sp];
+                if (recv.kind == VAL_NULL) {
+                    return throw_exception_at(vm,
+                                              vm_alloc_exception(vm, "NullPointerException"),
+                                              at);
+                }
                 Obj *inst = instance_of(vm, &recv, "putfield");
                 if (!inst || !inst->inst_class) return -1;
                 /* 同 getfield：按点名类解析，super.x = v 才写父类那个槽 */
@@ -1499,6 +1587,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 nf.code = callee->code;
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
+                nf.caller_at = at;
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
@@ -1558,6 +1647,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 nf.code = callee->code;
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
+                nf.caller_at = at;
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
@@ -1599,6 +1689,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 nf.code = callee->code;
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
+                nf.caller_at = at;
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
@@ -1668,6 +1759,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 nf.code = callee->code;
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
+                nf.caller_at = at;
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
@@ -1854,8 +1946,9 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (f->sp < 1) return -1;
                 Value av = f->stack[f->sp - 1];
                 if (av.kind == VAL_NULL) {
-                    fprintf(stderr, "csgv: null array reference in arraylength\n");
-                    return -1;
+                    return throw_exception_at(vm,
+                                              vm_alloc_exception(vm, "NullPointerException"),
+                                              at);
                 }
                 Obj *o = heap_get(vm, av.data);
                 if (!o || (o->kind != OBJ_INT_ARRAY && o->kind != OBJ_STRING_ARRAY)) {
@@ -1863,6 +1956,21 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 f->stack[f->sp - 1] = v_int(o->length);
+                break;
+            }
+            case 0xc6: /* ifnull */
+            case 0xc7: { /* ifnonnull */
+                if (f->pc + 2 > f->code_len) return -1;
+                int16_t offset = (int16_t)rd_u2(f->code + f->pc);
+                f->pc += 2;
+                if (f->sp < 1) return -1;
+                Value v = f->stack[--f->sp];
+                int is_null = (v.kind == VAL_NULL);
+                if ((op == 0xc6 && is_null) || (op == 0xc7 && !is_null)) {
+                    int32_t target = (int32_t)at + offset;
+                    if (target < 0 || (uint32_t)target >= f->code_len) return -1;
+                    f->pc = (uint32_t)target;
+                }
                 break;
             }
             case 0xc0: { /* checkcast */
@@ -1877,10 +1985,17 @@ static int exec_loop(Vm *vm, int min_frames) {
                 Value *top = &f->stack[f->sp - 1];
                 if (top->kind == VAL_NULL) break;
                 if (!value_instanceof(vm, top, target)) {
-                    fprintf(stderr, "csgv: class cast error: cannot cast to %s\n",
-                            target);
-                    return -1;
+                    return throw_exception_at(vm,
+                                              vm_alloc_exception(vm, "ClassCastException"),
+                                              at);
                 }
+                break;
+            }
+            case 0xbf: { /* athrow */
+                if (f->sp < 1) return -1;
+                Value exc = f->stack[--f->sp];
+                if (exc.kind != VAL_REF && exc.kind != VAL_NULL) return -1;
+                if (throw_exception_at(vm, exc, at) != 0) return -1;
                 break;
             }
             case 0xc1: { /* instanceof */

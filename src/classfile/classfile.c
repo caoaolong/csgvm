@@ -1,5 +1,6 @@
 #include "classfile.h"
 #include "codegen.h"
+#include "codegen.h"
 #include "stackmap.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -125,19 +126,27 @@ static const char *type_descriptor(IrType type, const char *class_name) {
 static void emit_method(Buffer *b, uint16_t access, uint16_t name, uint16_t desc,
                         uint16_t code_attr, uint16_t max_stack, uint16_t max_locals,
                         const uint8_t *code, uint16_t code_len,
+                        const CgExceptionEntry *exceptions, uint16_t exception_count,
                         uint16_t smt_attr, const uint8_t *smt, uint32_t smt_len) {
     uint32_t nested = (smt && smt_len > 0) ? (6u + smt_len) : 0;
+    uint32_t exc_bytes = (uint32_t)exception_count * 8u;
     buf_u2(b, access);
     buf_u2(b, name);
     buf_u2(b, desc);
     buf_u2(b, 1);
     buf_u2(b, code_attr);
-    buf_u4(b, 12u + code_len + nested);
+    buf_u4(b, 12u + code_len + exc_bytes + nested);
     buf_u2(b, max_stack);
     buf_u2(b, max_locals);
     buf_u4(b, code_len);
     buf_bytes(b, code, code_len);
-    buf_u2(b, 0); /* exception_table_length */
+    buf_u2(b, exception_count);
+    for (uint16_t i = 0; i < exception_count; i++) {
+        buf_u2(b, exceptions[i].start_pc);
+        buf_u2(b, exceptions[i].end_pc);
+        buf_u2(b, exceptions[i].handler_pc);
+        buf_u2(b, exceptions[i].catch_type);
+    }
     if (nested) {
         buf_u2(b, 1);
         buf_u2(b, smt_attr);
@@ -446,6 +455,12 @@ static void free_boots(CgCtx *c) {
 }
 
 /* 字符串拼接 → invokedynamic + StringConcatFactory.makeConcatWithConstants */
+static uint16_t class_cp_index_cb(void *ctx, const char *binary_name) {
+    CgCtx *c = ctx;
+    if (!c || !binary_name) return 0;
+    return cp_class(c->cp, c->n, binary_name);
+}
+
 static void invoke_dynamic_concat_cb(void *ctx, Buffer *code, const char *desc,
                                      const char *recipe, int recipe_len,
                                      const char *const *consts, int const_count) {
@@ -539,9 +554,12 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     Buffer *codes = calloc((size_t)count + 1, sizeof(*codes));
     uint8_t **smts = calloc((size_t)count + 1, sizeof(*smts));
     uint32_t *smt_lens = calloc((size_t)count + 1, sizeof(*smt_lens));
-    if (!mname || !mdesc || !mstack || !mlocals || !codes || !smts || !smt_lens) {
+    CgExceptionEntry **method_exc = calloc((size_t)count + 1, sizeof(*method_exc));
+    uint16_t *method_exc_n = calloc((size_t)count + 1, sizeof(*method_exc_n));
+    if (!mname || !mdesc || !mstack || !mlocals || !codes || !smts || !smt_lens ||
+        !method_exc || !method_exc_n) {
         free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
-        free(smts); free(smt_lens);
+        free(smts); free(smt_lens); free(method_exc); free(method_exc_n);
         for (int i = 1; i < n; i++) free(cp[i].text);
         return -1;
     }
@@ -582,6 +600,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     env.invoke_dynamic_concat = invoke_dynamic_concat_cb;
     env.checkcast = checkcast_cb;
     env.instanceof_cls = instanceof_cb;
+    env.class_cp_index = class_cp_index_cb;
 
     for (int i = 0; i < p->method_count; i++) {
         const IrMethod *m = &p->methods[i];
@@ -601,7 +620,21 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             continue;
         }
 
+        cg_exc_reset();
         cg_emit_stmts(m, &codes[i], &env);
+        {
+            int exc_n = 0;
+            const CgExceptionEntry *exc = cg_exc_entries(&exc_n);
+            method_exc_n[i] = (uint16_t)exc_n;
+            if (exc_n > 0) {
+                method_exc[i] = malloc((size_t)exc_n * sizeof(CgExceptionEntry));
+                if (!method_exc[i]) {
+                    cg_error_at(m->line, m->col, "out of memory");
+                    break;
+                }
+                memcpy(method_exc[i], exc, (size_t)exc_n * sizeof(CgExceptionEntry));
+            }
+        }
         int stack = cg_stmts_stack(m->stmts, m->stmt_count);
         /* missing return 已由 sema returns 趟拒绝 */
         if (m->return_type == TY_VOID) buf_u1(&codes[i], 0xb1);
@@ -683,9 +716,14 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             }
             for (int k = 0; k < m->param_count; k++) entry[k] = m->params[k].type;
         }
+        uint16_t handler_buf[64];
+        int handler_n = 0;
+        for (uint16_t e = 0; e < method_exc_n[i] && handler_n < 64; e++) {
+            handler_buf[handler_n++] = method_exc[i][e].handler_pc;
+        }
         if (smt_build(codes[i].data, (uint32_t)codes[i].len,
                       mstack[i], mlocals[i],
-                      entry, entry_count, &smt_cp,
+                      entry, entry_count, handler_buf, handler_n, &smt_cp,
                       &smts[i], &smt_lens[i]) != 0) {
             fprintf(stderr, "csgc: failed to build StackMapTable for method '%s'\n",
                     m->name ? m->name : "?");
@@ -801,7 +839,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         uint8_t init_code[5] = {0x2a, 0xb7, (uint8_t)(init_ref >> 8), (uint8_t)init_ref, 0xb1};
         emit_method(out, access_bits(IR_ACCESS_PUBLIC), init_name, void_desc,
                     code_attr, 1, 1,
-                    init_code, (uint16_t)sizeof(init_code), smt_attr, NULL, 0);
+                    init_code, (uint16_t)sizeof(init_code), NULL, 0,
+                    smt_attr, NULL, 0);
     }
 
     for (int i = 0; i < p->method_count; i++) {
@@ -822,6 +861,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
         emit_method(out, acc, mname[i], mdesc[i], code_attr,
                     mstack[i], mlocals[i], codes[i].data, (uint16_t)codes[i].len,
+                    method_exc[i], method_exc_n[i],
                     smt_attr, smts[i], smt_lens[i]);
     }
 
@@ -850,9 +890,10 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     for (int i = 0; i < count; i++) {
         buf_free(&codes[i]);
         free(smts[i]);
+        free(method_exc[i]);
     }
     free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
-    free(smts); free(smt_lens);
+    free(smts); free(smt_lens); free(method_exc); free(method_exc_n);
     for (int i = 1; i < n; i++) free(cp[i].text);
     (void)code_attr;
     return 0;
@@ -912,6 +953,23 @@ static int parse_methods(const uint8_t *d, size_t len, size_t *pos, ClassFile *c
                 if (!m->code) return -1;
                 memcpy(m->code, attr + 8, clen);
                 m->code_len = clen;
+                size_t q = 8u + clen;
+                if (q + 2 > alen) return -1;
+                uint16_t etlen = rd_u2(attr + q);
+                q += 2;
+                if (q + (size_t)etlen * 8 > alen) return -1;
+                if (etlen > 0) {
+                    m->exceptions = calloc(etlen, sizeof(ExceptionEntry));
+                    if (!m->exceptions) return -1;
+                    for (uint16_t ei = 0; ei < etlen; ei++) {
+                        m->exceptions[ei].start_pc = rd_u2(attr + q);
+                        m->exceptions[ei].end_pc = rd_u2(attr + q + 2);
+                        m->exceptions[ei].handler_pc = rd_u2(attr + q + 4);
+                        m->exceptions[ei].catch_type = rd_u2(attr + q + 6);
+                        q += 8;
+                    }
+                    m->exception_count = etlen;
+                }
             }
             p += alen;
         }
@@ -1146,7 +1204,10 @@ void cf_free(ClassFile *cf) {
         free(cf->cp);
     }
     if (cf->methods) {
-        for (uint16_t i = 0; i < cf->methods_count; i++) free(cf->methods[i].code);
+        for (uint16_t i = 0; i < cf->methods_count; i++) {
+            free(cf->methods[i].code);
+            free(cf->methods[i].exceptions);
+        }
         free(cf->methods);
     }
     if (cf->bootstraps) {

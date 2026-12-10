@@ -102,6 +102,19 @@ static void free_stmt(AstStmt *s) {
         s->cases = NULL;
         s->case_count = 0;
     }
+    if (s->kind == AST_ST_TRY) {
+        free_block(&s->try_block);
+        if (s->catches) {
+            for (int i = 0; i < s->catch_count; i++) {
+                free(s->catches[i].type_name);
+                free(s->catches[i].var_name);
+                free_block(&s->catches[i].body);
+            }
+            free(s->catches);
+        }
+        s->catches = NULL;
+        s->catch_count = 0;
+    }
 }
 
 static void free_method(AstMethod *m) {

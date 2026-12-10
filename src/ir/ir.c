@@ -78,6 +78,14 @@ static void free_block(IrBlock *b) {
             }
             free(b->items[i].cases);
         }
+        if (b->items[i].kind == ST_TRY && b->items[i].catches) {
+            for (int j = 0; j < b->items[i].catch_count; j++) {
+                free(b->items[i].catches[j].type_name);
+                free(b->items[i].catches[j].var_name);
+                free_block(&b->items[i].catches[j].body);
+            }
+            free(b->items[i].catches);
+        }
     }
     free(b->items);
     b->items = NULL;
@@ -114,6 +122,14 @@ static void free_method(IrMethod *m) {
                 free_block(&m->stmts[i].cases[j].body);
             }
             free(m->stmts[i].cases);
+        }
+        if (m->stmts[i].kind == ST_TRY && m->stmts[i].catches) {
+            for (int j = 0; j < m->stmts[i].catch_count; j++) {
+                free(m->stmts[i].catches[j].type_name);
+                free(m->stmts[i].catches[j].var_name);
+                free_block(&m->stmts[i].catches[j].body);
+            }
+            free(m->stmts[i].catches);
         }
     }
     free(m->stmts);

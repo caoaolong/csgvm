@@ -178,6 +178,30 @@ if (-not (Test-Path -LiteralPath $CaseDir -PathType Container)) {
     throw "找不到用例目录：$CaseDir"
 }
 
+# 默认包异常层次（Throwable 等）在 rt/，先编到 build/rt，全量用例共享 classpath
+$RtSrc = Join-Path $Root 'rt'
+$RtDir = Join-Path $Root 'build\rt'
+if (Test-Path -LiteralPath $RtSrc -PathType Container) {
+    if (Test-Path -LiteralPath $RtDir) { Remove-Item -LiteralPath $RtDir -Recurse -Force }
+    New-Item -ItemType Directory -Path $RtDir -Force | Out-Null
+    $rtOrder = @(
+        'Throwable.java', 'Exception.java', 'RuntimeException.java',
+        'ArithmeticException.java', 'NullPointerException.java',
+        'ArrayIndexOutOfBoundsException.java', 'ClassCastException.java')
+    $rtFiles = New-Object System.Collections.Generic.List[object]
+    foreach ($name in $rtOrder) {
+        $p = Join-Path $RtSrc $name
+        if (Test-Path -LiteralPath $p) { $rtFiles.Add((Get-Item -LiteralPath $p)) }
+    }
+    foreach ($rt in $rtFiles) {
+        $rtCompile = Invoke-Native -Exe $csgc -ArgumentList @(
+            '-cp', $RtDir, $rt.FullName, '-o', (Join-Path $RtDir "$($rt.BaseName).class"))
+        if ($rtCompile.ExitCode -ne 0) {
+            throw "编译 rt/$($rt.Name) 失败"
+        }
+    }
+}
+
 # 按所在目录分组：同目录用例共享输出目录，才能互相解析对方编译出的 class
 $groups = @(Get-ChildItem -LiteralPath $CaseDir -Recurse -File -Filter *.java |
             Group-Object -Property DirectoryName |
@@ -200,6 +224,12 @@ foreach ($group in $groups) {
     if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
+    $sep = [System.IO.Path]::PathSeparator
+    $caseCp = $outDir
+    if (Test-Path -LiteralPath $RtDir -PathType Container) {
+        $caseCp = "$RtDir$sep$outDir"
+    }
+
     # 第一遍：全部编译；失败的（非 .err 用例）留到第二遍重试
     $results = @{}
     $retry   = New-Object System.Collections.Generic.List[object]
@@ -207,7 +237,7 @@ foreach ($group in $groups) {
     foreach ($file in $cases) {
         $name = $file.BaseName
         $results[$name] = Invoke-Native -Exe $csgc -ArgumentList @(
-            '-cp', $outDir, $file.FullName, '-o', (Join-Path $outDir "$name.class"))
+            '-cp', $caseCp, $file.FullName, '-o', (Join-Path $outDir "$name.class"))
         if ($results[$name].ExitCode -ne 0 -and
             -not (Test-Path -LiteralPath (Join-Path $dir "$name.err"))) {
             $retry.Add($file)
@@ -217,7 +247,7 @@ foreach ($group in $groups) {
     foreach ($file in $retry) {
         $name = $file.BaseName
         $results[$name] = Invoke-Native -Exe $csgc -ArgumentList @(
-            '-cp', $outDir, $file.FullName, '-o', (Join-Path $outDir "$name.class"))
+            '-cp', $caseCp, $file.FullName, '-o', (Join-Path $outDir "$name.class"))
     }
 
     # 判定
@@ -306,7 +336,7 @@ foreach ($group in $groups) {
 
         # 5) 期望运行失败
         if (Test-Path -LiteralPath $runErrFile) {
-            $run = Invoke-Native -Exe $csgv -ArgumentList @('-cp', $outDir, $classPath)
+            $run = Invoke-Native -Exe $csgv -ArgumentList @('-cp', $caseCp, $classPath)
             if ($run.ExitCode -eq 0) {
                 Write-Fail $name '应当运行失败，但成功了'
                 continue
@@ -322,7 +352,7 @@ foreach ($group in $groups) {
         }
 
         # 6) 期望运行成功，且 stdout 与 .out 逐行一致
-        $run = Invoke-Native -Exe $csgv -ArgumentList @('-cp', $outDir, $classPath)
+        $run = Invoke-Native -Exe $csgv -ArgumentList @('-cp', $caseCp, $classPath)
         if ($run.ExitCode -ne 0) {
             Write-Fail $name '运行失败'
             Write-Lines $run.StdErr

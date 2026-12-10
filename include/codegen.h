@@ -41,7 +41,18 @@ typedef struct {
                                   const char *const *consts, int const_count);
     void (*checkcast)(void *ctx, Buffer *code, const char *binary_name);
     void (*instanceof_cls)(void *ctx, Buffer *code, const char *binary_name);
+    /* 常量池 CONSTANT_Class，写出异常表 catch_type 时需要 */
+    uint16_t (*class_cp_index)(void *ctx, const char *binary_name);
 } CgEnv;
+
+typedef struct {
+    uint16_t start_pc, end_pc, handler_pc, catch_type;
+} CgExceptionEntry;
+
+void cg_exc_reset(void);
+void cg_exc_push(uint16_t start_pc, uint16_t end_pc, uint16_t handler_pc,
+                 uint16_t catch_type);
+const CgExceptionEntry *cg_exc_entries(int *count);
 
 void cg_reset_error(void);
 int cg_had_error(void);
