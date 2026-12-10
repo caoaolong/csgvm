@@ -753,13 +753,28 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
             }
             n++;
         }
-        if (n == 0) {
-            fail(ps, "try requires at least one catch");
+        out->has_finally = 0;
+        if (accept(ps, "finally")) {
+            out->finally_block = parse_block(ps);
+            if (ps->failed) {
+                free(catches);
+                return;
+            }
+            out->has_finally = 1;
+        }
+        if (n == 0 && !out->has_finally) {
+            fail(ps, "try requires catch or finally");
             free(catches);
             return;
         }
-        out->catches = catches;
-        out->catch_count = n;
+        if (n == 0) {
+            free(catches);
+            out->catches = NULL;
+            out->catch_count = 0;
+        } else {
+            out->catches = catches;
+            out->catch_count = n;
+        }
         return;
     }
 

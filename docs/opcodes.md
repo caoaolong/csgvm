@@ -108,7 +108,7 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 |--------|--------|------|
 | `0xbf` | athrow | 弹出栈顶引用并栈展开；按 `exception_table` 匹配 handler，未捕获则向 stderr 打印异常类名并以非 0 退出 |
 
-csgc 支持 `try` / `catch` / `throw`（无 `finally`、无 checked throws）。`Code` 属性写出真实 `exception_table`；除零、null 字段/数组、越界、`checkcast` 失败等内建错误会构造 `rt/` 下的默认包异常类并走同一抛送路径。
+csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finally` 用复制块实现，无 `jsr`/`ret`；带 `finally` 时禁止 `return`/`break` 穿过）。`Code` 属性写出真实 `exception_table`（未捕获路径用 `catch_type=0`）；除零、null 字段/数组、越界、`checkcast` 失败等内建错误会构造 `rt/` 下的默认包异常类并走同一抛送路径。
 
 ### 字段与对象
 
@@ -358,7 +358,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 ## 三、与 JVM 的语义差异
 
-1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/throw 与部分内建异常；无 `finally`、无 synchronized 与 JNI 异常约定。
+1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw 与部分内建异常；`finally` 为复制块 + `catch_type=0`，无 `jsr`；无 synchronized 与 JNI 异常约定。
 2. **接口与转型语义已补齐。** `checkcast`/`instanceof` 覆盖本单元类与 `String`/`Object`；`interface`/`abstract`、默认方法、`I.super.m()`、`invokeinterface` 与默认方法冲突检查等均已落地。仍缺数组类型目标的 `instanceof`、接口的 sealed/record 一类新语法。覆写判定只按「同名 + 同参数类型」；默认方法冲突只报第一对冲突的接口。
 3. **只有单字值。** `Value` 是 `int` / `ref` / `null` 的 tagged union，没有 `long`、`float`、`double`，也没有类别 2 的槽位占位规则。
 4. **没有类加载的链接阶段。** `loader.c` 完成读取、解析与 `<clinit>` 初始化，但没有独立的验证 / 准备 / 解析三步，也没有双亲委派（`java/*` 一律拒绝从磁盘加载）。

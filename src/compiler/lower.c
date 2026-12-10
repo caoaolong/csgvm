@@ -733,35 +733,46 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             if (lower_block(L, &s->try_block, &out->then_block, 1) != 0) return -1;
             out->kind = ST_TRY;
             out->catch_count = s->catch_count;
-            out->catches = calloc((size_t)s->catch_count, sizeof(IrCatch));
-            if (!out->catches) {
-                fail_at(L, s->line, s->col, "out of memory");
-                return -1;
+            out->has_finally = s->has_finally;
+            out->finally_slot = -1;
+            out->catches = NULL;
+            if (s->catch_count > 0) {
+                out->catches = calloc((size_t)s->catch_count, sizeof(IrCatch));
+                if (!out->catches) {
+                    fail_at(L, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                for (int i = 0; i < s->catch_count; i++) {
+                    AstCatch *ac = &s->catches[i];
+                    out->catches[i].type_name = dup_text(ac->type_name);
+                    out->catches[i].var_name = dup_text(ac->var_name);
+                    if (!out->catches[i].type_name || !out->catches[i].var_name) {
+                        fail_at(L, ac->line, ac->col, "out of memory");
+                        return -1;
+                    }
+                    int mark = L->method->locals.count;
+                    if (scope_push(L, mark) != 0) {
+                        fail_at(L, ac->line, ac->col, "out of memory");
+                        return -1;
+                    }
+                    int slot = locals_add(L, ac->var_name, TY_OBJECT, ac->line, ac->col);
+                    if (slot < 0) {
+                        scope_pop(L);
+                        return -1;
+                    }
+                    out->catches[i].slot = slot;
+                    if (lower_block(L, &ac->body, &out->catches[i].body, 0) != 0) {
+                        scope_pop(L);
+                        return -1;
+                    }
+                    scope_pop(L);
+                }
             }
-            for (int i = 0; i < s->catch_count; i++) {
-                AstCatch *ac = &s->catches[i];
-                out->catches[i].type_name = dup_text(ac->type_name);
-                out->catches[i].var_name = dup_text(ac->var_name);
-                if (!out->catches[i].type_name || !out->catches[i].var_name) {
-                    fail_at(L, ac->line, ac->col, "out of memory");
-                    return -1;
-                }
-                int mark = L->method->locals.count;
-                if (scope_push(L, mark) != 0) {
-                    fail_at(L, ac->line, ac->col, "out of memory");
-                    return -1;
-                }
-                int slot = locals_add(L, ac->var_name, TY_OBJECT, ac->line, ac->col);
-                if (slot < 0) {
-                    scope_pop(L);
-                    return -1;
-                }
-                out->catches[i].slot = slot;
-                if (lower_block(L, &ac->body, &out->catches[i].body, 0) != 0) {
-                    scope_pop(L);
-                    return -1;
-                }
-                scope_pop(L);
+            if (s->has_finally) {
+                int fslot = locals_add(L, "$finExc", TY_OBJECT, s->line, s->col);
+                if (fslot < 0) return -1;
+                out->finally_slot = fslot;
+                if (lower_block(L, &s->finally_block, &out->finally_block, 1) != 0) return -1;
             }
             return 0;
         }

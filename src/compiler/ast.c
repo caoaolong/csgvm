@@ -114,6 +114,8 @@ static void free_stmt(AstStmt *s) {
         }
         s->catches = NULL;
         s->catch_count = 0;
+        if (s->has_finally) free_block(&s->finally_block);
+        s->has_finally = 0;
     }
 }
 

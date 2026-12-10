@@ -181,7 +181,7 @@ typedef enum {
     AST_ST_CTOR_CALL,      /* 显式构造器调用 super(...) / this(...)，必须是构造器首句 */
     AST_ST_SWITCH,
     AST_ST_BREAK,
-    AST_ST_TRY,    /* try_block + catches */
+    AST_ST_TRY,    /* try_block + catches + 可选 finally */
     AST_ST_THROW   /* expr */
 } AstStmtKind;
 
@@ -238,6 +238,8 @@ struct AstStmt {
     AstBlock try_block;
     AstCatch *catches;
     int catch_count;
+    AstBlock finally_block; /* has_finally 时有效 */
+    int has_finally;
     /* AST_ST_BREAK：无载荷 */
 };
 

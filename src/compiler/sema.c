@@ -1610,6 +1610,7 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
                 }
                 scope_pop(S);
             }
+            if (s->has_finally && resolve_block(S, &s->finally_block, 1) != 0) return -1;
             return 0;
         default:
             fail_at(S, s->line, s->col, "unsupported statement");
@@ -1669,6 +1670,7 @@ static int method_access_check(Sema *S, AstExpr *call, const char *decl_cls, int
 
 static int typecheck_stmt(Sema *S, AstStmt *s);
 static int typecheck_block(Sema *S, AstBlock *b, int push_scope);
+static int forbid_ret_break_block(Sema *S, const AstBlock *b);
 
 static int check_args_against(Sema *S, AstExpr **args, int arg_count,
                               const AstMethod *callee, int line, int col) {
@@ -2513,6 +2515,14 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 }
                 scope_pop(S);
             }
+            if (s->has_finally && typecheck_block(S, &s->finally_block, 1) != 0) return -1;
+            if (s->has_finally) {
+                if (forbid_ret_break_block(S, &s->try_block) != 0) return -1;
+                for (int i = 0; i < s->catch_count; i++) {
+                    if (forbid_ret_break_block(S, &s->catches[i].body) != 0) return -1;
+                }
+                if (forbid_ret_break_block(S, &s->finally_block) != 0) return -1;
+            }
             return 0;
         }
         case AST_ST_IF:
@@ -2609,6 +2619,54 @@ static int pass_typecheck(Sema *S, AstClass *cl) {
     }
     for (int i = 0; i < cl->method_count; i++) {
         if (typecheck_method(S, &cl->methods[i]) != 0) return -1;
+    }
+    return 0;
+}
+
+/* ---------- finally 区域禁止 return/break（范围 A） ---------- */
+
+static int forbid_ret_break_block(Sema *S, const AstBlock *b);
+
+static int forbid_ret_break_stmt(Sema *S, const AstStmt *s) {
+    if (!s) return 0;
+    switch (s->kind) {
+        case AST_ST_RETURN:
+            fail_at(S, s->line, s->col, "return not allowed in try/catch/finally");
+            return -1;
+        case AST_ST_BREAK:
+            fail_at(S, s->line, s->col, "break not allowed in try/catch/finally");
+            return -1;
+        case AST_ST_IF:
+            if (forbid_ret_break_block(S, &s->then_block) != 0) return -1;
+            return forbid_ret_break_block(S, &s->else_block);
+        case AST_ST_WHILE:
+        case AST_ST_BLOCK:
+            return forbid_ret_break_block(S, &s->then_block);
+        case AST_ST_FOR:
+            if (s->for_init && forbid_ret_break_stmt(S, s->for_init) != 0) return -1;
+            if (s->for_update && forbid_ret_break_stmt(S, s->for_update) != 0) return -1;
+            return forbid_ret_break_block(S, &s->for_body);
+        case AST_ST_SWITCH:
+            for (int i = 0; i < s->case_count; i++) {
+                if (forbid_ret_break_block(S, &s->cases[i].body) != 0) return -1;
+            }
+            return 0;
+        case AST_ST_TRY:
+            if (forbid_ret_break_block(S, &s->try_block) != 0) return -1;
+            for (int i = 0; i < s->catch_count; i++) {
+                if (forbid_ret_break_block(S, &s->catches[i].body) != 0) return -1;
+            }
+            if (s->has_finally && forbid_ret_break_block(S, &s->finally_block) != 0) return -1;
+            return 0;
+        default:
+            return 0;
+    }
+}
+
+static int forbid_ret_break_block(Sema *S, const AstBlock *b) {
+    if (!b) return 0;
+    for (int i = 0; i < b->count; i++) {
+        if (forbid_ret_break_stmt(S, &b->items[i]) != 0) return -1;
     }
     return 0;
 }

@@ -197,6 +197,9 @@ struct IrStmt {
     /* ST_TRY */
     IrCatch *catches;
     int catch_count;
+    IrBlock finally_block; /* has_finally 时有效 */
+    int has_finally;
+    int finally_slot; /* has_finally：any-handler 暂存异常的局部槽 */
 };
 
 typedef struct {

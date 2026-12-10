@@ -284,6 +284,12 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
                     int cb = cg_stmts_stack(s->catches[j].body.items, s->catches[j].body.count);
                     if (cb > depth) depth = cb;
                 }
+                if (s->has_finally) {
+                    int fb = cg_stmts_stack(s->finally_block.items, s->finally_block.count);
+                    if (fb > depth) depth = fb;
+                    /* any-handler 入口栈上有异常引用 */
+                    if (depth < 1) depth = 1;
+                }
             }
         }
         if (s->kind == ST_THROW && s->expr) {
@@ -1129,15 +1135,41 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             emit_stmts(s->then_block.items, s->then_block.count, code, env, method);
             uint16_t try_end = (uint16_t)code->len;
             int try_dies = cg_stmts_always_return(s->then_block.items, s->then_block.count);
-            size_t try_exit_goto = 0;
-            int has_try_exit = 0;
-            if (!try_dies) {
-                try_exit_goto = emit_cond(code, 0xa7);
-                has_try_exit = 1;
+            size_t *exit_gotos = NULL;
+            int exit_goto_n = 0;
+            int exit_goto_cap = 0;
+            uint16_t *catch_starts = NULL;
+            uint16_t *catch_ends = NULL;
+            if (s->catch_count > 0) {
+                catch_starts = calloc((size_t)s->catch_count, sizeof(uint16_t));
+                catch_ends = calloc((size_t)s->catch_count, sizeof(uint16_t));
+                if (!catch_starts || !catch_ends) {
+                    type_error("out of memory");
+                    free(catch_starts);
+                    free(catch_ends);
+                    break;
+                }
             }
-            size_t *catch_gotos = NULL;
-            int catch_goto_n = 0;
-            int catch_goto_cap = 0;
+            if (!try_dies) {
+                if (s->has_finally) {
+                    emit_stmts(s->finally_block.items, s->finally_block.count,
+                               code, env, method);
+                }
+                if (exit_goto_n >= exit_goto_cap) {
+                    int ncap = exit_goto_cap ? exit_goto_cap * 2 : 4;
+                    size_t *tmp = realloc(exit_gotos, (size_t)ncap * sizeof(*tmp));
+                    if (!tmp) {
+                        type_error("out of memory");
+                        free(exit_gotos);
+                        free(catch_starts);
+                        free(catch_ends);
+                        break;
+                    }
+                    exit_gotos = tmp;
+                    exit_goto_cap = ncap;
+                }
+                exit_gotos[exit_goto_n++] = emit_cond(code, 0xa7);
+            }
             for (int i = 0; i < s->catch_count; i++) {
                 const IrCatch *c = &s->catches[i];
                 uint16_t handler_pc = (uint16_t)code->len;
@@ -1146,27 +1178,50 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                     catch_type = env->class_cp_index(env->opaque, c->type_name);
                 }
                 cg_exc_push(try_start, try_end, handler_pc, catch_type);
+                catch_starts[i] = handler_pc;
                 emit_store(code, c->slot, TY_OBJECT);
                 emit_stmts(c->body.items, c->body.count, code, env, method);
+                catch_ends[i] = (uint16_t)code->len;
                 if (!cg_stmts_always_return(c->body.items, c->body.count)) {
-                    if (catch_goto_n >= catch_goto_cap) {
-                        int ncap = catch_goto_cap ? catch_goto_cap * 2 : 4;
-                        size_t *tmp = realloc(catch_gotos, (size_t)ncap * sizeof(*tmp));
+                    if (s->has_finally) {
+                        emit_stmts(s->finally_block.items, s->finally_block.count,
+                                   code, env, method);
+                    }
+                    if (exit_goto_n >= exit_goto_cap) {
+                        int ncap = exit_goto_cap ? exit_goto_cap * 2 : 4;
+                        size_t *tmp = realloc(exit_gotos, (size_t)ncap * sizeof(*tmp));
                         if (!tmp) {
                             type_error("out of memory");
-                            free(catch_gotos);
+                            free(exit_gotos);
+                            free(catch_starts);
+                            free(catch_ends);
                             break;
                         }
-                        catch_gotos = tmp;
-                        catch_goto_cap = ncap;
+                        exit_gotos = tmp;
+                        exit_goto_cap = ncap;
                     }
-                    catch_gotos[catch_goto_n++] = emit_cond(code, 0xa7);
+                    exit_gotos[exit_goto_n++] = emit_cond(code, 0xa7);
                 }
             }
+            if (s->has_finally) {
+                uint16_t any_pc = (uint16_t)code->len;
+                cg_exc_push(try_start, try_end, any_pc, 0);
+                for (int i = 0; i < s->catch_count; i++) {
+                    if (catch_ends[i] > catch_starts[i]) {
+                        cg_exc_push(catch_starts[i], catch_ends[i], any_pc, 0);
+                    }
+                }
+                emit_store(code, s->finally_slot, TY_OBJECT);
+                emit_stmts(s->finally_block.items, s->finally_block.count,
+                           code, env, method);
+                emit_load(code, s->finally_slot, TY_OBJECT);
+                buf_u1(code, 0xbf); /* athrow */
+            }
             size_t exit_pc = code->len;
-            if (has_try_exit) patch(code, try_exit_goto, exit_pc);
-            for (int g = 0; g < catch_goto_n; g++) patch(code, catch_gotos[g], exit_pc);
-            free(catch_gotos);
+            for (int g = 0; g < exit_goto_n; g++) patch(code, exit_gotos[g], exit_pc);
+            free(exit_gotos);
+            free(catch_starts);
+            free(catch_ends);
             break;
         }
         default:
