@@ -7,6 +7,7 @@ typedef enum {
     EX_INT,
     EX_LONG,      /* long 字面量 */
     EX_FLOAT,     /* float 字面量 */
+    EX_DOUBLE,    /* double 字面量 */
     EX_STRING,
     EX_LOCAL,
     EX_BIN,
@@ -95,12 +96,13 @@ typedef enum {
     TY_LONG,
     TY_LONG_ARRAY,
     TY_FLOAT,
-    TY_FLOAT_ARRAY
+    TY_FLOAT_ARRAY,
+    TY_DOUBLE
 } IrType;
 
-/* 类别 1 占 1 槽；long（类别 2）占 2 槽 */
+/* 类别 1 占 1 槽；long/double（类别 2）占 2 槽 */
 static inline int ir_type_slots(IrType type) {
-    return type == TY_LONG ? 2 : 1;
+    return (type == TY_LONG || type == TY_DOUBLE) ? 2 : 1;
 }
 
 /* 数组的元素类型；二维外层元素是一维数组；窄整数一维元素在栈上为 int */
@@ -139,6 +141,7 @@ struct IrExpr {
         int32_t int_value;
         int64_t long_value;
         float float_value;
+        double double_value;
         char *string;
         int slot;
         struct { IrBinOp op; IrExpr *lhs, *rhs; } bin;

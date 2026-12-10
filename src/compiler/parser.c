@@ -323,15 +323,27 @@ static AstExpr *parse_primary(Parser *ps) {
         size_t len = strlen(text);
         int is_long = 0;
         int is_float = 0;
+        int is_double = 0;
         if (len > 0 && (text[len - 1] == 'f' || text[len - 1] == 'F')) {
             is_float = 1;
+            len--;
+        } else if (len > 0 && (text[len - 1] == 'd' || text[len - 1] == 'D')) {
+            is_double = 1;
             len--;
         } else if (len > 0 && (text[len - 1] == 'L' || text[len - 1] == 'l')) {
             is_long = 1;
             len--;
+        } else {
+            for (size_t i = 0; i < len; i++) {
+                if (text[i] == '.' || text[i] == 'e' || text[i] == 'E') {
+                    is_double = 1;
+                    break;
+                }
+            }
         }
         if (len == 0 || len >= 64) {
-            fail(ps, is_float ? "invalid float literal" : "invalid integer literal");
+            fail(ps, (is_float || is_double) ? "invalid floating literal"
+                                             : "invalid integer literal");
             return NULL;
         }
         char buf[64];
@@ -339,7 +351,6 @@ static AstExpr *parse_primary(Parser *ps) {
         buf[len] = 0;
         if (is_float) {
             char *endp = NULL;
-            errno = 0;
             float fv = strtof(buf, &endp);
             if (endp == buf || *endp != '\0') {
                 fail(ps, "invalid float literal");
@@ -349,6 +360,20 @@ static AstExpr *parse_primary(Parser *ps) {
             if (!e) { fail(ps, "out of memory"); return NULL; }
             mark_pos(e, &ps->t[ps->pos]);
             e->u.float_value = fv;
+            ps->pos++;
+            return e;
+        }
+        if (is_double) {
+            char *endp = NULL;
+            double dv = strtod(buf, &endp);
+            if (endp == buf || *endp != '\0') {
+                fail(ps, "invalid double literal");
+                return NULL;
+            }
+            AstExpr *e = new_node(AST_EX_DOUBLE);
+            if (!e) { fail(ps, "out of memory"); return NULL; }
+            mark_pos(e, &ps->t[ps->pos]);
+            e->u.double_value = dv;
             ps->pos++;
             return e;
         }
@@ -548,8 +573,9 @@ static AstExpr *parse_unary(Parser *ps) {
     }
     if (accept(ps, "+")) return parse_unary(ps);
     if (accept(ps, "(")) {
-        /* 基本类型强转：(int) / (long) / (float) */
-        if ((cur_is(ps, "int") || cur_is(ps, "long") || cur_is(ps, "float")) &&
+        /* 基本类型强转：(int) / (long) / (float) / (double) */
+        if ((cur_is(ps, "int") || cur_is(ps, "long") || cur_is(ps, "float") ||
+             cur_is(ps, "double")) &&
             tok_is(ps, ps->pos + 1, ")")) {
             const char *tname = ps->t[ps->pos].text;
             ps->pos++;
@@ -993,6 +1019,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
     }
 
     if (cur_is(ps, "int") || cur_is(ps, "long") || cur_is(ps, "float") ||
+        cur_is(ps, "double") ||
         cur_is(ps, "boolean") ||
         cur_is(ps, "String") ||
         cur_is(ps, "byte") || cur_is(ps, "char") || cur_is(ps, "short") ||
@@ -1417,6 +1444,14 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
             return 1;
         }
         *out = ast_ty_builtin(AST_TY_FLOAT);
+        return 1;
+    }
+    if (accept(ps, "double")) {
+        if (accept(ps, "[")) {
+            fail(ps, "double array not supported");
+            return 0;
+        }
+        *out = ast_ty_builtin(AST_TY_DOUBLE);
         return 1;
     }
     if (accept(ps, "byte"))

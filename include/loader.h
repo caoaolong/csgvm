@@ -3,13 +3,14 @@
 
 #include "classfile.h"
 
-/* 静态/实例字段槽：类别 2（long）占连续两槽，第二槽 kind=TOP */
+/* 静态/实例字段槽：类别 2（long/double）占连续两槽，第二槽 kind=TOP */
 typedef struct {
-    uint8_t kind;     /* 0=int, 1=ref, 2=null, 3=long, 4=top, 5=float */
+    uint8_t kind;     /* 0=int, 1=ref, 2=null, 3=long, 4=top, 5=float, 6=double */
     union {
         int32_t data;
         int64_t ldata;
         float fdata;
+        double ddata;
     };
 } ClValue;
 
@@ -19,7 +20,8 @@ enum {
     CL_VAL_NULL = 2,
     CL_VAL_LONG = 3,
     CL_VAL_TOP = 4,
-    CL_VAL_FLOAT = 5
+    CL_VAL_FLOAT = 5,
+    CL_VAL_DOUBLE = 6
 };
 
 enum {

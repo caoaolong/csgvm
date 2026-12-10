@@ -153,6 +153,7 @@ static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_INT: return "I";
         case AST_TY_LONG: return "J";
         case AST_TY_FLOAT: return "F";
+        case AST_TY_DOUBLE: return "D";
         case AST_TY_BOOL: return "Z";
         case AST_TY_VOID: return "V";
         case AST_TY_STRING: return "Ljava/lang/String;";
@@ -319,6 +320,12 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->u.float_value = e->u.float_value;
             return n;
         }
+        case AST_EX_DOUBLE: {
+            IrExpr *n = new_ir(EX_DOUBLE);
+            if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            n->u.double_value = e->u.double_value;
+            return n;
+        }
         case AST_EX_BOOL: {
             IrExpr *n = new_ir(EX_BOOL);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
@@ -398,6 +405,12 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                 IrExpr *n = new_ir(EX_FLOAT);
                 if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
                 n->u.float_value = -e->u.operand->u.float_value;
+                return n;
+            }
+            if (e->u.operand && e->u.operand->kind == AST_EX_DOUBLE) {
+                IrExpr *n = new_ir(EX_DOUBLE);
+                if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+                n->u.double_value = -e->u.operand->u.double_value;
                 return n;
             }
             IrExpr *op = lower_expr(L, e->u.operand);

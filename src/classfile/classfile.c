@@ -21,7 +21,7 @@ typedef struct {
     uint16_t a;
     uint16_t b;
     char *text;
-    int64_t i64; /* CONSTANT_Long */
+    int64_t i64; /* CONSTANT_Long / CONSTANT_Double 的 64 位载荷 */
 } CpItem;
 
 static uint16_t cp_add(CpItem *cp, int *n, uint8_t tag, uint16_t a, uint16_t b, const char *text) {
@@ -114,6 +114,7 @@ static const char *type_descriptor(IrType type, const char *class_name) {
         case TY_INT: return "I";
         case TY_LONG: return "J";
         case TY_FLOAT: return "F";
+        case TY_DOUBLE: return "D";
         case TY_BOOL: return "Z";
         case TY_STRING: return "Ljava/lang/String;";
         case TY_STRING_ARRAY: return "[Ljava/lang/String;";
@@ -292,6 +293,43 @@ static void emit_float_push(CpItem *cp, int *n, Buffer *code, float v) {
     }
 }
 
+static uint16_t cp_double(CpItem *cp, int *n, double v) {
+    int64_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    for (int i = 1; i < *n; i++) {
+        if (cp[i].tag == 6 && cp[i].i64 == bits) return (uint16_t)i;
+    }
+    if (*n + 1 >= CP_MAX) return 0;
+    uint16_t idx = (uint16_t)(*n)++;
+    cp[idx].tag = 6;
+    cp[idx].a = 0;
+    cp[idx].b = 0;
+    cp[idx].text = NULL;
+    cp[idx].i64 = bits;
+    /* JVMS：Long/Double 占两项，下一槽空着 */
+    cp[*n].tag = 0;
+    cp[*n].a = 0;
+    cp[*n].b = 0;
+    cp[*n].text = NULL;
+    cp[*n].i64 = 0;
+    (*n)++;
+    return idx;
+}
+
+static void emit_double_push(CpItem *cp, int *n, Buffer *code, double v) {
+    if (v == 0.0) {
+        buf_u1(code, 0x0e); /* dconst_0 */
+        return;
+    }
+    if (v == 1.0) {
+        buf_u1(code, 0x0f); /* dconst_1 */
+        return;
+    }
+    uint16_t idx = cp_double(cp, n, v);
+    buf_u1(code, 0x14); /* ldc2_w */
+    buf_u2(code, idx);
+}
+
 static void emit_int_push(CpItem *cp, int *n, Buffer *code, int32_t v) {
     if (v >= -1 && v <= 5) {
         buf_u1(code, v == -1 ? 0x02 : (uint8_t)(0x03 + v));
@@ -317,6 +355,7 @@ typedef struct {
     uint16_t println_int_ref;
     uint16_t println_long_ref;
     uint16_t println_float_ref;
+    uint16_t println_double_ref;
     uint16_t println_string_ref;
     uint16_t println_bool_ref;
     /* BootstrapMethods：invokedynamic 的引导方法表 */
@@ -346,6 +385,11 @@ static void push_float_cb(void *ctx, float value, Buffer *code) {
     emit_float_push(c->cp, c->n, code, value);
 }
 
+static void push_double_cb(void *ctx, double value, Buffer *code) {
+    CgCtx *c = ctx;
+    emit_double_push(c->cp, c->n, code, value);
+}
+
 static void push_string_cb(void *ctx, const char *text, Buffer *code) {
     CgCtx *c = ctx;
     uint16_t idx = cp_string(c->cp, c->n, text);
@@ -369,6 +413,7 @@ static void ensure_print_refs(CgCtx *c) {
         c->println_int_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(I)V");
         c->println_long_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(J)V");
         c->println_float_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(F)V");
+        c->println_double_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(D)V");
         c->println_string_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println",
                                              "(Ljava/lang/String;)V");
         c->println_bool_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(Z)V");
@@ -388,6 +433,7 @@ static void invoke_println_cb(void *ctx, Buffer *code, IrType type) {
     uint16_t ref = c->println_int_ref;
     if (type == TY_LONG) ref = c->println_long_ref;
     else if (type == TY_FLOAT) ref = c->println_float_ref;
+    else if (type == TY_DOUBLE) ref = c->println_double_ref;
     else if (type == TY_STRING) ref = c->println_string_ref;
     else if (type == TY_BOOL) ref = c->println_bool_ref;
     buf_u1(code, 0xb6);
@@ -703,6 +749,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     cctx.println_int_ref = 0;
     cctx.println_long_ref = 0;
     cctx.println_float_ref = 0;
+    cctx.println_double_ref = 0;
     cctx.println_string_ref = 0;
     cctx.println_bool_ref = 0;
     cctx.boots = NULL;
@@ -718,6 +765,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     env.push_int = push_int_cb;
     env.push_long = push_long_cb;
     env.push_float = push_float_cb;
+    env.push_double = push_double_cb;
     env.push_string = push_string_cb;
     env.getstatic_out = getstatic_out_cb;
     env.invoke_println = invoke_println_cb;

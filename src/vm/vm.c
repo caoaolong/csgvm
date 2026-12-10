@@ -20,7 +20,8 @@ typedef enum {
     VAL_NULL = 2,
     VAL_LONG = 3,
     VAL_TOP = 4,
-    VAL_FLOAT = 5
+    VAL_FLOAT = 5,
+    VAL_DOUBLE = 6
 } ValueKind;
 
 typedef struct {
@@ -29,6 +30,7 @@ typedef struct {
         int32_t data;
         int64_t ldata;
         float fdata;
+        double ddata;
     };
 } Value;
 
@@ -50,6 +52,13 @@ static Value v_float(float x) {
     Value v;
     v.kind = VAL_FLOAT;
     v.fdata = x;
+    return v;
+}
+
+static Value v_double(double x) {
+    Value v;
+    v.kind = VAL_DOUBLE;
+    v.ddata = x;
     return v;
 }
 
@@ -116,6 +125,35 @@ static int load_long_local(Frame *f, int slot) {
     return push_long(f, f->locals[slot].ldata);
 }
 
+static int push_double(Frame *f, double x) {
+    if (f->sp + 2 > STACK_CAP) return -1;
+    f->stack[f->sp++] = v_double(x);
+    f->stack[f->sp++] = v_top();
+    return 0;
+}
+
+static int pop_double(Frame *f, double *out) {
+    if (f->sp < 2) return -1;
+    Value top = f->stack[--f->sp];
+    Value v = f->stack[--f->sp];
+    if (top.kind != VAL_TOP || v.kind != VAL_DOUBLE) return -1;
+    if (out) *out = v.ddata;
+    return 0;
+}
+
+static int store_double_local(Frame *f, int slot, double x) {
+    if (slot < 0 || slot + 1 >= LOCALS_CAP) return -1;
+    f->locals[slot] = v_double(x);
+    f->locals[slot + 1] = v_top();
+    return 0;
+}
+
+static int load_double_local(Frame *f, int slot) {
+    if (slot < 0 || slot + 1 >= LOCALS_CAP) return -1;
+    if (f->locals[slot].kind != VAL_DOUBLE) return -1;
+    return push_double(f, f->locals[slot].ddata);
+}
+
 static int value_as_float(const Value *v, float *out) {
     if (!v || v->kind != VAL_FLOAT) return -1;
     if (out) *out = v->fdata;
@@ -128,7 +166,20 @@ static void print_float(float x) {
     printf("%s\n", buf);
 }
 
+static void print_double(double x) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.9g", x);
+    printf("%s\n", buf);
+}
+
 static int fcmp_result(float a, float b, int nan_pos) {
+    if (isnan(a) || isnan(b)) return nan_pos ? 1 : -1;
+    if (a > b) return 1;
+    if (a < b) return -1;
+    return 0;
+}
+
+static int dcmp_result(double a, double b, int nan_pos) {
     if (isnan(a) || isnan(b)) return nan_pos ? 1 : -1;
     if (a > b) return 1;
     if (a < b) return -1;
@@ -609,12 +660,13 @@ static int desc_arg_slots(const char *d) {
     return slots;
 }
 
-static int desc_is_long(const char *desc) {
-    return desc && desc[0] == 'J';
+/* 类别 2：long / double 占两槽 */
+static int desc_is_wide(const char *desc) {
+    return desc && (desc[0] == 'J' || desc[0] == 'D');
 }
 
 static int desc_slot_width(const char *desc) {
-    return desc_is_long(desc) ? 2 : 1;
+    return desc_is_wide(desc) ? 2 : 1;
 }
 
 static int branch_cond(uint8_t op, int32_t a, int32_t b) {
@@ -835,9 +887,16 @@ static int init_own_slots(Vm *vm, Obj *o, LoadedClass *lc) {
         const char *desc = cf_utf8(cf, cf->fields[fi].desc_index);
         o->slots[si].kind = VAL_INT;
         o->slots[si].data = 0;
-        if (desc_is_long(desc)) {
+        if (desc && desc[0] == 'J') {
             o->slots[si].kind = VAL_LONG;
             o->slots[si].ldata = 0;
+            if (si + 1 < o->slot_count) {
+                o->slots[si + 1].kind = VAL_TOP;
+                o->slots[si + 1].data = 0;
+            }
+        } else if (desc && desc[0] == 'D') {
+            o->slots[si].kind = VAL_DOUBLE;
+            o->slots[si].ddata = 0.0;
             if (si + 1 < o->slot_count) {
                 o->slots[si + 1].kind = VAL_TOP;
                 o->slots[si + 1].data = 0;
@@ -1132,9 +1191,16 @@ static int prepare_statics(LoadedClass *lc) {
         if (!(lc->cf.fields[i].access_flags & ACC_STATIC)) continue;
         int si = static_slot_index(&lc->cf, (int)i);
         const char *desc = cf_utf8(&lc->cf, lc->cf.fields[i].desc_index);
-        if (desc_is_long(desc)) {
+        if (desc && desc[0] == 'J') {
             lc->statics[si].kind = VAL_LONG;
             lc->statics[si].ldata = 0;
+            if (si + 1 < nstatic) {
+                lc->statics[si + 1].kind = VAL_TOP;
+                lc->statics[si + 1].data = 0;
+            }
+        } else if (desc && desc[0] == 'D') {
+            lc->statics[si].kind = VAL_DOUBLE;
+            lc->statics[si].ddata = 0.0;
             if (si + 1 < nstatic) {
                 lc->statics[si + 1].kind = VAL_TOP;
                 lc->statics[si + 1].data = 0;
@@ -1271,6 +1337,12 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0x0d: /* fconst_2 */
                 f->stack[f->sp++] = v_float(2.0f);
                 break;
+            case 0x0e: /* dconst_0 */
+                if (push_double(f, 0.0) != 0) return -1;
+                break;
+            case 0x0f: /* dconst_1 */
+                if (push_double(f, 1.0) != 0) return -1;
+                break;
             case 0x10: /* bipush */
                 if (f->pc + 1 > f->code_len) return -1;
                 f->stack[f->sp++] = v_int((int8_t)f->code[f->pc++]);
@@ -1294,19 +1366,26 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (!f->clazz || push_ldc(vm, f, idx) != 0) return -1;
                 break;
             }
-            case 0x14: { /* ldc2_w：CONSTANT_Long */
+            case 0x14: { /* ldc2_w：CONSTANT_Long / CONSTANT_Double */
                 if (f->pc + 2 > f->code_len || !f->clazz) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
                 f->pc += 2;
                 if (idx == 0 || idx >= f->clazz->cp_count) return -1;
                 CpEntry *e = &f->clazz->cp[idx];
-                if (e->tag != 5) {
-                    fprintf(stderr, "csgv: ldc2_w expects CONSTANT_Long\n");
+                if (e->tag == 5) {
+                    int64_t lv = ((int64_t)(uint64_t)e->u.lval.hi << 32) |
+                                 (int64_t)(uint64_t)e->u.lval.lo;
+                    if (push_long(f, lv) != 0) return -1;
+                } else if (e->tag == 6) {
+                    uint64_t bits = ((uint64_t)e->u.lval.hi << 32) |
+                                    (uint64_t)e->u.lval.lo;
+                    double dv = 0.0;
+                    memcpy(&dv, &bits, sizeof(dv));
+                    if (push_double(f, dv) != 0) return -1;
+                } else {
+                    fprintf(stderr, "csgv: ldc2_w expects CONSTANT_Long/Double\n");
                     return -1;
                 }
-                int64_t lv = ((int64_t)(uint64_t)e->u.lval.hi << 32) |
-                             (int64_t)(uint64_t)e->u.lval.lo;
-                if (push_long(f, lv) != 0) return -1;
                 break;
             }
             case 0x15: /* iload */
@@ -1331,6 +1410,12 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = f->locals[index];
                 break;
             }
+            case 0x18: { /* dload */
+                if (f->pc + 1 > f->code_len) return -1;
+                uint16_t index = f->code[f->pc++];
+                if (load_double_local(f, (int)index) != 0) return -1;
+                break;
+            }
             case 0x1a: /* iload_0 */
             case 0x1b: /* iload_1 */
             case 0x1c: /* iload_2 */
@@ -1352,6 +1437,12 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = f->locals[slot];
                 break;
             }
+            case 0x26: /* dload_0 */
+            case 0x27: /* dload_1 */
+            case 0x28: /* dload_2 */
+            case 0x29: /* dload_3 */
+                if (load_double_local(f, op - 0x26) != 0) return -1;
+                break;
             case 0x2a: /* aload_0 */
             case 0x2b: /* aload_1 */
             case 0x2c: /* aload_2 */
@@ -1443,6 +1534,14 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->locals[index] = v;
                 break;
             }
+            case 0x39: { /* dstore */
+                if (f->pc + 1 > f->code_len) return -1;
+                uint16_t index = f->code[f->pc++];
+                double dv;
+                if (pop_double(f, &dv) != 0) return -1;
+                if (store_double_local(f, (int)index, dv) != 0) return -1;
+                break;
+            }
             case 0x3b: /* istore_0 */
             case 0x3c: /* istore_1 */
             case 0x3d: /* istore_2 */
@@ -1466,6 +1565,15 @@ static int exec_loop(Vm *vm, int min_frames) {
                 Value v = f->stack[--f->sp];
                 if (v.kind != VAL_FLOAT) return -1;
                 f->locals[op - 0x43] = v;
+                break;
+            }
+            case 0x47: /* dstore_0 */
+            case 0x48: /* dstore_1 */
+            case 0x49: /* dstore_2 */
+            case 0x4a: { /* dstore_3 */
+                double dv;
+                if (pop_double(f, &dv) != 0) return -1;
+                if (store_double_local(f, op - 0x47, dv) != 0) return -1;
                 break;
             }
             case 0x4b: /* astore_0 */
@@ -1657,6 +1765,12 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp - 1] = v_float(-x);
                 break;
             }
+            case 0x77: { /* dneg */
+                double x;
+                if (pop_double(f, &x) != 0) return -1;
+                if (push_double(f, -x) != 0) return -1;
+                break;
+            }
             case 0x62: /* fadd */
             case 0x66: /* fsub */
             case 0x6a: /* fmul */
@@ -1676,6 +1790,22 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = v_float(r);
                 break;
             }
+            case 0x63: /* dadd */
+            case 0x67: /* dsub */
+            case 0x6b: /* dmul */
+            case 0x6f: /* ddiv */
+            case 0x73: { /* drem */
+                double b, a;
+                if (pop_double(f, &b) != 0 || pop_double(f, &a) != 0) return -1;
+                double r;
+                if (op == 0x63) r = a + b;
+                else if (op == 0x67) r = a - b;
+                else if (op == 0x6b) r = a * b;
+                else if (op == 0x6f) r = a / b;
+                else r = fmod(a, b);
+                if (push_double(f, r) != 0) return -1;
+                break;
+            }
             case 0x85: { /* i2l */
                 if (f->sp < 1) return -1;
                 int32_t x;
@@ -1690,6 +1820,13 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = v_float((float)x);
                 break;
             }
+            case 0x87: { /* i2d */
+                if (f->sp < 1) return -1;
+                int32_t x;
+                if (value_as_int(&f->stack[--f->sp], &x)) return -1;
+                if (push_double(f, (double)x) != 0) return -1;
+                break;
+            }
             case 0x88: { /* l2i */
                 int64_t x;
                 if (pop_long(f, &x) != 0) return -1;
@@ -1700,6 +1837,12 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int64_t x;
                 if (pop_long(f, &x) != 0) return -1;
                 f->stack[f->sp++] = v_float((float)x);
+                break;
+            }
+            case 0x8a: { /* l2d */
+                int64_t x;
+                if (pop_long(f, &x) != 0) return -1;
+                if (push_double(f, (double)x) != 0) return -1;
                 break;
             }
             case 0x8b: { /* f2i */
@@ -1714,6 +1857,31 @@ static int exec_loop(Vm *vm, int min_frames) {
                 float x;
                 if (value_as_float(&f->stack[--f->sp], &x)) return -1;
                 if (push_long(f, (int64_t)x) != 0) return -1;
+                break;
+            }
+            case 0x8d: { /* f2d */
+                if (f->sp < 1) return -1;
+                float x;
+                if (value_as_float(&f->stack[--f->sp], &x)) return -1;
+                if (push_double(f, (double)x) != 0) return -1;
+                break;
+            }
+            case 0x8e: { /* d2i */
+                double x;
+                if (pop_double(f, &x) != 0) return -1;
+                f->stack[f->sp++] = v_int((int32_t)x);
+                break;
+            }
+            case 0x8f: { /* d2l */
+                double x;
+                if (pop_double(f, &x) != 0) return -1;
+                if (push_long(f, (int64_t)x) != 0) return -1;
+                break;
+            }
+            case 0x90: { /* d2f */
+                double x;
+                if (pop_double(f, &x) != 0) return -1;
+                f->stack[f->sp++] = v_float((float)x);
                 break;
             }
             case 0x94: { /* lcmp */
@@ -1731,6 +1899,13 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (value_as_float(&f->stack[f->sp - 2], &a)) return -1;
                 f->sp -= 2;
                 f->stack[f->sp++] = v_int(fcmp_result(a, b, op == 0x96));
+                break;
+            }
+            case 0x97: /* dcmpl */
+            case 0x98: { /* dcmpg */
+                double b, a;
+                if (pop_double(f, &b) != 0 || pop_double(f, &a) != 0) return -1;
+                f->stack[f->sp++] = v_int(dcmp_result(a, b, op == 0x98));
                 break;
             }
             case 0x99: /* ifeq */
@@ -1881,6 +2056,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 ClValue *sv = &decl->statics[ss];
                 if (sv->kind == VAL_LONG) {
                     if (push_long(f, sv->ldata) != 0) return -1;
+                } else if (sv->kind == VAL_DOUBLE) {
+                    if (push_double(f, sv->ddata) != 0) return -1;
                 } else if (sv->kind == VAL_FLOAT) {
                     f->stack[f->sp++] = v_float(sv->fdata);
                 } else if (sv->kind == VAL_INT) {
@@ -1919,18 +2096,26 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int ss = static_slot_index(&decl->cf, fi);
                 if (ss < 0) return -1;
                 const char *desc = cf_utf8(&decl->cf, decl->cf.fields[fi].desc_index);
-                if (desc_is_long(desc)) {
+                if (desc && desc[0] == 'J') {
                     int64_t lv;
                     if (pop_long(f, &lv) != 0) return -1;
                     decl->statics[ss].kind = VAL_LONG;
                     decl->statics[ss].ldata = lv;
                     decl->statics[ss + 1].kind = VAL_TOP;
                     decl->statics[ss + 1].data = 0;
+                } else if (desc && desc[0] == 'D') {
+                    double dv;
+                    if (pop_double(f, &dv) != 0) return -1;
+                    decl->statics[ss].kind = VAL_DOUBLE;
+                    decl->statics[ss].ddata = dv;
+                    decl->statics[ss + 1].kind = VAL_TOP;
+                    decl->statics[ss + 1].data = 0;
                 } else {
                     if (f->sp < 1) return -1;
                     Value val = f->stack[--f->sp];
                     decl->statics[ss].kind = val.kind;
-                    decl->statics[ss].data = val.data;
+                    if (val.kind == VAL_FLOAT) decl->statics[ss].fdata = val.fdata;
+                    else decl->statics[ss].data = val.data;
                 }
                 (void)fdesc;
                 break;
@@ -1976,6 +2161,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 ClValue *sv = &inst->slots[si];
                 if (sv->kind == VAL_LONG) {
                     if (push_long(f, sv->ldata) != 0) return -1;
+                } else if (sv->kind == VAL_DOUBLE) {
+                    if (push_double(f, sv->ddata) != 0) return -1;
                 } else if (sv->kind == VAL_FLOAT) {
                     f->stack[f->sp++] = v_float(sv->fdata);
                 } else if (sv->kind == VAL_INT) {
@@ -2002,7 +2189,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: bad putfield constant\n");
                     return -1;
                 }
-                /* 先解析字段以知道是否 long，再按宽度弹栈 */
+                /* 先解析字段以知道是否类别 2，再按宽度弹栈 */
                 LoadedClass *lc0 = cl_load(vm->loader, owner);
                 if (!lc0) return -1;
                 LoadedClass *decl0 = NULL;
@@ -2014,10 +2201,13 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 const char *desc = cf_utf8(&decl0->cf, decl0->cf.fields[fi0].desc_index);
                 int64_t lv = 0;
+                double dv = 0.0;
                 Value val;
                 memset(&val, 0, sizeof(val));
-                if (desc_is_long(desc)) {
+                if (desc && desc[0] == 'J') {
                     if (pop_long(f, &lv) != 0) return -1;
+                } else if (desc && desc[0] == 'D') {
+                    if (pop_double(f, &dv) != 0) return -1;
                 } else {
                     val = f->stack[--f->sp];
                 }
@@ -2038,14 +2228,20 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int fi = fi0;
                 int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
                 if (si < 0 || !inst->slots) return -1;
-                if (desc_is_long(desc)) {
+                if (desc && desc[0] == 'J') {
                     inst->slots[si].kind = VAL_LONG;
                     inst->slots[si].ldata = lv;
                     inst->slots[si + 1].kind = VAL_TOP;
                     inst->slots[si + 1].data = 0;
+                } else if (desc && desc[0] == 'D') {
+                    inst->slots[si].kind = VAL_DOUBLE;
+                    inst->slots[si].ddata = dv;
+                    inst->slots[si + 1].kind = VAL_TOP;
+                    inst->slots[si + 1].data = 0;
                 } else {
                     inst->slots[si].kind = val.kind;
-                    inst->slots[si].data = val.data;
+                    if (val.kind == VAL_FLOAT) inst->slots[si].fdata = val.fdata;
+                    else inst->slots[si].data = val.data;
                 }
                 (void)fdesc;
                 break;
@@ -2068,6 +2264,12 @@ static int exec_loop(Vm *vm, int min_frames) {
                         if (f->sp < 1) return -1;
                         f->sp--; /* PrintStream */
                         printf("%" PRId64 "\n", lv);
+                    } else if (desc && strstr(desc, "(D)")) {
+                        double dv;
+                        if (pop_double(f, &dv) != 0) return -1;
+                        if (f->sp < 1) return -1;
+                        f->sp--; /* PrintStream */
+                        print_double(dv);
                     } else if (desc && strstr(desc, "(F)")) {
                         if (f->sp < 2) return -1;
                         Value value = f->stack[--f->sp];
@@ -2346,6 +2548,19 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (push_long(caller, lv) != 0) return -1;
                 break;
             }
+            case 0xaf: { /* dreturn */
+                double dv;
+                if (pop_double(f, &dv) != 0) return -1;
+                if (vm->frame_count == 1) {
+                    printf("Result: ");
+                    print_double(dv);
+                    return 0;
+                }
+                vm->frame_count--;
+                Frame *caller = &vm->frames[vm->frame_count - 1];
+                if (push_double(caller, dv) != 0) return -1;
+                break;
+            }
             case 0xac:   /* ireturn */
             case 0xae:   /* freturn */
             case 0xb0: { /* areturn：返回引用，javac 用于返回 String/对象的方法 */
@@ -2369,7 +2584,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (f->sp < 1) return -1;
                 f->sp--;
                 break;
-            case 0x58: /* pop2：本 VM 没有 long/double，等价于连弹两个 */
+            case 0x58: /* pop2：类别 2 值占两槽，或连弹两个类别 1 */
                 if (f->sp < 2) return -1;
                 f->sp -= 2;
                 break;

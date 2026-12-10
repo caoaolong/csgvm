@@ -1,1 +1,1 @@
-arithmetic requires matching int, long, or float operands
+arithmetic requires matching int, long, float, or double operands

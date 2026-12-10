@@ -128,23 +128,18 @@ int lex_source(const char *src, const char *src_name, TokenList *out) {
                 }
                 while (isdigit((unsigned char)*lx.p)) advance(&lx);
             }
-            if (*lx.p == 'f' || *lx.p == 'F') {
+            if (*lx.p == 'f' || *lx.p == 'F' || *lx.p == 'd' || *lx.p == 'D') {
                 advance(&lx);
             } else if (*lx.p == 'L' || *lx.p == 'l') {
                 if (is_floatish) {
                     lx.line = line;
                     lx.col = col;
-                    failed = lex_error(&lx, "float literal requires f/F suffix") != 0;
+                    failed = lex_error(&lx, "floating literal cannot use L suffix") != 0;
                     break;
                 }
                 advance(&lx);
-            } else if (is_floatish) {
-                lx.line = line;
-                lx.col = col;
-                failed = lex_error(&lx,
-                    "float literal requires f/F suffix; double not supported") != 0;
-                break;
             }
+            /* 裸小数/指数字面量保留在 token 文本里，parser 按 double 解析 */
             if (push(&lx, TK_NUMBER, start, (size_t)(lx.p - start), line, col) != 0) {
                 failed = 1;
                 break;
