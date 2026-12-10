@@ -113,6 +113,7 @@ static const char *type_descriptor(IrType type, const char *class_name) {
     switch (type) {
         case TY_INT: return "I";
         case TY_LONG: return "J";
+        case TY_FLOAT: return "F";
         case TY_BOOL: return "Z";
         case TY_STRING: return "Ljava/lang/String;";
         case TY_STRING_ARRAY: return "[Ljava/lang/String;";
@@ -251,6 +252,45 @@ static void emit_long_push(CpItem *cp, int *n, Buffer *code, int64_t v) {
     buf_u2(code, idx);
 }
 
+static uint32_t float_bits(float v) {
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+static uint16_t cp_float(CpItem *cp, int *n, float v) {
+    uint32_t bits = float_bits(v);
+    uint16_t hi = (uint16_t)(bits >> 16);
+    uint16_t lo = (uint16_t)(bits & 0xffffu);
+    for (int i = 1; i < *n; i++) {
+        if (cp[i].tag == 4 && cp[i].a == hi && cp[i].b == lo) return (uint16_t)i;
+    }
+    return cp_add(cp, n, 4, hi, lo, NULL);
+}
+
+static void emit_float_push(CpItem *cp, int *n, Buffer *code, float v) {
+    if (v == 0.0f) {
+        buf_u1(code, 0x0b); /* fconst_0 */
+        return;
+    }
+    if (v == 1.0f) {
+        buf_u1(code, 0x0c); /* fconst_1 */
+        return;
+    }
+    if (v == 2.0f) {
+        buf_u1(code, 0x0d); /* fconst_2 */
+        return;
+    }
+    uint16_t idx = cp_float(cp, n, v);
+    if (idx > 255) {
+        buf_u1(code, 0x13); /* ldc_w */
+        buf_u2(code, idx);
+    } else {
+        buf_u1(code, 0x12); /* ldc */
+        buf_u1(code, (uint8_t)idx);
+    }
+}
+
 static void emit_int_push(CpItem *cp, int *n, Buffer *code, int32_t v) {
     if (v >= -1 && v <= 5) {
         buf_u1(code, v == -1 ? 0x02 : (uint8_t)(0x03 + v));
@@ -275,6 +315,7 @@ typedef struct {
     uint16_t field_ref;
     uint16_t println_int_ref;
     uint16_t println_long_ref;
+    uint16_t println_float_ref;
     uint16_t println_string_ref;
     uint16_t println_bool_ref;
     /* BootstrapMethods：invokedynamic 的引导方法表 */
@@ -299,6 +340,11 @@ static void push_long_cb(void *ctx, int64_t value, Buffer *code) {
     emit_long_push(c->cp, c->n, code, value);
 }
 
+static void push_float_cb(void *ctx, float value, Buffer *code) {
+    CgCtx *c = ctx;
+    emit_float_push(c->cp, c->n, code, value);
+}
+
 static void push_string_cb(void *ctx, const char *text, Buffer *code) {
     CgCtx *c = ctx;
     uint16_t idx = cp_string(c->cp, c->n, text);
@@ -321,6 +367,7 @@ static void ensure_print_refs(CgCtx *c) {
         c->field_ref = cp_fieldref(c->cp, c->n, "java/lang/System", "out", "Ljava/io/PrintStream;");
         c->println_int_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(I)V");
         c->println_long_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(J)V");
+        c->println_float_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(F)V");
         c->println_string_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println",
                                              "(Ljava/lang/String;)V");
         c->println_bool_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(Z)V");
@@ -339,6 +386,7 @@ static void invoke_println_cb(void *ctx, Buffer *code, IrType type) {
     ensure_print_refs(c);
     uint16_t ref = c->println_int_ref;
     if (type == TY_LONG) ref = c->println_long_ref;
+    else if (type == TY_FLOAT) ref = c->println_float_ref;
     else if (type == TY_STRING) ref = c->println_string_ref;
     else if (type == TY_BOOL) ref = c->println_bool_ref;
     buf_u1(code, 0xb6);
@@ -652,6 +700,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     cctx.field_ref = 0;
     cctx.println_int_ref = 0;
     cctx.println_long_ref = 0;
+    cctx.println_float_ref = 0;
     cctx.println_string_ref = 0;
     cctx.println_bool_ref = 0;
     cctx.boots = NULL;
@@ -666,6 +715,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     env.program = p;
     env.push_int = push_int_cb;
     env.push_long = push_long_cb;
+    env.push_float = push_float_cb;
     env.push_string = push_string_cb;
     env.getstatic_out = getstatic_out_cb;
     env.invoke_println = invoke_println_cb;
@@ -1144,6 +1194,8 @@ int cf_read(const uint8_t *d, size_t len, ClassFile *cf) {
                 break;
             case 4:
                 if (p + 4 > len) return -1;
+                cf->cp[i].u.integer.hi = rd_u2(d + p);
+                cf->cp[i].u.integer.lo = rd_u2(d + p + 2);
                 p += 4;
                 break;
             case 5: case 6:

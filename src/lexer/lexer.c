@@ -110,8 +110,41 @@ int lex_source(const char *src, const char *src_name, TokenList *out) {
         if (isdigit((unsigned char)*lx.p)) {
             const char *start = lx.p;
             while (isdigit((unsigned char)*lx.p)) advance(&lx);
-            /* 可选 L/l 后缀：long 字面量（词法保留在 token 文本里） */
-            if (*lx.p == 'L' || *lx.p == 'l') advance(&lx);
+            int is_floatish = 0;
+            if (*lx.p == '.') {
+                is_floatish = 1;
+                advance(&lx);
+                while (isdigit((unsigned char)*lx.p)) advance(&lx);
+            }
+            if (*lx.p == 'e' || *lx.p == 'E') {
+                is_floatish = 1;
+                advance(&lx);
+                if (*lx.p == '+' || *lx.p == '-') advance(&lx);
+                if (!isdigit((unsigned char)*lx.p)) {
+                    lx.line = line;
+                    lx.col = col;
+                    failed = lex_error(&lx, "invalid float literal exponent") != 0;
+                    break;
+                }
+                while (isdigit((unsigned char)*lx.p)) advance(&lx);
+            }
+            if (*lx.p == 'f' || *lx.p == 'F') {
+                advance(&lx);
+            } else if (*lx.p == 'L' || *lx.p == 'l') {
+                if (is_floatish) {
+                    lx.line = line;
+                    lx.col = col;
+                    failed = lex_error(&lx, "float literal requires f/F suffix") != 0;
+                    break;
+                }
+                advance(&lx);
+            } else if (is_floatish) {
+                lx.line = line;
+                lx.col = col;
+                failed = lex_error(&lx,
+                    "float literal requires f/F suffix; double not supported") != 0;
+                break;
+            }
             if (push(&lx, TK_NUMBER, start, (size_t)(lx.p - start), line, col) != 0) {
                 failed = 1;
                 break;

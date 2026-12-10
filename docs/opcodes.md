@@ -31,7 +31,7 @@ csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.lengt
 | `0x59` | dup | 复制栈顶一项（用于 `new` 后保留引用） |
 | `0x5a`–`0x5f` | dup_x1 / dup_x2 / dup2 / dup2_x1 / dup2_x2 / swap | 按槽复制；csgc 对 long 主要走 load/store，较少产出 `dup2*` |
 
-`long` 在操作数栈与局部变量表中占两槽：值槽 + `TOP`。`float`/`double` 仍未实现。
+`long` 在操作数栈与局部变量表中占两槽：值槽 + `TOP`。`float` 为类别 1（单槽）。`double` 仍未实现。
 
 ### 局部变量
 
@@ -39,9 +39,11 @@ csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.lengt
 |--------|--------|------|
 | `0x15` | iload | `u1` 槽位，压入局部变量 |
 | `0x16` | lload | 压入 long（占槽 `n` 与 `n+1`） |
+| `0x17` | fload | 压入 float |
 | `0x19` | aload | 同上，引用语义（实现与 iload 完全一致） |
 | `0x1a`–`0x1d` | iload_0 … iload_3 | 免操作数快表形式 |
 | `0x1e`–`0x21` | lload_0 … lload_3 | long 快表 |
+| `0x22`–`0x25` | fload_0 … fload_3 | float 快表 |
 | `0x2a`–`0x2d` | aload_0 … aload_3 | 同上 |
 | `0x36` | istore | `u1` 槽位，弹出并写入 |
 | `0x37` | lstore | 弹出 long 写入槽 `n`/`n+1` |
@@ -102,6 +104,22 @@ VM 用统一的 `Value`（`int` / `long` / `ref` / `null` / `TOP`）表示槽位
 | `0xad` | lreturn | 返回 long |
 
 源语言：`long` 局部/参数/返回/字段与一维 `long[]`；字面量须带 `L`/`l`；与 `int` 混用须显式强转。不做 `long[][]`、不做 long 参与字符串拼接。
+
+### float 教学子集
+
+| Opcode | 助记符 | 说明 |
+|--------|--------|------|
+| `0x0b`–`0x0d` | fconst_0/1/2 | |
+| `0x12`/`0x13` | ldc / ldc_w | `CONSTANT_Float` |
+| `0x38` / `0x43`–`0x46` | fstore / fstore_n | |
+| `0x62`/`0x66`/`0x6a`/`0x6e`/`0x72` | fadd/fsub/fmul/fdiv/frem | `/0` → ±Inf；`frem`≈`fmodf` |
+| `0x76` | fneg | |
+| `0x86`/`0x8b`/`0x89`/`0x8c` | i2f/f2i/l2f/f2l | 向零截断 |
+| `0x95`/`0x96` | fcmpl/fcmpg | NaN → -1 / +1；再接 `if*` |
+| `0xae` | freturn | |
+| println | `(F)V` | |
+
+源语言：`float` 局部/参数/返回/字段；字面量须带 `f`/`F`；与 `int`/`long` 混用须显式强转。不做 `float[]`、`double`、float 拼接。
 | `0x78` | ishl | 左移；移位量取低 5 位 |
 | `0x7a` | ishr | 算术右移；移位量取低 5 位 |
 | `0x7c` | iushr | 逻辑右移；移位量取低 5 位 |
@@ -376,7 +394,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 | 范围 | 说明 |
 |------|------|
-| `float` / `double` 与 `long[][]` | `0x0b`–`0x0f`、`0x17`–`0x18`、`0x22`–`0x29`、`0x30`–`0x31`、`0x38`–`0x39`、`0x43`–`0x4a`、`0x51`–`0x52`、`0x62`–`0x63`、`0x66`–`0x67`、`0x6a`–`0x6b`、`0x6e`–`0x6f`、`0x72`–`0x73`、`0x76`–`0x77`、`0x86`–`0x93`、`0x95`–`0x98`、`0xae`–`0xaf`；二维 `long` 数组未做 |
+| `double` / `float[]` / `long[][]` | `d*` 族、`float[]` 的 `faload`/`fastore`/`newarray` T_FLOAT、二维 `long` 数组未做 |
 | `0xc4` | wide：超过 255 的局部变量槽 |
 | `0xc2`、`0xc3` | monitorenter / monitorexit：synchronized |
 | `0xc8`、`0xc9` | goto_w / jsr_w：超长跳转 |
@@ -388,7 +406,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw 与部分内建异常；`finally` 为复制块 + `catch_type=0`，无 `jsr`；无 synchronized 与 JNI 异常约定。
 2. **接口与转型语义已补齐。** `checkcast`/`instanceof` 覆盖本单元类与 `String`/`Object`；`interface`/`abstract`、默认方法、`I.super.m()`、`invokeinterface` 与默认方法冲突检查等均已落地。仍缺数组类型目标的 `instanceof`、接口的 sealed/record 一类新语法。覆写判定只按「同名 + 同参数类型」；默认方法冲突只报第一对冲突的接口。
-3. **类别 2 仅 long。** `Value` 含 `int` / `long` / `ref` / `null` / `TOP`；`long` 占两槽。仍无 `float`/`double`。
+3. **类别 2 仅 long。** `Value` 含 `int` / `long` / `float` / `ref` / `null` / `TOP`；`long` 占两槽，`float` 单槽。仍无 `double`。
 4. **没有类加载的链接阶段。** `loader.c` 完成读取、解析与 `<clinit>` 初始化，但没有独立的验证 / 准备 / 解析三步，也没有双亲委派（`java/*` 一律拒绝从磁盘加载）。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
 6. **常量用 `<clinit>` 而不是 `ConstantValue`。** javac 给 `static final` 常量写 `ConstantValue` 属性，并把使用处直接折成立即数；csgc 一律生成 `<clinit>` 里的 `putstatic`。两者语义相同（都是「类初始化时赋值一次」），但 csgc 的产物会多一次 `getstatic`，且常量在类初始化前读到的是零值。接口常量走同一条路。

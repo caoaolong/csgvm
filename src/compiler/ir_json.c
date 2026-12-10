@@ -12,6 +12,7 @@ static const char *type_name(IrType t) {
         case TY_INT:          return "int";
         case TY_LONG:         return "long";
         case TY_LONG_ARRAY:   return "long[]";
+        case TY_FLOAT:        return "float";
         case TY_STRING:       return "String";
         case TY_STRING_ARRAY: return "String[]";
         case TY_INT_ARRAY:    return "int[]";
@@ -45,6 +46,7 @@ static const char *expr_kind_name(IrExprKind k) {
     switch (k) {
         case EX_INT:          return "EX_INT";
         case EX_LONG:         return "EX_LONG";
+        case EX_FLOAT:        return "EX_FLOAT";
         case EX_STRING:       return "EX_STRING";
         case EX_LOCAL:        return "EX_LOCAL";
         case EX_BIN:          return "EX_BIN";
@@ -152,6 +154,9 @@ static cJSON *expr_to_json(const IrExpr *e) {
             break;
         case EX_LONG:
             cJSON_AddNumberToObject(o, "value", (double)e->u.long_value);
+            break;
+        case EX_FLOAT:
+            cJSON_AddNumberToObject(o, "value", (double)e->u.float_value);
             break;
         case EX_BOOL:
             cJSON_AddBoolToObject(o, "value", e->u.int_value != 0);

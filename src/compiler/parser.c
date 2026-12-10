@@ -317,17 +317,36 @@ static AstExpr *parse_primary(Parser *ps) {
         const char *text = ps->t[ps->pos].text;
         size_t len = strlen(text);
         int is_long = 0;
-        if (len > 0 && (text[len - 1] == 'L' || text[len - 1] == 'l')) {
+        int is_float = 0;
+        if (len > 0 && (text[len - 1] == 'f' || text[len - 1] == 'F')) {
+            is_float = 1;
+            len--;
+        } else if (len > 0 && (text[len - 1] == 'L' || text[len - 1] == 'l')) {
             is_long = 1;
             len--;
         }
         if (len == 0 || len >= 64) {
-            fail(ps, "invalid integer literal");
+            fail(ps, is_float ? "invalid float literal" : "invalid integer literal");
             return NULL;
         }
         char buf[64];
         memcpy(buf, text, len);
         buf[len] = 0;
+        if (is_float) {
+            char *endp = NULL;
+            errno = 0;
+            float fv = strtof(buf, &endp);
+            if (endp == buf || *endp != '\0') {
+                fail(ps, "invalid float literal");
+                return NULL;
+            }
+            AstExpr *e = new_node(AST_EX_FLOAT);
+            if (!e) { fail(ps, "out of memory"); return NULL; }
+            mark_pos(e, &ps->t[ps->pos]);
+            e->u.float_value = fv;
+            ps->pos++;
+            return e;
+        }
         char *endp = NULL;
         errno = 0;
         long long v = strtoll(buf, &endp, 10);
@@ -524,8 +543,9 @@ static AstExpr *parse_unary(Parser *ps) {
     }
     if (accept(ps, "+")) return parse_unary(ps);
     if (accept(ps, "(")) {
-        /* 基本类型强转：(int) / (long) */
-        if ((cur_is(ps, "int") || cur_is(ps, "long")) && tok_is(ps, ps->pos + 1, ")")) {
+        /* 基本类型强转：(int) / (long) / (float) */
+        if ((cur_is(ps, "int") || cur_is(ps, "long") || cur_is(ps, "float")) &&
+            tok_is(ps, ps->pos + 1, ")")) {
             const char *tname = ps->t[ps->pos].text;
             ps->pos++;
             if (!accept(ps, ")")) {
@@ -967,7 +987,8 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         return;
     }
 
-    if (cur_is(ps, "int") || cur_is(ps, "long") || cur_is(ps, "boolean") ||
+    if (cur_is(ps, "int") || cur_is(ps, "long") || cur_is(ps, "float") ||
+        cur_is(ps, "boolean") ||
         cur_is(ps, "String") ||
         cur_is(ps, "byte") || cur_is(ps, "char") || cur_is(ps, "short") ||
         (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
@@ -1378,6 +1399,14 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
             return 1;
         }
         *out = ast_ty_builtin(AST_TY_LONG);
+        return 1;
+    }
+    if (accept(ps, "float")) {
+        if (accept(ps, "[")) {
+            fail(ps, "float array not supported");
+            return 0;
+        }
+        *out = ast_ty_builtin(AST_TY_FLOAT);
         return 1;
     }
     if (accept(ps, "byte"))

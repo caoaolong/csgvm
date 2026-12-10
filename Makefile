@@ -44,7 +44,7 @@ $(BUILD_DIR)/csgc: $(COMMON_OBJ) $(CSGC_OBJ)
 
 $(BUILD_DIR)/csgv: $(COMMON_OBJ) $(CSGV_OBJ)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -lm
 
 $(BUILD_DIR)/csgp: $(COMMON_OBJ) $(CSGP_OBJ)
 	@mkdir -p $(dir $@)

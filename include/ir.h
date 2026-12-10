@@ -6,6 +6,7 @@
 typedef enum {
     EX_INT,
     EX_LONG,      /* long 字面量 */
+    EX_FLOAT,     /* float 字面量 */
     EX_STRING,
     EX_LOCAL,
     EX_BIN,
@@ -92,7 +93,8 @@ typedef enum {
     TY_SHORT_ARRAY2,
     TY_STRING_ARRAY2,
     TY_LONG,
-    TY_LONG_ARRAY
+    TY_LONG_ARRAY,
+    TY_FLOAT
 } IrType;
 
 /* 类别 1 占 1 槽；long（类别 2）占 2 槽 */
@@ -133,6 +135,7 @@ struct IrExpr {
     union {
         int32_t int_value;
         int64_t long_value;
+        float float_value;
         char *string;
         int slot;
         struct { IrBinOp op; IrExpr *lhs, *rhs; } bin;

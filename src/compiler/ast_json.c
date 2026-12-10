@@ -11,6 +11,7 @@ static const char *type_name(AstTypeRef t) {
         case AST_TY_INT:          return "int";
         case AST_TY_LONG:         return "long";
         case AST_TY_LONG_ARRAY:   return "long[]";
+        case AST_TY_FLOAT:        return "float";
         case AST_TY_STRING:       return "String";
         case AST_TY_STRING_ARRAY: return "String[]";
         case AST_TY_INT_ARRAY:    return "int[]";
@@ -45,6 +46,7 @@ static const char *expr_kind_name(AstExprKind k) {
     switch (k) {
         case AST_EX_INT:          return "AST_EX_INT";
         case AST_EX_LONG:         return "AST_EX_LONG";
+        case AST_EX_FLOAT:        return "AST_EX_FLOAT";
         case AST_EX_STRING:       return "AST_EX_STRING";
         case AST_EX_NAME:         return "AST_EX_NAME";
         case AST_EX_BIN:          return "AST_EX_BIN";
@@ -155,6 +157,9 @@ static cJSON *expr_to_json(const AstExpr *e) {
             break;
         case AST_EX_LONG:
             cJSON_AddNumberToObject(o, "value", (double)e->u.long_value);
+            break;
+        case AST_EX_FLOAT:
+            cJSON_AddNumberToObject(o, "value", (double)e->u.float_value);
             break;
         case AST_EX_BOOL:
             cJSON_AddBoolToObject(o, "value", e->u.int_value != 0);
