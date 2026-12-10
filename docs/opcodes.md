@@ -69,6 +69,7 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0x2e` | iaload | 弹出下标与数组引用；越界、null、非对应数组 kind 均报错 |
 | `0x2f` | laload | `long[]`；压入类别 2（值 + TOP） |
 | `0x30` | faload | `float[]` |
+| `0x31` | daload | `double[]`；压入类别 2（值 + TOP） |
 | `0x33` | baload | `byte[]`；有符号扩展为 int |
 | `0x34` | caload | `char[]`；零扩展为 int |
 | `0x35` | saload | `short[]`；有符号扩展为 int |
@@ -76,11 +77,12 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0x4f` | iastore | 同上，写入方向 |
 | `0x50` | lastore | `long[]` 写入 |
 | `0x51` | fastore | `float[]` 写入 |
+| `0x52` | dastore | `double[]` 写入 |
 | `0x54` | bastore | 截断为 `int8` |
 | `0x55` | castore | 截断为 `uint16` |
 | `0x56` | sastore | 截断为 `int16` |
 | `0x53` | aastore | 元素必须是 String 或 null，否则报错 |
-| `0xbc` | newarray | `atype`：5=char、6=float、8=byte、9=short、10=int、11=long；负长度报错 |
+| `0xbc` | newarray | `atype`：5=char、6=float、7=double、8=byte、9=short、10=int、11=long；负长度报错 |
 | `0xbd` | anewarray | 只接受 `java/lang/String` |
 | `0xc5` | multianewarray | 矩形二维：`new T[m][n]`；常量池为 `[[I` 等；`dimensions=2` |
 | `0xbe` | arraylength | null 或非数组报错，不再压回数组引用 |
@@ -145,7 +147,7 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0xaf` | dreturn | |
 | println | `(D)V` | |
 
-源语言：`double` 局部/参数/返回/字段；裸小数与 `d`/`D` 后缀为 double；与 `int`/`long`/`float` 混用须显式强转。不做 `double[]`、double 拼接。
+源语言：`double` 局部/参数/返回/字段与一维 `double[]`；裸小数与 `d`/`D` 后缀为 double；与 `int`/`long`/`float` 混用须显式强转。不做 `double[][]`、double 拼接。
 
 | `0x78` | ishl | 左移；移位量取低 5 位 |
 | `0x7a` | ishr | 算术右移；移位量取低 5 位 |
@@ -421,7 +423,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 | 范围 | 说明 |
 |------|------|
-| `double[]` / `float[][]` / `long[][]` | 一维 `double[]`、二维 `float`/`long` 数组未做 |
+| `float[][]` / `long[][]` / `double[][]` | 二维 `float`/`long`/`double` 数组未做 |
 | `0xc4` | wide：超过 255 的局部变量槽 |
 | `0xc2`、`0xc3` | monitorenter / monitorexit：synchronized |
 | `0xc8`、`0xc9` | goto_w / jsr_w：超长跳转 |
@@ -433,7 +435,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw 与部分内建异常；`finally` 为复制块 + `catch_type=0`，无 `jsr`；无 synchronized 与 JNI 异常约定。
 2. **接口与转型语义已补齐。** `checkcast`/`instanceof` 覆盖本单元类与 `String`/`Object`；`interface`/`abstract`、默认方法、`I.super.m()`、`invokeinterface` 与默认方法冲突检查等均已落地。仍缺数组类型目标的 `instanceof`、接口的 sealed/record 一类新语法。覆写判定只按「同名 + 同参数类型」；默认方法冲突只报第一对冲突的接口。
-3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。尚未做 `double[]`。
+3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一维 `double[]`。
 4. **没有类加载的链接阶段。** `loader.c` 完成读取、解析与 `<clinit>` 初始化，但没有独立的验证 / 准备 / 解析三步，也没有双亲委派（`java/*` 一律拒绝从磁盘加载）。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
 6. **常量用 `<clinit>` 而不是 `ConstantValue`。** javac 给 `static final` 常量写 `ConstantValue` 属性，并把使用处直接折成立即数；csgc 一律生成 `<clinit>` 里的 `putstatic`。两者语义相同（都是「类初始化时赋值一次」），但 csgc 的产物会多一次 `getstatic`，且常量在类初始化前读到的是零值。接口常量走同一条路。

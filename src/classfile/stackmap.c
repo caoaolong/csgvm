@@ -129,6 +129,8 @@ static VType ir_to_vt(SmtCp *cp, IrType t) {
             return vt_obj(cp->ensure_class(cp, "[J"));
         case TY_FLOAT_ARRAY:
             return vt_obj(cp->ensure_class(cp, "[F"));
+        case TY_DOUBLE_ARRAY:
+            return vt_obj(cp->ensure_class(cp, "[D"));
         case TY_STRING_ARRAY:
             return vt_obj(cp->ensure_class(cp, "[Ljava/lang/String;"));
         case TY_INT_ARRAY2:
@@ -454,13 +456,13 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
         case 0x22: case 0x23: case 0x24: case 0x25: /* fload_0..3 */
         case 0x26: case 0x27: case 0x28: case 0x29: /* dload_0..3 */
         case 0x2a: case 0x2b: case 0x2c: case 0x2d:
-        case 0x2e: case 0x2f: case 0x30: case 0x32: case 0x33: case 0x34: case 0x35:
+        case 0x2e: case 0x2f: case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35:
         case 0x3b: case 0x3c: case 0x3d: case 0x3e:
         case 0x3f: case 0x40: case 0x41: case 0x42:
         case 0x43: case 0x44: case 0x45: case 0x46: /* fstore_0..3 */
         case 0x47: case 0x48: case 0x49: case 0x4a: /* dstore_0..3 */
         case 0x4b: case 0x4c: case 0x4d: case 0x4e:
-        case 0x4f: case 0x50: case 0x51: case 0x53: case 0x54: case 0x55: case 0x56:
+        case 0x4f: case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56:
         case 0x57: case 0x58: case 0x59:
         case 0x60: case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67:
         case 0x68: case 0x69: case 0x6a: case 0x6b: case 0x6c: case 0x6d: case 0x6e: case 0x6f:
@@ -700,6 +702,10 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (pop_expect(fr, VT_INT) != 0) return -1;
             if (pop_expect(fr, VT_OBJECT) != 0) return -1;
             return push(fr, vt_float());
+        case 0x31: /* daload */
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            return push_double(fr);
         case 0x32: { /* aaload */
             if (pop_expect(fr, VT_INT) != 0) return -1;
             if (pop(fr, &tmp) != 0) return -1;
@@ -794,6 +800,11 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             return 0;
         case 0x51: /* fastore */
             if (pop_expect(fr, VT_FLOAT) != 0) return -1;
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+            return 0;
+        case 0x52: /* dastore */
+            if (pop_double(fr) != 0) return -1;
             if (pop_expect(fr, VT_INT) != 0) return -1;
             if (pop_expect(fr, VT_OBJECT) != 0) return -1;
             return 0;
@@ -1077,6 +1088,7 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             else if (atype == 9) aname = "[S";
             else if (atype == 11) aname = "[J";
             else if (atype == 6) aname = "[F";
+            else if (atype == 7) aname = "[D";
             else if (atype != 10) return -1;
             return push(fr, vt_obj(cp->ensure_class(cp, aname)));
         }

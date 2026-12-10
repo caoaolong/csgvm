@@ -195,6 +195,7 @@ typedef enum {
     OBJ_SHORT_ARRAY,
     OBJ_LONG_ARRAY,
     OBJ_FLOAT_ARRAY,
+    OBJ_DOUBLE_ARRAY,
     OBJ_STRING_ARRAY,
     OBJ_REF_ARRAY,        /* 二维外层等：refs[] 存子数组句柄 */
     OBJ_INSTANCE
@@ -203,7 +204,8 @@ typedef enum {
 static int obj_is_prim_array(uint8_t kind) {
     return kind == OBJ_INT_ARRAY || kind == OBJ_BYTE_ARRAY ||
            kind == OBJ_CHAR_ARRAY || kind == OBJ_SHORT_ARRAY ||
-           kind == OBJ_LONG_ARRAY || kind == OBJ_FLOAT_ARRAY;
+           kind == OBJ_LONG_ARRAY || kind == OBJ_FLOAT_ARRAY ||
+           kind == OBJ_DOUBLE_ARRAY;
 }
 
 static int obj_is_ref_array(uint8_t kind) {
@@ -219,6 +221,7 @@ typedef struct {
     int32_t *ints;        /* 基本类型数组元素（int/byte/char/short，窄类型按槽存扩展值） */
     int64_t *longs;       /* OBJ_LONG_ARRAY */
     float *floats;        /* OBJ_FLOAT_ARRAY */
+    double *doubles;      /* OBJ_DOUBLE_ARRAY */
     int32_t *refs;        /* OBJ_STRING_ARRAY / OBJ_REF_ARRAY：句柄，-1 表示 null */
     uint8_t elem_kind;    /* OBJ_REF_ARRAY：子元素期望的 ObjKind */
     LoadedClass *inst_class; /* OBJ_INSTANCE 所属类 */
@@ -259,6 +262,7 @@ static void heap_release(Vm *vm) {
         free(vm->heap[i].ints);
         free(vm->heap[i].longs);
         free(vm->heap[i].floats);
+        free(vm->heap[i].doubles);
         free(vm->heap[i].refs);
         free(vm->heap[i].slots);
         vm->heap[i].text = NULL;
@@ -266,6 +270,7 @@ static void heap_release(Vm *vm) {
         vm->heap[i].ints = NULL;
         vm->heap[i].longs = NULL;
         vm->heap[i].floats = NULL;
+        vm->heap[i].doubles = NULL;
         vm->heap[i].refs = NULL;
         vm->heap[i].slots = NULL;
         vm->heap[i].inst_class = NULL;
@@ -1452,6 +1457,7 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0x2e: /* iaload */
             case 0x2f: /* laload */
             case 0x30: /* faload */
+            case 0x31: /* daload */
             case 0x33: /* baload */
             case 0x34: /* caload */
             case 0x35: /* saload */
@@ -1481,6 +1487,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     const char *what = "iaload";
                     if (op == 0x2f) { want = OBJ_LONG_ARRAY; what = "laload"; }
                     else if (op == 0x30) { want = OBJ_FLOAT_ARRAY; what = "faload"; }
+                    else if (op == 0x31) { want = OBJ_DOUBLE_ARRAY; what = "daload"; }
                     else if (op == 0x33) { want = OBJ_BYTE_ARRAY; what = "baload"; }
                     else if (op == 0x34) { want = OBJ_CHAR_ARRAY; what = "caload"; }
                     else if (op == 0x35) { want = OBJ_SHORT_ARRAY; what = "saload"; }
@@ -1500,6 +1507,9 @@ static int exec_loop(Vm *vm, int min_frames) {
                 } else if (op == 0x30) {
                     if (!o->floats) return -1;
                     f->stack[f->sp++] = v_float(o->floats[index]);
+                } else if (op == 0x31) {
+                    if (!o->doubles) return -1;
+                    if (push_double(f, o->doubles[index]) != 0) return -1;
                 } else {
                     int32_t x = o->ints[index];
                     if (op == 0x33) x = (int32_t)(int8_t)x;
@@ -1595,12 +1605,14 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0x4f: /* iastore */
             case 0x50: /* lastore */
             case 0x51: /* fastore */
+            case 0x52: /* dastore */
             case 0x54: /* bastore */
             case 0x55: /* castore */
             case 0x56: /* sastore */
             case 0x53: { /* aastore */
                 int64_t lval = 0;
                 float fval = 0.0f;
+                double dval = 0.0;
                 Value val;
                 memset(&val, 0, sizeof(val));
                 if (op == 0x50) {
@@ -1608,6 +1620,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 } else if (op == 0x51) {
                     if (f->sp < 1) return -1;
                     if (value_as_float(&f->stack[--f->sp], &fval)) return -1;
+                } else if (op == 0x52) {
+                    if (pop_double(f, &dval) != 0) return -1;
                 } else {
                     if (f->sp < 1) return -1;
                     val = f->stack[--f->sp];
@@ -1637,6 +1651,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     const char *what = "iastore";
                     if (op == 0x50) { want = OBJ_LONG_ARRAY; what = "lastore"; }
                     else if (op == 0x51) { want = OBJ_FLOAT_ARRAY; what = "fastore"; }
+                    else if (op == 0x52) { want = OBJ_DOUBLE_ARRAY; what = "dastore"; }
                     else if (op == 0x54) { want = OBJ_BYTE_ARRAY; what = "bastore"; }
                     else if (op == 0x55) { want = OBJ_CHAR_ARRAY; what = "castore"; }
                     else if (op == 0x56) { want = OBJ_SHORT_ARRAY; what = "sastore"; }
@@ -1675,6 +1690,9 @@ static int exec_loop(Vm *vm, int min_frames) {
                 } else if (op == 0x51) {
                     if (!o->floats) return -1;
                     o->floats[index] = fval;
+                } else if (op == 0x52) {
+                    if (!o->doubles) return -1;
+                    o->doubles[index] = dval;
                 } else {
                     int32_t x;
                     if (value_as_int(&val, &x)) return -1;
@@ -2673,7 +2691,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = v_ref(h);
                 break;
             }
-            case 0xbc: { /* newarray：int/long/float/byte/char/short */
+            case 0xbc: { /* newarray：int/long/float/double/byte/char/short */
                 if (f->pc + 1 > f->code_len || f->sp < 1) return -1;
                 uint8_t atype = f->code[f->pc++];
                 int32_t len;
@@ -2682,6 +2700,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (atype == 10) kind = OBJ_INT_ARRAY;
                 else if (atype == 11) kind = OBJ_LONG_ARRAY;
                 else if (atype == 6) kind = OBJ_FLOAT_ARRAY;
+                else if (atype == 7) kind = OBJ_DOUBLE_ARRAY;
                 else if (atype == 8) kind = OBJ_BYTE_ARRAY;
                 else if (atype == 5) kind = OBJ_CHAR_ARRAY;
                 else if (atype == 9) kind = OBJ_SHORT_ARRAY;
@@ -2707,6 +2726,13 @@ static int exec_loop(Vm *vm, int min_frames) {
                     vm->heap[h].floats =
                         calloc((size_t)(len > 0 ? len : 1), sizeof(float));
                     if (!vm->heap[h].floats) {
+                        fprintf(stderr, "csgv: out of memory\n");
+                        return -1;
+                    }
+                } else if (kind == OBJ_DOUBLE_ARRAY) {
+                    vm->heap[h].doubles =
+                        calloc((size_t)(len > 0 ? len : 1), sizeof(double));
+                    if (!vm->heap[h].doubles) {
                         fprintf(stderr, "csgv: out of memory\n");
                         return -1;
                     }
@@ -2928,6 +2954,7 @@ static void init_root_params(Vm *vm, Frame *f, const MethodInfo *m, ClassFile *c
             else if (elem == 'S') kind = OBJ_SHORT_ARRAY;
             else if (elem == 'J') kind = OBJ_LONG_ARRAY;
             else if (elem == 'F') kind = OBJ_FLOAT_ARRAY;
+            else if (elem == 'D') kind = OBJ_DOUBLE_ARRAY;
             int h = heap_alloc(vm, kind);
             if (h < 0) { f->locals[slot++] = v_null(); continue; }
             vm->heap[h].length = 0;
@@ -2941,6 +2968,13 @@ static void init_root_params(Vm *vm, Frame *f, const MethodInfo *m, ClassFile *c
             } else if (kind == OBJ_FLOAT_ARRAY) {
                 vm->heap[h].floats = calloc(1, sizeof(float));
                 if (!vm->heap[h].floats) {
+                    fprintf(stderr, "csgv: out of memory\n");
+                    f->locals[slot++] = v_null();
+                    continue;
+                }
+            } else if (kind == OBJ_DOUBLE_ARRAY) {
+                vm->heap[h].doubles = calloc(1, sizeof(double));
+                if (!vm->heap[h].doubles) {
                     fprintf(stderr, "csgv: out of memory\n");
                     f->locals[slot++] = v_null();
                     continue;

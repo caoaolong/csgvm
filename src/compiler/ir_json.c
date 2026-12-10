@@ -15,6 +15,7 @@ static const char *type_name(IrType t) {
         case TY_FLOAT:        return "float";
         case TY_FLOAT_ARRAY:  return "float[]";
         case TY_DOUBLE:       return "double";
+        case TY_DOUBLE_ARRAY: return "double[]";
         case TY_STRING:       return "String";
         case TY_STRING_ARRAY: return "String[]";
         case TY_INT_ARRAY:    return "int[]";

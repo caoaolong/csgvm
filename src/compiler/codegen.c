@@ -137,6 +137,7 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                 case TY_INT: return TY_INT_ARRAY;
                 case TY_LONG: return TY_LONG_ARRAY;
                 case TY_FLOAT: return TY_FLOAT_ARRAY;
+                case TY_DOUBLE: return TY_DOUBLE_ARRAY;
                 case TY_BYTE: return TY_BYTE_ARRAY;
                 case TY_CHAR: return TY_CHAR_ARRAY;
                 case TY_SHORT: return TY_SHORT_ARRAY;
@@ -169,6 +170,7 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     if (*p == '[' && p[1] == 'S') return TY_SHORT_ARRAY;
                     if (*p == '[' && p[1] == 'J') return TY_LONG_ARRAY;
                     if (*p == '[' && p[1] == 'F') return TY_FLOAT_ARRAY;
+                    if (*p == '[' && p[1] == 'D') return TY_DOUBLE_ARRAY;
                     if (*p == '[' && p[1] == 'L') return TY_STRING_ARRAY;
                     if (*p == 'L' && strncmp(p, "Ljava/lang/String;", 18) == 0)
                         return TY_STRING;
@@ -229,6 +231,7 @@ static const char *field_desc(const IrProgram *program, IrType type) {
         case TY_INT_ARRAY: return "[I";
         case TY_LONG_ARRAY: return "[J";
         case TY_FLOAT_ARRAY: return "[F";
+        case TY_DOUBLE_ARRAY: return "[D";
         case TY_BYTE_ARRAY: return "[B";
         case TY_CHAR_ARRAY: return "[C";
         case TY_SHORT_ARRAY: return "[S";
@@ -366,9 +369,11 @@ int cg_expr_stack(const IrExpr *e) {
             int nested = base + cg_expr_stack(e->u.at.index);
             if (nested > 255) nested = 255;
             int out = nested > base ? nested : base;
-            /* long[] 元素结果占 2 槽 */
+            /* long[]/double[] 元素结果占 2 槽 */
             if (e->u.at.array && e->u.at.array->kind == EX_LOCAL &&
-                e->u.at.array->local_type == TY_LONG_ARRAY && out < 2) {
+                (e->u.at.array->local_type == TY_LONG_ARRAY ||
+                 e->u.at.array->local_type == TY_DOUBLE_ARRAY) &&
+                out < 2) {
                 out = 2;
             }
             return out;
@@ -1054,6 +1059,7 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             if (arr == TY_INT_ARRAY) op = 0x2e;
             else if (arr == TY_LONG_ARRAY) op = 0x2f; /* laload */
             else if (arr == TY_FLOAT_ARRAY) op = 0x30; /* faload */
+            else if (arr == TY_DOUBLE_ARRAY) op = 0x31; /* daload */
             else if (arr == TY_BYTE_ARRAY) op = 0x33;
             else if (arr == TY_CHAR_ARRAY) op = 0x34;
             else if (arr == TY_SHORT_ARRAY) op = 0x35;
@@ -1517,6 +1523,7 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             if (store_arr == TY_INT_ARRAY) op = 0x4f;
             else if (store_arr == TY_LONG_ARRAY) op = 0x50; /* lastore */
             else if (store_arr == TY_FLOAT_ARRAY) op = 0x51; /* fastore */
+            else if (store_arr == TY_DOUBLE_ARRAY) op = 0x52; /* dastore */
             else if (store_arr == TY_BYTE_ARRAY) op = 0x54;
             else if (store_arr == TY_CHAR_ARRAY) op = 0x55;
             else if (store_arr == TY_SHORT_ARRAY) op = 0x56;

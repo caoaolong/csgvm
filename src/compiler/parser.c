@@ -254,12 +254,13 @@ static AstExpr *parse_primary(Parser *ps) {
         if (accept(ps, "int")) elem = ast_ty_builtin(AST_TY_INT);
         else if (accept(ps, "long")) elem = ast_ty_builtin(AST_TY_LONG);
         else if (accept(ps, "float")) elem = ast_ty_builtin(AST_TY_FLOAT);
+        else if (accept(ps, "double")) elem = ast_ty_builtin(AST_TY_DOUBLE);
         else if (accept(ps, "byte")) elem = ast_ty_builtin(AST_TY_BYTE);
         else if (accept(ps, "char")) elem = ast_ty_builtin(AST_TY_CHAR);
         else if (accept(ps, "short")) elem = ast_ty_builtin(AST_TY_SHORT);
         else if (accept(ps, "String")) elem = ast_ty_builtin(AST_TY_STRING);
         else {
-            fail(ps, "array element type must be int, long, float, byte, char, short, or String");
+            fail(ps, "array element type must be int, long, float, double, byte, char, short, or String");
             return NULL;
         }
         if (!accept(ps, "[")) {
@@ -280,6 +281,10 @@ static AstExpr *parse_primary(Parser *ps) {
             }
             if (elem.kind == AST_TY_FLOAT) {
                 fail(ps, "float[][] not supported");
+                return NULL;
+            }
+            if (elem.kind == AST_TY_DOUBLE) {
+                fail(ps, "double[][] not supported");
                 return NULL;
             }
             if (accept(ps, "]")) {
@@ -1448,8 +1453,13 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
     }
     if (accept(ps, "double")) {
         if (accept(ps, "[")) {
-            fail(ps, "double array not supported");
-            return 0;
+            if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
+            if (accept(ps, "[")) {
+                fail(ps, "double[][] not supported");
+                return 0;
+            }
+            *out = ast_ty_builtin(AST_TY_DOUBLE_ARRAY);
+            return 1;
         }
         *out = ast_ty_builtin(AST_TY_DOUBLE);
         return 1;

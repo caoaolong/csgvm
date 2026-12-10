@@ -14,6 +14,7 @@ static const char *type_name(AstTypeRef t) {
         case AST_TY_FLOAT:        return "float";
         case AST_TY_FLOAT_ARRAY:  return "float[]";
         case AST_TY_DOUBLE:       return "double";
+        case AST_TY_DOUBLE_ARRAY: return "double[]";
         case AST_TY_STRING:       return "String";
         case AST_TY_STRING_ARRAY: return "String[]";
         case AST_TY_INT_ARRAY:    return "int[]";
