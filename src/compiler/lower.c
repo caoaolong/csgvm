@@ -155,6 +155,9 @@ static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_VOID: return "V";
         case AST_TY_STRING: return "Ljava/lang/String;";
         case AST_TY_INT_ARRAY: return "[I";
+        case AST_TY_BYTE_ARRAY: return "[B";
+        case AST_TY_CHAR_ARRAY: return "[C";
+        case AST_TY_SHORT_ARRAY: return "[S";
         case AST_TY_STRING_ARRAY: return "[Ljava/lang/String;";
         case AST_TY_OBJECT:
             if (!t.cls) return "Ljava/lang/Object;";

@@ -103,7 +103,13 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
         case EX_LOCAL:
             return e->local_type;   /* 解析期已确定 */
         case EX_NEW_ARRAY:
-            return e->u.new_array.elem_type == TY_INT ? TY_INT_ARRAY : TY_STRING_ARRAY;
+            switch (e->u.new_array.elem_type) {
+                case TY_INT: return TY_INT_ARRAY;
+                case TY_BYTE: return TY_BYTE_ARRAY;
+                case TY_CHAR: return TY_CHAR_ARRAY;
+                case TY_SHORT: return TY_SHORT_ARRAY;
+                default: return TY_STRING_ARRAY;
+            }
         case EX_ARRAY_LOAD:
             /* 非数组时返回 TY_VOID，由生成阶段报错 */
             return ir_element_type(cg_expr_type(e->u.at.array, program, method));
@@ -118,6 +124,9 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     if (*p == 'I') return TY_INT;
                     if (*p == 'Z') return TY_BOOL;
                     if (*p == '[' && p[1] == 'I') return TY_INT_ARRAY;
+                    if (*p == '[' && p[1] == 'B') return TY_BYTE_ARRAY;
+                    if (*p == '[' && p[1] == 'C') return TY_CHAR_ARRAY;
+                    if (*p == '[' && p[1] == 'S') return TY_SHORT_ARRAY;
                     if (*p == '[' && p[1] == 'L') return TY_STRING_ARRAY;
                     if (*p == 'L' && strncmp(p, "Ljava/lang/String;", 18) == 0)
                         return TY_STRING;
@@ -725,7 +734,12 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             IrType arr = cg_expr_type(e->u.at.array, env->program, method);
             emit_expr(e->u.at.array, code, env, method);
             emit_expr(e->u.at.index, code, env, method);
-            buf_u1(code, arr == TY_INT_ARRAY ? 0x2e : 0x32);   /* iaload / aaload */
+            uint8_t op = 0x32; /* aaload */
+            if (arr == TY_INT_ARRAY) op = 0x2e;
+            else if (arr == TY_BYTE_ARRAY) op = 0x33;
+            else if (arr == TY_CHAR_ARRAY) op = 0x34;
+            else if (arr == TY_SHORT_ARRAY) op = 0x35;
+            buf_u1(code, op);
             break;
         }
         case EX_ARRAY_LENGTH: {
@@ -1129,7 +1143,12 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             emit_expr(s->array, code, env, method);
             emit_expr(s->index, code, env, method);
             emit_expr(s->expr, code, env, method);
-            buf_u1(code, arr == TY_INT_ARRAY ? 0x4f : 0x53);    /* iastore / aastore */
+            uint8_t op = 0x53; /* aastore */
+            if (arr == TY_INT_ARRAY) op = 0x4f;
+            else if (arr == TY_BYTE_ARRAY) op = 0x54;
+            else if (arr == TY_CHAR_ARRAY) op = 0x55;
+            else if (arr == TY_SHORT_ARRAY) op = 0x56;
+            buf_u1(code, op);
             break;
         }
         case ST_EXPR: {

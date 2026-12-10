@@ -12,6 +12,12 @@ static const char *type_name(AstTypeRef t) {
         case AST_TY_STRING:       return "String";
         case AST_TY_STRING_ARRAY: return "String[]";
         case AST_TY_INT_ARRAY:    return "int[]";
+        case AST_TY_BYTE:         return "byte";
+        case AST_TY_CHAR:         return "char";
+        case AST_TY_SHORT:        return "short";
+        case AST_TY_BYTE_ARRAY:   return "byte[]";
+        case AST_TY_CHAR_ARRAY:   return "char[]";
+        case AST_TY_SHORT_ARRAY:  return "short[]";
         case AST_TY_BOOL:         return "boolean";
         case AST_TY_OBJECT:       return t.cls ? t.cls : "Object";
         default:                  return "unknown";

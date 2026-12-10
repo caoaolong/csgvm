@@ -78,18 +78,29 @@ typedef enum {
     TY_STRING_ARRAY,
     TY_INT_ARRAY,
     TY_BOOL,
-    TY_OBJECT             /* 本类引用 */
+    TY_OBJECT,            /* 本类引用 */
+    TY_BYTE,              /* 仅 newarray 元素标记 */
+    TY_CHAR,
+    TY_SHORT,
+    TY_BYTE_ARRAY,
+    TY_CHAR_ARRAY,
+    TY_SHORT_ARRAY
 } IrType;
 
-/* 数组的元素类型；非数组返回 TY_VOID */
+/* 数组的元素类型；窄整数数组元素在栈上为 int；非数组返回 TY_VOID */
 static inline IrType ir_element_type(IrType type) {
-    if (type == TY_INT_ARRAY) return TY_INT;
+    if (type == TY_INT_ARRAY || type == TY_BYTE_ARRAY || type == TY_CHAR_ARRAY ||
+        type == TY_SHORT_ARRAY) {
+        return TY_INT;
+    }
     if (type == TY_STRING_ARRAY) return TY_STRING;
     return TY_VOID;
 }
 
 static inline int ir_is_array(IrType type) {
-    return type == TY_INT_ARRAY || type == TY_STRING_ARRAY;
+    return type == TY_INT_ARRAY || type == TY_STRING_ARRAY ||
+           type == TY_BYTE_ARRAY || type == TY_CHAR_ARRAY ||
+           type == TY_SHORT_ARRAY;
 }
 
 /* 字符串字段由 IR 拥有，ir_free 统一释放 */

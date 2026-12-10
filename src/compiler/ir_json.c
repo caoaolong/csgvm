@@ -13,6 +13,12 @@ static const char *type_name(IrType t) {
         case TY_STRING:       return "String";
         case TY_STRING_ARRAY: return "String[]";
         case TY_INT_ARRAY:    return "int[]";
+        case TY_BYTE:         return "byte";
+        case TY_CHAR:         return "char";
+        case TY_SHORT:        return "short";
+        case TY_BYTE_ARRAY:   return "byte[]";
+        case TY_CHAR_ARRAY:   return "char[]";
+        case TY_SHORT_ARRAY:  return "short[]";
         case TY_BOOL:         return "boolean";
         case TY_OBJECT:       return "Object";
         default:              return "unknown";

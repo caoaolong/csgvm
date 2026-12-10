@@ -5,7 +5,7 @@
 - 执行：[`src/vm/vm.c`](../src/vm/vm.c) 的 `exec_loop`
 - 产出：[`src/compiler/codegen.c`](../src/compiler/codegen.c) 与 [`src/classfile/classfile.c`](../src/classfile/classfile.c)
 
-统计：JVMS 定义 **202 条**，本 VM 实现 **97 条**，其中 csgc 会产出含引用比较、try/catch/finally/throw、位运算在内的常用子集（`nop` 与「读 javac 产物必需」那批不产出）。
+统计：JVMS 定义 **202 条**，本 VM 实现 **103 条**，其中 csgc 会产出含引用比较、try/catch/finally/throw、位运算、窄整数数组在内的常用子集（`nop` 与「读 javac 产物必需」那批不产出）。
 csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.length`、字符串拼接、继承与虚分派、`super` 调用、构造器链、接口与默认方法（`invokeinterface`）、`I.super.m()` 与接口私有方法一类程序；剩余差异见「未实现」。
 
 ---
@@ -51,17 +51,23 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 
 | Opcode | 助记符 | 说明 |
 |--------|--------|------|
-| `0x2e` | iaload | 弹出下标与数组引用；越界、null、非 `int[]` 均报错 |
+| `0x2e` | iaload | 弹出下标与数组引用；越界、null、非对应数组 kind 均报错 |
+| `0x33` | baload | `byte[]`；有符号扩展为 int |
+| `0x34` | caload | `char[]`；零扩展为 int |
+| `0x35` | saload | `short[]`；有符号扩展为 int |
 | `0x32` | aaload | 仅 `String[]`；元素为空槽时压入 null |
 | `0x4f` | iastore | 同上，写入方向 |
+| `0x54` | bastore | 截断为 `int8` |
+| `0x55` | castore | 截断为 `uint16` |
+| `0x56` | sastore | 截断为 `int16` |
 | `0x53` | aastore | 元素必须是 String 或 null，否则报错 |
-| `0xbc` | newarray | `atype` 只接受 10（int）；负长度报错 |
+| `0xbc` | newarray | `atype`：5=char、8=byte、9=short、10=int；负长度报错 |
 | `0xbd` | anewarray | 只接受 `java/lang/String` |
 | `0xbe` | arraylength | null 或非数组报错，不再压回数组引用 |
 | `0xc0` | checkcast | 引用向下转型；`null` 通过；失败 `stderr` 终止 |
 | `0xc1` | instanceof | 弹出引用、压入 int；`null` 为 0；目标含 `Object`/`String` 特判 |
 
-数组对象统一落在 VM 堆表里（`int[]` 与 `String[]` 两种 kind），没有多维数组与基本类型数组的其它元素类型。
+数组对象落在 VM 堆表（`int[]`/`byte[]`/`char[]`/`short[]`/`String[]`）；栈上窄整数元素一律按 int。没有多维数组。
 
 ### 整数运算
 
@@ -348,7 +354,6 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 | Opcode | 助记符 | 缺失后果 |
 |--------|--------|----------|
 | `0xc5` | multianewarray | 没有多维数组 |
-| `0x33`–`0x35`、`0x54`–`0x56` | baload/caload/saload、bastore/castore/sastore | 没有 byte/char/short 数组 |
 
 ### T3 其它（暂时不影响本课程用例）
 

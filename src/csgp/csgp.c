@@ -123,6 +123,12 @@ static const char *opcode_name(uint8_t op) {
         case 0x4e: return "astore_3";
         case 0x4f: return "iastore";
         case 0x53: return "aastore";
+        case 0x33: return "baload";
+        case 0x34: return "caload";
+        case 0x35: return "saload";
+        case 0x54: return "bastore";
+        case 0x55: return "castore";
+        case 0x56: return "sastore";
         case 0x60: return "iadd";
         case 0x64: return "isub";
         case 0x68: return "imul";
@@ -260,6 +266,9 @@ static void print_code(const ClassFile *cf, const MethodInfo *m) {
         if (op == 0xbc && n == 1) {
             uint8_t atype = m->code[i + 1];
             if (atype == 10) printf(" ; atype int");
+            else if (atype == 8) printf(" ; atype byte");
+            else if (atype == 5) printf(" ; atype char");
+            else if (atype == 9) printf(" ; atype short");
             else printf(" ; atype %u", atype);
         }
         if (op == 0xbd && n == 2 && cf) {

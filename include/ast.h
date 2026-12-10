@@ -33,7 +33,14 @@ typedef enum {
     AST_TY_STRING_ARRAY,
     AST_TY_INT_ARRAY,
     AST_TY_BOOL,
-    AST_TY_OBJECT          /* 类类型引用，具体类名见 AstTypeRef.cls */
+    AST_TY_OBJECT,         /* 类类型引用，具体类名见 AstTypeRef.cls */
+    /* 仅作 new 的元素类型标记；不可作局部/字段类型 */
+    AST_TY_BYTE,
+    AST_TY_CHAR,
+    AST_TY_SHORT,
+    AST_TY_BYTE_ARRAY,
+    AST_TY_CHAR_ARRAY,
+    AST_TY_SHORT_ARRAY
 } AstType;
 
 /* 源码级类型：种类 + 类名。
@@ -59,12 +66,17 @@ static inline AstTypeRef ast_ty_object(const char *cls) {
 }
 
 static inline int ast_ty_is_array(AstTypeRef t) {
-    return t.kind == AST_TY_INT_ARRAY || t.kind == AST_TY_STRING_ARRAY;
+    return t.kind == AST_TY_INT_ARRAY || t.kind == AST_TY_STRING_ARRAY ||
+           t.kind == AST_TY_BYTE_ARRAY || t.kind == AST_TY_CHAR_ARRAY ||
+           t.kind == AST_TY_SHORT_ARRAY;
 }
 
-/* 数组的元素类型；非数组返回 VOID */
+/* 数组的元素类型；窄整数数组元素在源语言层视为 int；非数组返回 VOID */
 static inline AstTypeRef ast_ty_element(AstTypeRef t) {
-    if (t.kind == AST_TY_INT_ARRAY) return ast_ty_builtin(AST_TY_INT);
+    if (t.kind == AST_TY_INT_ARRAY || t.kind == AST_TY_BYTE_ARRAY ||
+        t.kind == AST_TY_CHAR_ARRAY || t.kind == AST_TY_SHORT_ARRAY) {
+        return ast_ty_builtin(AST_TY_INT);
+    }
     if (t.kind == AST_TY_STRING_ARRAY) return ast_ty_builtin(AST_TY_STRING);
     return ast_ty_builtin(AST_TY_VOID);
 }

@@ -249,9 +249,12 @@ static AstExpr *parse_primary(Parser *ps) {
         }
         AstTypeRef elem = ast_ty_builtin(AST_TY_VOID);
         if (accept(ps, "int")) elem = ast_ty_builtin(AST_TY_INT);
+        else if (accept(ps, "byte")) elem = ast_ty_builtin(AST_TY_BYTE);
+        else if (accept(ps, "char")) elem = ast_ty_builtin(AST_TY_CHAR);
+        else if (accept(ps, "short")) elem = ast_ty_builtin(AST_TY_SHORT);
         else if (accept(ps, "String")) elem = ast_ty_builtin(AST_TY_STRING);
         else {
-            fail(ps, "array element type must be int or String");
+            fail(ps, "array element type must be int, byte, char, short, or String");
             return NULL;
         }
         if (!accept(ps, "[")) {
@@ -892,6 +895,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
     }
 
     if (cur_is(ps, "int") || cur_is(ps, "boolean") || cur_is(ps, "String") ||
+        cur_is(ps, "byte") || cur_is(ps, "char") || cur_is(ps, "short") ||
         (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
          ps->t[ps->pos + 1].kind == TK_IDENT)) {
         AstTypeRef type;
@@ -1254,6 +1258,16 @@ static int parse_modifiers(Parser *ps, int *saw_static, int *access,
     return any;
 }
 
+static int parse_narrow_array_type(Parser *ps, AstTypeRef *out, AstType arr_kind) {
+    if (!accept(ps, "[")) {
+        fail(ps, "byte/char/short only supported as array type");
+        return 0;
+    }
+    if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
+    *out = ast_ty_builtin(arr_kind);
+    return 1;
+}
+
 static int parse_type(Parser *ps, AstTypeRef *out) {
     if (accept(ps, "int")) {
         if (accept(ps, "[")) {
@@ -1264,6 +1278,9 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
         }
         return 1;
     }
+    if (accept(ps, "byte")) return parse_narrow_array_type(ps, out, AST_TY_BYTE_ARRAY);
+    if (accept(ps, "char")) return parse_narrow_array_type(ps, out, AST_TY_CHAR_ARRAY);
+    if (accept(ps, "short")) return parse_narrow_array_type(ps, out, AST_TY_SHORT_ARRAY);
     if (accept(ps, "boolean")) { *out = ast_ty_builtin(AST_TY_BOOL); return 1; }
     if (accept(ps, "void")) { *out = ast_ty_builtin(AST_TY_VOID); return 1; }
     if (accept(ps, "String")) {

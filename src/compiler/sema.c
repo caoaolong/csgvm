@@ -342,6 +342,9 @@ static const char *ty_desc(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_VOID: return "V";
         case AST_TY_STRING: return "Ljava/lang/String;";
         case AST_TY_INT_ARRAY: return "[I";
+        case AST_TY_BYTE_ARRAY: return "[B";
+        case AST_TY_CHAR_ARRAY: return "[C";
+        case AST_TY_SHORT_ARRAY: return "[S";
         case AST_TY_STRING_ARRAY: return "[Ljava/lang/String;";
         case AST_TY_OBJECT:
             if (!t.cls) return "Ljava/lang/Object;";
@@ -661,6 +664,9 @@ static const char *ty_display(AstTypeRef t) {
         case AST_TY_BOOL: return "boolean";
         case AST_TY_STRING: return "String";
         case AST_TY_INT_ARRAY: return "int[]";
+        case AST_TY_BYTE_ARRAY: return "byte[]";
+        case AST_TY_CHAR_ARRAY: return "char[]";
+        case AST_TY_SHORT_ARRAY: return "short[]";
         case AST_TY_STRING_ARRAY: return "String[]";
         case AST_TY_OBJECT: return t.cls ? t.cls : "Object";
         case AST_TY_VOID: default: return "void";
@@ -1105,6 +1111,9 @@ static AstTypeRef ty_from_desc(Sema *S, const char *desc) {
     if (*p == 'I') return ast_ty_builtin(AST_TY_INT);
     if (*p == 'Z') return ast_ty_builtin(AST_TY_BOOL);
     if (*p == '[' && p[1] == 'I') return ast_ty_builtin(AST_TY_INT_ARRAY);
+    if (*p == '[' && p[1] == 'B') return ast_ty_builtin(AST_TY_BYTE_ARRAY);
+    if (*p == '[' && p[1] == 'C') return ast_ty_builtin(AST_TY_CHAR_ARRAY);
+    if (*p == '[' && p[1] == 'S') return ast_ty_builtin(AST_TY_SHORT_ARRAY);
     if (*p == '[' && p[1] == 'L') return ast_ty_builtin(AST_TY_STRING_ARRAY);
     if (*p == 'L') {
         if (strncmp(p, "Ljava/lang/String;", 18) == 0) {
@@ -2162,9 +2171,16 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 fail_at(S, e->line, e->col, "array size must be int");
                 return ast_ty_builtin(AST_TY_VOID);
             }
-            e->ty = e->u.new_array.elem_type.kind == AST_TY_INT
-                        ? ast_ty_builtin(AST_TY_INT_ARRAY)
-                        : ast_ty_builtin(AST_TY_STRING_ARRAY);
+            switch (e->u.new_array.elem_type.kind) {
+                case AST_TY_INT: e->ty = ast_ty_builtin(AST_TY_INT_ARRAY); break;
+                case AST_TY_BYTE: e->ty = ast_ty_builtin(AST_TY_BYTE_ARRAY); break;
+                case AST_TY_CHAR: e->ty = ast_ty_builtin(AST_TY_CHAR_ARRAY); break;
+                case AST_TY_SHORT: e->ty = ast_ty_builtin(AST_TY_SHORT_ARRAY); break;
+                case AST_TY_STRING: e->ty = ast_ty_builtin(AST_TY_STRING_ARRAY); break;
+                default:
+                    fail_at(S, e->line, e->col, "unsupported array element type");
+                    return ast_ty_builtin(AST_TY_VOID);
+            }
             return e->ty;
         }
         case AST_EX_ARRAY_LOAD: {

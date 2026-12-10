@@ -113,6 +113,9 @@ static const char *type_descriptor(IrType type, const char *class_name) {
         case TY_STRING: return "Ljava/lang/String;";
         case TY_STRING_ARRAY: return "[Ljava/lang/String;";
         case TY_INT_ARRAY: return "[I";
+        case TY_BYTE_ARRAY: return "[B";
+        case TY_CHAR_ARRAY: return "[C";
+        case TY_SHORT_ARRAY: return "[S";
         case TY_OBJECT: {
             static char buf[128];
             if (!class_name) return "Ljava/lang/Object;";
@@ -302,14 +305,22 @@ static void invoke_static_cb(void *ctx, Buffer *code, const char *owner,
 
 static void new_array_cb(void *ctx, Buffer *code, IrType elem_type) {
     CgCtx *c = ctx;
-    if (elem_type == TY_INT) {
-        buf_u1(code, 0xbc);            /* newarray */
-        buf_u1(code, 10);              /* atype = T_INT */
-    } else {
-        uint16_t cls = cp_class(c->cp, c->n, "java/lang/String");
-        buf_u1(code, 0xbd);            /* anewarray */
-        buf_u2(code, cls);
+    uint8_t atype = 0;
+    switch (elem_type) {
+        case TY_INT: atype = 10; break;   /* T_INT */
+        case TY_BYTE: atype = 8; break;   /* T_BYTE */
+        case TY_CHAR: atype = 5; break;   /* T_CHAR */
+        case TY_SHORT: atype = 9; break;  /* T_SHORT */
+        default: break;
     }
+    if (atype) {
+        buf_u1(code, 0xbc);            /* newarray */
+        buf_u1(code, atype);
+        return;
+    }
+    uint16_t cls = cp_class(c->cp, c->n, "java/lang/String");
+    buf_u1(code, 0xbd);            /* anewarray */
+    buf_u2(code, cls);
 }
 
 static void getstatic_field_cb(void *ctx, Buffer *code, const char *owner,

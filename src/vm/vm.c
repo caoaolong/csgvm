@@ -60,9 +60,17 @@ typedef enum {
     OBJ_FREE = 0,
     OBJ_STRING,
     OBJ_INT_ARRAY,
+    OBJ_BYTE_ARRAY,
+    OBJ_CHAR_ARRAY,
+    OBJ_SHORT_ARRAY,
     OBJ_STRING_ARRAY,
     OBJ_INSTANCE
 } ObjKind;
+
+static int obj_is_prim_array(uint8_t kind) {
+    return kind == OBJ_INT_ARRAY || kind == OBJ_BYTE_ARRAY ||
+           kind == OBJ_CHAR_ARRAY || kind == OBJ_SHORT_ARRAY;
+}
 
 typedef struct {
     uint8_t kind;
@@ -70,7 +78,7 @@ typedef struct {
     const char *text;     /* OBJ_STRING 的文本 */
     int text_owned;       /* 1 表示 text 是 malloc 出来的（拼接结果），需要释放 */
     int32_t length;       /* 数组长度 */
-    int32_t *ints;        /* OBJ_INT_ARRAY 的元素 */
+    int32_t *ints;        /* 基本类型数组元素（int/byte/char/short，窄类型按槽存扩展值） */
     int32_t *refs;        /* OBJ_STRING_ARRAY 的元素：字符串句柄，-1 表示 null */
     LoadedClass *inst_class; /* OBJ_INSTANCE 所属类 */
     ClValue *slots;       /* OBJ_INSTANCE 非 static 字段槽 */
@@ -944,7 +952,7 @@ static int value_instanceof(Vm *vm, const Value *val, const char *target) {
         return strcmp(target, "java/lang/Object") == 0 ||
                strcmp(target, "java/lang/String") == 0;
     }
-    if (o->kind == OBJ_INT_ARRAY || o->kind == OBJ_STRING_ARRAY) {
+    if (obj_is_prim_array(o->kind) || o->kind == OBJ_STRING_ARRAY) {
         return strcmp(target, "java/lang/Object") == 0;
     }
     return 0;
@@ -1141,30 +1149,41 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = f->locals[op - 0x2a];
                 break;
             case 0x2e: /* iaload */
+            case 0x33: /* baload */
+            case 0x34: /* caload */
+            case 0x35: /* saload */
             case 0x32: { /* aaload */
                 if (f->sp < 2) return -1;
                 Value iv = f->stack[--f->sp];
                 Value av = f->stack[--f->sp];
                 int32_t index;
                 if (value_as_int(&iv, &index)) return -1;
-                int want_int = (op == 0x2e);
                 if (av.kind == VAL_NULL) {
                     return throw_exception_at(vm,
                                               vm_alloc_exception(vm, "NullPointerException"),
                                               at);
                 }
-                Obj *o = array_of(vm, &av, want_int ? OBJ_INT_ARRAY : OBJ_STRING_ARRAY,
-                                  want_int ? "iaload" : "aaload");
+                ObjKind want = OBJ_STRING_ARRAY;
+                const char *what = "aaload";
+                if (op == 0x2e) { want = OBJ_INT_ARRAY; what = "iaload"; }
+                else if (op == 0x33) { want = OBJ_BYTE_ARRAY; what = "baload"; }
+                else if (op == 0x34) { want = OBJ_CHAR_ARRAY; what = "caload"; }
+                else if (op == 0x35) { want = OBJ_SHORT_ARRAY; what = "saload"; }
+                Obj *o = array_of(vm, &av, want, what);
                 if (!o) return -1;
                 if (index < 0 || index >= o->length) {
                     return throw_exception_at(
                         vm, vm_alloc_exception(vm, "ArrayIndexOutOfBoundsException"), at);
                 }
-                if (want_int) {
-                    f->stack[f->sp++] = v_int(o->ints[index]);
-                } else {
+                if (op == 0x32) {
                     int32_t handle = o->refs[index];
                     f->stack[f->sp++] = handle < 0 ? v_null() : v_ref(handle);
+                } else {
+                    int32_t x = o->ints[index];
+                    if (op == 0x33) x = (int32_t)(int8_t)x;
+                    else if (op == 0x34) x = (int32_t)(uint16_t)x;
+                    else if (op == 0x35) x = (int32_t)(int16_t)x;
+                    f->stack[f->sp++] = v_int(x);
                 }
                 break;
             }
@@ -1199,6 +1218,9 @@ static int exec_loop(Vm *vm, int min_frames) {
                 break;
             }
             case 0x4f: /* iastore */
+            case 0x54: /* bastore */
+            case 0x55: /* castore */
+            case 0x56: /* sastore */
             case 0x53: { /* aastore */
                 if (f->sp < 3) return -1;
                 Value val = f->stack[--f->sp];
@@ -1206,32 +1228,41 @@ static int exec_loop(Vm *vm, int min_frames) {
                 Value av = f->stack[--f->sp];
                 int32_t index;
                 if (value_as_int(&iv, &index)) return -1;
-                int want_int = (op == 0x4f);
                 if (av.kind == VAL_NULL) {
                     return throw_exception_at(vm,
                                               vm_alloc_exception(vm, "NullPointerException"),
                                               at);
                 }
-                Obj *o = array_of(vm, &av, want_int ? OBJ_INT_ARRAY : OBJ_STRING_ARRAY,
-                                  want_int ? "iastore" : "aastore");
+                ObjKind want = OBJ_STRING_ARRAY;
+                const char *what = "aastore";
+                if (op == 0x4f) { want = OBJ_INT_ARRAY; what = "iastore"; }
+                else if (op == 0x54) { want = OBJ_BYTE_ARRAY; what = "bastore"; }
+                else if (op == 0x55) { want = OBJ_CHAR_ARRAY; what = "castore"; }
+                else if (op == 0x56) { want = OBJ_SHORT_ARRAY; what = "sastore"; }
+                Obj *o = array_of(vm, &av, want, what);
                 if (!o) return -1;
                 if (index < 0 || index >= o->length) {
                     return throw_exception_at(
                         vm, vm_alloc_exception(vm, "ArrayIndexOutOfBoundsException"), at);
                 }
-                if (want_int) {
+                if (op == 0x53) {
+                    if (val.kind == VAL_NULL) {
+                        o->refs[index] = -1;
+                    } else {
+                        Obj *so = heap_get(vm, val.data);
+                        if (!so || so->kind != OBJ_STRING) {
+                            fprintf(stderr, "csgv: aastore requires a String element\n");
+                            return -1;
+                        }
+                        o->refs[index] = val.data;
+                    }
+                } else {
                     int32_t x;
                     if (value_as_int(&val, &x)) return -1;
+                    if (op == 0x54) x = (int32_t)(int8_t)x;
+                    else if (op == 0x55) x = (int32_t)(uint16_t)x;
+                    else if (op == 0x56) x = (int32_t)(int16_t)x;
                     o->ints[index] = x;
-                } else if (val.kind == VAL_NULL) {
-                    o->refs[index] = -1;
-                } else {
-                    Obj *so = heap_get(vm, val.data);
-                    if (!so || so->kind != OBJ_STRING) {
-                        fprintf(stderr, "csgv: aastore requires a String element\n");
-                        return -1;
-                    }
-                    o->refs[index] = val.data;
                 }
                 break;
             }
@@ -1897,12 +1928,17 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = v_ref(h);
                 break;
             }
-            case 0xbc: { /* newarray：只支持 int 元素（atype 10） */
+            case 0xbc: { /* newarray：int/byte/char/short */
                 if (f->pc + 1 > f->code_len || f->sp < 1) return -1;
                 uint8_t atype = f->code[f->pc++];
                 int32_t len;
                 if (value_as_int(&f->stack[f->sp - 1], &len)) return -1;
-                if (atype != 10) {
+                ObjKind kind = OBJ_FREE;
+                if (atype == 10) kind = OBJ_INT_ARRAY;
+                else if (atype == 8) kind = OBJ_BYTE_ARRAY;
+                else if (atype == 5) kind = OBJ_CHAR_ARRAY;
+                else if (atype == 9) kind = OBJ_SHORT_ARRAY;
+                else {
                     fprintf(stderr, "csgv: unsupported array element type %u\n", atype);
                     return -1;
                 }
@@ -1910,7 +1946,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: negative array size: %d\n", len);
                     return -1;
                 }
-                int h = heap_alloc(vm, OBJ_INT_ARRAY);
+                int h = heap_alloc(vm, kind);
                 if (h < 0) return -1;
                 vm->heap[h].length = len;
                 vm->heap[h].ints = calloc((size_t)(len > 0 ? len : 1), sizeof(int32_t));
@@ -1963,7 +1999,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                                               at);
                 }
                 Obj *o = heap_get(vm, av.data);
-                if (!o || (o->kind != OBJ_INT_ARRAY && o->kind != OBJ_STRING_ARRAY)) {
+                if (!o || (!obj_is_prim_array(o->kind) && o->kind != OBJ_STRING_ARRAY)) {
                     fprintf(stderr, "csgv: arraylength on non-array value\n");
                     return -1;
                 }
@@ -2054,7 +2090,11 @@ static void init_root_params(Vm *vm, Frame *f, const MethodInfo *m, ClassFile *c
         if (dims > 0) {
             /* 数组参数给空数组而不是 null：java 启动 main 时 args 恒非 null，
                长度可以是 0，访问 args.length 才是合法的。 */
-            ObjKind kind = elem == 'I' ? OBJ_INT_ARRAY : OBJ_STRING_ARRAY;
+            ObjKind kind = OBJ_STRING_ARRAY;
+            if (elem == 'I') kind = OBJ_INT_ARRAY;
+            else if (elem == 'B') kind = OBJ_BYTE_ARRAY;
+            else if (elem == 'C') kind = OBJ_CHAR_ARRAY;
+            else if (elem == 'S') kind = OBJ_SHORT_ARRAY;
             int h = heap_alloc(vm, kind);
             if (h < 0) { f->locals[slot++] = v_null(); continue; }
             vm->heap[h].length = 0;
