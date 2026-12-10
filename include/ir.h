@@ -9,6 +9,7 @@ typedef enum {
     EX_LOCAL,
     EX_BIN,
     EX_NEG,
+    EX_BITNOT,    /* ~operand → iconst_m1 + ixor */
     EX_CMP,
     EX_CALL,
     EX_BOOL,
@@ -36,7 +37,13 @@ typedef enum {
     OP_SUB,
     OP_MUL,
     OP_DIV,
-    OP_REM
+    OP_REM,
+    OP_AND,
+    OP_OR,
+    OP_XOR,
+    OP_SHL,
+    OP_SHR,
+    OP_USHR
 } IrBinOp;
 
 typedef enum {

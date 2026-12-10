@@ -357,6 +357,14 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->u.operand = op;
             return n;
         }
+        case AST_EX_BITNOT: {
+            IrExpr *op = lower_expr(L, e->u.operand);
+            if (!op) return NULL;
+            IrExpr *n = new_ir(EX_BITNOT);
+            if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            n->u.operand = op;
+            return n;
+        }
         case AST_EX_NOT: {
             IrExpr *op = lower_expr(L, e->u.operand);
             if (!op) return NULL;

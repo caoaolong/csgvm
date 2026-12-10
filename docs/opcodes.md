@@ -5,7 +5,7 @@
 - 执行：[`src/vm/vm.c`](../src/vm/vm.c) 的 `exec_loop`
 - 产出：[`src/compiler/codegen.c`](../src/compiler/codegen.c) 与 [`src/classfile/classfile.c`](../src/classfile/classfile.c)
 
-统计：JVMS 定义 **202 条**，本 VM 实现 **91 条**，其中 csgc 会产出含引用比较、try/catch/throw 在内的常用子集（`nop` 与「读 javac 产物必需」那批不产出）。
+统计：JVMS 定义 **202 条**，本 VM 实现 **97 条**，其中 csgc 会产出含引用比较、try/catch/finally/throw、位运算在内的常用子集（`nop` 与「读 javac 产物必需」那批不产出）。
 csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.length`、字符串拼接、继承与虚分派、`super` 调用、构造器链、接口与默认方法（`invokeinterface`）、`I.super.m()` 与接口私有方法一类程序；剩余差异见「未实现」。
 
 ---
@@ -70,11 +70,17 @@ VM 用统一的 `Value`（`int` / `ref` / `null` 三种 kind）表示所有槽�
 | `0x60` | iadd | |
 | `0x64` | isub | |
 | `0x68` | imul | |
-| `0x6c` | idiv | 除零直接终止进程；`INT32_MIN / -1` 按 JVM 规则返回 `INT32_MIN` |
+| `0x6c` | idiv | 除零抛 `ArithmeticException`；`INT32_MIN / -1` 按 JVM 规则返回 `INT32_MIN` |
 | `0x70` | irem | 除零同上；`INT32_MIN % -1` 返回 0 |
 | `0x74` | ineg | 按无符号取负，避免 `INT32_MIN` 的 UB |
+| `0x78` | ishl | 左移；移位量取低 5 位 |
+| `0x7a` | ishr | 算术右移；移位量取低 5 位 |
+| `0x7c` | iushr | 逻辑右移；移位量取低 5 位 |
+| `0x7e` | iand | |
+| `0x80` | ior | |
+| `0x82` | ixor | `~x` 编成 `x` + `iconst_m1` + `ixor` |
 
-已覆盖负数字面量的两种路径：`iconst_m1` 与 `bipush`/`sipush` 的符号扩展。`ishl`/`iand`/`ixor` 等位运算**未实现**。
+已覆盖负数字面量的两种路径：`iconst_m1` 与 `bipush`/`sipush` 的符号扩展。csgc 支持 `&` `|` `^` `<<` `>>` `>>>` `~`（仅 int）。
 
 ### 分支与跳转
 
@@ -381,7 +387,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 表的行数应与 VM 的 `case` 分支数一致：
 
 ```sh
-grep -o 'case 0x[0-9a-f][0-9a-f]' src/vm/vm.c | sort -u | wc -l    # 82
+grep -o 'case 0x[0-9a-f][0-9a-f]' src/vm/vm.c | sort -u | wc -l    # 与「已实现」条数对照
 ```
 
 新增指令时同时改四处：`vm.c`（执行）、`csgp.c`（反汇编）、`classfile/stackmap.c`（帧推导，仅当 csgc 会产出该指令）、本文件。

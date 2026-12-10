@@ -333,6 +333,7 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
         case 0x4b: case 0x4c: case 0x4d: case 0x4e:
         case 0x4f: case 0x53: case 0x57: case 0x59:
         case 0x60: case 0x64: case 0x68: case 0x6c: case 0x70: case 0x74:
+        case 0x78: case 0x7a: case 0x7c: case 0x7e: case 0x80: case 0x82:
         case 0xac: case 0xb0: case 0xb1: case 0xbe: case 0xbf:
             return 1;
         case 0x10: case 0x12: case 0x15: case 0x19: case 0x36: case 0x3a: case 0xbc:
@@ -560,6 +561,7 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (fr->sp < 1) return -1;
             return push(fr, fr->stack[fr->sp - 1]);
         case 0x60: case 0x64: case 0x68: case 0x6c: case 0x70:
+        case 0x78: case 0x7a: case 0x7c: case 0x7e: case 0x80: case 0x82:
             if (pop_expect(fr, VT_INT) != 0) return -1;
             if (pop_expect(fr, VT_INT) != 0) return -1;
             return push(fr, vt_int());

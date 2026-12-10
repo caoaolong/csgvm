@@ -1396,6 +1396,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             return 0;
         }
         case AST_EX_NEG:
+        case AST_EX_BITNOT:
         case AST_EX_NOT:
         case AST_EX_ARRAY_LENGTH:
             return resolve_expr(S, e->u.operand);
@@ -1893,6 +1894,16 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             if (S->failed) return ast_ty_builtin(AST_TY_VOID);
             if (t.kind != AST_TY_INT) {
                 fail_at(S, e->line, e->col, "unary minus requires int");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            e->ty = ast_ty_builtin(AST_TY_INT);
+            return e->ty;
+        }
+        case AST_EX_BITNOT: {
+            AstTypeRef t = type_of(S, e->u.operand);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (t.kind != AST_TY_INT) {
+                fail_at(S, e->line, e->col, "bitwise not requires int");
                 return ast_ty_builtin(AST_TY_VOID);
             }
             e->ty = ast_ty_builtin(AST_TY_INT);

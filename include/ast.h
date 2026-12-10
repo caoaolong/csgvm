@@ -74,7 +74,13 @@ typedef enum {
     AST_OP_SUB,
     AST_OP_MUL,
     AST_OP_DIV,
-    AST_OP_REM
+    AST_OP_REM,
+    AST_OP_AND,   /* & */
+    AST_OP_OR,    /* | */
+    AST_OP_XOR,   /* ^ */
+    AST_OP_SHL,   /* << */
+    AST_OP_SHR,   /* >> */
+    AST_OP_USHR   /* >>> */
 } AstBinOp;
 
 typedef enum {
@@ -97,6 +103,7 @@ typedef enum {
     AST_EX_NAME,          /* 标识符，尚未绑定 slot */
     AST_EX_BIN,
     AST_EX_NEG,
+    AST_EX_BITNOT,    /* ~operand */
     AST_EX_CMP,
     AST_EX_CALL,
     AST_EX_BOOL,

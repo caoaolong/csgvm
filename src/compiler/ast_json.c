@@ -35,6 +35,7 @@ static const char *expr_kind_name(AstExprKind k) {
         case AST_EX_NAME:         return "AST_EX_NAME";
         case AST_EX_BIN:          return "AST_EX_BIN";
         case AST_EX_NEG:          return "AST_EX_NEG";
+        case AST_EX_BITNOT:       return "AST_EX_BITNOT";
         case AST_EX_CMP:          return "AST_EX_CMP";
         case AST_EX_CALL:         return "AST_EX_CALL";
         case AST_EX_BOOL:         return "AST_EX_BOOL";
@@ -81,6 +82,12 @@ static const char *bin_op_name(AstBinOp op) {
         case AST_OP_MUL: return "*";
         case AST_OP_DIV: return "/";
         case AST_OP_REM: return "%";
+        case AST_OP_AND: return "&";
+        case AST_OP_OR: return "|";
+        case AST_OP_XOR: return "^";
+        case AST_OP_SHL: return "<<";
+        case AST_OP_SHR: return ">>";
+        case AST_OP_USHR: return ">>>";
         default:         return "?";
     }
 }
@@ -160,6 +167,7 @@ static cJSON *expr_to_json(const AstExpr *e) {
             add_expr(o, "rhs", e->u.logic.rhs);
             break;
         case AST_EX_NEG:
+        case AST_EX_BITNOT:
         case AST_EX_NOT:
         case AST_EX_ARRAY_LENGTH:
             add_expr(o, "operand", e->u.operand);

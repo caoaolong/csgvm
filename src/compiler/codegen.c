@@ -89,6 +89,7 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
         case EX_INT:
         case EX_BIN:
         case EX_NEG:
+        case EX_BITNOT:
             return TY_INT;
         case EX_BOOL:
         case EX_NOT:
@@ -181,6 +182,10 @@ int cg_expr_stack(const IrExpr *e) {
         case EX_NEG:
         case EX_NOT:
             return cg_expr_stack(e->u.operand);
+        case EX_BITNOT: {
+            int d = cg_expr_stack(e->u.operand);
+            return d > 2 ? d : 2; /* 操作数结果上再压 iconst_m1 */
+        }
         case EX_BIN:
         case EX_CMP: {
             const IrExpr *lhs = e->kind == EX_BIN ? e->u.bin.lhs : e->u.cmp.lhs;
@@ -634,6 +639,12 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             emit_expr(e->u.operand, code, env, method);
             buf_u1(code, 0x74);
             break;
+        case EX_BITNOT:
+            /* ~x ≡ x ^ -1 */
+            emit_expr(e->u.operand, code, env, method);
+            if (env->push_int) env->push_int(env->opaque, -1, code);
+            buf_u1(code, 0x82); /* ixor */
+            break;
         case EX_NOT:
         case EX_LOGIC:
             emit_bool_value(e, code, env, method);
@@ -647,6 +658,12 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                 case OP_MUL: buf_u1(code, 0x68); break;
                 case OP_DIV: buf_u1(code, 0x6c); break;
                 case OP_REM: buf_u1(code, 0x70); break;
+                case OP_AND: buf_u1(code, 0x7e); break;
+                case OP_OR: buf_u1(code, 0x80); break;
+                case OP_XOR: buf_u1(code, 0x82); break;
+                case OP_SHL: buf_u1(code, 0x78); break;
+                case OP_SHR: buf_u1(code, 0x7a); break;
+                case OP_USHR: buf_u1(code, 0x7c); break;
                 default: break;
             }
             break;

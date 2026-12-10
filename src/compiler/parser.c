@@ -65,6 +65,15 @@ static int accept2(Parser *ps, const char *a, const char *b) {
     return 1;
 }
 
+static int accept3(Parser *ps, const char *a, const char *b, const char *c) {
+    if (!tok_is(ps, ps->pos, a) || !tok_is(ps, ps->pos + 1, b) ||
+        !tok_is(ps, ps->pos + 2, c)) {
+        return 0;
+    }
+    ps->pos += 3;
+    return 1;
+}
+
 static const Token *cur_tok(const Parser *ps) {
     int i = ps->pos < ps->n ? ps->pos : ps->n - 1;
     if (i < 0) i = 0;
@@ -437,6 +446,15 @@ static AstExpr *parse_unary(Parser *ps) {
         e->u.operand = operand;
         return e;
     }
+    if (accept(ps, "~")) {
+        AstExpr *operand = parse_unary(ps);
+        if (!operand) return NULL;
+        AstExpr *e = new_node(AST_EX_BITNOT);
+        if (!e) { fail(ps, "out of memory"); return NULL; }
+        mark_pos(e, t);
+        e->u.operand = operand;
+        return e;
+    }
     if (accept(ps, "!")) {
         AstExpr *operand = parse_unary(ps);
         if (!operand) return NULL;
@@ -506,8 +524,24 @@ static AstExpr *parse_add(Parser *ps) {
     return e;
 }
 
-static AstExpr *parse_cmp(Parser *ps) {
+static AstExpr *parse_shift(Parser *ps) {
     AstExpr *e = parse_add(ps);
+    while (!ps->failed) {
+        AstBinOp op;
+        if (accept3(ps, ">", ">", ">")) op = AST_OP_USHR;
+        else if (accept2(ps, "<", "<")) op = AST_OP_SHL;
+        else if (accept2(ps, ">", ">")) op = AST_OP_SHR;
+        else break;
+        AstExpr *rhs = parse_add(ps);
+        if (!rhs) return NULL;
+        e = make_bin(op, e, rhs);
+        if (!e) { fail(ps, "out of memory"); return NULL; }
+    }
+    return e;
+}
+
+static AstExpr *parse_cmp(Parser *ps) {
+    AstExpr *e = parse_shift(ps);
     while (!ps->failed) {
         if (cur_is(ps, "instanceof")) {
             const Token *kw = cur_tok(ps);
@@ -539,7 +573,7 @@ static AstExpr *parse_cmp(Parser *ps) {
         else if (accept(ps, "<")) op = AST_CMP_LT;
         else if (accept(ps, ">")) op = AST_CMP_GT;
         else break;
-        AstExpr *rhs = parse_add(ps);
+        AstExpr *rhs = parse_shift(ps);
         if (!rhs) return NULL;
         e = make_cmp(op, e, rhs);
         if (!e) { fail(ps, "out of memory"); return NULL; }
@@ -547,13 +581,62 @@ static AstExpr *parse_cmp(Parser *ps) {
     return e;
 }
 
-static AstExpr *parse_logic_and(Parser *ps) {
+/* 单字符 & / |，且不把 && / || 吃掉 */
+static int accept_single_amp(Parser *ps) {
+    if (!tok_is(ps, ps->pos, "&") || tok_is(ps, ps->pos + 1, "&")) return 0;
+    ps->pos++;
+    return 1;
+}
+
+static int accept_single_bar(Parser *ps) {
+    if (!tok_is(ps, ps->pos, "|") || tok_is(ps, ps->pos + 1, "|")) return 0;
+    ps->pos++;
+    return 1;
+}
+
+static AstExpr *parse_bitand(Parser *ps) {
     AstExpr *e = parse_cmp(ps);
+    while (!ps->failed) {
+        if (!accept_single_amp(ps)) break;
+        AstExpr *rhs = parse_cmp(ps);
+        if (!rhs) return NULL;
+        e = make_bin(AST_OP_AND, e, rhs);
+        if (!e) { fail(ps, "out of memory"); return NULL; }
+    }
+    return e;
+}
+
+static AstExpr *parse_bitxor(Parser *ps) {
+    AstExpr *e = parse_bitand(ps);
+    while (!ps->failed) {
+        if (!accept(ps, "^")) break;
+        AstExpr *rhs = parse_bitand(ps);
+        if (!rhs) return NULL;
+        e = make_bin(AST_OP_XOR, e, rhs);
+        if (!e) { fail(ps, "out of memory"); return NULL; }
+    }
+    return e;
+}
+
+static AstExpr *parse_bitor(Parser *ps) {
+    AstExpr *e = parse_bitxor(ps);
+    while (!ps->failed) {
+        if (!accept_single_bar(ps)) break;
+        AstExpr *rhs = parse_bitxor(ps);
+        if (!rhs) return NULL;
+        e = make_bin(AST_OP_OR, e, rhs);
+        if (!e) { fail(ps, "out of memory"); return NULL; }
+    }
+    return e;
+}
+
+static AstExpr *parse_logic_and(Parser *ps) {
+    AstExpr *e = parse_bitor(ps);
     while (!ps->failed) {
         AstLogicOp op;
         if (accept2(ps, "&", "&")) op = AST_LOGI_AND;
         else break;
-        AstExpr *rhs = parse_cmp(ps);
+        AstExpr *rhs = parse_bitor(ps);
         if (!rhs) return NULL;
         AstExpr *n = new_node(AST_EX_LOGIC);
         if (!n) { fail(ps, "out of memory"); return NULL; }

@@ -129,6 +129,12 @@ static const char *opcode_name(uint8_t op) {
         case 0x6c: return "idiv";
         case 0x70: return "irem";
         case 0x74: return "ineg";
+        case 0x78: return "ishl";
+        case 0x7a: return "ishr";
+        case 0x7c: return "iushr";
+        case 0x7e: return "iand";
+        case 0x80: return "ior";
+        case 0x82: return "ixor";
         case 0x84: return "iinc";
         case 0x99: return "ifeq";
         case 0x9a: return "ifne";

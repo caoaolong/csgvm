@@ -35,6 +35,7 @@ static const char *expr_kind_name(IrExprKind k) {
         case EX_LOCAL:        return "EX_LOCAL";
         case EX_BIN:          return "EX_BIN";
         case EX_NEG:          return "EX_NEG";
+        case EX_BITNOT:       return "EX_BITNOT";
         case EX_CMP:          return "EX_CMP";
         case EX_CALL:         return "EX_CALL";
         case EX_BOOL:         return "EX_BOOL";
@@ -81,6 +82,12 @@ static const char *bin_op_name(IrBinOp op) {
         case OP_MUL: return "*";
         case OP_DIV: return "/";
         case OP_REM: return "%";
+        case OP_AND: return "&";
+        case OP_OR: return "|";
+        case OP_XOR: return "^";
+        case OP_SHL: return "<<";
+        case OP_SHR: return ">>";
+        case OP_USHR: return ">>>";
         default:     return "?";
     }
 }
@@ -155,6 +162,7 @@ static cJSON *expr_to_json(const IrExpr *e) {
             add_expr(o, "rhs", e->u.logic.rhs);
             break;
         case EX_NEG:
+        case EX_BITNOT:
         case EX_NOT:
         case EX_ARRAY_LENGTH:
             add_expr(o, "operand", e->u.operand);

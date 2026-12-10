@@ -590,6 +590,12 @@ static int binary_int(Vm *vm, Frame *f, uint8_t op, uint32_t at) {
             }
             r = (a == INT32_MIN && b == -1) ? 0 : a % b;
             break;
+        case 0x78: /* ishl */ r = (int32_t)((uint32_t)a << (b & 0x1f)); break;
+        case 0x7a: /* ishr */ r = a >> (b & 0x1f); break;
+        case 0x7c: /* iushr */ r = (int32_t)((uint32_t)a >> (b & 0x1f)); break;
+        case 0x7e: /* iand */ r = a & b; break;
+        case 0x80: /* ior */ r = a | b; break;
+        case 0x82: /* ixor */ r = a ^ b; break;
         default: return -1;
     }
     f->stack[f->sp++] = v_int(r);
@@ -1234,6 +1240,12 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0x68: /* imul */
             case 0x6c: /* idiv */
             case 0x70: /* irem */
+            case 0x78: /* ishl */
+            case 0x7a: /* ishr */
+            case 0x7c: /* iushr */
+            case 0x7e: /* iand */
+            case 0x80: /* ior */
+            case 0x82: /* ixor */
                 if (binary_int(vm, f, op, at) != 0) return -1;
                 break;
             case 0x74: { /* ineg */
