@@ -61,17 +61,19 @@ VM 用统一的 `Value`（`int` / `long` / `ref` / `null` / `TOP`）表示槽位
 |--------|--------|------|
 | `0x2e` | iaload | 弹出下标与数组引用；越界、null、非对应数组 kind 均报错 |
 | `0x2f` | laload | `long[]`；压入类别 2（值 + TOP） |
+| `0x30` | faload | `float[]` |
 | `0x33` | baload | `byte[]`；有符号扩展为 int |
 | `0x34` | caload | `char[]`；零扩展为 int |
 | `0x35` | saload | `short[]`；有符号扩展为 int |
 | `0x32` | aaload | 仅 `String[]`；元素为空槽时压入 null |
 | `0x4f` | iastore | 同上，写入方向 |
 | `0x50` | lastore | `long[]` 写入 |
+| `0x51` | fastore | `float[]` 写入 |
 | `0x54` | bastore | 截断为 `int8` |
 | `0x55` | castore | 截断为 `uint16` |
 | `0x56` | sastore | 截断为 `int16` |
 | `0x53` | aastore | 元素必须是 String 或 null，否则报错 |
-| `0xbc` | newarray | `atype`：5=char、8=byte、9=short、10=int、11=long；负长度报错 |
+| `0xbc` | newarray | `atype`：5=char、6=float、8=byte、9=short、10=int、11=long；负长度报错 |
 | `0xbd` | anewarray | 只接受 `java/lang/String` |
 | `0xc5` | multianewarray | 矩形二维：`new T[m][n]`；常量池为 `[[I` 等；`dimensions=2` |
 | `0xbe` | arraylength | null 或非数组报错，不再压回数组引用 |
@@ -119,7 +121,7 @@ VM 用统一的 `Value`（`int` / `long` / `ref` / `null` / `TOP`）表示槽位
 | `0xae` | freturn | |
 | println | `(F)V` | |
 
-源语言：`float` 局部/参数/返回/字段；字面量须带 `f`/`F`；与 `int`/`long` 混用须显式强转。不做 `float[]`、`double`、float 拼接。
+源语言：`float` 局部/参数/返回/字段与一维 `float[]`；字面量须带 `f`/`F`；与 `int`/`long` 混用须显式强转。不做 `float[][]`、`double`、float 拼接。
 | `0x78` | ishl | 左移；移位量取低 5 位 |
 | `0x7a` | ishr | 算术右移；移位量取低 5 位 |
 | `0x7c` | iushr | 逻辑右移；移位量取低 5 位 |
@@ -394,7 +396,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 | 范围 | 说明 |
 |------|------|
-| `double` / `float[]` / `long[][]` | `d*` 族、`float[]` 的 `faload`/`fastore`/`newarray` T_FLOAT、二维 `long` 数组未做 |
+| `double` / `float[][]` / `long[][]` | `d*` 族、二维 `float`/`long` 数组未做 |
 | `0xc4` | wide：超过 255 的局部变量槽 |
 | `0xc2`、`0xc3` | monitorenter / monitorexit：synchronized |
 | `0xc8`、`0xc9` | goto_w / jsr_w：超长跳转 |

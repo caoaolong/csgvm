@@ -161,6 +161,7 @@ static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_CHAR_ARRAY: return "[C";
         case AST_TY_SHORT_ARRAY: return "[S";
         case AST_TY_LONG_ARRAY: return "[J";
+        case AST_TY_FLOAT_ARRAY: return "[F";
         case AST_TY_STRING_ARRAY: return "[Ljava/lang/String;";
         case AST_TY_INT_ARRAY2: return "[[I";
         case AST_TY_BYTE_ARRAY2: return "[[B";

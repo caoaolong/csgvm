@@ -13,6 +13,7 @@ static const char *type_name(IrType t) {
         case TY_LONG:         return "long";
         case TY_LONG_ARRAY:   return "long[]";
         case TY_FLOAT:        return "float";
+        case TY_FLOAT_ARRAY:  return "float[]";
         case TY_STRING:       return "String";
         case TY_STRING_ARRAY: return "String[]";
         case TY_INT_ARRAY:    return "int[]";

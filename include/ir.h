@@ -94,7 +94,8 @@ typedef enum {
     TY_STRING_ARRAY2,
     TY_LONG,
     TY_LONG_ARRAY,
-    TY_FLOAT
+    TY_FLOAT,
+    TY_FLOAT_ARRAY
 } IrType;
 
 /* 类别 1 占 1 槽；long（类别 2）占 2 槽 */
@@ -110,6 +111,7 @@ static inline IrType ir_element_type(IrType type) {
     if (type == TY_SHORT_ARRAY2) return TY_SHORT_ARRAY;
     if (type == TY_STRING_ARRAY2) return TY_STRING_ARRAY;
     if (type == TY_LONG_ARRAY) return TY_LONG;
+    if (type == TY_FLOAT_ARRAY) return TY_FLOAT;
     if (type == TY_INT_ARRAY || type == TY_BYTE_ARRAY || type == TY_CHAR_ARRAY ||
         type == TY_SHORT_ARRAY) {
         return TY_INT;
@@ -122,6 +124,7 @@ static inline int ir_is_array(IrType type) {
     return type == TY_INT_ARRAY || type == TY_STRING_ARRAY ||
            type == TY_BYTE_ARRAY || type == TY_CHAR_ARRAY ||
            type == TY_SHORT_ARRAY || type == TY_LONG_ARRAY ||
+           type == TY_FLOAT_ARRAY ||
            type == TY_INT_ARRAY2 ||
            type == TY_BYTE_ARRAY2 || type == TY_CHAR_ARRAY2 ||
            type == TY_SHORT_ARRAY2 || type == TY_STRING_ARRAY2;
