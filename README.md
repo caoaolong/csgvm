@@ -42,7 +42,7 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 ### 现状
 
-已有：类/继承/接口/虚分派、`long`/`float`/`double`、一维与二维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、多文件类加载雏形。
+已有：类/继承/接口/虚分派、`long`/`float`/`double`、一维与二维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩。
 
 长期可不做满：产品级 GC、JIT、模块系统、完整反射/Unsafe、全量 `java.*`、完整字节码验证器、`jsr`/`ret` 遗产路径。
 
@@ -97,11 +97,19 @@ flowchart TB
 
 #### L2 — csgv 对标 JVM（运行时）
 
-1. **类加载**：准备与解析拆开；教学版双亲委派；自研最小 `java/lang/*` 桩（不挂真实 JDK）。
-2. **执行引擎**：按方法 `max_stack`/`max_locals` 建帧；`wide`/超长跳转仅在需要跑 javac 大方法时做。
-3. **对象与数组**：进一步通用化维度/JDK 类数组（三维等）。
-4. **并发子集**：在单线程 synchronized 之上再谈多线程；不做完整 JMM。
-5. **库边界**：白名单本地/内建 + `rt/` 自研桩，不链真实 `rt.jar`。
+**L2a（已完成）— 类加载与库边界**
+
+1. **双亲委派**：Bootstrap → Application；`java/*` 只由 Bootstrap 定义，App 从不从 `-cp` 加载引导名。
+2. **生命周期**：Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；解析仍懒。
+3. **最小桩**：Bootstrap 白名单目前仅 `java/lang/Object`（合成字节码；源码文档见 `rt/bootstrap/`）。`String`/`System.out`/`println` 仍为 VM 内建特判。
+4. **库边界**：默认包异常继续 [`rt/`](rt/) 进 App classpath；不链真实 JDK / `rt.jar`。引导根：`CSG_BOOTSTRAP` 或 `build/rt/bootstrap`。
+
+**L2 后置**
+
+2. **执行引擎（L2b）**：按方法 `max_stack`/`max_locals` 建帧；`wide`/超长跳转按需。
+3. **对象与数组（L2c）**：三维等进一步通用化。
+4. **并发子集（L2d）**：单线程 synchronized 之上再谈多线程；不做完整 JMM。
+5. 异常层次迁入 `java/lang/*`、完整 `String`/`System` 类文件化。
 
 #### L3 — 现代 Java / javac 深互通
 
@@ -124,7 +132,8 @@ flowchart TB
 | 里程碑 | 主题 | 状态 |
 |--------|------|------|
 | **M1**（原 M1+M2 教学子集） | 数组协变、糖、`synchronized`、finally 永久简化 | **已完成** |
-| **M3** | 类加载像 JVM：准备+解析；最小 java.lang 桩 | 下一阶段 |
+| **L2a / M3** | 双亲委派、Prepare/Initialize、Object 桩 | **已完成** |
+| **L2b** | 按 `max_stack`/`max_locals` 建帧 | 下一阶段 |
 | **M4** | Lambda：脱糖或 indy + `LambdaMetafactory` | 待定 |
 | **M5** | 选修：generics 擦除 / record / GC 或验证器 | 待定 |
 

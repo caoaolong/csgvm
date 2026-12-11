@@ -178,12 +178,16 @@ if (-not (Test-Path -LiteralPath $CaseDir -PathType Container)) {
     throw "找不到用例目录：$CaseDir"
 }
 
-# 默认包异常层次（Throwable 等）在 rt/，先编到 build/rt，全量用例共享 classpath
+# 默认包异常层次（Throwable 等）在 rt/，先编到 build/rt，全量用例共享 App classpath。
+# Bootstrap 根 build/rt/bootstrap：java/lang/Object 由 VM 合成；目录供 CSG_BOOTSTRAP 指向。
 $RtSrc = Join-Path $Root 'rt'
 $RtDir = Join-Path $Root 'build\rt'
+$BootDir = Join-Path $RtDir 'bootstrap'
 if (Test-Path -LiteralPath $RtSrc -PathType Container) {
     if (Test-Path -LiteralPath $RtDir) { Remove-Item -LiteralPath $RtDir -Recurse -Force }
     New-Item -ItemType Directory -Path $RtDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $BootDir -Force | Out-Null
+    $env:CSG_BOOTSTRAP = $BootDir
     $rtOrder = @(
         'Throwable.java', 'Exception.java', 'RuntimeException.java',
         'ArithmeticException.java', 'NullPointerException.java',

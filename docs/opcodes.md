@@ -441,7 +441,7 @@ L0/L1 已定稿差异（ConstantValue / finally×return·break 永久简化 / �
 1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw、`synchronized`（单线程可重入）与部分内建异常；`finally` 为复制块 + `catch_type=0`，无 `jsr`；带 `finally` 时禁止 `return`/`break` 穿过（**永久简化**，见 README）。无 JNI 异常约定、无多线程 monitor。
 2. **接口与转型。** `checkcast`/`instanceof` 覆盖本单元类、`Object`/`String` 与教学子集数组（引用数组支持组件子类型协变）；覆写只按「同名 + 同参数类型」，不检查返回类型兼容。默认方法冲突只报第一对。
 3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一维/二维数组。
-4. **没有类加载的链接阶段。** `loader.c` 完成读取、解析与 `<clinit>` 初始化，但没有独立的验证 / 准备 / 解析三步，也没有双亲委派（`java/*` 一律拒绝从磁盘加载）。
+4. **类加载为教学双亲委派（L2a）。** Bootstrap → Application：`java/*` 只由 Bootstrap 定义（白名单目前仅 `java/lang/Object`，合成或 `CSG_BOOTSTRAP` 根）；App 从不从 `-cp` 加载引导名。生命周期拆成 Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；符号解析仍懒（首次用时）。无完整校验器、无真实 JDK/`rt.jar`；默认包异常桩走 App 的 `rt/`。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
 6. **常量用 `<clinit>` 而不是 `ConstantValue`。** csgc 不写该属性；csgv 亦不依赖它。javac 产物若把常量折成立即数，csgv 仍可执行；若仅靠 `ConstantValue`、无 `<clinit>` 赋值且运行期 `getstatic`，则不在当前保证范围。
 

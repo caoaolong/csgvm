@@ -24,6 +24,12 @@ enum {
     CL_VAL_DOUBLE = 6
 };
 
+/* 准备（静态默认值）与初始化（<clinit>）分阶段 */
+enum {
+    CL_PREP_NONE = 0,
+    CL_PREP_DONE = 1
+};
+
 enum {
     CL_INIT_NONE = 0,
     CL_INIT_BUSY = 1,
@@ -34,11 +40,12 @@ enum {
 struct CsgCallSite;
 
 typedef struct LoadedClass {
-    char *name;       /* 二进制名，如 Util */
+    char *name;       /* 二进制名，如 Util 或 java/lang/Object */
     ClassFile cf;
     uint8_t *bytes;   /* 原始文件缓冲，随 LoadedClass 释放 */
+    int prep_state;   /* CL_PREP_*：静态槽是否已分配默认值 */
     int init_state;   /* CL_INIT_* */
-    ClValue *statics; /* 长度 = cf.fields_count；未初始化时为 NULL */
+    ClValue *statics; /* 长度 = 静态槽数；未准备时为 NULL */
     /* 已链接的 invokedynamic 调用点，长度 = cf.cp_count；懒分配 */
     struct CsgCallSite *call_sites;
     /* 父类缓存：super_linked 置位后 super 才是「已解析」的结论
@@ -50,19 +57,26 @@ typedef struct LoadedClass {
 
 typedef struct ClassLoader ClassLoader;
 
-/* classpath 为目录列表；Windows 用 ';'，Unix 用 ':' 或 ';'。NULL/空视为 "." */
+/* classpath 为 App 目录列表；Windows 用 ';'，Unix 用 ':' 或 ';'。NULL/空视为 "."。
+   内部自动创建 Bootstrap（parent）；bootstrap_path 为 NULL 时用环境变量
+   CSG_BOOTSTRAP，再回退 build/rt/bootstrap。 */
 ClassLoader *cl_create(const char *classpath);
+ClassLoader *cl_create_with_bootstrap(const char *classpath, const char *bootstrap_path);
 void cl_free(ClassLoader *cl);
 
-/* 已加载则返回缓存；否则从 classpath 读入。失败返回 NULL（已向 stderr 报错）。
-   缓存键为 ClassFile 的 this_class 二进制名。 */
+/* 已加载则返回缓存；否则按双亲委派加载。失败返回 NULL（已向 stderr 报错）。
+   java/ 引导名只由 Bootstrap 定义；App 从不从 -cp 加载。 */
 LoadedClass *cl_load(ClassLoader *cl, const char *binary_name);
-/* 从给定 .class 路径加载并按 this_class 名缓存（入口类用）。 */
+/* 从给定 .class 路径加载并按 this_class 名缓存（入口类用，记入调用方 loader）。 */
 LoadedClass *cl_load_file(ClassLoader *cl, const char *path);
 LoadedClass *cl_find(ClassLoader *cl, const char *binary_name);
+/* 沿 parent 链查找已缓存类 */
+LoadedClass *cl_find_any(ClassLoader *cl, const char *binary_name);
 
-/* java/lang、java/io 等引导类名：不落盘加载 */
+/* java/lang、java/io 等引导类名：须由 Bootstrap 定义，App 不得从磁盘加载 */
 int cl_is_bootstrap_name(const char *binary_name);
+/* 本轮 Bootstrap 白名单：目前仅 java/lang/Object */
+int cl_is_bootstrap_whitelist(const char *binary_name);
 
 /* 在 classpath 上查找 name.class，找到则把绝对/拼接路径写入 path_buf。成功返回 0。 */
 int cl_find_class_file(const char *classpath, const char *binary_name,

@@ -1455,12 +1455,41 @@ static int push_ldc(Vm *vm, Frame *f, uint16_t idx) {
 
 static int exec_loop(Vm *vm, int min_frames);
 
+/* 准备：分配静态槽默认值；不跑 <clinit>。幂等。 */
+static int ensure_prepared(Vm *vm, LoadedClass *lc) {
+    (void)vm;
+    if (!lc) return -1;
+    if (lc->prep_state == CL_PREP_DONE) return 0;
+    if (prepare_statics(lc) != 0) return -1;
+    lc->prep_state = CL_PREP_DONE;
+    return 0;
+}
+
 static int ensure_initialized(Vm *vm, LoadedClass *lc) {
     if (!vm || !lc) return -1;
     if (lc->init_state == CL_INIT_DONE) return 0;
     if (lc->init_state == CL_INIT_BUSY) return 0; /* 再入：用默认值 */
 
-    if (prepare_statics(lc) != 0) return -1;
+    if (ensure_prepared(vm, lc) != 0) return -1;
+
+    /* JLS 12.4：先初始化直接超类（java/lang/Object 无超类） */
+    if (lc->cf.super_class != 0 && lc->cf.super_class < lc->cf.cp_count &&
+        lc->cf.cp[lc->cf.super_class].tag == 7) {
+        const char *sname = cf_utf8(&lc->cf,
+                                    lc->cf.cp[lc->cf.super_class].u.class_ref.name_index);
+        if (sname && sname[0]) {
+            if (strcmp(sname, "java/lang/Object") == 0) {
+                LoadedClass *obj = cl_load(vm->loader, "java/lang/Object");
+                if (obj && ensure_initialized(vm, obj) != 0) return -1;
+            } else if (!cl_is_bootstrap_name(sname) ||
+                       cl_is_bootstrap_whitelist(sname)) {
+                LoadedClass *sup = cl_load(vm->loader, sname);
+                if (!sup) return -1;
+                if (ensure_initialized(vm, sup) != 0) return -1;
+            }
+        }
+    }
+
     lc->init_state = CL_INIT_BUSY;
 
     const MethodInfo *clinit = cf_find_method_named(&lc->cf, "<clinit>");
@@ -2597,11 +2626,17 @@ static int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: bad invokespecial constant\n");
                     return -1;
                 }
+                /* Object.<init>：Bootstrap 有真实空方法则走通用路径；否则丢弃 this（兼容） */
                 if (strcmp(owner, "java/lang/Object") == 0 &&
                     strcmp(name, "<init>") == 0) {
-                    if (f->sp < 1) return -1;
-                    f->sp--; /* 丢弃未构造接收者 */
-                    break;
+                    LoadedClass *obj = cl_load(vm->loader, "java/lang/Object");
+                    const MethodInfo *om =
+                        obj ? cf_find_method(&obj->cf, "<init>", desc) : NULL;
+                    if (!obj || !om || !om->code) {
+                        if (f->sp < 1) return -1;
+                        f->sp--;
+                        break;
+                    }
                 }
                 LoadedClass *lc = cl_load(vm->loader, owner);
                 if (!lc) return -1;
