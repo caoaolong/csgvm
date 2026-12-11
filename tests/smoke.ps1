@@ -1,0 +1,279 @@
+﻿#Requires -Version 5.1
+<#
+    互通 smoke（L0）
+
+    轨 A：javac → csgv（缺 javac 则整轨跳过）
+    轨 B：csgc → java -Xverify:all（缺 java 则整轨跳过）
+    额外：csgc 编译 clinit_const 后，csgp -v 不得出现 ConstantValue
+
+    用法：
+        powershell -NoProfile -ExecutionPolicy Bypass -File tests/smoke.ps1
+        make smoke
+#>
+[CmdletBinding()]
+param()
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }
+
+$Root     = Split-Path -Parent $PSScriptRoot
+$SmokeDir = Join-Path $Root 'tests\smoke'
+$WorkDir  = Join-Path $Root 'build\smoke'
+$RtSrc    = Join-Path $Root 'rt'
+$RtDir    = Join-Path $Root 'build\rt'
+
+$script:Pass = 0
+$script:Fail = 0
+$script:Skip = 0
+
+function Resolve-Tool {
+    param([Parameter(Mandatory)][string]$Name)
+    foreach ($c in @((Join-Path $Root "build\$Name"), (Join-Path $Root "build\$Name.exe"))) {
+        if (Test-Path -LiteralPath $c -PathType Leaf) { return $c }
+    }
+    throw "缺少可执行文件：build\$Name（请先 make）"
+}
+
+function ConvertTo-Arg {
+    param([string]$Value)
+    if ($Value -match '[\s"]') { return '"' + ($Value -replace '"', '\"') + '"' }
+    return $Value
+}
+
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory)][string]$Exe,
+        [Parameter(Mandatory)][string[]]$ArgumentList
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = (($ArgumentList | ForEach-Object { ConvertTo-Arg $_ }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    $psi.StandardOutputEncoding = $utf8
+    $psi.StandardErrorEncoding = $utf8
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $proc.WaitForExit()
+    [pscustomobject]@{
+        ExitCode = $proc.ExitCode
+        StdOut   = $outTask.Result
+        StdErr   = $errTask.Result
+    }
+}
+
+function Get-Normalized {
+    param([AllowEmptyString()][string]$Text)
+    $t = $Text -replace "`r`n", "`n"
+    $t = $t -replace "`n+$", ""
+    return $t + "`n"
+}
+
+function Write-Ok {
+    param([string]$Name, [string]$Text)
+    $script:Pass++
+    Write-Output ('  ok   {0,-28} {1}' -f $Name, $Text)
+}
+
+function Write-Fail {
+    param([string]$Name, [string]$Reason, [string]$Detail = '')
+    $script:Fail++
+    Write-Output ('  FAIL {0,-28} {1}' -f $Name, $Reason)
+    if ($Detail) {
+        foreach ($line in ($Detail -split "`r?`n" | Select-Object -First 5)) {
+            if ($line) { Write-Output ('         ' + $line) }
+        }
+    }
+}
+
+function Write-Skip {
+    param([string]$Name, [string]$Reason)
+    $script:Skip++
+    Write-Output ('  skip {0,-28} {1}' -f $Name, $Reason)
+}
+
+function Find-Cmd {
+    param([string]$Name)
+    $c = Get-Command $Name -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    return $null
+}
+
+# 从 .java 里取「第一个 public class」或「第一个 class」名，作为主类
+function Get-MainClassName {
+    param([Parameter(Mandatory)][string]$JavaFile)
+    $text = Get-Content -LiteralPath $JavaFile -Raw -Encoding UTF8
+    if ($text -match '(?m)^\s*public\s+class\s+(\w+)') { return $Matches[1] }
+    if ($text -match '(?m)^\s*class\s+(\w+)') { return $Matches[1] }
+    return [System.IO.Path]::GetFileNameWithoutExtension($JavaFile)
+}
+
+try {
+    $csgc = Resolve-Tool 'csgc'
+    $csgv = Resolve-Tool 'csgv'
+    $csgp = Resolve-Tool 'csgp'
+}
+catch {
+    Write-Output $_.Exception.Message
+    exit 1
+}
+
+$javac = Find-Cmd 'javac'
+$java  = Find-Cmd 'java'
+
+if (-not (Test-Path -LiteralPath $SmokeDir -PathType Container)) {
+    throw "找不到 smoke 目录：$SmokeDir"
+}
+
+$cases = @(Get-ChildItem -LiteralPath $SmokeDir -File -Filter '*.java' | Sort-Object Name)
+if ($cases.Count -eq 0) { throw "smoke 目录没有 .java" }
+
+# rt 默认包异常（csgv 跑异常用例需要；smoke 正例也挂上无妨）
+if (Test-Path -LiteralPath $RtSrc -PathType Container) {
+    if (-not (Test-Path -LiteralPath $RtDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $RtDir -Force | Out-Null
+        $rtOrder = @(
+            'Throwable.java', 'Exception.java', 'RuntimeException.java',
+            'ArithmeticException.java', 'NullPointerException.java',
+            'ArrayIndexOutOfBoundsException.java', 'ClassCastException.java')
+        foreach ($name in $rtOrder) {
+            $p = Join-Path $RtSrc $name
+            if (-not (Test-Path -LiteralPath $p)) { continue }
+            $r = Invoke-Native -Exe $csgc -ArgumentList @(
+                '-cp', $RtDir, $p, '-o', (Join-Path $RtDir ([System.IO.Path]::GetFileNameWithoutExtension($name) + '.class')))
+            if ($r.ExitCode -ne 0) { throw "编译 rt/$name 失败" }
+        }
+    }
+}
+
+if (Test-Path -LiteralPath $WorkDir) { Remove-Item -LiteralPath $WorkDir -Recurse -Force }
+New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+$dirJavac = Join-Path $WorkDir 'javac'
+$dirCsgc  = Join-Path $WorkDir 'csgc'
+New-Item -ItemType Directory -Path $dirJavac, $dirCsgc -Force | Out-Null
+
+$sep = [System.IO.Path]::PathSeparator
+Write-Output "csgvm 互通 smoke`n"
+
+# ---------- 轨 A：javac → csgv ----------
+Write-Output '— javac → csgv —'
+if (-not $javac) {
+    Write-Skip 'track-javac' '未找到 javac，跳过本轨'
+}
+else {
+    foreach ($file in $cases) {
+        $name = $file.BaseName
+        $outFile = Join-Path $SmokeDir "$name.out"
+        if (-not (Test-Path -LiteralPath $outFile)) {
+            Write-Skip "javac/$name" '无 .out，跳过'
+            continue
+        }
+        $dest = Join-Path $dirJavac $name
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        $jc = Invoke-Native -Exe $javac -ArgumentList @(
+            '-encoding', 'UTF-8', '-d', $dest, $file.FullName)
+        if ($jc.ExitCode -ne 0) {
+            Write-Fail "javac/$name" 'javac 编译失败' ($jc.StdErr + $jc.StdOut)
+            continue
+        }
+        $main = Get-MainClassName $file.FullName
+        $mainClass = Join-Path $dest "$main.class"
+        if (-not (Test-Path -LiteralPath $mainClass)) {
+            Write-Fail "javac/$name" "找不到主类 class：$main"
+            continue
+        }
+        $cp = $dest
+        if (Test-Path -LiteralPath $RtDir) { $cp = "$RtDir$sep$dest" }
+        $run = Invoke-Native -Exe $csgv -ArgumentList @('-cp', $cp, $mainClass)
+        if ($run.ExitCode -ne 0) {
+            Write-Fail "javac/$name" 'csgv 运行失败' $run.StdErr
+            continue
+        }
+        $want = Get-Normalized (Get-Content -LiteralPath $outFile -Raw -Encoding UTF8)
+        $got  = Get-Normalized $run.StdOut
+        if ($want -ne $got) {
+            Write-Fail "javac/$name" '输出与期望不一致'
+            continue
+        }
+        Write-Ok "javac/$name" '输出匹配'
+    }
+}
+
+# ---------- 轨 B：csgc → java ----------
+Write-Output "`n— csgc → java —"
+if (-not $java) {
+    Write-Skip 'track-java' '未找到 java，跳过本轨'
+}
+else {
+    foreach ($file in $cases) {
+        $name = $file.BaseName
+        $outFile = Join-Path $SmokeDir "$name.out"
+        if (-not (Test-Path -LiteralPath $outFile)) {
+            Write-Skip "java/$name" '无 .out，跳过'
+            continue
+        }
+        $dest = Join-Path $dirCsgc $name
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        $main = Get-MainClassName $file.FullName
+        $outClass = Join-Path $dest "$main.class"
+        $cc = Invoke-Native -Exe $csgc -ArgumentList @(
+            '-cp', $dest, $file.FullName, '-o', $outClass)
+        if ($cc.ExitCode -ne 0) {
+            Write-Fail "java/$name" 'csgc 编译失败' $cc.StdErr
+            continue
+        }
+        # 多类源文件：csgc 可能把伴生类写到 -o 旁或 cwd；再扫一遍同目录 .java 无伴生时
+        # 本 smoke 单文件多类由 csgc 一次写出多个 class 到 -o 同目录（见 compiler 行为）
+        $run = Invoke-Native -Exe $java -ArgumentList @(
+            '-Xverify:all', '-Duser.language=en', '-Duser.country=US',
+            '-cp', $dest, $main)
+        if ($run.ExitCode -ne 0) {
+            Write-Fail "java/$name" 'java -Xverify:all 失败' ($run.StdErr + $run.StdOut)
+            continue
+        }
+        $want = Get-Normalized (Get-Content -LiteralPath $outFile -Raw -Encoding UTF8)
+        $got  = Get-Normalized $run.StdOut
+        if ($want -ne $got) {
+            Write-Fail "java/$name" '输出与期望不一致'
+            continue
+        }
+        Write-Ok "java/$name" '校验+输出匹配'
+    }
+}
+
+# ---------- ConstantValue 断言（仅 csgc 产物） ----------
+Write-Output "`n— csgc 无 ConstantValue —"
+$cvSrc = Join-Path $SmokeDir 'clinit_const.java'
+$cvDir = Join-Path $WorkDir 'cvcheck'
+New-Item -ItemType Directory -Path $cvDir -Force | Out-Null
+$cvMain = Get-MainClassName $cvSrc
+$cvClass = Join-Path $cvDir "$cvMain.class"
+$cvCompile = Invoke-Native -Exe $csgc -ArgumentList @(
+    $cvSrc, '-o', $cvClass)
+if ($cvCompile.ExitCode -ne 0) {
+    Write-Fail 'csgc/ConstantValue' '编译 clinit_const 失败' $cvCompile.StdErr
+}
+else {
+    $dump = Invoke-Native -Exe $csgp -ArgumentList @($cvClass, '-v')
+    if ($dump.ExitCode -ne 0) {
+        Write-Fail 'csgc/ConstantValue' 'csgp -v 失败' $dump.StdErr
+    }
+    elseif ($dump.StdOut -match 'ConstantValue') {
+        Write-Fail 'csgc/ConstantValue' '产物不应含 ConstantValue 属性'
+    }
+    elseif ($dump.StdOut -notmatch '<clinit>') {
+        Write-Fail 'csgc/ConstantValue' '产物应含 <clinit>'
+    }
+    else {
+        Write-Ok 'csgc/ConstantValue' '无 ConstantValue，有 <clinit>'
+    }
+}
+
+Write-Output ("`n通过 {0} 个，失败 {1} 个，跳过 {2} 个" -f $script:Pass, $script:Fail, $script:Skip)
+if ($script:Fail -gt 0) { exit 1 }
+exit 0

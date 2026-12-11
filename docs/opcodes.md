@@ -433,12 +433,14 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 ## 三、与 JVM 的语义差异
 
-1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw 与部分内建异常；`finally` 为复制块 + `catch_type=0`，无 `jsr`；无 synchronized 与 JNI 异常约定。
-2. **接口与转型语义已补齐。** `checkcast`/`instanceof` 覆盖本单元类、`String`/`Object` 与教学子集数组类型（精确匹配）；`interface`/`abstract`、默认方法、`I.super.m()`、`invokeinterface` 与默认方法冲突检查等均已落地。仍缺数组协变（如 `String[]`↔`Object[]`）、接口的 sealed/record 一类新语法。覆写判定只按「同名 + 同参数类型」；默认方法冲突只报第一对冲突的接口。
-3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一维/二维 `long[]`/`float[]`/`double[]`。
+L0 已定稿的四项（ConstantValue / finally×return·break / 覆写只比参数 / 数组无协变）以根目录 [`README.md`](../README.md)「已知语义差异」为准；下列为运行时与其它长期差异。
+
+1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw 与部分内建异常；`finally` 为复制块 + `catch_type=0`，无 `jsr`；带 `finally` 时禁止 `return`/`break` 穿过（与 Java 不同，见 README）；无 synchronized 与 JNI 异常约定。
+2. **接口与转型。** `checkcast`/`instanceof` 覆盖本单元类、`String`/`Object` 与教学子集数组（**精确匹配**，无 `String[]`↔`Object[]` 协变）；覆写只按「同名 + 同参数类型」，不检查返回类型兼容。默认方法冲突只报第一对。
+3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一维/二维数组。
 4. **没有类加载的链接阶段。** `loader.c` 完成读取、解析与 `<clinit>` 初始化，但没有独立的验证 / 准备 / 解析三步，也没有双亲委派（`java/*` 一律拒绝从磁盘加载）。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
-6. **常量用 `<clinit>` 而不是 `ConstantValue`。** javac 给 `static final` 常量写 `ConstantValue` 属性，并把使用处直接折成立即数；csgc 一律生成 `<clinit>` 里的 `putstatic`。两者语义相同（都是「类初始化时赋值一次」），但 csgc 的产物会多一次 `getstatic`，且常量在类初始化前读到的是零值。接口常量走同一条路。
+6. **常量用 `<clinit>` 而不是 `ConstantValue`。** csgc 不写该属性；csgv 亦不依赖它。javac 产物若把常量折成立即数，csgv 仍可执行；若仅靠 `ConstantValue`、无 `<clinit>` 赋值且运行期 `getstatic`，则不在当前保证范围。
 
 ## 四、运行时限制
 
