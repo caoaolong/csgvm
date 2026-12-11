@@ -23,7 +23,7 @@
 | **enum** | 自包含 `final class` + `values`/`$ordinal`/`$name` 最小集；**不**继承 `java/lang/Enum` | 完整 JLS enum 挂 `Enum` 父类 | 半步实现；见 `enum_basic` |
 | **synchronized** | 单线程可重入（对象/类持有计数）；无多线程、无 `wait`/`notify` | 完整管程与 JMM | `sync_block` / `sync_reenter` / `sync_throw` |
 
-**数组协变（L1 已支持）：** `Object[]`、本单元 `T[]`/`T[][]`、`String[]`→`Object[]` 等；`instanceof`/`checkcast`/`aastore` 按组件子类型检查。三维与任意 JDK 类数组仍不做。
+**数组协变（L1 已支持）：** `Object[]`、本单元 `T[]`/`T[][]`/`T[][][]`、`String[]`→`Object[]` 等；`instanceof`/`checkcast`/`aastore` 按组件子类型检查。四维与任意 JDK 类数组仍不做。
 
 **覆写缺口说明：** 当前可能接受 Java 会拒绝的「同参、返回类型不兼容」声明；不新增「非法却通过」的绿测，以免误导。
 
@@ -42,7 +42,7 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 ### 现状
 
-已有：类/继承/接口/虚分派、`long`/`float`/`double`、一维与二维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩。
+已有：类/继承/接口/虚分派、`long`/`float`/`double`、一至三维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩。
 
 长期可不做满：产品级 GC、JIT、模块系统、完整反射/Unsafe、全量 `java.*`、完整字节码验证器、`jsr`/`ret` 遗产路径。
 
@@ -104,10 +104,15 @@ flowchart TB
 3. **最小桩**：Bootstrap 白名单目前仅 `java/lang/Object`（合成字节码；源码文档见 `rt/bootstrap/`）。`String`/`System.out`/`println` 仍为 VM 内建特判。
 4. **库边界**：默认包异常继续 [`rt/`](rt/) 进 App classpath；不链真实 JDK / `rt.jar`。引导根：`CSG_BOOTSTRAP` 或 `build/rt/bootstrap`。
 
+**L2b（已完成）— 按方法建帧**
+
+- 每帧操作数栈 / 局部变量表按 Code 属性的 `max_stack` / `max_locals` 动态分配（不再固定 256）。
+- 退帧释放槽位；顺带修正 csgc 对 `long[]`/`double[]` 元素与 varargs 打包的 `max_stack` 估算。
+- `wide` / 超长跳转仍后置。
+
 **L2 后置**
 
-2. **执行引擎（L2b）**：按方法 `max_stack`/`max_locals` 建帧；`wide`/超长跳转按需。
-3. **对象与数组（L2c）**：三维等进一步通用化。
+3. **对象与数组（L2c，已完成）**：三维矩形/锯齿数组（`multianewarray` dims≤3）。
 4. **并发子集（L2d）**：单线程 synchronized 之上再谈多线程；不做完整 JMM。
 5. 异常层次迁入 `java/lang/*`、完整 `String`/`System` 类文件化。
 
@@ -133,7 +138,8 @@ flowchart TB
 |--------|------|------|
 | **M1**（原 M1+M2 教学子集） | 数组协变、糖、`synchronized`、finally 永久简化 | **已完成** |
 | **L2a / M3** | 双亲委派、Prepare/Initialize、Object 桩 | **已完成** |
-| **L2b** | 按 `max_stack`/`max_locals` 建帧 | 下一阶段 |
+| **L2b** | 按 `max_stack`/`max_locals` 建帧 | **已完成** |
+| **L2c** | 三维数组（矩形+锯齿，`multianewarray`≤3） | **已完成** |
 | **M4** | Lambda：脱糖或 indy + `LambdaMetafactory` | 待定 |
 | **M5** | 选修：generics 擦除 / record / GC 或验证器 | 待定 |
 

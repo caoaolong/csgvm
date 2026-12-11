@@ -124,6 +124,24 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
         case EX_LOCAL:
             return e->local_type;   /* 解析期已确定 */
         case EX_NEW_ARRAY:
+            if (e->u.new_array.dims >= 3) {
+                switch (e->u.new_array.elem_type) {
+                    case TY_INT: return TY_INT_ARRAY3;
+                    case TY_LONG: return TY_LONG_ARRAY3;
+                    case TY_FLOAT: return TY_FLOAT_ARRAY3;
+                    case TY_DOUBLE: return TY_DOUBLE_ARRAY3;
+                    case TY_BYTE: return TY_BYTE_ARRAY3;
+                    case TY_CHAR: return TY_CHAR_ARRAY3;
+                    case TY_SHORT: return TY_SHORT_ARRAY3;
+                    case TY_STRING: return TY_STRING_ARRAY3;
+                    case TY_OBJECT:
+                        if (e->u.new_array.elem_cls &&
+                            strcmp(e->u.new_array.elem_cls, "java/lang/String") == 0)
+                            return TY_STRING_ARRAY3;
+                        return TY_REF_ARRAY3;
+                    default: return TY_STRING_ARRAY3;
+                }
+            }
             if (e->u.new_array.dims >= 2) {
                 switch (e->u.new_array.elem_type) {
                     case TY_INT: return TY_INT_ARRAY2;
@@ -174,6 +192,22 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     if (*p == 'F') return TY_FLOAT;
                     if (*p == 'D') return TY_DOUBLE;
                     if (*p == 'Z') return TY_BOOL;
+                    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'I')
+                        return TY_INT_ARRAY3;
+                    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'B')
+                        return TY_BYTE_ARRAY3;
+                    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'C')
+                        return TY_CHAR_ARRAY3;
+                    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'S')
+                        return TY_SHORT_ARRAY3;
+                    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'J')
+                        return TY_LONG_ARRAY3;
+                    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'F')
+                        return TY_FLOAT_ARRAY3;
+                    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'D')
+                        return TY_DOUBLE_ARRAY3;
+                    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'L')
+                        return TY_STRING_ARRAY3;
                     if (*p == '[' && p[1] == '[' && p[2] == 'I') return TY_INT_ARRAY2;
                     if (*p == '[' && p[1] == '[' && p[2] == 'B') return TY_BYTE_ARRAY2;
                     if (*p == '[' && p[1] == '[' && p[2] == 'C') return TY_CHAR_ARRAY2;
@@ -262,8 +296,17 @@ static const char *field_desc(const IrProgram *program, IrType type) {
         case TY_CHAR_ARRAY2: return "[[C";
         case TY_SHORT_ARRAY2: return "[[S";
         case TY_STRING_ARRAY2: return "[[Ljava/lang/String;";
+        case TY_INT_ARRAY3: return "[[[I";
+        case TY_LONG_ARRAY3: return "[[[J";
+        case TY_FLOAT_ARRAY3: return "[[[F";
+        case TY_DOUBLE_ARRAY3: return "[[[D";
+        case TY_BYTE_ARRAY3: return "[[[B";
+        case TY_CHAR_ARRAY3: return "[[[C";
+        case TY_SHORT_ARRAY3: return "[[[S";
+        case TY_STRING_ARRAY3: return "[[[Ljava/lang/String;";
         case TY_REF_ARRAY: return "[Ljava/lang/Object;";
         case TY_REF_ARRAY2: return "[[Ljava/lang/Object;";
+        case TY_REF_ARRAY3: return "[[[Ljava/lang/Object;";
         case TY_OBJECT: {
             static char buf[128];
             if (!program || !program->class_name) return "Ljava/lang/Object;";
@@ -272,6 +315,19 @@ static const char *field_desc(const IrProgram *program, IrType type) {
         }
         default: return "I";
     }
+}
+
+/* 数组元素在操作数栈上的槽宽（long/double 元素为 2） */
+static int array_element_slots(IrType arr_ty) {
+    if (arr_ty == TY_LONG_ARRAY || arr_ty == TY_DOUBLE_ARRAY) return 2;
+    return 1;
+}
+
+static IrType array_expr_type(const IrExpr *arr) {
+    if (!arr) return TY_VOID;
+    if (arr->kind == EX_LOCAL) return arr->local_type;
+    if (arr->kind == EX_STATIC || arr->kind == EX_FIELD) return arr->u.field.type;
+    return TY_VOID;
 }
 
 /* 无 program 时粗算表达式结果槽宽（类别 2 = 2） */
@@ -286,6 +342,8 @@ static int rough_result_slots(const IrExpr *e) {
         case EX_STATIC:
         case EX_FIELD:
             return ir_type_slots(e->u.field.type);
+        case EX_ARRAY_LOAD:
+            return array_element_slots(array_expr_type(e->u.at.array));
         case EX_NEG:
             return rough_result_slots(e->u.operand);
         case EX_BIN:
@@ -356,11 +414,30 @@ int cg_expr_stack(const IrExpr *e) {
         case EX_CALL: {
             int max = e->u.call.receiver ? cg_expr_stack(e->u.call.receiver) : 0;
             int used = e->u.call.receiver ? 1 : 0;
-            for (int i = 0; i < e->u.call.arg_count; i++) {
-                int depth = used + cg_expr_stack(e->u.call.args[i]);
-                if (depth > 255) depth = 255;
-                if (depth > max) max = depth;
-                used += rough_result_slots(e->u.call.args[i]);
+            int pack = e->u.call.varargs_pack_from;
+            if (pack < 0) {
+                for (int i = 0; i < e->u.call.arg_count; i++) {
+                    int depth = used + cg_expr_stack(e->u.call.args[i]);
+                    if (depth > 255) depth = 255;
+                    if (depth > max) max = depth;
+                    used += rough_result_slots(e->u.call.args[i]);
+                }
+            } else {
+                for (int i = 0; i < pack && i < e->u.call.arg_count; i++) {
+                    int depth = used + cg_expr_stack(e->u.call.args[i]);
+                    if (depth > 255) depth = 255;
+                    if (depth > max) max = depth;
+                    used += rough_result_slots(e->u.call.args[i]);
+                }
+                /* iconst + newarray：峰值 used+1；随后 array 留在栈上 */
+                if (used + 1 > max) max = used + 1;
+                used += 1;
+                for (int i = pack; i < e->u.call.arg_count; i++) {
+                    /* dup + index + value：array 已在栈上 */
+                    int depth = used + 2 + cg_expr_stack(e->u.call.args[i]);
+                    if (depth > 255) depth = 255;
+                    if (depth > max) max = depth;
+                }
             }
             int ret = rough_result_slots(e);
             if (ret > max) max = ret;
@@ -390,20 +467,19 @@ int cg_expr_stack(const IrExpr *e) {
             if (!e->u.new_array.size2) return d1;
             int d2 = cg_expr_stack(e->u.new_array.size2);
             int nested = d2 > 254 ? 255 : d2 + 1;
-            return d1 > nested ? d1 : nested;
+            int max = d1 > nested ? d1 : nested;
+            if (!e->u.new_array.size3) return max;
+            int d3 = cg_expr_stack(e->u.new_array.size3);
+            int nested3 = d3 > 253 ? 255 : d3 + 2;
+            return max > nested3 ? max : nested3;
         }
         case EX_ARRAY_LOAD: {
             int base = cg_expr_stack(e->u.at.array);
             int nested = base + cg_expr_stack(e->u.at.index);
             if (nested > 255) nested = 255;
             int out = nested > base ? nested : base;
-            /* long[]/double[] 元素结果占 2 槽 */
-            if (e->u.at.array && e->u.at.array->kind == EX_LOCAL &&
-                (e->u.at.array->local_type == TY_LONG_ARRAY ||
-                 e->u.at.array->local_type == TY_DOUBLE_ARRAY) &&
-                out < 2) {
-                out = 2;
-            }
+            int elem = array_element_slots(array_expr_type(e->u.at.array));
+            if (elem > out) out = elem;
             return out;
         }
         case EX_ARRAY_LENGTH:
@@ -433,9 +509,13 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
             int with_index = base + cg_expr_stack(s->index);
             int cur = with_index;
             if (s->index2) {
-                /* aaload 后栈上剩行引用，再压 index2 */
+                /* aaload 后栈上剩行引用，再压 index2 / index3 */
                 int with_i2 = 1 + cg_expr_stack(s->index2);
                 if (with_i2 > cur) cur = with_i2;
+                if (s->index3) {
+                    int with_i3 = 1 + cg_expr_stack(s->index3);
+                    if (with_i3 > cur) cur = with_i3;
+                }
                 cur = cur + cg_expr_stack(s->expr); /* 粗略上界 */
             } else {
                 cur = with_index + cg_expr_stack(s->expr);
@@ -1119,7 +1199,13 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                 emit_expr(e->u.new_array.size2, code, env, method);
                 alloc_dims = 2;
             }
-            int rank = e->u.new_array.dims >= 2 ? 2 : 1;
+            if (e->u.new_array.size3) {
+                emit_expr(e->u.new_array.size3, code, env, method);
+                alloc_dims = 3;
+            }
+            int rank = e->u.new_array.dims;
+            if (rank < 1) rank = 1;
+            if (rank > 3) rank = 3;
             env->new_array(env->opaque, code, e->u.new_array.elem_type,
                            e->u.new_array.elem_cls, alloc_dims, rank);
             break;
@@ -1586,10 +1672,15 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             emit_expr(s->index, code, env, method);
             IrType store_arr = arr;
             if (s->index2) {
-                /* a[i][j] = v：先 aaload 取出行 */
+                /* a[i][j] = v / a[i][j][k] = v：先 aaload 取出子数组 */
                 buf_u1(code, 0x32);
                 emit_expr(s->index2, code, env, method);
                 store_arr = ir_element_type(arr);
+                if (s->index3) {
+                    buf_u1(code, 0x32);
+                    emit_expr(s->index3, code, env, method);
+                    store_arr = ir_element_type(store_arr);
+                }
             }
             emit_expr(s->expr, code, env, method);
             uint8_t op = 0x53; /* aastore */

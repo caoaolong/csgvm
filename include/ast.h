@@ -57,7 +57,16 @@ typedef enum {
     AST_TY_DOUBLE_ARRAY2,
     /* 引用数组：cls 为组件类二进制名（java/lang/Object、Foo、java/lang/String） */
     AST_TY_REF_ARRAY,
-    AST_TY_REF_ARRAY2
+    AST_TY_REF_ARRAY2,
+    AST_TY_INT_ARRAY3,
+    AST_TY_BYTE_ARRAY3,
+    AST_TY_CHAR_ARRAY3,
+    AST_TY_SHORT_ARRAY3,
+    AST_TY_STRING_ARRAY3,
+    AST_TY_LONG_ARRAY3,
+    AST_TY_FLOAT_ARRAY3,
+    AST_TY_DOUBLE_ARRAY3,
+    AST_TY_REF_ARRAY3
 } AstType;
 
 /* 源码级类型：种类 + 类名。
@@ -83,9 +92,12 @@ static inline AstTypeRef ast_ty_object(const char *cls) {
     return t;
 }
 
+/* 第二参：历史 dims2（0=一维、1=二维）；传 3 表示三维 */
 static inline AstTypeRef ast_ty_ref_array(const char *comp_cls, int dims2) {
     AstTypeRef t;
-    t.kind = dims2 ? AST_TY_REF_ARRAY2 : AST_TY_REF_ARRAY;
+    if (dims2 >= 3) t.kind = AST_TY_REF_ARRAY3;
+    else if (dims2) t.kind = AST_TY_REF_ARRAY2;
+    else t.kind = AST_TY_REF_ARRAY;
     t.cls = comp_cls;
     return t;
 }
@@ -100,11 +112,25 @@ static inline int ast_ty_is_array(AstTypeRef t) {
            t.kind == AST_TY_SHORT_ARRAY2 || t.kind == AST_TY_STRING_ARRAY2 ||
            t.kind == AST_TY_LONG_ARRAY2 || t.kind == AST_TY_FLOAT_ARRAY2 ||
            t.kind == AST_TY_DOUBLE_ARRAY2 ||
-           t.kind == AST_TY_REF_ARRAY || t.kind == AST_TY_REF_ARRAY2;
+           t.kind == AST_TY_REF_ARRAY || t.kind == AST_TY_REF_ARRAY2 ||
+           t.kind == AST_TY_INT_ARRAY3 ||
+           t.kind == AST_TY_BYTE_ARRAY3 || t.kind == AST_TY_CHAR_ARRAY3 ||
+           t.kind == AST_TY_SHORT_ARRAY3 || t.kind == AST_TY_STRING_ARRAY3 ||
+           t.kind == AST_TY_LONG_ARRAY3 || t.kind == AST_TY_FLOAT_ARRAY3 ||
+           t.kind == AST_TY_DOUBLE_ARRAY3 || t.kind == AST_TY_REF_ARRAY3;
 }
 
-/* 数组的元素类型；二维外层元素是一维数组；窄整数一维元素视为 int；非数组返回 VOID */
+/* 数组的元素类型；高维外层剥一层；窄整数一维元素视为 int；非数组返回 VOID */
 static inline AstTypeRef ast_ty_element(AstTypeRef t) {
+    if (t.kind == AST_TY_INT_ARRAY3) return ast_ty_builtin(AST_TY_INT_ARRAY2);
+    if (t.kind == AST_TY_BYTE_ARRAY3) return ast_ty_builtin(AST_TY_BYTE_ARRAY2);
+    if (t.kind == AST_TY_CHAR_ARRAY3) return ast_ty_builtin(AST_TY_CHAR_ARRAY2);
+    if (t.kind == AST_TY_SHORT_ARRAY3) return ast_ty_builtin(AST_TY_SHORT_ARRAY2);
+    if (t.kind == AST_TY_STRING_ARRAY3) return ast_ty_builtin(AST_TY_STRING_ARRAY2);
+    if (t.kind == AST_TY_LONG_ARRAY3) return ast_ty_builtin(AST_TY_LONG_ARRAY2);
+    if (t.kind == AST_TY_FLOAT_ARRAY3) return ast_ty_builtin(AST_TY_FLOAT_ARRAY2);
+    if (t.kind == AST_TY_DOUBLE_ARRAY3) return ast_ty_builtin(AST_TY_DOUBLE_ARRAY2);
+    if (t.kind == AST_TY_REF_ARRAY3) return ast_ty_ref_array(t.cls, 1);
     if (t.kind == AST_TY_INT_ARRAY2) return ast_ty_builtin(AST_TY_INT_ARRAY);
     if (t.kind == AST_TY_BYTE_ARRAY2) return ast_ty_builtin(AST_TY_BYTE_ARRAY);
     if (t.kind == AST_TY_CHAR_ARRAY2) return ast_ty_builtin(AST_TY_CHAR_ARRAY);
@@ -226,8 +252,9 @@ struct AstExpr {
         struct {
             AstTypeRef elem_type;
             AstExpr *size;
-            AstExpr *size2; /* 矩形 new T[m][n] 的第二维；锯齿 new T[m][] 为 NULL */
-            int dims;       /* 结果数组维度：1 或 2（含锯齿） */
+            AstExpr *size2; /* 矩形第二维；锯齿 new T[m][] / new T[m][][] 对应维为 NULL */
+            AstExpr *size3; /* 矩形第三维；不足三维或该维锯齿为 NULL */
+            int dims;       /* 结果数组维度：1..3（含锯齿） */
         } new_array;
         struct {
             char *cls;        /* 被实例化的类 */
@@ -300,6 +327,7 @@ struct AstStmt {
     AstExpr *expr;        /* 右值 / 条件 / return / print / call */
     AstExpr *index;       /* ARRAY_STORE 下标 */
     AstExpr *index2;      /* ARRAY_STORE：a[i][j]=v 的第二维；NULL 表示一维 */
+    AstExpr *index3;      /* ARRAY_STORE：a[i][j][k]=v 的第三维；NULL 表示不足三维 */
     AstExpr *object;      /* FIELD_STORE 接收者 */
     /* AST_ST_CTOR_CALL：super(...) 或 this(...) */
     int is_super;         /* 1=super(...)，0=this(...) */

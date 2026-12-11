@@ -302,9 +302,13 @@ static int ty_same(AstTypeRef a, AstTypeRef b) {
         b.cls && strcmp(b.cls, "java/lang/String") == 0) return 1;
     if (b.kind == AST_TY_STRING_ARRAY2 && a.kind == AST_TY_REF_ARRAY2 &&
         a.cls && strcmp(a.cls, "java/lang/String") == 0) return 1;
+    if (a.kind == AST_TY_STRING_ARRAY3 && b.kind == AST_TY_REF_ARRAY3 &&
+        b.cls && strcmp(b.cls, "java/lang/String") == 0) return 1;
+    if (b.kind == AST_TY_STRING_ARRAY3 && a.kind == AST_TY_REF_ARRAY3 &&
+        a.cls && strcmp(a.cls, "java/lang/String") == 0) return 1;
     if (a.kind != b.kind) return 0;
     if (a.kind == AST_TY_OBJECT || a.kind == AST_TY_REF_ARRAY ||
-        a.kind == AST_TY_REF_ARRAY2) {
+        a.kind == AST_TY_REF_ARRAY2 || a.kind == AST_TY_REF_ARRAY3) {
         if (!a.cls || !b.cls) return 0;
         return strcmp(a.cls, b.cls) == 0;
     }
@@ -328,6 +332,10 @@ static int is_ref_array2(AstTypeRef t) {
     return t.kind == AST_TY_REF_ARRAY2 || t.kind == AST_TY_STRING_ARRAY2;
 }
 
+static int is_ref_array3(AstTypeRef t) {
+    return t.kind == AST_TY_REF_ARRAY3 || t.kind == AST_TY_STRING_ARRAY3;
+}
+
 static AstTypeRef ref_array1_elem(AstTypeRef t) {
     if (t.kind == AST_TY_STRING_ARRAY) return ast_ty_builtin(AST_TY_STRING);
     if (t.kind == AST_TY_REF_ARRAY) {
@@ -341,6 +349,12 @@ static AstTypeRef ref_array1_elem(AstTypeRef t) {
 static AstTypeRef ref_array2_elem(AstTypeRef t) {
     if (t.kind == AST_TY_STRING_ARRAY2) return ast_ty_builtin(AST_TY_STRING_ARRAY);
     if (t.kind == AST_TY_REF_ARRAY2) return ast_ty_ref_array(t.cls, 0);
+    return ast_ty_builtin(AST_TY_VOID);
+}
+
+static AstTypeRef ref_array3_elem(AstTypeRef t) {
+    if (t.kind == AST_TY_STRING_ARRAY3) return ast_ty_builtin(AST_TY_STRING_ARRAY2);
+    if (t.kind == AST_TY_REF_ARRAY3) return ast_ty_ref_array(t.cls, 1);
     return ast_ty_builtin(AST_TY_VOID);
 }
 
@@ -383,12 +397,32 @@ static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     if (is_ref_array2(dst) && is_ref_array2(src)) {
         return ty_assignable(S, ref_array2_elem(dst), ref_array2_elem(src));
     }
+    if (is_ref_array3(dst) && is_ref_array3(src)) {
+        return ty_assignable(S, ref_array3_elem(dst), ref_array3_elem(src));
+    }
     return 0;
 }
 
-/* 数组二进制名（[I / [LFoo; / [[Ljava/lang/String; 等）→ AstTypeRef */
+/* 数组二进制名（[I / [LFoo; / [[Ljava/lang/String; / [[[I 等）→ AstTypeRef */
 static AstTypeRef ast_ty_from_array_binary(Sema *S, const char *bin) {
     if (!bin || bin[0] != '[') return ast_ty_builtin(AST_TY_VOID);
+    if (bin[1] == '[' && bin[2] == '[' && bin[3] == 'I' && !bin[4])
+        return ast_ty_builtin(AST_TY_INT_ARRAY3);
+    if (bin[1] == '[' && bin[2] == '[' && bin[3] == 'J' && !bin[4])
+        return ast_ty_builtin(AST_TY_LONG_ARRAY3);
+    if (bin[1] == '[' && bin[2] == '[' && bin[3] == 'F' && !bin[4])
+        return ast_ty_builtin(AST_TY_FLOAT_ARRAY3);
+    if (bin[1] == '[' && bin[2] == '[' && bin[3] == 'D' && !bin[4])
+        return ast_ty_builtin(AST_TY_DOUBLE_ARRAY3);
+    if (bin[1] == '[' && bin[2] == '[' && bin[3] == 'B' && !bin[4])
+        return ast_ty_builtin(AST_TY_BYTE_ARRAY3);
+    if (bin[1] == '[' && bin[2] == '[' && bin[3] == 'C' && !bin[4])
+        return ast_ty_builtin(AST_TY_CHAR_ARRAY3);
+    if (bin[1] == '[' && bin[2] == '[' && bin[3] == 'S' && !bin[4])
+        return ast_ty_builtin(AST_TY_SHORT_ARRAY3);
+    if (bin[1] == '[' && bin[2] == '[' &&
+        strncmp(bin + 3, "Ljava/lang/String;", 18) == 0 && !bin[21])
+        return ast_ty_builtin(AST_TY_STRING_ARRAY3);
     if (bin[1] == '[' && bin[2] == 'I' && !bin[3]) return ast_ty_builtin(AST_TY_INT_ARRAY2);
     if (bin[1] == '[' && bin[2] == 'J' && !bin[3]) return ast_ty_builtin(AST_TY_LONG_ARRAY2);
     if (bin[1] == '[' && bin[2] == 'F' && !bin[3]) return ast_ty_builtin(AST_TY_FLOAT_ARRAY2);
@@ -407,10 +441,11 @@ static AstTypeRef ast_ty_from_array_binary(Sema *S, const char *bin) {
     if (bin[1] == 'S' && !bin[2]) return ast_ty_builtin(AST_TY_SHORT_ARRAY);
     if (strncmp(bin, "[Ljava/lang/String;", 19) == 0 && !bin[19])
         return ast_ty_builtin(AST_TY_STRING_ARRAY);
-    /* [LName; 或 [[LName; */
-    int dims2 = 0;
+    /* [LName; / [[LName; / [[[LName; */
+    int dims = 1;
     const char *p = bin + 1;
-    if (*p == '[') { dims2 = 1; p++; }
+    while (*p == '[') { dims++; p++; }
+    if (dims > 3) return ast_ty_builtin(AST_TY_VOID);
     if (*p == 'L') {
         const char *end = strchr(p, ';');
         if (end && end > p + 1) {
@@ -421,9 +456,12 @@ static AstTypeRef ast_ty_from_array_binary(Sema *S, const char *bin) {
             name[n] = 0;
             const char *interned = S ? sema_intern(S, name) : NULL;
             if (!interned) return ast_ty_builtin(AST_TY_VOID);
-            if (strcmp(interned, "java/lang/String") == 0)
-                return ast_ty_builtin(dims2 ? AST_TY_STRING_ARRAY2 : AST_TY_STRING_ARRAY);
-            return ast_ty_ref_array(interned, dims2);
+            if (strcmp(interned, "java/lang/String") == 0) {
+                if (dims >= 3) return ast_ty_builtin(AST_TY_STRING_ARRAY3);
+                if (dims >= 2) return ast_ty_builtin(AST_TY_STRING_ARRAY2);
+                return ast_ty_builtin(AST_TY_STRING_ARRAY);
+            }
+            return ast_ty_ref_array(interned, dims >= 3 ? 3 : (dims >= 2 ? 1 : 0));
         }
     }
     return ast_ty_builtin(AST_TY_VOID);
@@ -503,6 +541,14 @@ static const char *ty_desc(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_LONG_ARRAY2: return "[[J";
         case AST_TY_FLOAT_ARRAY2: return "[[F";
         case AST_TY_DOUBLE_ARRAY2: return "[[D";
+        case AST_TY_INT_ARRAY3: return "[[[I";
+        case AST_TY_BYTE_ARRAY3: return "[[[B";
+        case AST_TY_CHAR_ARRAY3: return "[[[C";
+        case AST_TY_SHORT_ARRAY3: return "[[[S";
+        case AST_TY_STRING_ARRAY3: return "[[[Ljava/lang/String;";
+        case AST_TY_LONG_ARRAY3: return "[[[J";
+        case AST_TY_FLOAT_ARRAY3: return "[[[F";
+        case AST_TY_DOUBLE_ARRAY3: return "[[[D";
         case AST_TY_REF_ARRAY:
             if (!t.cls) return "[Ljava/lang/Object;";
             snprintf(buf, cap, "[L%s;", t.cls);
@@ -510,6 +556,10 @@ static const char *ty_desc(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_REF_ARRAY2:
             if (!t.cls) return "[[Ljava/lang/Object;";
             snprintf(buf, cap, "[[L%s;", t.cls);
+            return buf;
+        case AST_TY_REF_ARRAY3:
+            if (!t.cls) return "[[[Ljava/lang/Object;";
+            snprintf(buf, cap, "[[[L%s;", t.cls);
             return buf;
         case AST_TY_OBJECT:
             if (!t.cls) return "Ljava/lang/Object;";
@@ -882,8 +932,17 @@ static const char *ty_display(AstTypeRef t) {
         case AST_TY_LONG_ARRAY2: return "long[][]";
         case AST_TY_FLOAT_ARRAY2: return "float[][]";
         case AST_TY_DOUBLE_ARRAY2: return "double[][]";
+        case AST_TY_INT_ARRAY3: return "int[][][]";
+        case AST_TY_BYTE_ARRAY3: return "byte[][][]";
+        case AST_TY_CHAR_ARRAY3: return "char[][][]";
+        case AST_TY_SHORT_ARRAY3: return "short[][][]";
+        case AST_TY_STRING_ARRAY3: return "String[][][]";
+        case AST_TY_LONG_ARRAY3: return "long[][][]";
+        case AST_TY_FLOAT_ARRAY3: return "float[][][]";
+        case AST_TY_DOUBLE_ARRAY3: return "double[][][]";
         case AST_TY_REF_ARRAY: return t.cls ? t.cls : "Object[]"; /* 显示用组件名+[] 见下 */
         case AST_TY_REF_ARRAY2: return t.cls ? t.cls : "Object[][]";
+        case AST_TY_REF_ARRAY3: return t.cls ? t.cls : "Object[][][]";
         case AST_TY_OBJECT: return t.cls ? t.cls : "Object";
         case AST_TY_VOID: default: return "void";
     }
@@ -1329,6 +1388,22 @@ static AstTypeRef ty_from_desc(Sema *S, const char *desc) {
     if (*p == 'F') return ast_ty_builtin(AST_TY_FLOAT);
     if (*p == 'D') return ast_ty_builtin(AST_TY_DOUBLE);
     if (*p == 'Z') return ast_ty_builtin(AST_TY_BOOL);
+    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'I')
+        return ast_ty_builtin(AST_TY_INT_ARRAY3);
+    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'B')
+        return ast_ty_builtin(AST_TY_BYTE_ARRAY3);
+    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'C')
+        return ast_ty_builtin(AST_TY_CHAR_ARRAY3);
+    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'S')
+        return ast_ty_builtin(AST_TY_SHORT_ARRAY3);
+    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'J')
+        return ast_ty_builtin(AST_TY_LONG_ARRAY3);
+    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'F')
+        return ast_ty_builtin(AST_TY_FLOAT_ARRAY3);
+    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'D')
+        return ast_ty_builtin(AST_TY_DOUBLE_ARRAY3);
+    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'L')
+        return ast_ty_builtin(AST_TY_STRING_ARRAY3);
     if (*p == '[' && p[1] == '[' && p[2] == 'I') return ast_ty_builtin(AST_TY_INT_ARRAY2);
     if (*p == '[' && p[1] == '[' && p[2] == 'B') return ast_ty_builtin(AST_TY_BYTE_ARRAY2);
     if (*p == '[' && p[1] == '[' && p[2] == 'C') return ast_ty_builtin(AST_TY_CHAR_ARRAY2);
@@ -1695,42 +1770,61 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             if (resolve_expr(S, e->u.new_array.size) != 0) return -1;
             if (e->u.new_array.size2 &&
                 resolve_expr(S, e->u.new_array.size2) != 0) return -1;
+            if (e->u.new_array.size3 &&
+                resolve_expr(S, e->u.new_array.size3) != 0) return -1;
             /* 结果类型与 type_of 对齐，供后续字段/调用解析 */
             {
-                int is2 = e->u.new_array.dims >= 2;
+                int d = e->u.new_array.dims;
                 switch (e->u.new_array.elem_type.kind) {
                     case AST_TY_INT:
-                        e->ty = ast_ty_builtin(is2 ? AST_TY_INT_ARRAY2 : AST_TY_INT_ARRAY);
+                        e->ty = ast_ty_builtin(d >= 3 ? AST_TY_INT_ARRAY3
+                                                      : (d >= 2 ? AST_TY_INT_ARRAY2
+                                                                : AST_TY_INT_ARRAY));
                         break;
                     case AST_TY_LONG:
-                        e->ty = ast_ty_builtin(is2 ? AST_TY_LONG_ARRAY2 : AST_TY_LONG_ARRAY);
+                        e->ty = ast_ty_builtin(d >= 3 ? AST_TY_LONG_ARRAY3
+                                                      : (d >= 2 ? AST_TY_LONG_ARRAY2
+                                                                : AST_TY_LONG_ARRAY));
                         break;
                     case AST_TY_FLOAT:
-                        e->ty = ast_ty_builtin(is2 ? AST_TY_FLOAT_ARRAY2 : AST_TY_FLOAT_ARRAY);
+                        e->ty = ast_ty_builtin(d >= 3 ? AST_TY_FLOAT_ARRAY3
+                                                      : (d >= 2 ? AST_TY_FLOAT_ARRAY2
+                                                                : AST_TY_FLOAT_ARRAY));
                         break;
                     case AST_TY_DOUBLE:
-                        e->ty = ast_ty_builtin(is2 ? AST_TY_DOUBLE_ARRAY2 : AST_TY_DOUBLE_ARRAY);
+                        e->ty = ast_ty_builtin(d >= 3 ? AST_TY_DOUBLE_ARRAY3
+                                                      : (d >= 2 ? AST_TY_DOUBLE_ARRAY2
+                                                                : AST_TY_DOUBLE_ARRAY));
                         break;
                     case AST_TY_BYTE:
-                        e->ty = ast_ty_builtin(is2 ? AST_TY_BYTE_ARRAY2 : AST_TY_BYTE_ARRAY);
+                        e->ty = ast_ty_builtin(d >= 3 ? AST_TY_BYTE_ARRAY3
+                                                      : (d >= 2 ? AST_TY_BYTE_ARRAY2
+                                                                : AST_TY_BYTE_ARRAY));
                         break;
                     case AST_TY_CHAR:
-                        e->ty = ast_ty_builtin(is2 ? AST_TY_CHAR_ARRAY2 : AST_TY_CHAR_ARRAY);
+                        e->ty = ast_ty_builtin(d >= 3 ? AST_TY_CHAR_ARRAY3
+                                                      : (d >= 2 ? AST_TY_CHAR_ARRAY2
+                                                                : AST_TY_CHAR_ARRAY));
                         break;
                     case AST_TY_SHORT:
-                        e->ty = ast_ty_builtin(is2 ? AST_TY_SHORT_ARRAY2 : AST_TY_SHORT_ARRAY);
+                        e->ty = ast_ty_builtin(d >= 3 ? AST_TY_SHORT_ARRAY3
+                                                      : (d >= 2 ? AST_TY_SHORT_ARRAY2
+                                                                : AST_TY_SHORT_ARRAY));
                         break;
                     case AST_TY_STRING:
-                        e->ty = ast_ty_builtin(is2 ? AST_TY_STRING_ARRAY2 : AST_TY_STRING_ARRAY);
+                        e->ty = ast_ty_builtin(d >= 3 ? AST_TY_STRING_ARRAY3
+                                                      : (d >= 2 ? AST_TY_STRING_ARRAY2
+                                                                : AST_TY_STRING_ARRAY));
                         break;
                     case AST_TY_OBJECT: {
                         const char *comp = e->u.new_array.elem_type.cls;
                         if (!comp) comp = "java/lang/Object";
                         if (strcmp(comp, "java/lang/String") == 0)
-                            e->ty = ast_ty_builtin(is2 ? AST_TY_STRING_ARRAY2
-                                                       : AST_TY_STRING_ARRAY);
+                            e->ty = ast_ty_builtin(d >= 3 ? AST_TY_STRING_ARRAY3
+                                                          : (d >= 2 ? AST_TY_STRING_ARRAY2
+                                                                    : AST_TY_STRING_ARRAY));
                         else
-                            e->ty = ast_ty_ref_array(comp, is2);
+                            e->ty = ast_ty_ref_array(comp, d >= 3 ? 3 : (d >= 2 ? 1 : 0));
                         break;
                     }
                     default:
@@ -1855,8 +1949,16 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
                 }
                 s->type = ast_ty_element(s->type);
             }
+            if (s->index3) {
+                if (!ast_ty_is_array(s->type)) {
+                    fail_at(S, s->line, s->col, "too many array dimensions in assignment");
+                    return -1;
+                }
+                s->type = ast_ty_element(s->type);
+            }
             if (resolve_expr(S, s->index) != 0) return -1;
             if (s->index2 && resolve_expr(S, s->index2) != 0) return -1;
+            if (s->index3 && resolve_expr(S, s->index3) != 0) return -1;
             return resolve_expr(S, s->expr);
         }
         case AST_ST_BREAK:
@@ -2577,39 +2679,65 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
             }
-            int is2 = e->u.new_array.dims >= 2;
+            if (e->u.new_array.size3) {
+                AstTypeRef s3 = type_of(S, e->u.new_array.size3);
+                if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+                if (s3.kind != AST_TY_INT) {
+                    fail_at(S, e->line, e->col, "array size must be int");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+            }
+            int d = e->u.new_array.dims;
             switch (e->u.new_array.elem_type.kind) {
                 case AST_TY_INT:
-                    e->ty = ast_ty_builtin(is2 ? AST_TY_INT_ARRAY2 : AST_TY_INT_ARRAY);
+                    e->ty = ast_ty_builtin(d >= 3 ? AST_TY_INT_ARRAY3
+                                                  : (d >= 2 ? AST_TY_INT_ARRAY2
+                                                            : AST_TY_INT_ARRAY));
                     break;
                 case AST_TY_LONG:
-                    e->ty = ast_ty_builtin(is2 ? AST_TY_LONG_ARRAY2 : AST_TY_LONG_ARRAY);
+                    e->ty = ast_ty_builtin(d >= 3 ? AST_TY_LONG_ARRAY3
+                                                  : (d >= 2 ? AST_TY_LONG_ARRAY2
+                                                            : AST_TY_LONG_ARRAY));
                     break;
                 case AST_TY_FLOAT:
-                    e->ty = ast_ty_builtin(is2 ? AST_TY_FLOAT_ARRAY2 : AST_TY_FLOAT_ARRAY);
+                    e->ty = ast_ty_builtin(d >= 3 ? AST_TY_FLOAT_ARRAY3
+                                                  : (d >= 2 ? AST_TY_FLOAT_ARRAY2
+                                                            : AST_TY_FLOAT_ARRAY));
                     break;
                 case AST_TY_DOUBLE:
-                    e->ty = ast_ty_builtin(is2 ? AST_TY_DOUBLE_ARRAY2 : AST_TY_DOUBLE_ARRAY);
+                    e->ty = ast_ty_builtin(d >= 3 ? AST_TY_DOUBLE_ARRAY3
+                                                  : (d >= 2 ? AST_TY_DOUBLE_ARRAY2
+                                                            : AST_TY_DOUBLE_ARRAY));
                     break;
                 case AST_TY_BYTE:
-                    e->ty = ast_ty_builtin(is2 ? AST_TY_BYTE_ARRAY2 : AST_TY_BYTE_ARRAY);
+                    e->ty = ast_ty_builtin(d >= 3 ? AST_TY_BYTE_ARRAY3
+                                                  : (d >= 2 ? AST_TY_BYTE_ARRAY2
+                                                            : AST_TY_BYTE_ARRAY));
                     break;
                 case AST_TY_CHAR:
-                    e->ty = ast_ty_builtin(is2 ? AST_TY_CHAR_ARRAY2 : AST_TY_CHAR_ARRAY);
+                    e->ty = ast_ty_builtin(d >= 3 ? AST_TY_CHAR_ARRAY3
+                                                  : (d >= 2 ? AST_TY_CHAR_ARRAY2
+                                                            : AST_TY_CHAR_ARRAY));
                     break;
                 case AST_TY_SHORT:
-                    e->ty = ast_ty_builtin(is2 ? AST_TY_SHORT_ARRAY2 : AST_TY_SHORT_ARRAY);
+                    e->ty = ast_ty_builtin(d >= 3 ? AST_TY_SHORT_ARRAY3
+                                                  : (d >= 2 ? AST_TY_SHORT_ARRAY2
+                                                            : AST_TY_SHORT_ARRAY));
                     break;
                 case AST_TY_STRING:
-                    e->ty = ast_ty_builtin(is2 ? AST_TY_STRING_ARRAY2 : AST_TY_STRING_ARRAY);
+                    e->ty = ast_ty_builtin(d >= 3 ? AST_TY_STRING_ARRAY3
+                                                  : (d >= 2 ? AST_TY_STRING_ARRAY2
+                                                            : AST_TY_STRING_ARRAY));
                     break;
                 case AST_TY_OBJECT: {
                     const char *comp = e->u.new_array.elem_type.cls;
                     if (!comp) comp = "java/lang/Object";
                     if (strcmp(comp, "java/lang/String") == 0)
-                        e->ty = ast_ty_builtin(is2 ? AST_TY_STRING_ARRAY2 : AST_TY_STRING_ARRAY);
+                        e->ty = ast_ty_builtin(d >= 3 ? AST_TY_STRING_ARRAY3
+                                                      : (d >= 2 ? AST_TY_STRING_ARRAY2
+                                                                : AST_TY_STRING_ARRAY));
                     else
-                        e->ty = ast_ty_ref_array(comp, is2);
+                        e->ty = ast_ty_ref_array(comp, d >= 3 ? 3 : (d >= 2 ? 1 : 0));
                     break;
                 }
                 default:
@@ -2861,6 +2989,13 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 }
                 s->type = ast_ty_element(s->type);
             }
+            if (s->index3) {
+                if (!ast_ty_is_array(s->type)) {
+                    fail_at(S, s->line, s->col, "too many array dimensions in assignment");
+                    return -1;
+                }
+                s->type = ast_ty_element(s->type);
+            }
             AstTypeRef index_t = type_of(S, s->index);
             if (S->failed) return -1;
             if (index_t.kind != AST_TY_INT) {
@@ -2871,6 +3006,14 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 AstTypeRef i2 = type_of(S, s->index2);
                 if (S->failed) return -1;
                 if (i2.kind != AST_TY_INT) {
+                    fail_at(S, s->line, s->col, "array index must be int");
+                    return -1;
+                }
+            }
+            if (s->index3) {
+                AstTypeRef i3 = type_of(S, s->index3);
+                if (S->failed) return -1;
+                if (i3.kind != AST_TY_INT) {
                     fail_at(S, s->line, s->col, "array index must be int");
                     return -1;
                 }

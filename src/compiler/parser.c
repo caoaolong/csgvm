@@ -81,6 +81,14 @@ static const char *array_ty_binary_name(AstType kind) {
         case AST_TY_CHAR_ARRAY2: return "[[C";
         case AST_TY_SHORT_ARRAY2: return "[[S";
         case AST_TY_STRING_ARRAY2: return "[[Ljava/lang/String;";
+        case AST_TY_INT_ARRAY3: return "[[[I";
+        case AST_TY_LONG_ARRAY3: return "[[[J";
+        case AST_TY_FLOAT_ARRAY3: return "[[[F";
+        case AST_TY_DOUBLE_ARRAY3: return "[[[D";
+        case AST_TY_BYTE_ARRAY3: return "[[[B";
+        case AST_TY_CHAR_ARRAY3: return "[[[C";
+        case AST_TY_SHORT_ARRAY3: return "[[[S";
+        case AST_TY_STRING_ARRAY3: return "[[[Ljava/lang/String;";
         default: return NULL;
     }
 }
@@ -91,29 +99,34 @@ static char *try_parse_typeop_type(Parser *ps) {
     AstType one = AST_TY_VOID, two = AST_TY_VOID;
     int is_prim = 0;
 
+    AstType three = AST_TY_VOID;
     if (accept(ps, "int")) {
-        one = AST_TY_INT_ARRAY; two = AST_TY_INT_ARRAY2; is_prim = 1;
+        one = AST_TY_INT_ARRAY; two = AST_TY_INT_ARRAY2; three = AST_TY_INT_ARRAY3; is_prim = 1;
     } else if (accept(ps, "long")) {
-        one = AST_TY_LONG_ARRAY; two = AST_TY_LONG_ARRAY2; is_prim = 1;
+        one = AST_TY_LONG_ARRAY; two = AST_TY_LONG_ARRAY2; three = AST_TY_LONG_ARRAY3; is_prim = 1;
     } else if (accept(ps, "float")) {
-        one = AST_TY_FLOAT_ARRAY; two = AST_TY_FLOAT_ARRAY2; is_prim = 1;
+        one = AST_TY_FLOAT_ARRAY; two = AST_TY_FLOAT_ARRAY2; three = AST_TY_FLOAT_ARRAY3; is_prim = 1;
     } else if (accept(ps, "double")) {
-        one = AST_TY_DOUBLE_ARRAY; two = AST_TY_DOUBLE_ARRAY2; is_prim = 1;
+        one = AST_TY_DOUBLE_ARRAY; two = AST_TY_DOUBLE_ARRAY2; three = AST_TY_DOUBLE_ARRAY3; is_prim = 1;
     } else if (accept(ps, "byte")) {
-        one = AST_TY_BYTE_ARRAY; two = AST_TY_BYTE_ARRAY2; is_prim = 1;
+        one = AST_TY_BYTE_ARRAY; two = AST_TY_BYTE_ARRAY2; three = AST_TY_BYTE_ARRAY3; is_prim = 1;
     } else if (accept(ps, "char")) {
-        one = AST_TY_CHAR_ARRAY; two = AST_TY_CHAR_ARRAY2; is_prim = 1;
+        one = AST_TY_CHAR_ARRAY; two = AST_TY_CHAR_ARRAY2; three = AST_TY_CHAR_ARRAY3; is_prim = 1;
     } else if (accept(ps, "short")) {
-        one = AST_TY_SHORT_ARRAY; two = AST_TY_SHORT_ARRAY2; is_prim = 1;
+        one = AST_TY_SHORT_ARRAY; two = AST_TY_SHORT_ARRAY2; three = AST_TY_SHORT_ARRAY3; is_prim = 1;
     } else if (accept(ps, "String")) {
         if (!accept(ps, "[")) return dup_text("String");
-        one = AST_TY_STRING_ARRAY; two = AST_TY_STRING_ARRAY2;
+        one = AST_TY_STRING_ARRAY; two = AST_TY_STRING_ARRAY2; three = AST_TY_STRING_ARRAY3;
     } else if (accept(ps, "Object")) {
         if (!accept(ps, "[")) return dup_text("Object");
         /* 直接产出 JVM 数组二进制名 */
         if (!accept(ps, "]")) { ps->pos = save; return NULL; }
         if (accept(ps, "[")) {
-            if (!accept(ps, "]") || accept(ps, "[")) { ps->pos = save; return NULL; }
+            if (!accept(ps, "]")) { ps->pos = save; return NULL; }
+            if (accept(ps, "[")) {
+                if (!accept(ps, "]") || accept(ps, "[")) { ps->pos = save; return NULL; }
+                return dup_text("[[[Ljava/lang/Object;");
+            }
             return dup_text("[[Ljava/lang/Object;");
         }
         return dup_text("[Ljava/lang/Object;");
@@ -128,8 +141,13 @@ static char *try_parse_typeop_type(Parser *ps) {
             else if (strcmp(name, "Object") == 0) bin = "java/lang/Object";
             if (!accept(ps, "]")) { ps->pos = save; return NULL; }
             if (accept(ps, "[")) {
-                if (!accept(ps, "]") || accept(ps, "[")) { ps->pos = save; return NULL; }
-                snprintf(buf, sizeof(buf), "[[L%s;", bin);
+                if (!accept(ps, "]")) { ps->pos = save; return NULL; }
+                if (accept(ps, "[")) {
+                    if (!accept(ps, "]") || accept(ps, "[")) { ps->pos = save; return NULL; }
+                    snprintf(buf, sizeof(buf), "[[[L%s;", bin);
+                } else {
+                    snprintf(buf, sizeof(buf), "[[L%s;", bin);
+                }
             } else {
                 snprintf(buf, sizeof(buf), "[L%s;", bin);
             }
@@ -150,11 +168,18 @@ static char *try_parse_typeop_type(Parser *ps) {
     }
     AstType kind = one;
     if (accept(ps, "[")) {
-        if (!accept(ps, "]") || accept(ps, "[")) {
+        if (!accept(ps, "]")) {
             ps->pos = save;
             return NULL;
         }
         kind = two;
+        if (accept(ps, "[")) {
+            if (!accept(ps, "]") || accept(ps, "[") || three == AST_TY_VOID) {
+                ps->pos = save;
+                return NULL;
+            }
+            kind = three;
+        }
     }
     const char *bin = array_ty_binary_name(kind);
     if (!bin) {
@@ -386,6 +411,7 @@ static AstExpr *parse_primary(Parser *ps) {
             return NULL;
         }
         AstExpr *size2 = NULL;
+        AstExpr *size3 = NULL;
         int dims = 1;
         if (accept(ps, "[")) {
             dims = 2;
@@ -398,8 +424,23 @@ static AstExpr *parse_primary(Parser *ps) {
                 }
             }
             if (accept(ps, "[")) {
-                fail(ps, "3D array creation not supported");
-                return NULL;
+                dims = 3;
+                if (!accept(ps, "]")) {
+                    if (!size2) {
+                        fail(ps, "cannot specify array dimension after empty dimension");
+                        return NULL;
+                    }
+                    size3 = parse_expr(ps);
+                    if (ps->failed) return NULL;
+                    if (!accept(ps, "]")) {
+                        fail(ps, "expected ']' after array size");
+                        return NULL;
+                    }
+                }
+                if (accept(ps, "[")) {
+                    fail(ps, "4D array creation not supported");
+                    return NULL;
+                }
             }
         }
         AstExpr *e = new_node(AST_EX_NEW_ARRAY);
@@ -408,6 +449,7 @@ static AstExpr *parse_primary(Parser *ps) {
         e->u.new_array.elem_type = elem;
         e->u.new_array.size = size;
         e->u.new_array.size2 = size2;
+        e->u.new_array.size3 = size3;
         e->u.new_array.dims = dims;
         return e;
     }
@@ -1261,10 +1303,16 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         if (ps->failed) return;
         if (!accept(ps, "]")) { fail(ps, "expected ']'"); return; }
         AstExpr *index2 = NULL;
+        AstExpr *index3 = NULL;
         if (accept(ps, "[")) {
             index2 = parse_expr(ps);
             if (ps->failed) return;
             if (!accept(ps, "]")) { fail(ps, "expected ']'"); return; }
+            if (accept(ps, "[")) {
+                index3 = parse_expr(ps);
+                if (ps->failed) return;
+                if (!accept(ps, "]")) { fail(ps, "expected ']'"); return; }
+            }
         }
         if (!accept(ps, "=")) { fail(ps, "expected '=' in array assignment"); return; }
         AstExpr *value = parse_expr(ps);
@@ -1276,6 +1324,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         if (!out->name) { fail(ps, "out of memory"); return; }
         out->index = index;
         out->index2 = index2;
+        out->index3 = index3;
         out->expr = value;
         return;
     }
@@ -1729,86 +1778,106 @@ static int parse_modifiers(Parser *ps, int *saw_static, int *access,
     return any;
 }
 
-/* 已吃掉首个 '['：解析 ] 以及可选的第二层 []（三维拒绝） */
-static int finish_array_dims(Parser *ps, AstTypeRef *out, AstType one, AstType two) {
+/* 已吃掉首个 '['：解析 ] 以及可选的第二/第三层 []（四维拒绝） */
+static int finish_array_dims(Parser *ps, AstTypeRef *out, AstType one, AstType two,
+                             AstType three) {
     if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
     if (accept(ps, "[")) {
         if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
         if (accept(ps, "[")) {
-            fail(ps, "3D array type not supported");
-            return 0;
+            if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
+            if (accept(ps, "[")) {
+                fail(ps, "4D array type not supported");
+                return 0;
+            }
+            *out = ast_ty_builtin(three);
+        } else {
+            *out = ast_ty_builtin(two);
         }
-        *out = ast_ty_builtin(two);
     } else {
         *out = ast_ty_builtin(one);
     }
     return 1;
 }
 
-/* 引用类型数组：组件类二进制名 + [] / [][] */
+/* 引用类型数组：组件类二进制名 + [] / [][] / [][][] */
 static int finish_ref_array_dims(Parser *ps, AstTypeRef *out, const char *comp) {
     if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
     if (accept(ps, "[")) {
         if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
         if (accept(ps, "[")) {
-            fail(ps, "3D array type not supported");
-            return 0;
+            if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
+            if (accept(ps, "[")) {
+                fail(ps, "4D array type not supported");
+                return 0;
+            }
+            *out = ast_ty_ref_array(comp, 3);
+        } else {
+            *out = ast_ty_ref_array(comp, 1);
         }
-        *out = ast_ty_ref_array(comp, 1);
     } else {
         *out = ast_ty_ref_array(comp, 0);
     }
     return 1;
 }
 
-static int parse_narrow_array_type(Parser *ps, AstTypeRef *out, AstType one, AstType two) {
+static int parse_narrow_array_type(Parser *ps, AstTypeRef *out, AstType one, AstType two,
+                                   AstType three) {
     if (!accept(ps, "[")) {
         fail(ps, "byte/char/short only supported as array type");
         return 0;
     }
-    return finish_array_dims(ps, out, one, two);
+    return finish_array_dims(ps, out, one, two, three);
 }
 
 static int parse_type(Parser *ps, AstTypeRef *out) {
     if (accept(ps, "int")) {
         if (accept(ps, "[")) {
-            return finish_array_dims(ps, out, AST_TY_INT_ARRAY, AST_TY_INT_ARRAY2);
+            return finish_array_dims(ps, out, AST_TY_INT_ARRAY, AST_TY_INT_ARRAY2,
+                                     AST_TY_INT_ARRAY3);
         }
         *out = ast_ty_builtin(AST_TY_INT);
         return 1;
     }
     if (accept(ps, "long")) {
         if (accept(ps, "[")) {
-            return finish_array_dims(ps, out, AST_TY_LONG_ARRAY, AST_TY_LONG_ARRAY2);
+            return finish_array_dims(ps, out, AST_TY_LONG_ARRAY, AST_TY_LONG_ARRAY2,
+                                     AST_TY_LONG_ARRAY3);
         }
         *out = ast_ty_builtin(AST_TY_LONG);
         return 1;
     }
     if (accept(ps, "float")) {
         if (accept(ps, "[")) {
-            return finish_array_dims(ps, out, AST_TY_FLOAT_ARRAY, AST_TY_FLOAT_ARRAY2);
+            return finish_array_dims(ps, out, AST_TY_FLOAT_ARRAY, AST_TY_FLOAT_ARRAY2,
+                                     AST_TY_FLOAT_ARRAY3);
         }
         *out = ast_ty_builtin(AST_TY_FLOAT);
         return 1;
     }
     if (accept(ps, "double")) {
         if (accept(ps, "[")) {
-            return finish_array_dims(ps, out, AST_TY_DOUBLE_ARRAY, AST_TY_DOUBLE_ARRAY2);
+            return finish_array_dims(ps, out, AST_TY_DOUBLE_ARRAY, AST_TY_DOUBLE_ARRAY2,
+                                     AST_TY_DOUBLE_ARRAY3);
         }
         *out = ast_ty_builtin(AST_TY_DOUBLE);
         return 1;
     }
     if (accept(ps, "byte"))
-        return parse_narrow_array_type(ps, out, AST_TY_BYTE_ARRAY, AST_TY_BYTE_ARRAY2);
+        return parse_narrow_array_type(ps, out, AST_TY_BYTE_ARRAY, AST_TY_BYTE_ARRAY2,
+                                       AST_TY_BYTE_ARRAY3);
     if (accept(ps, "char"))
-        return parse_narrow_array_type(ps, out, AST_TY_CHAR_ARRAY, AST_TY_CHAR_ARRAY2);
+        return parse_narrow_array_type(ps, out, AST_TY_CHAR_ARRAY, AST_TY_CHAR_ARRAY2,
+                                       AST_TY_CHAR_ARRAY3);
     if (accept(ps, "short"))
-        return parse_narrow_array_type(ps, out, AST_TY_SHORT_ARRAY, AST_TY_SHORT_ARRAY2);
+        return parse_narrow_array_type(ps, out, AST_TY_SHORT_ARRAY, AST_TY_SHORT_ARRAY2,
+                                       AST_TY_SHORT_ARRAY3);
     if (accept(ps, "boolean")) { *out = ast_ty_builtin(AST_TY_BOOL); return 1; }
     if (accept(ps, "void")) { *out = ast_ty_builtin(AST_TY_VOID); return 1; }
     if (accept(ps, "String")) {
         if (accept(ps, "[")) {
-            return finish_array_dims(ps, out, AST_TY_STRING_ARRAY, AST_TY_STRING_ARRAY2);
+            return finish_array_dims(ps, out, AST_TY_STRING_ARRAY, AST_TY_STRING_ARRAY2,
+                                     AST_TY_STRING_ARRAY3);
         }
         *out = ast_ty_builtin(AST_TY_STRING);
         return 1;

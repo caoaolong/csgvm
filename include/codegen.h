@@ -22,8 +22,8 @@ typedef struct {
     /* invokeinterface：count 是参数个数+1（含接收者的局部变量槽数） */
     void (*invoke_interface)(void *ctx, Buffer *code, const char *owner,
                              const char *name, const char *desc, int count);
-    /* 分配数组：rank=1 → newarray/anewarray；rank=2+alloc_dims=2 → 矩形 multianewarray；
-       rank=2+alloc_dims=1 → 锯齿 multianewarray（dimensions=1，内层为 null）。
+    /* 分配数组：rank=1 → newarray/anewarray；
+       rank=2/3 → multianewarray，alloc_dims 为实际压栈的维数（锯齿可少于 rank）。
        elem_cls：引用元素类二进制名（anewarray / 引用 multianewarray）；基本类型为 NULL */
     void (*new_array)(void *ctx, Buffer *code, IrType elem_type, const char *elem_cls,
                       int alloc_dims, int rank);

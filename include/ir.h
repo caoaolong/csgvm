@@ -103,7 +103,16 @@ typedef enum {
     TY_FLOAT_ARRAY2,
     TY_DOUBLE_ARRAY2,
     TY_REF_ARRAY,         /* 引用数组；组件类名见 IrParam/locals 的 type_cls */
-    TY_REF_ARRAY2
+    TY_REF_ARRAY2,
+    TY_INT_ARRAY3,
+    TY_BYTE_ARRAY3,
+    TY_CHAR_ARRAY3,
+    TY_SHORT_ARRAY3,
+    TY_STRING_ARRAY3,
+    TY_LONG_ARRAY3,
+    TY_FLOAT_ARRAY3,
+    TY_DOUBLE_ARRAY3,
+    TY_REF_ARRAY3
 } IrType;
 
 /* 类别 1 占 1 槽；long/double（类别 2）占 2 槽 */
@@ -111,8 +120,17 @@ static inline int ir_type_slots(IrType type) {
     return (type == TY_LONG || type == TY_DOUBLE) ? 2 : 1;
 }
 
-/* 数组的元素类型；二维外层元素是一维数组；窄整数一维元素在栈上为 int */
+/* 数组的元素类型；三维/二维外层元素是低一维数组；窄整数一维元素在栈上为 int */
 static inline IrType ir_element_type(IrType type) {
+    if (type == TY_INT_ARRAY3) return TY_INT_ARRAY2;
+    if (type == TY_BYTE_ARRAY3) return TY_BYTE_ARRAY2;
+    if (type == TY_CHAR_ARRAY3) return TY_CHAR_ARRAY2;
+    if (type == TY_SHORT_ARRAY3) return TY_SHORT_ARRAY2;
+    if (type == TY_STRING_ARRAY3) return TY_STRING_ARRAY2;
+    if (type == TY_LONG_ARRAY3) return TY_LONG_ARRAY2;
+    if (type == TY_FLOAT_ARRAY3) return TY_FLOAT_ARRAY2;
+    if (type == TY_DOUBLE_ARRAY3) return TY_DOUBLE_ARRAY2;
+    if (type == TY_REF_ARRAY3) return TY_REF_ARRAY2;
     if (type == TY_INT_ARRAY2) return TY_INT_ARRAY;
     if (type == TY_BYTE_ARRAY2) return TY_BYTE_ARRAY;
     if (type == TY_CHAR_ARRAY2) return TY_CHAR_ARRAY;
@@ -144,7 +162,12 @@ static inline int ir_is_array(IrType type) {
            type == TY_SHORT_ARRAY2 || type == TY_STRING_ARRAY2 ||
            type == TY_LONG_ARRAY2 || type == TY_FLOAT_ARRAY2 ||
            type == TY_DOUBLE_ARRAY2 ||
-           type == TY_REF_ARRAY || type == TY_REF_ARRAY2;
+           type == TY_REF_ARRAY || type == TY_REF_ARRAY2 ||
+           type == TY_INT_ARRAY3 ||
+           type == TY_BYTE_ARRAY3 || type == TY_CHAR_ARRAY3 ||
+           type == TY_SHORT_ARRAY3 || type == TY_STRING_ARRAY3 ||
+           type == TY_LONG_ARRAY3 || type == TY_FLOAT_ARRAY3 ||
+           type == TY_DOUBLE_ARRAY3 || type == TY_REF_ARRAY3;
 }
 
 /* 字符串字段由 IR 拥有，ir_free 统一释放 */
@@ -186,7 +209,8 @@ struct IrExpr {
             char *elem_cls; /* 引用元素类二进制名；基本类型为 NULL */
             IrExpr *size;
             IrExpr *size2; /* 矩形第二维；锯齿为 NULL */
-            int dims;      /* 结果数组维度：1 或 2（含锯齿） */
+            IrExpr *size3; /* 矩形第三维；不足三维或该维锯齿为 NULL */
+            int dims;      /* 结果数组维度：1..3（含锯齿） */
         } new_array;
         struct { IrExpr *array; IrExpr *index; } at;
         struct { IrExpr *operand; char *type_name; } typeop; /* INSTANCEOF / CAST */
@@ -259,7 +283,8 @@ struct IrStmt {
     IrExpr *expr;
     IrExpr *array;    /* ST_ARRAY_STORE：被写入的数组 */
     IrExpr *index;    /* ST_ARRAY_STORE：下标 */
-    IrExpr *index2;   /* ST_ARRAY_STORE：二维元素写入的第二下标；NULL=一维 */
+    IrExpr *index2;   /* ST_ARRAY_STORE：二维/三维元素写入的第二下标；NULL=一维 */
+    IrExpr *index3;   /* ST_ARRAY_STORE：三维元素写入的第三下标；NULL=不足三维 */
     IrExpr *object;   /* ST_FIELD_STORE：接收者 */
     /* ST_CTOR_CALL */
     char *ctor_owner; /* 目标类：this(...) 是本类，super(...) 是直接父类 */

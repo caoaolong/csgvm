@@ -149,6 +149,22 @@ static VType ir_to_vt(SmtCp *cp, IrType t, const char *cls) {
             return vt_obj(cp->ensure_class(cp, "[[F"));
         case TY_DOUBLE_ARRAY2:
             return vt_obj(cp->ensure_class(cp, "[[D"));
+        case TY_INT_ARRAY3:
+            return vt_obj(cp->ensure_class(cp, "[[[I"));
+        case TY_BYTE_ARRAY3:
+            return vt_obj(cp->ensure_class(cp, "[[[B"));
+        case TY_CHAR_ARRAY3:
+            return vt_obj(cp->ensure_class(cp, "[[[C"));
+        case TY_SHORT_ARRAY3:
+            return vt_obj(cp->ensure_class(cp, "[[[S"));
+        case TY_STRING_ARRAY3:
+            return vt_obj(cp->ensure_class(cp, "[[[Ljava/lang/String;"));
+        case TY_LONG_ARRAY3:
+            return vt_obj(cp->ensure_class(cp, "[[[J"));
+        case TY_FLOAT_ARRAY3:
+            return vt_obj(cp->ensure_class(cp, "[[[F"));
+        case TY_DOUBLE_ARRAY3:
+            return vt_obj(cp->ensure_class(cp, "[[[D"));
         case TY_REF_ARRAY: {
             char buf[256];
             const char *comp = cls && cls[0] ? cls : "java/lang/Object";
@@ -159,6 +175,12 @@ static VType ir_to_vt(SmtCp *cp, IrType t, const char *cls) {
             char buf[256];
             const char *comp = cls && cls[0] ? cls : "java/lang/Object";
             snprintf(buf, sizeof(buf), "[[L%s;", comp);
+            return vt_obj(cp->ensure_class(cp, buf));
+        }
+        case TY_REF_ARRAY3: {
+            char buf[256];
+            const char *comp = cls && cls[0] ? cls : "java/lang/Object";
+            snprintf(buf, sizeof(buf), "[[[L%s;", comp);
             return vt_obj(cp->ensure_class(cp, buf));
         }
         case TY_OBJECT:

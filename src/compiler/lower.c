@@ -173,6 +173,14 @@ static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_LONG_ARRAY2: return "[[J";
         case AST_TY_FLOAT_ARRAY2: return "[[F";
         case AST_TY_DOUBLE_ARRAY2: return "[[D";
+        case AST_TY_INT_ARRAY3: return "[[[I";
+        case AST_TY_BYTE_ARRAY3: return "[[[B";
+        case AST_TY_CHAR_ARRAY3: return "[[[C";
+        case AST_TY_SHORT_ARRAY3: return "[[[S";
+        case AST_TY_STRING_ARRAY3: return "[[[Ljava/lang/String;";
+        case AST_TY_LONG_ARRAY3: return "[[[J";
+        case AST_TY_FLOAT_ARRAY3: return "[[[F";
+        case AST_TY_DOUBLE_ARRAY3: return "[[[D";
         case AST_TY_REF_ARRAY:
             if (!t.cls) return "[Ljava/lang/Object;";
             snprintf(buf, cap, "[L%s;", t.cls);
@@ -180,6 +188,10 @@ static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_REF_ARRAY2:
             if (!t.cls) return "[[Ljava/lang/Object;";
             snprintf(buf, cap, "[[L%s;", t.cls);
+            return buf;
+        case AST_TY_REF_ARRAY3:
+            if (!t.cls) return "[[[Ljava/lang/Object;";
+            snprintf(buf, cap, "[[[L%s;", t.cls);
             return buf;
         case AST_TY_OBJECT:
             if (!t.cls) return "Ljava/lang/Object;";
@@ -291,7 +303,7 @@ static int locals_ensure(Lower *L, int need, int line, int col) {
 
 static char *dup_type_cls(AstTypeRef t) {
     if (t.kind == AST_TY_OBJECT || t.kind == AST_TY_REF_ARRAY ||
-        t.kind == AST_TY_REF_ARRAY2) {
+        t.kind == AST_TY_REF_ARRAY2 || t.kind == AST_TY_REF_ARRAY3) {
         return t.cls ? dup_text(t.cls) : NULL;
     }
     return NULL;
@@ -561,6 +573,11 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                 size2 = lower_expr(L, e->u.new_array.size2);
                 if (!size2) return NULL;
             }
+            IrExpr *size3 = NULL;
+            if (e->u.new_array.size3) {
+                size3 = lower_expr(L, e->u.new_array.size3);
+                if (!size3) return NULL;
+            }
             IrExpr *n = new_ir(EX_NEW_ARRAY);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
             n->u.new_array.elem_type = map_type(e->u.new_array.elem_type);
@@ -575,6 +592,7 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             }
             n->u.new_array.size = size;
             n->u.new_array.size2 = size2;
+            n->u.new_array.size3 = size3;
             n->u.new_array.dims = e->u.new_array.dims;
             return n;
         }
@@ -972,7 +990,7 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             IrType type = map_type(s->type);
             const char *cls = NULL;
             if (s->type.kind == AST_TY_OBJECT || s->type.kind == AST_TY_REF_ARRAY ||
-                s->type.kind == AST_TY_REF_ARRAY2) {
+                s->type.kind == AST_TY_REF_ARRAY2 || s->type.kind == AST_TY_REF_ARRAY3) {
                 cls = s->type.cls;
             }
             int slot = locals_add_cls(L, s->name, type, cls, s->line, s->col);
@@ -1103,6 +1121,11 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
                 index2 = lower_expr(L, s->index2);
                 if (!index2) return -1;
             }
+            IrExpr *index3 = NULL;
+            if (s->index3) {
+                index3 = lower_expr(L, s->index3);
+                if (!index3) return -1;
+            }
             IrExpr *value = lower_expr(L, s->expr);
             if (!value) return -1;
 
@@ -1112,6 +1135,7 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             out->array = arr;
             out->index = index;
             out->index2 = index2;
+            out->index3 = index3;
             out->expr = value;
             return 0;
         }

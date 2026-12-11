@@ -133,6 +133,14 @@ static const char *type_descriptor(IrType type, const char *class_name) {
         case TY_LONG_ARRAY2: return "[[J";
         case TY_FLOAT_ARRAY2: return "[[F";
         case TY_DOUBLE_ARRAY2: return "[[D";
+        case TY_INT_ARRAY3: return "[[[I";
+        case TY_BYTE_ARRAY3: return "[[[B";
+        case TY_CHAR_ARRAY3: return "[[[C";
+        case TY_SHORT_ARRAY3: return "[[[S";
+        case TY_STRING_ARRAY3: return "[[[Ljava/lang/String;";
+        case TY_LONG_ARRAY3: return "[[[J";
+        case TY_FLOAT_ARRAY3: return "[[[F";
+        case TY_DOUBLE_ARRAY3: return "[[[D";
         case TY_REF_ARRAY: {
             static char buf[256];
             if (!class_name) return "[Ljava/lang/Object;";
@@ -143,6 +151,12 @@ static const char *type_descriptor(IrType type, const char *class_name) {
             static char buf[256];
             if (!class_name) return "[[Ljava/lang/Object;";
             snprintf(buf, sizeof(buf), "[[L%s;", class_name);
+            return buf;
+        }
+        case TY_REF_ARRAY3: {
+            static char buf[256];
+            if (!class_name) return "[[[Ljava/lang/Object;";
+            snprintf(buf, sizeof(buf), "[[[L%s;", class_name);
             return buf;
         }
         case TY_OBJECT: {
@@ -470,24 +484,27 @@ static void invoke_static_cb(void *ctx, Buffer *code, const char *owner,
 static void new_array_cb(void *ctx, Buffer *code, IrType elem_type, const char *elem_cls,
                          int alloc_dims, int rank) {
     CgCtx *c = ctx;
-    if (rank == 2) {
+    if (rank >= 2) {
         char abuf[256];
         const char *aname = "[[Ljava/lang/String;";
+        const char *prefix = rank >= 3 ? "[[[" : "[[";
         switch (elem_type) {
-            case TY_INT: aname = "[[I"; break;
-            case TY_LONG: aname = "[[J"; break;
-            case TY_FLOAT: aname = "[[F"; break;
-            case TY_DOUBLE: aname = "[[D"; break;
-            case TY_BYTE: aname = "[[B"; break;
-            case TY_CHAR: aname = "[[C"; break;
-            case TY_SHORT: aname = "[[S"; break;
-            case TY_STRING: aname = "[[Ljava/lang/String;"; break;
+            case TY_INT: aname = rank >= 3 ? "[[[I" : "[[I"; break;
+            case TY_LONG: aname = rank >= 3 ? "[[[J" : "[[J"; break;
+            case TY_FLOAT: aname = rank >= 3 ? "[[[F" : "[[F"; break;
+            case TY_DOUBLE: aname = rank >= 3 ? "[[[D" : "[[D"; break;
+            case TY_BYTE: aname = rank >= 3 ? "[[[B" : "[[B"; break;
+            case TY_CHAR: aname = rank >= 3 ? "[[[C" : "[[C"; break;
+            case TY_SHORT: aname = rank >= 3 ? "[[[S" : "[[S"; break;
+            case TY_STRING:
+                aname = rank >= 3 ? "[[[Ljava/lang/String;" : "[[Ljava/lang/String;";
+                break;
             case TY_OBJECT: {
                 const char *comp = elem_cls && elem_cls[0] ? elem_cls : "java/lang/Object";
                 if (strcmp(comp, "java/lang/String") == 0) {
-                    aname = "[[Ljava/lang/String;";
+                    aname = rank >= 3 ? "[[[Ljava/lang/String;" : "[[Ljava/lang/String;";
                 } else {
-                    snprintf(abuf, sizeof(abuf), "[[L%s;", comp);
+                    snprintf(abuf, sizeof(abuf), "%sL%s;", prefix, comp);
                     aname = abuf;
                 }
                 break;
@@ -497,8 +514,11 @@ static void new_array_cb(void *ctx, Buffer *code, IrType elem_type, const char *
         uint16_t cls = cp_class(c->cp, c->n, aname);
         buf_u1(code, 0xc5);            /* multianewarray */
         buf_u2(code, cls);
-        /* 矩形 dims=2；锯齿 new T[m][] 只压一层尺寸，dimensions=1 */
-        buf_u1(code, (uint8_t)(alloc_dims == 2 ? 2 : 1));
+        /* 矩形 dims=rank；锯齿只压已给出的尺寸维，dimensions=alloc_dims */
+        if (alloc_dims < 1) alloc_dims = 1;
+        if (alloc_dims > rank) alloc_dims = rank;
+        if (alloc_dims > 3) alloc_dims = 3;
+        buf_u1(code, (uint8_t)alloc_dims);
         return;
     }
     uint8_t atype = 0;

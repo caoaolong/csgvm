@@ -9,8 +9,6 @@
 #include <stdint.h>
 #include <string.h>
 
-#define STACK_CAP 256
-#define LOCALS_CAP 256
 #define FRAME_CAP 64
 #define HEAP_CAP 512
 
@@ -84,8 +82,10 @@ static Value v_null(void) {
 }
 
 typedef struct {
-    Value locals[LOCALS_CAP];  /* 局部变量表 */
-    Value stack[STACK_CAP];    /* 操作数栈 */
+    Value *locals;             /* 局部变量表（按 max_locals 分配） */
+    Value *stack;              /* 操作数栈（按 max_stack 分配） */
+    int locals_cap;
+    int stack_cap;
     int sp;                    /* 操作数栈顶下标 */
     const MethodInfo *method;  /* 当前正在执行的方法元信息 */
     ClassFile *clazz;          /* 当前方法所属类 */
@@ -98,8 +98,45 @@ typedef struct {
     LoadedClass *sync_class;   /* ACC_SYNCHRONIZED 静态锁；NULL=无 */
 } Frame;
 
+static void frame_release(Frame *f) {
+    if (!f) return;
+    free(f->locals);
+    free(f->stack);
+    f->locals = NULL;
+    f->stack = NULL;
+    f->locals_cap = 0;
+    f->stack_cap = 0;
+}
+
+/* 按 Code 属性的 max_stack / max_locals 建槽；失败时 nf 已清空指针 */
+static int frame_alloc_slots(Frame *f, const MethodInfo *m) {
+    if (!f || !m) return -1;
+    f->stack_cap = (int)m->max_stack;
+    f->locals_cap = (int)m->max_locals;
+    f->stack = NULL;
+    f->locals = NULL;
+    if (f->stack_cap > 0) {
+        f->stack = calloc((size_t)f->stack_cap, sizeof(Value));
+        if (!f->stack) {
+            fprintf(stderr, "csgv: out of memory allocating operand stack\n");
+            return -1;
+        }
+    }
+    if (f->locals_cap > 0) {
+        f->locals = calloc((size_t)f->locals_cap, sizeof(Value));
+        if (!f->locals) {
+            free(f->stack);
+            f->stack = NULL;
+            f->stack_cap = 0;
+            fprintf(stderr, "csgv: out of memory allocating locals\n");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int push_long(Frame *f, int64_t x) {
-    if (f->sp + 2 > STACK_CAP) return -1;
+    if (f->sp + 2 > f->stack_cap) return -1;
     f->stack[f->sp++] = v_long(x);
     f->stack[f->sp++] = v_top();
     return 0;
@@ -115,20 +152,20 @@ static int pop_long(Frame *f, int64_t *out) {
 }
 
 static int store_long_local(Frame *f, int slot, int64_t x) {
-    if (slot < 0 || slot + 1 >= LOCALS_CAP) return -1;
+    if (slot < 0 || slot + 1 >= f->locals_cap) return -1;
     f->locals[slot] = v_long(x);
     f->locals[slot + 1] = v_top();
     return 0;
 }
 
 static int load_long_local(Frame *f, int slot) {
-    if (slot < 0 || slot + 1 >= LOCALS_CAP) return -1;
+    if (slot < 0 || slot + 1 >= f->locals_cap) return -1;
     if (f->locals[slot].kind != VAL_LONG) return -1;
     return push_long(f, f->locals[slot].ldata);
 }
 
 static int push_double(Frame *f, double x) {
-    if (f->sp + 2 > STACK_CAP) return -1;
+    if (f->sp + 2 > f->stack_cap) return -1;
     f->stack[f->sp++] = v_double(x);
     f->stack[f->sp++] = v_top();
     return 0;
@@ -144,14 +181,14 @@ static int pop_double(Frame *f, double *out) {
 }
 
 static int store_double_local(Frame *f, int slot, double x) {
-    if (slot < 0 || slot + 1 >= LOCALS_CAP) return -1;
+    if (slot < 0 || slot + 1 >= f->locals_cap) return -1;
     f->locals[slot] = v_double(x);
     f->locals[slot + 1] = v_top();
     return 0;
 }
 
 static int load_double_local(Frame *f, int slot) {
-    if (slot < 0 || slot + 1 >= LOCALS_CAP) return -1;
+    if (slot < 0 || slot + 1 >= f->locals_cap) return -1;
     if (f->locals[slot].kind != VAL_DOUBLE) return -1;
     return push_double(f, f->locals[slot].ddata);
 }
@@ -682,7 +719,7 @@ static int indy_invoke(Vm *vm, Frame *f, struct CsgCallSite *cs) {
     int h = heap_new_string(vm, out.data ? (const char *)out.data : "", out.len);
     buf_free(&out);
     if (h < 0) return -1;
-    if (f->sp >= STACK_CAP) return -1;
+    if (f->sp >= f->stack_cap) return -1;
     f->stack[f->sp++] = v_ref(h);
     return 0;
 }
@@ -743,6 +780,7 @@ static int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc);
 static int value_instanceof(Vm *vm, const Value *val, const char *target);
 static const char *cp_class_utf8(const ClassFile *cf, uint16_t index);
 static void frame_leave_sync(Vm *vm, Frame *f);
+static void frame_pop(Vm *vm, Frame *f);
 
 static Value vm_alloc_exception(Vm *vm, const char *class_name) {
     if (!vm || !vm->loader || !class_name) return v_null();
@@ -768,6 +806,10 @@ static int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc) {
                     const char *catch_name = cp_class_utf8(f->clazz, e->catch_type);
                     if (!catch_name || !value_instanceof(vm, &exc, catch_name)) continue;
                 }
+                if (f->stack_cap < 1) {
+                    fprintf(stderr, "csgv: max_stack=0 cannot deliver exception\n");
+                    return -1;
+                }
                 f->sp = 0;
                 f->stack[f->sp++] = exc;
                 f->pc = e->handler_pc;
@@ -776,8 +818,7 @@ static int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc) {
         }
         if (vm->frame_count <= 1) break;
         pc = f->caller_at;
-        frame_leave_sync(vm, f);
-        vm->frame_count--;
+        frame_pop(vm, f);
     }
     const char *ename = "Throwable";
     if (exc.kind == VAL_REF) {
@@ -856,6 +897,49 @@ static void frame_leave_sync(Vm *vm, Frame *f) {
         if (o && o->monitor_count > 0) o->monitor_count--;
         f->sync_handle = -1;
     }
+}
+
+/* 从调用者栈弹参并建帧。has_this=1 时 locals[0]=this、参数从 1 起。 */
+static int frame_begin_call(Frame *nf, const MethodInfo *callee, LoadedClass *decl,
+                            Frame *caller, int argc, int has_this, uint32_t caller_at) {
+    memset(nf, 0, sizeof(*nf));
+    if (frame_alloc_slots(nf, callee) != 0) return -1;
+    int need = argc + (has_this ? 1 : 0);
+    if (need > nf->locals_cap) {
+        fprintf(stderr, "csgv: max_locals=%d too small for %d arg slots\n",
+                nf->locals_cap, need);
+        frame_release(nf);
+        return -1;
+    }
+    if (!caller || caller->sp < need) {
+        frame_release(nf);
+        return -1;
+    }
+    if (has_this) {
+        for (int i = argc - 1; i >= 0; i--)
+            nf->locals[i + 1] = caller->stack[--caller->sp];
+        nf->locals[0] = caller->stack[--caller->sp];
+    } else {
+        for (int i = argc - 1; i >= 0; i--)
+            nf->locals[i] = caller->stack[--caller->sp];
+    }
+    nf->sp = 0;
+    nf->method = callee;
+    nf->clazz = &decl->cf;
+    nf->owner = decl;
+    nf->code = callee->code;
+    nf->code_len = callee->code_len;
+    nf->pc = 0;
+    nf->caller_at = caller_at;
+    nf->sync_handle = -1;
+    nf->sync_class = NULL;
+    return 0;
+}
+
+static void frame_pop(Vm *vm, Frame *f) {
+    frame_leave_sync(vm, f);
+    frame_release(f);
+    vm->frame_count--;
 }
 
 static int binary_int(Vm *vm, Frame *f, uint8_t op, uint32_t at) {
@@ -1275,6 +1359,11 @@ static const char *obj_array_binary_name(const Obj *o, char *buf, size_t cap) {
         case OBJ_REF_ARRAY: {
             if (o->elem_cls) {
                 if (!buf || cap < 8) return NULL;
+                /* elem_cls 以 '[' 开头：存的是完整组件二进制名（三维外层等） */
+                if (o->elem_cls[0] == '[') {
+                    snprintf(buf, cap, "[%s", o->elem_cls);
+                    return buf;
+                }
                 if (o->elem_kind == OBJ_REF_ARRAY)
                     snprintf(buf, cap, "[[L%s;", o->elem_cls);
                 else
@@ -1501,6 +1590,7 @@ static int ensure_initialized(Vm *vm, LoadedClass *lc) {
         int base = vm->frame_count;
         Frame nf;
         memset(&nf, 0, sizeof(nf));
+        if (frame_alloc_slots(&nf, clinit) != 0) return -1;
         nf.method = clinit;
         nf.clazz = &lc->cf;
         nf.owner = lc;
@@ -1508,7 +1598,11 @@ static int ensure_initialized(Vm *vm, LoadedClass *lc) {
         nf.code_len = clinit->code_len;
         nf.pc = 0;
         nf.sp = 0;
-        if (frame_enter_sync(vm, &nf) != 0) return -1;
+        nf.sync_handle = -1;
+        if (frame_enter_sync(vm, &nf) != 0) {
+            frame_release(&nf);
+            return -1;
+        }
         vm->frames[vm->frame_count++] = nf;
         if (exec_loop(vm, base) != 0) return -1;
     }
@@ -1525,7 +1619,7 @@ static int exec_loop(Vm *vm, int min_frames) {
     for (;;) {
         if (vm->frame_count <= min_frames) return 0;
         Frame *f = &vm->frames[vm->frame_count - 1];
-        if (f->sp < 0 || f->sp > STACK_CAP) {
+        if (f->sp < 0 || f->sp > f->stack_cap) {
             fprintf(stderr, "csgv: operand stack overflow\n");
             return -1;
         }
@@ -1632,7 +1726,7 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0x19: { /* aload */
                 if (f->pc + 1 > f->code_len) return -1;
                 uint16_t index = f->code[f->pc++];
-                if (index >= LOCALS_CAP) return -1;
+                if (index >= f->locals_cap) return -1;
                 f->stack[f->sp++] = f->locals[index];
                 break;
             }
@@ -1645,7 +1739,7 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0x17: { /* fload */
                 if (f->pc + 1 > f->code_len) return -1;
                 uint16_t index = f->code[f->pc++];
-                if (index >= LOCALS_CAP) return -1;
+                if (index >= f->locals_cap) return -1;
                 if (f->locals[index].kind != VAL_FLOAT) return -1;
                 f->stack[f->sp++] = f->locals[index];
                 break;
@@ -1758,7 +1852,7 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0x3a: { /* astore */
                 if (f->pc + 1 > f->code_len) return -1;
                 uint16_t index = f->code[f->pc++];
-                if (index >= LOCALS_CAP || f->sp < 1) return -1;
+                if (index >= f->locals_cap || f->sp < 1) return -1;
                 f->locals[index] = f->stack[--f->sp];
                 break;
             }
@@ -1773,7 +1867,7 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0x38: { /* fstore */
                 if (f->pc + 1 > f->code_len || f->sp < 1) return -1;
                 uint16_t index = f->code[f->pc++];
-                if (index >= LOCALS_CAP) return -1;
+                if (index >= f->locals_cap) return -1;
                 Value v = f->stack[--f->sp];
                 if (v.kind != VAL_FLOAT) return -1;
                 f->locals[index] = v;
@@ -1831,7 +1925,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (f->pc + 2 > f->code_len) return -1;
                 uint16_t index = f->code[f->pc++];
                 int8_t delta = (int8_t)f->code[f->pc++];
-                if (index >= LOCALS_CAP) return -1;
+                if (index >= f->locals_cap) return -1;
                 int32_t cur;
                 if (value_as_int(&f->locals[index], &cur)) return -1;
                 f->locals[index] = v_int(cur + delta);
@@ -1914,7 +2008,9 @@ static int exec_loop(Vm *vm, int min_frames) {
                         } else if (o->kind == OBJ_REF_ARRAY) {
                             if (o->elem_cls) {
                                 char want[256];
-                                if (o->elem_kind == OBJ_REF_ARRAY)
+                                if (o->elem_cls[0] == '[')
+                                    snprintf(want, sizeof(want), "%s", o->elem_cls);
+                                else if (o->elem_kind == OBJ_REF_ARRAY)
                                     snprintf(want, sizeof(want), "[L%s;", o->elem_cls);
                                 else
                                     snprintf(want, sizeof(want), "%s", o->elem_cls);
@@ -2285,9 +2381,11 @@ static int exec_loop(Vm *vm, int min_frames) {
                 break;
             }
             case 0xb1: /* return */
-                frame_leave_sync(vm, f);
-                if (vm->frame_count == 1) return 0;
-                vm->frame_count--;
+                if (vm->frame_count == 1) {
+                    frame_leave_sync(vm, f);
+                    return 0;
+                }
+                frame_pop(vm, f);
                 break;
             case 0xb2: { /* getstatic */
                 if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
@@ -2600,18 +2698,11 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 Frame nf;
-                memset(&nf, 0, sizeof(nf));
-                for (int i = argc - 1; i >= 0; i--) nf.locals[i + 1] = f->stack[--f->sp];
-                nf.locals[0] = f->stack[--f->sp];
-                nf.sp = 0;
-                nf.method = callee;
-                nf.clazz = &decl->cf;
-                nf.owner = decl;
-                nf.code = callee->code;
-                nf.code_len = callee->code_len;
-                nf.pc = 0;
-                nf.caller_at = at;
-                if (frame_enter_sync(vm, &nf) != 0) return -1;
+                if (frame_begin_call(&nf, callee, decl, f, argc, 1, at) != 0) return -1;
+                if (frame_enter_sync(vm, &nf) != 0) {
+                    frame_release(&nf);
+                    return -1;
+                }
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
@@ -2661,24 +2752,16 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 if (ensure_initialized(vm, decl) != 0) return -1;
                 int argc = desc_arg_slots(desc);
-                if (f->sp < argc + 1) return -1;
                 if (vm->frame_count >= FRAME_CAP) {
                     fprintf(stderr, "csgv: call stack overflow\n");
                     return -1;
                 }
                 Frame nf;
-                memset(&nf, 0, sizeof(nf));
-                for (int i = argc - 1; i >= 0; i--) nf.locals[i + 1] = f->stack[--f->sp];
-                nf.locals[0] = f->stack[--f->sp];
-                nf.sp = 0;
-                nf.method = callee;
-                nf.clazz = &decl->cf;
-                nf.owner = decl;
-                nf.code = callee->code;
-                nf.code_len = callee->code_len;
-                nf.pc = 0;
-                nf.caller_at = at;
-                if (frame_enter_sync(vm, &nf) != 0) return -1;
+                if (frame_begin_call(&nf, callee, decl, f, argc, 1, at) != 0) return -1;
+                if (frame_enter_sync(vm, &nf) != 0) {
+                    frame_release(&nf);
+                    return -1;
+                }
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
@@ -2705,23 +2788,16 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 if (ensure_initialized(vm, decl) != 0) return -1;
                 int argc = desc_arg_slots(desc);
-                if (f->sp < argc) return -1;
                 if (vm->frame_count >= FRAME_CAP) {
                     fprintf(stderr, "csgv: call stack overflow\n");
                     return -1;
                 }
                 Frame nf;
-                memset(&nf, 0, sizeof(nf));
-                for (int i = argc - 1; i >= 0; i--) nf.locals[i] = f->stack[--f->sp];
-                nf.sp = 0;
-                nf.method = callee;
-                nf.clazz = &decl->cf;
-                nf.owner = decl;
-                nf.code = callee->code;
-                nf.code_len = callee->code_len;
-                nf.pc = 0;
-                nf.caller_at = at;
-                if (frame_enter_sync(vm, &nf) != 0) return -1;
+                if (frame_begin_call(&nf, callee, decl, f, argc, 0, at) != 0) return -1;
+                if (frame_enter_sync(vm, &nf) != 0) {
+                    frame_release(&nf);
+                    return -1;
+                }
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
@@ -2781,18 +2857,11 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 Frame nf;
-                memset(&nf, 0, sizeof(nf));
-                for (int i = argc - 1; i >= 0; i--) nf.locals[i + 1] = f->stack[--f->sp];
-                nf.locals[0] = f->stack[--f->sp];
-                nf.sp = 0;
-                nf.method = callee;
-                nf.clazz = &decl->cf;
-                nf.owner = decl;
-                nf.code = callee->code;
-                nf.code_len = callee->code_len;
-                nf.pc = 0;
-                nf.caller_at = at;
-                if (frame_enter_sync(vm, &nf) != 0) return -1;
+                if (frame_begin_call(&nf, callee, decl, f, argc, 1, at) != 0) return -1;
+                if (frame_enter_sync(vm, &nf) != 0) {
+                    frame_release(&nf);
+                    return -1;
+                }
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
@@ -2813,12 +2882,12 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0xad: { /* lreturn */
                 int64_t lv;
                 if (pop_long(f, &lv) != 0) return -1;
-                frame_leave_sync(vm, f);
                 if (vm->frame_count == 1) {
+                    frame_leave_sync(vm, f);
                     printf("Result: %" PRId64 "\n", lv);
                     return 0;
                 }
-                vm->frame_count--;
+                frame_pop(vm, f);
                 Frame *caller = &vm->frames[vm->frame_count - 1];
                 if (push_long(caller, lv) != 0) return -1;
                 break;
@@ -2826,13 +2895,13 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0xaf: { /* dreturn */
                 double dv;
                 if (pop_double(f, &dv) != 0) return -1;
-                frame_leave_sync(vm, f);
                 if (vm->frame_count == 1) {
+                    frame_leave_sync(vm, f);
                     printf("Result: ");
                     print_double(dv);
                     return 0;
                 }
-                vm->frame_count--;
+                frame_pop(vm, f);
                 Frame *caller = &vm->frames[vm->frame_count - 1];
                 if (push_double(caller, dv) != 0) return -1;
                 break;
@@ -2842,8 +2911,8 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0xb0: { /* areturn：返回引用，javac 用于返回 String/对象的方法 */
                 if (f->sp < 1) return -1;
                 Value value = f->stack[--f->sp];
-                frame_leave_sync(vm, f);
                 if (vm->frame_count == 1) {
+                    frame_leave_sync(vm, f);
                     if (op == 0xb0) printf("Result: <reference>\n");
                     else if (value.kind == VAL_INT) printf("Result: %d\n", value.data);
                     else if (value.kind == VAL_FLOAT) {
@@ -2852,8 +2921,9 @@ static int exec_loop(Vm *vm, int min_frames) {
                     } else printf("Result: <reference>\n");
                     return 0;
                 }
-                vm->frame_count--;
+                frame_pop(vm, f);
                 Frame *caller = &vm->frames[vm->frame_count - 1];
+                if (caller->sp >= caller->stack_cap) return -1;
                 caller->stack[caller->sp++] = value;
                 break;
             }
@@ -2867,13 +2937,13 @@ static int exec_loop(Vm *vm, int min_frames) {
                 break;
             case 0x59: { /* dup */
                 if (f->sp < 1) return -1;
-                if (f->sp >= STACK_CAP) return -1;
+                if (f->sp >= f->stack_cap) return -1;
                 f->stack[f->sp] = f->stack[f->sp - 1];
                 f->sp++;
                 break;
             }
             case 0x5a: { /* dup_x1 */
-                if (f->sp < 2 || f->sp >= STACK_CAP) return -1;
+                if (f->sp < 2 || f->sp >= f->stack_cap) return -1;
                 Value v1 = f->stack[f->sp - 1], v2 = f->stack[f->sp - 2];
                 f->stack[f->sp - 2] = v1;
                 f->stack[f->sp - 1] = v2;
@@ -2881,7 +2951,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 break;
             }
             case 0x5b: { /* dup_x2 */
-                if (f->sp < 3 || f->sp >= STACK_CAP) return -1;
+                if (f->sp < 3 || f->sp >= f->stack_cap) return -1;
                 Value v1 = f->stack[f->sp - 1];
                 f->stack[f->sp - 1] = f->stack[f->sp - 2];
                 f->stack[f->sp - 2] = f->stack[f->sp - 3];
@@ -2890,14 +2960,14 @@ static int exec_loop(Vm *vm, int min_frames) {
                 break;
             }
             case 0x5c: { /* dup2 */
-                if (f->sp < 2 || f->sp + 2 > STACK_CAP) return -1;
+                if (f->sp < 2 || f->sp + 2 > f->stack_cap) return -1;
                 f->stack[f->sp] = f->stack[f->sp - 2];
                 f->stack[f->sp + 1] = f->stack[f->sp - 1];
                 f->sp += 2;
                 break;
             }
             case 0x5d: { /* dup2_x1 */
-                if (f->sp < 3 || f->sp + 2 > STACK_CAP) return -1;
+                if (f->sp < 3 || f->sp + 2 > f->stack_cap) return -1;
                 Value v1 = f->stack[f->sp - 1], v2 = f->stack[f->sp - 2];
                 f->stack[f->sp - 1] = f->stack[f->sp - 3];
                 f->stack[f->sp - 3] = v2;
@@ -2908,7 +2978,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 break;
             }
             case 0x5e: { /* dup2_x2 */
-                if (f->sp < 4 || f->sp + 2 > STACK_CAP) return -1;
+                if (f->sp < 4 || f->sp + 2 > f->stack_cap) return -1;
                 Value v1 = f->stack[f->sp - 1], v2 = f->stack[f->sp - 2];
                 f->stack[f->sp - 1] = f->stack[f->sp - 3];
                 f->stack[f->sp - 2] = f->stack[f->sp - 4];
@@ -3007,148 +3077,267 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = v_ref(h);
                 break;
             }
-            case 0xc5: { /* multianewarray：dims=1 锯齿外层；dims=2 矩形 */
+            case 0xc5: { /* multianewarray：dims=1..3；rank=2/3（锯齿可少于 rank） */
                 if (f->pc + 3 > f->code_len || !f->clazz) return -1;
                 uint16_t cls = rd_u2(f->code + f->pc);
                 f->pc += 2;
                 uint8_t dimensions = f->code[f->pc++];
-                if (dimensions != 1 && dimensions != 2) {
+                if (dimensions < 1 || dimensions > 3) {
                     fprintf(stderr, "csgv: multianewarray dims=%u not supported\n", dimensions);
                     return -1;
                 }
                 if (f->sp < (int)dimensions) return -1;
                 const char *cls_name = cp_class_utf8(f->clazz, cls);
-                ObjKind inner = OBJ_FREE;
-                char *ref_comp = NULL; /* 非 NULL：[[LComp; 引用二维 */
-                if (cls_name && strcmp(cls_name, "[[I") == 0) inner = OBJ_INT_ARRAY;
-                else if (cls_name && strcmp(cls_name, "[[J") == 0) inner = OBJ_LONG_ARRAY;
-                else if (cls_name && strcmp(cls_name, "[[F") == 0) inner = OBJ_FLOAT_ARRAY;
-                else if (cls_name && strcmp(cls_name, "[[D") == 0) inner = OBJ_DOUBLE_ARRAY;
-                else if (cls_name && strcmp(cls_name, "[[B") == 0) inner = OBJ_BYTE_ARRAY;
-                else if (cls_name && strcmp(cls_name, "[[C") == 0) inner = OBJ_CHAR_ARRAY;
-                else if (cls_name && strcmp(cls_name, "[[S") == 0) inner = OBJ_SHORT_ARRAY;
-                else if (cls_name && strcmp(cls_name, "[[Ljava/lang/String;") == 0)
-                    inner = OBJ_STRING_ARRAY;
-                else if (cls_name && cls_name[0] == '[' && cls_name[1] == '[' &&
-                         cls_name[2] == 'L') {
-                    const char *end = strchr(cls_name + 3, ';');
+                int brackets = 0;
+                while (cls_name && cls_name[brackets] == '[') brackets++;
+                if (brackets < 2 || brackets > 3 || !cls_name) {
+                    fprintf(stderr, "csgv: unsupported multianewarray class %s\n",
+                            cls_name ? cls_name : "?");
+                    return -1;
+                }
+                const char *leaf = cls_name + brackets;
+                ObjKind leaf_kind = OBJ_FREE;
+                char *leaf_cls = NULL; /* 引用组件类名；String/基本类型为 NULL */
+                if (strcmp(leaf, "I") == 0) leaf_kind = OBJ_INT_ARRAY;
+                else if (strcmp(leaf, "J") == 0) leaf_kind = OBJ_LONG_ARRAY;
+                else if (strcmp(leaf, "F") == 0) leaf_kind = OBJ_FLOAT_ARRAY;
+                else if (strcmp(leaf, "D") == 0) leaf_kind = OBJ_DOUBLE_ARRAY;
+                else if (strcmp(leaf, "B") == 0) leaf_kind = OBJ_BYTE_ARRAY;
+                else if (strcmp(leaf, "C") == 0) leaf_kind = OBJ_CHAR_ARRAY;
+                else if (strcmp(leaf, "S") == 0) leaf_kind = OBJ_SHORT_ARRAY;
+                else if (strncmp(leaf, "Ljava/lang/String;", 18) == 0 && !leaf[18])
+                    leaf_kind = OBJ_STRING_ARRAY;
+                else if (leaf[0] == 'L') {
+                    const char *end = strchr(leaf, ';');
                     if (!end || end[1] != 0) {
                         fprintf(stderr, "csgv: unsupported multianewarray class %s\n",
                                 cls_name);
                         return -1;
                     }
-                    size_t n = (size_t)(end - (cls_name + 3));
-                    ref_comp = malloc(n + 1);
-                    if (!ref_comp) {
+                    size_t n = (size_t)(end - (leaf + 1));
+                    leaf_cls = malloc(n + 1);
+                    if (!leaf_cls) {
                         fprintf(stderr, "csgv: out of memory\n");
                         return -1;
                     }
-                    memcpy(ref_comp, cls_name + 3, n);
-                    ref_comp[n] = 0;
-                    inner = OBJ_REF_ARRAY;
+                    memcpy(leaf_cls, leaf + 1, n);
+                    leaf_cls[n] = 0;
+                    leaf_kind = OBJ_REF_ARRAY;
                 } else {
                     fprintf(stderr, "csgv: unsupported multianewarray class %s\n",
-                            cls_name ? cls_name : "?");
+                            cls_name);
                     return -1;
                 }
-                int32_t d0, d1 = 0;
-                if (dimensions == 2) {
-                    if (value_as_int(&f->stack[f->sp - 1], &d1) ||
-                        value_as_int(&f->stack[f->sp - 2], &d0)) {
-                        free(ref_comp);
+                int32_t sz[3] = {0, 0, 0};
+                for (uint8_t di = 0; di < dimensions; di++) {
+                    if (value_as_int(&f->stack[f->sp - (int)dimensions + (int)di],
+                                     &sz[di])) {
+                        free(leaf_cls);
                         return -1;
                     }
-                    if (d0 < 0 || d1 < 0) {
-                        free(ref_comp);
-                        fprintf(stderr, "csgv: negative array size\n");
-                        return -1;
-                    }
-                } else {
-                    if (value_as_int(&f->stack[f->sp - 1], &d0)) {
-                        free(ref_comp);
-                        return -1;
-                    }
-                    if (d0 < 0) {
-                        free(ref_comp);
+                    if (sz[di] < 0) {
+                        free(leaf_cls);
                         fprintf(stderr, "csgv: negative array size\n");
                         return -1;
                     }
                 }
                 int outer_h = heap_alloc(vm, OBJ_REF_ARRAY);
                 if (outer_h < 0) {
-                    free(ref_comp);
+                    free(leaf_cls);
                     return -1;
                 }
-                vm->heap[outer_h].length = d0;
-                vm->heap[outer_h].elem_kind = (uint8_t)inner;
-                vm->heap[outer_h].elem_cls = ref_comp;
-                ref_comp = NULL;
+                vm->heap[outer_h].length = sz[0];
                 vm->heap[outer_h].refs =
-                    malloc((size_t)(d0 > 0 ? d0 : 1) * sizeof(int32_t));
+                    malloc((size_t)(sz[0] > 0 ? sz[0] : 1) * sizeof(int32_t));
                 if (!vm->heap[outer_h].refs) {
+                    free(leaf_cls);
                     fprintf(stderr, "csgv: out of memory\n");
                     return -1;
                 }
-                if (dimensions == 1) {
-                    /* 锯齿：只建外层，行引用为 null */
-                    for (int32_t i = 0; i < d0; i++) vm->heap[outer_h].refs[i] = -1;
-                    f->sp -= 1;
-                    f->stack[f->sp++] = v_ref(outer_h);
-                    break;
-                }
-                for (int32_t i = 0; i < d0; i++) {
-                    int ih = heap_alloc(vm, inner);
-                    if (ih < 0) return -1;
-                    vm->heap[ih].length = d1;
-                    if (inner == OBJ_STRING_ARRAY || inner == OBJ_REF_ARRAY) {
-                        if (inner == OBJ_REF_ARRAY) {
-                            vm->heap[ih].elem_kind = OBJ_INSTANCE;
-                            vm->heap[ih].elem_cls =
-                                vm_dup_str(vm->heap[outer_h].elem_cls);
-                            if (!vm->heap[ih].elem_cls) {
+                if (brackets == 2) {
+                    /* 二维：外层 elem_kind 直接是一维数组 kind */
+                    vm->heap[outer_h].elem_kind = (uint8_t)leaf_kind;
+                    vm->heap[outer_h].elem_cls = leaf_cls;
+                    leaf_cls = NULL;
+                    if (dimensions == 1) {
+                        for (int32_t i = 0; i < sz[0]; i++)
+                            vm->heap[outer_h].refs[i] = -1;
+                        f->sp -= 1;
+                        f->stack[f->sp++] = v_ref(outer_h);
+                        break;
+                    }
+                    for (int32_t i = 0; i < sz[0]; i++) {
+                        int ih = heap_alloc(vm, leaf_kind);
+                        if (ih < 0) return -1;
+                        vm->heap[ih].length = sz[1];
+                        if (leaf_kind == OBJ_STRING_ARRAY || leaf_kind == OBJ_REF_ARRAY) {
+                            if (leaf_kind == OBJ_REF_ARRAY) {
+                                vm->heap[ih].elem_kind = OBJ_INSTANCE;
+                                vm->heap[ih].elem_cls =
+                                    vm_dup_str(vm->heap[outer_h].elem_cls);
+                                if (!vm->heap[ih].elem_cls) {
+                                    fprintf(stderr, "csgv: out of memory\n");
+                                    return -1;
+                                }
+                            }
+                            vm->heap[ih].refs =
+                                malloc((size_t)(sz[1] > 0 ? sz[1] : 1) * sizeof(int32_t));
+                            if (!vm->heap[ih].refs) {
+                                fprintf(stderr, "csgv: out of memory\n");
+                                return -1;
+                            }
+                            for (int32_t j = 0; j < sz[1]; j++)
+                                vm->heap[ih].refs[j] = -1;
+                        } else if (leaf_kind == OBJ_LONG_ARRAY) {
+                            vm->heap[ih].longs =
+                                calloc((size_t)(sz[1] > 0 ? sz[1] : 1), sizeof(int64_t));
+                            if (!vm->heap[ih].longs) {
+                                fprintf(stderr, "csgv: out of memory\n");
+                                return -1;
+                            }
+                        } else if (leaf_kind == OBJ_FLOAT_ARRAY) {
+                            vm->heap[ih].floats =
+                                calloc((size_t)(sz[1] > 0 ? sz[1] : 1), sizeof(float));
+                            if (!vm->heap[ih].floats) {
+                                fprintf(stderr, "csgv: out of memory\n");
+                                return -1;
+                            }
+                        } else if (leaf_kind == OBJ_DOUBLE_ARRAY) {
+                            vm->heap[ih].doubles =
+                                calloc((size_t)(sz[1] > 0 ? sz[1] : 1), sizeof(double));
+                            if (!vm->heap[ih].doubles) {
+                                fprintf(stderr, "csgv: out of memory\n");
+                                return -1;
+                            }
+                        } else {
+                            vm->heap[ih].ints =
+                                calloc((size_t)(sz[1] > 0 ? sz[1] : 1), sizeof(int32_t));
+                            if (!vm->heap[ih].ints) {
                                 fprintf(stderr, "csgv: out of memory\n");
                                 return -1;
                             }
                         }
-                        vm->heap[ih].refs =
-                            malloc((size_t)(d1 > 0 ? d1 : 1) * sizeof(int32_t));
-                        if (!vm->heap[ih].refs) {
-                            fprintf(stderr, "csgv: out of memory\n");
-                            return -1;
-                        }
-                        for (int32_t j = 0; j < d1; j++) vm->heap[ih].refs[j] = -1;
-                    } else if (inner == OBJ_LONG_ARRAY) {
-                        vm->heap[ih].longs =
-                            calloc((size_t)(d1 > 0 ? d1 : 1), sizeof(int64_t));
-                        if (!vm->heap[ih].longs) {
-                            fprintf(stderr, "csgv: out of memory\n");
-                            return -1;
-                        }
-                    } else if (inner == OBJ_FLOAT_ARRAY) {
-                        vm->heap[ih].floats =
-                            calloc((size_t)(d1 > 0 ? d1 : 1), sizeof(float));
-                        if (!vm->heap[ih].floats) {
-                            fprintf(stderr, "csgv: out of memory\n");
-                            return -1;
-                        }
-                    } else if (inner == OBJ_DOUBLE_ARRAY) {
-                        vm->heap[ih].doubles =
-                            calloc((size_t)(d1 > 0 ? d1 : 1), sizeof(double));
-                        if (!vm->heap[ih].doubles) {
-                            fprintf(stderr, "csgv: out of memory\n");
-                            return -1;
-                        }
-                    } else {
-                        vm->heap[ih].ints =
-                            calloc((size_t)(d1 > 0 ? d1 : 1), sizeof(int32_t));
-                        if (!vm->heap[ih].ints) {
+                        vm->heap[outer_h].refs[i] = ih;
+                    }
+                    f->sp -= 2;
+                    f->stack[f->sp++] = v_ref(outer_h);
+                    break;
+                }
+                /* 三维：外层 elem_cls 存完整组件二进制名（如 [[I / [[LFoo;） */
+                vm->heap[outer_h].elem_kind = OBJ_REF_ARRAY;
+                vm->heap[outer_h].elem_cls = vm_dup_str(cls_name + 1);
+                if (!vm->heap[outer_h].elem_cls) {
+                    free(leaf_cls);
+                    fprintf(stderr, "csgv: out of memory\n");
+                    return -1;
+                }
+                if (dimensions == 1) {
+                    for (int32_t i = 0; i < sz[0]; i++)
+                        vm->heap[outer_h].refs[i] = -1;
+                    free(leaf_cls);
+                    f->sp -= 1;
+                    f->stack[f->sp++] = v_ref(outer_h);
+                    break;
+                }
+                for (int32_t i = 0; i < sz[0]; i++) {
+                    int mh = heap_alloc(vm, OBJ_REF_ARRAY);
+                    if (mh < 0) {
+                        free(leaf_cls);
+                        return -1;
+                    }
+                    vm->heap[mh].length = sz[1];
+                    vm->heap[mh].elem_kind = (uint8_t)leaf_kind;
+                    if (leaf_kind == OBJ_REF_ARRAY) {
+                        vm->heap[mh].elem_cls = vm_dup_str(leaf_cls);
+                        if (!vm->heap[mh].elem_cls) {
+                            free(leaf_cls);
                             fprintf(stderr, "csgv: out of memory\n");
                             return -1;
                         }
                     }
-                    vm->heap[outer_h].refs[i] = ih;
+                    vm->heap[mh].refs =
+                        malloc((size_t)(sz[1] > 0 ? sz[1] : 1) * sizeof(int32_t));
+                    if (!vm->heap[mh].refs) {
+                        free(leaf_cls);
+                        fprintf(stderr, "csgv: out of memory\n");
+                        return -1;
+                    }
+                    if (dimensions == 2) {
+                        for (int32_t j = 0; j < sz[1]; j++)
+                            vm->heap[mh].refs[j] = -1;
+                    } else {
+                        for (int32_t j = 0; j < sz[1]; j++) {
+                            int ih = heap_alloc(vm, leaf_kind);
+                            if (ih < 0) {
+                                free(leaf_cls);
+                                return -1;
+                            }
+                            vm->heap[ih].length = sz[2];
+                            if (leaf_kind == OBJ_STRING_ARRAY ||
+                                leaf_kind == OBJ_REF_ARRAY) {
+                                if (leaf_kind == OBJ_REF_ARRAY) {
+                                    vm->heap[ih].elem_kind = OBJ_INSTANCE;
+                                    vm->heap[ih].elem_cls = vm_dup_str(leaf_cls);
+                                    if (!vm->heap[ih].elem_cls) {
+                                        free(leaf_cls);
+                                        fprintf(stderr, "csgv: out of memory\n");
+                                        return -1;
+                                    }
+                                }
+                                vm->heap[ih].refs =
+                                    malloc((size_t)(sz[2] > 0 ? sz[2] : 1) *
+                                           sizeof(int32_t));
+                                if (!vm->heap[ih].refs) {
+                                    free(leaf_cls);
+                                    fprintf(stderr, "csgv: out of memory\n");
+                                    return -1;
+                                }
+                                for (int32_t k = 0; k < sz[2]; k++)
+                                    vm->heap[ih].refs[k] = -1;
+                            } else if (leaf_kind == OBJ_LONG_ARRAY) {
+                                vm->heap[ih].longs =
+                                    calloc((size_t)(sz[2] > 0 ? sz[2] : 1),
+                                           sizeof(int64_t));
+                                if (!vm->heap[ih].longs) {
+                                    free(leaf_cls);
+                                    fprintf(stderr, "csgv: out of memory\n");
+                                    return -1;
+                                }
+                            } else if (leaf_kind == OBJ_FLOAT_ARRAY) {
+                                vm->heap[ih].floats =
+                                    calloc((size_t)(sz[2] > 0 ? sz[2] : 1),
+                                           sizeof(float));
+                                if (!vm->heap[ih].floats) {
+                                    free(leaf_cls);
+                                    fprintf(stderr, "csgv: out of memory\n");
+                                    return -1;
+                                }
+                            } else if (leaf_kind == OBJ_DOUBLE_ARRAY) {
+                                vm->heap[ih].doubles =
+                                    calloc((size_t)(sz[2] > 0 ? sz[2] : 1),
+                                           sizeof(double));
+                                if (!vm->heap[ih].doubles) {
+                                    free(leaf_cls);
+                                    fprintf(stderr, "csgv: out of memory\n");
+                                    return -1;
+                                }
+                            } else {
+                                vm->heap[ih].ints =
+                                    calloc((size_t)(sz[2] > 0 ? sz[2] : 1),
+                                           sizeof(int32_t));
+                                if (!vm->heap[ih].ints) {
+                                    free(leaf_cls);
+                                    fprintf(stderr, "csgv: out of memory\n");
+                                    return -1;
+                                }
+                            }
+                            vm->heap[mh].refs[j] = ih;
+                        }
+                    }
+                    vm->heap[outer_h].refs[i] = mh;
                 }
-                f->sp -= 2;
+                free(leaf_cls);
+                f->sp -= (int)dimensions;
                 f->stack[f->sp++] = v_ref(outer_h);
                 break;
             }
@@ -3289,7 +3478,7 @@ static void init_root_params(Vm *vm, Frame *f, const MethodInfo *m, ClassFile *c
     if (!p) return;
     p++;
     int slot = 0;
-    while (*p && *p != ')' && slot < LOCALS_CAP) {
+    while (*p && *p != ')' && slot < f->locals_cap) {
         int dims = 0;
         int is_ref = 0;
         char elem = 0;
@@ -3418,6 +3607,12 @@ int vm_run_class(const char *classpath, const char *entry, int trace) {
     }
 
     Frame *root = &vm.frames[0];
+    memset(root, 0, sizeof(*root));
+    if (frame_alloc_slots(root, m) != 0) {
+        heap_release(&vm);
+        cl_free(loader);
+        return -1;
+    }
     root->method = m;
     root->clazz = &main_lc->cf;
     root->owner = main_lc;
@@ -3430,12 +3625,17 @@ int vm_run_class(const char *classpath, const char *entry, int trace) {
     vm.frame_count = 1;
     init_root_params(&vm, root, m, &main_lc->cf);
     if (frame_enter_sync(&vm, root) != 0) {
+        frame_release(root);
+        vm.frame_count = 0;
         heap_release(&vm);
         cl_free(loader);
         return -1;
     }
 
     int rc = execute(&vm);
+    for (int i = 0; i < vm.frame_count; i++)
+        frame_release(&vm.frames[i]);
+    vm.frame_count = 0;
     heap_release(&vm);
     cl_free(loader);
     return rc;

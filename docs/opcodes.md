@@ -5,7 +5,7 @@
 - 执行：[`src/vm/vm.c`](../src/vm/vm.c) 的 `exec_loop`
 - 产出：[`src/compiler/codegen.c`](../src/compiler/codegen.c) 与 [`src/classfile/classfile.c`](../src/classfile/classfile.c)
 
-统计：JVMS 定义 **202 条**，本 VM 实现约 **130 条**，其中 csgc 会产出含引用比较、try/catch/finally/throw、位运算、窄/二维数组、`long` 教学子集在内的常用子集（`nop` 与「读 javac 产物必需」那批不产出）。
+统计：JVMS 定义 **202 条**，本 VM 实现约 **130 条**，其中 csgc 会产出含引用比较、try/catch/finally/throw、位运算、窄/二/三维数组、`long` 教学子集在内的常用子集（`nop` 与「读 javac 产物必需」那批不产出）。
 csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.length`、字符串拼接、继承与虚分派、`super` 调用、构造器链、接口与默认方法（`invokeinterface`）、`I.super.m()` 与接口私有方法、以及 `long` 算术/位运算一类程序；剩余差异见「未实现」。
 
 ---
@@ -84,12 +84,12 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0x53` | aastore | 引用数组写入；按组件类型做子类型检查（协变数组写入失败抛 `ArrayStoreException`） |
 | `0xbc` | newarray | `atype`：5=char、6=float、7=double、8=byte、9=short、10=int、11=long；负长度报错 |
 | `0xbd` | anewarray | `[Ljava/lang/String;`、`[Ljava/lang/Object;`、本单元 `[L…;` |
-| `0xc5` | multianewarray | 矩形 `new T[m][n]`（`dimensions=2`）；锯齿 `new T[m][]`（`dimensions=1`，内层 null）；常量池为 `[[I` / `[[L…;` 等 |
+| `0xc5` | multianewarray | 矩形 `new T[m][n]` / `new T[m][n][p]`（`dimensions=2/3`）；锯齿 `new T[m][]` / `new T[m][][]` / `new T[m][n][]`（`dimensions` 少于数组 rank，未给出的维为 null）；常量池为 `[[I` / `[[[I` / `[[L…;` 等 |
 | `0xbe` | arraylength | null 或非数组报错，不再压回数组引用 |
 | `0xc0` | checkcast | 引用向下转型；`null` 通过；失败抛 `ClassCastException`；目标含类、`Object`/`String`、数组二进制名（含引用数组协变） |
 | `0xc1` | instanceof | 弹出引用、压入 int；`null` 为 0；目标含类、`Object`/`String`、数组（引用数组按组件子类型；任意数组也是 `Object`） |
 
-数组对象落在 VM 堆表（一维基本类型数组 + 引用数组带组件类型名 + 二维外层）；栈上窄整数元素一律按 int。支持 `Object[]` / 本单元 `T[]`/`T[][]` / `String[]`，以及 `String[]`→`Object[]` 等协变赋值；三维未做；任意 JDK 类数组仅限本单元类 + `Object`/`String`。
+数组对象落在 VM 堆表（一维基本类型数组 + 引用数组带组件类型名 + 二/三维外层）；栈上窄整数元素一律按 int。支持 `Object[]` / 本单元 `T[]`/`T[][]`/`T[][][]` / `String[]`，以及 `String[]`→`Object[]` 等协变赋值；四维未做；任意 JDK 类数组仅限本单元类 + `Object`/`String`。
 
 ### 整数运算
 
@@ -427,7 +427,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 | 范围 | 说明 |
 |------|------|
-| 三维数组 | `new T[m][n][p]` 与 `T[][][]` 未做 |
+| 四维及以上数组 | `new T[…][…][…][…]` 与 `T[][][][]` 未做 |
 | `0xc4` | wide：超过 255 的局部变量槽 |
 | `0xc8`、`0xc9` | goto_w / jsr_w：超长跳转 |
 | `0xa8`、`0xa9` | jsr / ret：已废弃的子程序跳转 |
@@ -440,7 +440,7 @@ L0/L1 已定稿差异（ConstantValue / finally×return·break 永久简化 / �
 
 1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw、`synchronized`（单线程可重入）与部分内建异常；`finally` 为复制块 + `catch_type=0`，无 `jsr`；带 `finally` 时禁止 `return`/`break` 穿过（**永久简化**，见 README）。无 JNI 异常约定、无多线程 monitor。
 2. **接口与转型。** `checkcast`/`instanceof` 覆盖本单元类、`Object`/`String` 与教学子集数组（引用数组支持组件子类型协变）；覆写只按「同名 + 同参数类型」，不检查返回类型兼容。默认方法冲突只报第一对。
-3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一维/二维数组。
+3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一至三维数组。
 4. **类加载为教学双亲委派（L2a）。** Bootstrap → Application：`java/*` 只由 Bootstrap 定义（白名单目前仅 `java/lang/Object`，合成或 `CSG_BOOTSTRAP` 根）；App 从不从 `-cp` 加载引导名。生命周期拆成 Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；符号解析仍懒（首次用时）。无完整校验器、无真实 JDK/`rt.jar`；默认包异常桩走 App 的 `rt/`。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
 6. **常量用 `<clinit>` 而不是 `ConstantValue`。** csgc 不写该属性；csgv 亦不依赖它。javac 产物若把常量折成立即数，csgv 仍可执行；若仅靠 `ConstantValue`、无 `<clinit>` 赋值且运行期 `getstatic`，则不在当前保证范围。
@@ -449,12 +449,12 @@ L0/L1 已定稿差异（ConstantValue / finally×return·break 永久简化 / �
 
 | 项 | 值 | 说明 |
 |----|----|------|
-| `STACK_CAP` | 256 | 每帧操作数栈上限，溢出报错 |
-| `LOCALS_CAP` | 256 | 每帧局部变量槽上限 |
+| 每帧操作数栈 | Code.`max_stack` | 按方法动态分配；压栈超过声明容量报错 |
+| 每帧局部变量 | Code.`max_locals` | 按方法动态分配 |
 | `FRAME_CAP` | 64 | 调用深度上限 |
 | `HEAP_CAP` | 512 | 堆对象上限（含字符串与数组） |
 
-这几个上限对应 JVMS 里 `max_stack` / `max_locals` 的「已声明但未使用」状态：`StackMapTable` 已有，但 VM 仍按固定容量分配，没有按方法声明的上限动态建帧。
+L2b：帧槽位已按 `max_stack` / `max_locals` 分配；`StackMapTable` 与执行共用同一套声明容量。`wide` / `goto_w` 仍未做。
 
 ## 五、核对方式
 
