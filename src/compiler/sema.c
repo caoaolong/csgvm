@@ -303,6 +303,11 @@ static int is_ref_type(AstTypeRef t) {
     return t.kind == AST_TY_STRING || t.kind == AST_TY_OBJECT || ast_ty_is_array(t);
 }
 
+static int is_java_object_type(AstTypeRef t) {
+    return t.kind == AST_TY_OBJECT && t.cls &&
+           (strcmp(t.cls, "Object") == 0 || strcmp(t.cls, "java/lang/Object") == 0);
+}
+
 /* 赋值兼容性（JLS 5.2 的简化版）：int/boolean 互通，引用类型按子类关系 */
 static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     if (is_int_type(dst) && is_int_type(src)) return 1;
@@ -312,6 +317,11 @@ static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     if (ty_same(dst, src)) return 1;
     /* null 字面量（bottom：OBJECT 且 cls==NULL）可赋给任意引用类型 */
     if (src.kind == AST_TY_OBJECT && !src.cls && is_ref_type(dst)) return 1;
+    /* 任意引用（含数组、String）可赋给 Object */
+    if (is_java_object_type(dst) &&
+        (is_ref_type(src) || (src.kind == AST_TY_OBJECT && !src.cls))) {
+        return 1;
+    }
     if (dst.kind == AST_TY_OBJECT && src.kind == AST_TY_OBJECT) {
         int d = class_index(S, dst.cls);
         int s = class_index(S, src.cls);
@@ -320,9 +330,37 @@ static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     return 0;
 }
 
+/* 数组二进制名（[I / [[Ljava/lang/String; 等）→ AstTypeRef；非数组返回 VOID */
+static AstTypeRef ast_ty_from_array_binary(const char *bin) {
+    if (!bin || bin[0] != '[') return ast_ty_builtin(AST_TY_VOID);
+    if (bin[1] == '[' && bin[2] == 'I' && !bin[3]) return ast_ty_builtin(AST_TY_INT_ARRAY2);
+    if (bin[1] == '[' && bin[2] == 'J' && !bin[3]) return ast_ty_builtin(AST_TY_LONG_ARRAY2);
+    if (bin[1] == '[' && bin[2] == 'F' && !bin[3]) return ast_ty_builtin(AST_TY_FLOAT_ARRAY2);
+    if (bin[1] == '[' && bin[2] == 'D' && !bin[3]) return ast_ty_builtin(AST_TY_DOUBLE_ARRAY2);
+    if (bin[1] == '[' && bin[2] == 'B' && !bin[3]) return ast_ty_builtin(AST_TY_BYTE_ARRAY2);
+    if (bin[1] == '[' && bin[2] == 'C' && !bin[3]) return ast_ty_builtin(AST_TY_CHAR_ARRAY2);
+    if (bin[1] == '[' && bin[2] == 'S' && !bin[3]) return ast_ty_builtin(AST_TY_SHORT_ARRAY2);
+    if (bin[1] == '[' && strncmp(bin + 2, "Ljava/lang/String;", 18) == 0 && !bin[20])
+        return ast_ty_builtin(AST_TY_STRING_ARRAY2);
+    if (bin[1] == 'I' && !bin[2]) return ast_ty_builtin(AST_TY_INT_ARRAY);
+    if (bin[1] == 'J' && !bin[2]) return ast_ty_builtin(AST_TY_LONG_ARRAY);
+    if (bin[1] == 'F' && !bin[2]) return ast_ty_builtin(AST_TY_FLOAT_ARRAY);
+    if (bin[1] == 'D' && !bin[2]) return ast_ty_builtin(AST_TY_DOUBLE_ARRAY);
+    if (bin[1] == 'B' && !bin[2]) return ast_ty_builtin(AST_TY_BYTE_ARRAY);
+    if (bin[1] == 'C' && !bin[2]) return ast_ty_builtin(AST_TY_CHAR_ARRAY);
+    if (bin[1] == 'S' && !bin[2]) return ast_ty_builtin(AST_TY_SHORT_ARRAY);
+    if (strncmp(bin, "[Ljava/lang/String;", 19) == 0 && !bin[19])
+        return ast_ty_builtin(AST_TY_STRING_ARRAY);
+    return ast_ty_builtin(AST_TY_VOID);
+}
+
 static AstTypeRef ast_ty_from_binary(const char *bin) {
     if (bin && strcmp(bin, "java/lang/String") == 0)
         return ast_ty_builtin(AST_TY_STRING);
+    if (bin && bin[0] == '[') {
+        AstTypeRef a = ast_ty_from_array_binary(bin);
+        if (a.kind != AST_TY_VOID) return a;
+    }
     return ast_ty_object(bin);
 }
 
@@ -334,7 +372,14 @@ static int resolve_binary_type_name(Sema *S, const char *src, int line, int col,
         fail_at(S, line, col, "missing type name");
         return -1;
     }
-    if (strcmp(src, "String") == 0) bin = "java/lang/String";
+    /* 数组：parser 已写成 JVM 二进制名 */
+    if (src[0] == '[') {
+        if (ast_ty_from_array_binary(src).kind == AST_TY_VOID) {
+            fail_at(S, line, col, "unsupported array type");
+            return -1;
+        }
+        bin = src;
+    } else if (strcmp(src, "String") == 0) bin = "java/lang/String";
     else if (strcmp(src, "Object") == 0) bin = "java/lang/Object";
     else {
         int ci = class_index(S, src);

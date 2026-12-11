@@ -62,6 +62,90 @@ static int accept(Parser *ps, const char *s) {
     return 1;
 }
 
+/* 数组类型 → JVM 二进制名（描述符）；非数组返回 NULL */
+static const char *array_ty_binary_name(AstType kind) {
+    switch (kind) {
+        case AST_TY_INT_ARRAY: return "[I";
+        case AST_TY_LONG_ARRAY: return "[J";
+        case AST_TY_FLOAT_ARRAY: return "[F";
+        case AST_TY_DOUBLE_ARRAY: return "[D";
+        case AST_TY_BYTE_ARRAY: return "[B";
+        case AST_TY_CHAR_ARRAY: return "[C";
+        case AST_TY_SHORT_ARRAY: return "[S";
+        case AST_TY_STRING_ARRAY: return "[Ljava/lang/String;";
+        case AST_TY_INT_ARRAY2: return "[[I";
+        case AST_TY_LONG_ARRAY2: return "[[J";
+        case AST_TY_FLOAT_ARRAY2: return "[[F";
+        case AST_TY_DOUBLE_ARRAY2: return "[[D";
+        case AST_TY_BYTE_ARRAY2: return "[[B";
+        case AST_TY_CHAR_ARRAY2: return "[[C";
+        case AST_TY_SHORT_ARRAY2: return "[[S";
+        case AST_TY_STRING_ARRAY2: return "[[Ljava/lang/String;";
+        default: return NULL;
+    }
+}
+
+/* 试解析 instanceof/引用强转目标：成功返回 malloc 字符串（类名或 [I 等），失败回滚 pos */
+static char *try_parse_typeop_type(Parser *ps) {
+    int save = ps->pos;
+    AstType one = AST_TY_VOID, two = AST_TY_VOID;
+    int is_prim = 0;
+
+    if (accept(ps, "int")) {
+        one = AST_TY_INT_ARRAY; two = AST_TY_INT_ARRAY2; is_prim = 1;
+    } else if (accept(ps, "long")) {
+        one = AST_TY_LONG_ARRAY; two = AST_TY_LONG_ARRAY2; is_prim = 1;
+    } else if (accept(ps, "float")) {
+        one = AST_TY_FLOAT_ARRAY; two = AST_TY_FLOAT_ARRAY2; is_prim = 1;
+    } else if (accept(ps, "double")) {
+        one = AST_TY_DOUBLE_ARRAY; two = AST_TY_DOUBLE_ARRAY2; is_prim = 1;
+    } else if (accept(ps, "byte")) {
+        one = AST_TY_BYTE_ARRAY; two = AST_TY_BYTE_ARRAY2; is_prim = 1;
+    } else if (accept(ps, "char")) {
+        one = AST_TY_CHAR_ARRAY; two = AST_TY_CHAR_ARRAY2; is_prim = 1;
+    } else if (accept(ps, "short")) {
+        one = AST_TY_SHORT_ARRAY; two = AST_TY_SHORT_ARRAY2; is_prim = 1;
+    } else if (accept(ps, "String")) {
+        if (!accept(ps, "[")) return dup_text("String");
+        one = AST_TY_STRING_ARRAY; two = AST_TY_STRING_ARRAY2;
+    } else if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+               parser_is_type_name(ps, ps->t[ps->pos].text)) {
+        const char *name = ps->t[ps->pos].text;
+        ps->pos++;
+        if (accept(ps, "[")) {
+            /* 仅支持 String[]，任意类的数组不做 */
+            ps->pos = save;
+            return NULL;
+        }
+        return dup_text(name);
+    } else {
+        return NULL;
+    }
+
+    if (is_prim && !accept(ps, "[")) {
+        ps->pos = save;
+        return NULL;
+    }
+    if (!accept(ps, "]")) {
+        ps->pos = save;
+        return NULL;
+    }
+    AstType kind = one;
+    if (accept(ps, "[")) {
+        if (!accept(ps, "]") || accept(ps, "[")) {
+            ps->pos = save;
+            return NULL;
+        }
+        kind = two;
+    }
+    const char *bin = array_ty_binary_name(kind);
+    if (!bin) {
+        ps->pos = save;
+        return NULL;
+    }
+    return dup_text(bin);
+}
+
 static int accept2(Parser *ps, const char *a, const char *b) {
     if (!tok_is(ps, ps->pos, a) || !tok_is(ps, ps->pos + 1, b)) return 0;
     ps->pos += 2;
@@ -571,7 +655,7 @@ static AstExpr *parse_unary(Parser *ps) {
     }
     if (accept(ps, "+")) return parse_unary(ps);
     if (accept(ps, "(")) {
-        /* 基本类型强转：(int) / (long) / (float) / (double) */
+        /* 基本类型标量强转：(int) / (long) / (float) / (double) */
         if ((cur_is(ps, "int") || cur_is(ps, "long") || cur_is(ps, "float") ||
              cur_is(ps, "double")) &&
             tok_is(ps, ps->pos + 1, ")")) {
@@ -591,24 +675,29 @@ static AstExpr *parse_unary(Parser *ps) {
             e->u.typeop.operand = operand;
             return e;
         }
-        if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
-            parser_is_type_name(ps, ps->t[ps->pos].text) &&
-            tok_is(ps, ps->pos + 1, ")")) {
-            const char *tname = ps->t[ps->pos].text;
-            ps->pos++;
-            if (!accept(ps, ")")) {
-                fail(ps, "expected ')' after cast type");
-                return NULL;
+        /* 引用 / 数组强转：(Foo) / (int[]) / (String[][]) */
+        {
+            int save = ps->pos;
+            char *tname = try_parse_typeop_type(ps);
+            if (tname && accept(ps, ")")) {
+                AstExpr *operand = parse_unary(ps);
+                if (!operand) {
+                    free(tname);
+                    return NULL;
+                }
+                AstExpr *e = new_node(AST_EX_CAST);
+                if (!e) {
+                    free(tname);
+                    fail(ps, "out of memory");
+                    return NULL;
+                }
+                mark_pos(e, t);
+                e->u.typeop.type_name = tname;
+                e->u.typeop.operand = operand;
+                return e;
             }
-            AstExpr *operand = parse_unary(ps);
-            if (!operand) return NULL;
-            AstExpr *e = new_node(AST_EX_CAST);
-            if (!e) { fail(ps, "out of memory"); return NULL; }
-            mark_pos(e, t);
-            e->u.typeop.type_name = dup_text(tname);
-            if (!e->u.typeop.type_name) { fail(ps, "out of memory"); return NULL; }
-            e->u.typeop.operand = operand;
-            return e;
+            free(tname);
+            ps->pos = save;
         }
         AstExpr *e = parse_expr(ps);
         if (ps->failed) return NULL;
@@ -671,22 +760,20 @@ static AstExpr *parse_cmp(Parser *ps) {
         if (cur_is(ps, "instanceof")) {
             const Token *kw = cur_tok(ps);
             ps->pos++;
-            if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
-                fail(ps, "expected type name after instanceof");
+            char *tname = try_parse_typeop_type(ps);
+            if (!tname) {
+                fail(ps, "expected type after instanceof");
                 return NULL;
             }
-            const char *tname = ps->t[ps->pos].text;
-            if (!parser_is_type_name(ps, tname)) {
-                fail(ps, "unknown type in instanceof");
-                return NULL;
-            }
-            ps->pos++;
             AstExpr *n = new_node(AST_EX_INSTANCEOF);
-            if (!n) { fail(ps, "out of memory"); return NULL; }
+            if (!n) {
+                free(tname);
+                fail(ps, "out of memory");
+                return NULL;
+            }
             mark_pos(n, kw);
             n->u.typeop.operand = e;
-            n->u.typeop.type_name = dup_text(tname);
-            if (!n->u.typeop.type_name) { fail(ps, "out of memory"); return NULL; }
+            n->u.typeop.type_name = tname;
             e = n;
             continue;
         }
@@ -1456,6 +1543,10 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
             return finish_array_dims(ps, out, AST_TY_STRING_ARRAY, AST_TY_STRING_ARRAY2);
         }
         *out = ast_ty_builtin(AST_TY_STRING);
+        return 1;
+    }
+    if (accept(ps, "Object")) {
+        *out = ast_ty_object("java/lang/Object");
         return 1;
     }
     /* 引用类型：本编译单元里声明过的类（含前向引用） */

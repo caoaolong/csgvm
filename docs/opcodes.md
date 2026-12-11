@@ -86,8 +86,8 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0xbd` | anewarray | 只接受 `java/lang/String` |
 | `0xc5` | multianewarray | 矩形 `new T[m][n]`（`dimensions=2`）；锯齿 `new T[m][]`（`dimensions=1`，内层 null）；常量池为 `[[I` 等 |
 | `0xbe` | arraylength | null 或非数组报错，不再压回数组引用 |
-| `0xc0` | checkcast | 引用向下转型；`null` 通过；失败 `stderr` 终止 |
-| `0xc1` | instanceof | 弹出引用、压入 int；`null` 为 0；目标含 `Object`/`String` 特判 |
+| `0xc0` | checkcast | 引用向下转型；`null` 通过；失败抛 `ClassCastException`；目标含类、`Object`/`String`、数组二进制名（`[I`/`[[I` 等） |
+| `0xc1` | instanceof | 弹出引用、压入 int；`null` 为 0；目标含类、`Object`/`String`、数组（精确匹配；任意数组也是 `Object`） |
 
 数组对象落在 VM 堆表（一维基本/String 数组 + 二维外层 `OBJ_REF_ARRAY`）；栈上窄整数元素一律按 int。支持矩形与锯齿二维；三维未做。
 
@@ -434,7 +434,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 ## 三、与 JVM 的语义差异
 
 1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw 与部分内建异常；`finally` 为复制块 + `catch_type=0`，无 `jsr`；无 synchronized 与 JNI 异常约定。
-2. **接口与转型语义已补齐。** `checkcast`/`instanceof` 覆盖本单元类与 `String`/`Object`；`interface`/`abstract`、默认方法、`I.super.m()`、`invokeinterface` 与默认方法冲突检查等均已落地。仍缺数组类型目标的 `instanceof`、接口的 sealed/record 一类新语法。覆写判定只按「同名 + 同参数类型」；默认方法冲突只报第一对冲突的接口。
+2. **接口与转型语义已补齐。** `checkcast`/`instanceof` 覆盖本单元类、`String`/`Object` 与教学子集数组类型（精确匹配）；`interface`/`abstract`、默认方法、`I.super.m()`、`invokeinterface` 与默认方法冲突检查等均已落地。仍缺数组协变（如 `String[]`↔`Object[]`）、接口的 sealed/record 一类新语法。覆写判定只按「同名 + 同参数类型」；默认方法冲突只报第一对冲突的接口。
 3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一维/二维 `long[]`/`float[]`/`double[]`。
 4. **没有类加载的链接阶段。** `loader.c` 完成读取、解析与 `<clinit>` 初始化，但没有独立的验证 / 准备 / 解析三步，也没有双亲委派（`java/*` 一律拒绝从磁盘加载）。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。

@@ -1174,13 +1174,47 @@ static const char *cp_class_utf8(const ClassFile *cf, uint16_t index) {
     return cf_utf8(cf, e->u.class_ref.name_index);
 }
 
-/* instanceof / checkcast：目标为 java/lang/Object、java/lang/String 时不强依赖 cl_load */
+/* 数组对象 → JVM 二进制名；buf 仅 OBJ_REF_ARRAY 拼描述符时使用 */
+static const char *obj_array_binary_name(const Obj *o, char *buf, size_t cap) {
+    if (!o) return NULL;
+    switch (o->kind) {
+        case OBJ_INT_ARRAY: return "[I";
+        case OBJ_LONG_ARRAY: return "[J";
+        case OBJ_FLOAT_ARRAY: return "[F";
+        case OBJ_DOUBLE_ARRAY: return "[D";
+        case OBJ_BYTE_ARRAY: return "[B";
+        case OBJ_CHAR_ARRAY: return "[C";
+        case OBJ_SHORT_ARRAY: return "[S";
+        case OBJ_STRING_ARRAY: return "[Ljava/lang/String;";
+        case OBJ_REF_ARRAY: {
+            const char *inner = NULL;
+            switch (o->elem_kind) {
+                case OBJ_INT_ARRAY: inner = "[I"; break;
+                case OBJ_LONG_ARRAY: inner = "[J"; break;
+                case OBJ_FLOAT_ARRAY: inner = "[F"; break;
+                case OBJ_DOUBLE_ARRAY: inner = "[D"; break;
+                case OBJ_BYTE_ARRAY: inner = "[B"; break;
+                case OBJ_CHAR_ARRAY: inner = "[C"; break;
+                case OBJ_SHORT_ARRAY: inner = "[S"; break;
+                case OBJ_STRING_ARRAY: inner = "[Ljava/lang/String;"; break;
+                default: return NULL;
+            }
+            if (!buf || cap < 3) return NULL;
+            snprintf(buf, cap, "[%s", inner);
+            return buf;
+        }
+        default: return NULL;
+    }
+}
+
+/* instanceof / checkcast：Object/String 特判；数组按二进制名精确匹配 */
 static int value_instanceof(Vm *vm, const Value *val, const char *target) {
     if (!target || val->kind == VAL_NULL) return 0;
     if (val->kind != VAL_REF) return 0;
     Obj *o = heap_get(vm, val->data);
     if (!o) return 0;
     if (o->kind == OBJ_INSTANCE && o->inst_class) {
+        if (target[0] == '[') return 0;
         if (cl_is_bootstrap_name(target)) {
             if (strcmp(target, "java/lang/Object") == 0) return 1;
             return 0;
@@ -1190,11 +1224,15 @@ static int value_instanceof(Vm *vm, const Value *val, const char *target) {
         return class_is_subtype(vm, o->inst_class, lc);
     }
     if (o->kind == OBJ_STRING) {
+        if (target[0] == '[') return 0;
         return strcmp(target, "java/lang/Object") == 0 ||
                strcmp(target, "java/lang/String") == 0;
     }
     if (obj_is_prim_array(o->kind) || obj_is_ref_array(o->kind)) {
-        return strcmp(target, "java/lang/Object") == 0;
+        if (strcmp(target, "java/lang/Object") == 0) return 1;
+        char buf[64];
+        const char *mine = obj_array_binary_name(o, buf, sizeof(buf));
+        return mine && strcmp(mine, target) == 0;
     }
     return 0;
 }
