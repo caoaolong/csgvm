@@ -84,12 +84,12 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0x53` | aastore | 元素必须是 String 或 null，否则报错 |
 | `0xbc` | newarray | `atype`：5=char、6=float、7=double、8=byte、9=short、10=int、11=long；负长度报错 |
 | `0xbd` | anewarray | 只接受 `java/lang/String` |
-| `0xc5` | multianewarray | 矩形二维：`new T[m][n]`；常量池为 `[[I` 等；`dimensions=2` |
+| `0xc5` | multianewarray | 矩形 `new T[m][n]`（`dimensions=2`）；锯齿 `new T[m][]`（`dimensions=1`，内层 null）；常量池为 `[[I` 等 |
 | `0xbe` | arraylength | null 或非数组报错，不再压回数组引用 |
 | `0xc0` | checkcast | 引用向下转型；`null` 通过；失败 `stderr` 终止 |
 | `0xc1` | instanceof | 弹出引用、压入 int；`null` 为 0；目标含 `Object`/`String` 特判 |
 
-数组对象落在 VM 堆表（一维基本/String 数组 + 二维外层 `OBJ_REF_ARRAY`）；栈上窄整数元素一律按 int。支持矩形二维，无锯齿创建与三维。
+数组对象落在 VM 堆表（一维基本/String 数组 + 二维外层 `OBJ_REF_ARRAY`）；栈上窄整数元素一律按 int。支持矩形与锯齿二维；三维未做。
 
 ### 整数运算
 
@@ -114,7 +114,7 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0x94` | lcmp | 压入 -1/0/1，再接 `if*` |
 | `0xad` | lreturn | 返回 long |
 
-源语言：`long` 局部/参数/返回/字段与一维 `long[]`；字面量须带 `L`/`l`；与 `int` 混用须显式强转。不做 `long[][]`、不做 long 参与字符串拼接。
+源语言：`long` 局部/参数/返回/字段与一维/二维 `long[]`/`long[][]`；字面量须带 `L`/`l`；与 `int` 混用须显式强转；可参与 String `+` 拼接。
 
 ### float 教学子集
 
@@ -130,7 +130,7 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0xae` | freturn | |
 | println | `(F)V` | |
 
-源语言：`float` 局部/参数/返回/字段与一维 `float[]`；字面量须带 `f`/`F`；与 `int`/`long`/`double` 混用须显式强转。不做 `float[][]`、float 拼接。
+源语言：`float` 局部/参数/返回/字段与一维/二维 `float[]`/`float[][]`；字面量须带 `f`/`F`；与 `int`/`long`/`double` 混用须显式强转；可参与 String `+` 拼接。
 
 ### double 教学子集
 
@@ -147,7 +147,7 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0xaf` | dreturn | |
 | println | `(D)V` | |
 
-源语言：`double` 局部/参数/返回/字段与一维 `double[]`；裸小数与 `d`/`D` 后缀为 double；与 `int`/`long`/`float` 混用须显式强转。不做 `double[][]`、double 拼接。
+源语言：`double` 局部/参数/返回/字段与一维/二维 `double[]`/`double[][]`；裸小数与 `d`/`D` 后缀为 double；与 `int`/`long`/`float` 混用须显式强转；可参与 String `+` 拼接。
 
 | `0x78` | ishl | 左移；移位量取低 5 位 |
 | `0x7a` | ishr | 算术右移；移位量取低 5 位 |
@@ -409,7 +409,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 链接结果按**常量池下标**缓存在 `LoadedClass.call_sites`，与 HotSpot 的 `ConstantPoolCacheEntry` 等价：引导方法只跑一次，之后每次执行都是直接调用目标；链接失败也缓存，不重复报同一份错误。
 
-`makeConcatWithConstants` 的 recipe 按 JDK 规范解释：`\u0001` 占位一个动态参数（按描述符类型转成文本，`int` 用十进制、`boolean` 用 `true`/`false`、引用为 null 时输出 `null`），`\u0002` 占位 `BootstrapMethods` 里的静态常量。recipe 的占位符个数必须与调用点描述符的参数个数、静态常量个数分别相等，否则在链接期报错——与 JDK 抛 `StringConcatException` 的时机一致。
+`makeConcatWithConstants` 的 recipe 按 JDK 规范解释：`\u0001` 占位一个动态参数（按描述符类型转成文本，`int`/`long` 用十进制，`float`/`double` 用 `%.9g`，`boolean` 用 `true`/`false`、引用为 null 时输出 `null`），`\u0002` 占位 `BootstrapMethods` 里的静态常量。recipe 的占位符个数必须与调用点描述符的参数个数、静态常量个数分别相等，否则在链接期报错——与 JDK 抛 `StringConcatException` 的时机一致。`J`/`D` 在操作数栈占两槽，弹参时按类别 2 处理。
 
 `LambdaMetafactory` 会明确报「not implemented yet」：那需要接口、虚分派与捕获变量，是独立的下一层。
 
@@ -423,7 +423,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 | 范围 | 说明 |
 |------|------|
-| `float[][]` / `long[][]` / `double[][]` | 二维 `float`/`long`/`double` 数组未做 |
+| 三维数组 | `new T[m][n][p]` 与 `T[][][]` 未做 |
 | `0xc4` | wide：超过 255 的局部变量槽 |
 | `0xc2`、`0xc3` | monitorenter / monitorexit：synchronized |
 | `0xc8`、`0xc9` | goto_w / jsr_w：超长跳转 |
@@ -435,7 +435,7 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw 与部分内建异常；`finally` 为复制块 + `catch_type=0`，无 `jsr`；无 synchronized 与 JNI 异常约定。
 2. **接口与转型语义已补齐。** `checkcast`/`instanceof` 覆盖本单元类与 `String`/`Object`；`interface`/`abstract`、默认方法、`I.super.m()`、`invokeinterface` 与默认方法冲突检查等均已落地。仍缺数组类型目标的 `instanceof`、接口的 sealed/record 一类新语法。覆写判定只按「同名 + 同参数类型」；默认方法冲突只报第一对冲突的接口。
-3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一维 `double[]`。
+3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一维/二维 `long[]`/`float[]`/`double[]`。
 4. **没有类加载的链接阶段。** `loader.c` 完成读取、解析与 `<clinit>` 初始化，但没有独立的验证 / 准备 / 解析三步，也没有双亲委派（`java/*` 一律拒绝从磁盘加载）。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
 6. **常量用 `<clinit>` 而不是 `ConstantValue`。** javac 给 `static final` 常量写 `ConstantValue` 属性，并把使用处直接折成立即数；csgc 一律生成 `<clinit>` 里的 `putstatic`。两者语义相同（都是「类初始化时赋值一次」），但 csgc 的产物会多一次 `getstatic`，且常量在类初始化前读到的是零值。接口常量走同一条路。

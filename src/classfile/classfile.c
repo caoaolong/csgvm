@@ -130,6 +130,9 @@ static const char *type_descriptor(IrType type, const char *class_name) {
         case TY_CHAR_ARRAY2: return "[[C";
         case TY_SHORT_ARRAY2: return "[[S";
         case TY_STRING_ARRAY2: return "[[Ljava/lang/String;";
+        case TY_LONG_ARRAY2: return "[[J";
+        case TY_FLOAT_ARRAY2: return "[[F";
+        case TY_DOUBLE_ARRAY2: return "[[D";
         case TY_OBJECT: {
             static char buf[128];
             if (!class_name) return "Ljava/lang/Object;";
@@ -452,12 +455,15 @@ static void invoke_static_cb(void *ctx, Buffer *code, const char *owner,
     buf_u2(code, ref);
 }
 
-static void new_array_cb(void *ctx, Buffer *code, IrType elem_type, int dims) {
+static void new_array_cb(void *ctx, Buffer *code, IrType elem_type, int alloc_dims, int rank) {
     CgCtx *c = ctx;
-    if (dims == 2) {
+    if (rank == 2) {
         const char *aname = "[[Ljava/lang/String;";
         switch (elem_type) {
             case TY_INT: aname = "[[I"; break;
+            case TY_LONG: aname = "[[J"; break;
+            case TY_FLOAT: aname = "[[F"; break;
+            case TY_DOUBLE: aname = "[[D"; break;
             case TY_BYTE: aname = "[[B"; break;
             case TY_CHAR: aname = "[[C"; break;
             case TY_SHORT: aname = "[[S"; break;
@@ -466,7 +472,8 @@ static void new_array_cb(void *ctx, Buffer *code, IrType elem_type, int dims) {
         uint16_t cls = cp_class(c->cp, c->n, aname);
         buf_u1(code, 0xc5);            /* multianewarray */
         buf_u2(code, cls);
-        buf_u1(code, 2);               /* dimensions */
+        /* 矩形 dims=2；锯齿 new T[m][] 只压一层尺寸，dimensions=1 */
+        buf_u1(code, (uint8_t)(alloc_dims == 2 ? 2 : 1));
         return;
     }
     uint8_t atype = 0;

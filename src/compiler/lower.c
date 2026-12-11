@@ -170,6 +170,9 @@ static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_CHAR_ARRAY2: return "[[C";
         case AST_TY_SHORT_ARRAY2: return "[[S";
         case AST_TY_STRING_ARRAY2: return "[[Ljava/lang/String;";
+        case AST_TY_LONG_ARRAY2: return "[[J";
+        case AST_TY_FLOAT_ARRAY2: return "[[F";
+        case AST_TY_DOUBLE_ARRAY2: return "[[D";
         case AST_TY_OBJECT:
             if (!t.cls) return "Ljava/lang/Object;";
             snprintf(buf, cap, "L%s;", t.cls);
@@ -521,6 +524,7 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->u.new_array.elem_type = map_type(e->u.new_array.elem_type);
             n->u.new_array.size = size;
             n->u.new_array.size2 = size2;
+            n->u.new_array.dims = e->u.new_array.dims;
             return n;
         }
         case AST_EX_ARRAY_LOAD: {

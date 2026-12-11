@@ -124,9 +124,12 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
         case EX_LOCAL:
             return e->local_type;   /* 解析期已确定 */
         case EX_NEW_ARRAY:
-            if (e->u.new_array.size2) {
+            if (e->u.new_array.dims >= 2) {
                 switch (e->u.new_array.elem_type) {
                     case TY_INT: return TY_INT_ARRAY2;
+                    case TY_LONG: return TY_LONG_ARRAY2;
+                    case TY_FLOAT: return TY_FLOAT_ARRAY2;
+                    case TY_DOUBLE: return TY_DOUBLE_ARRAY2;
                     case TY_BYTE: return TY_BYTE_ARRAY2;
                     case TY_CHAR: return TY_CHAR_ARRAY2;
                     case TY_SHORT: return TY_SHORT_ARRAY2;
@@ -163,6 +166,9 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     if (*p == '[' && p[1] == '[' && p[2] == 'B') return TY_BYTE_ARRAY2;
                     if (*p == '[' && p[1] == '[' && p[2] == 'C') return TY_CHAR_ARRAY2;
                     if (*p == '[' && p[1] == '[' && p[2] == 'S') return TY_SHORT_ARRAY2;
+                    if (*p == '[' && p[1] == '[' && p[2] == 'J') return TY_LONG_ARRAY2;
+                    if (*p == '[' && p[1] == '[' && p[2] == 'F') return TY_FLOAT_ARRAY2;
+                    if (*p == '[' && p[1] == '[' && p[2] == 'D') return TY_DOUBLE_ARRAY2;
                     if (*p == '[' && p[1] == '[' && p[2] == 'L') return TY_STRING_ARRAY2;
                     if (*p == '[' && p[1] == 'I') return TY_INT_ARRAY;
                     if (*p == '[' && p[1] == 'B') return TY_BYTE_ARRAY;
@@ -236,6 +242,14 @@ static const char *field_desc(const IrProgram *program, IrType type) {
         case TY_CHAR_ARRAY: return "[C";
         case TY_SHORT_ARRAY: return "[S";
         case TY_STRING_ARRAY: return "[Ljava/lang/String;";
+        case TY_INT_ARRAY2: return "[[I";
+        case TY_LONG_ARRAY2: return "[[J";
+        case TY_FLOAT_ARRAY2: return "[[F";
+        case TY_DOUBLE_ARRAY2: return "[[D";
+        case TY_BYTE_ARRAY2: return "[[B";
+        case TY_CHAR_ARRAY2: return "[[C";
+        case TY_SHORT_ARRAY2: return "[[S";
+        case TY_STRING_ARRAY2: return "[[Ljava/lang/String;";
         case TY_OBJECT: {
             static char buf[128];
             if (!program || !program->class_name) return "Ljava/lang/Object;";
@@ -820,10 +834,13 @@ static void emit_bool_value(const IrExpr *e, Buffer *code,
     }
 }
 
-/* 拼接参数的槽位描述符：sema 已限制只能是 int / boolean / String */
+/* 拼接参数的槽位描述符：sema 已限制为 int/long/float/double/boolean/String */
 static const char *concat_arg_desc(IrType t) {
     switch (t) {
         case TY_INT: return "I";
+        case TY_LONG: return "J";
+        case TY_FLOAT: return "F";
+        case TY_DOUBLE: return "D";
         case TY_BOOL: return "Z";
         case TY_STRING: return "Ljava/lang/String;";
         default: return NULL;
@@ -1043,12 +1060,13 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
         }
         case EX_NEW_ARRAY: {
             emit_expr(e->u.new_array.size, code, env, method);
-            int dims = 1;
+            int alloc_dims = 1;
             if (e->u.new_array.size2) {
                 emit_expr(e->u.new_array.size2, code, env, method);
-                dims = 2;
+                alloc_dims = 2;
             }
-            env->new_array(env->opaque, code, e->u.new_array.elem_type, dims);
+            int rank = e->u.new_array.dims >= 2 ? 2 : 1;
+            env->new_array(env->opaque, code, e->u.new_array.elem_type, alloc_dims, rank);
             break;
         }
         case EX_ARRAY_LOAD: {

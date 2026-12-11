@@ -98,7 +98,10 @@ typedef enum {
     TY_FLOAT,
     TY_FLOAT_ARRAY,
     TY_DOUBLE,
-    TY_DOUBLE_ARRAY
+    TY_DOUBLE_ARRAY,
+    TY_LONG_ARRAY2,
+    TY_FLOAT_ARRAY2,
+    TY_DOUBLE_ARRAY2
 } IrType;
 
 /* 类别 1 占 1 槽；long/double（类别 2）占 2 槽 */
@@ -113,6 +116,9 @@ static inline IrType ir_element_type(IrType type) {
     if (type == TY_CHAR_ARRAY2) return TY_CHAR_ARRAY;
     if (type == TY_SHORT_ARRAY2) return TY_SHORT_ARRAY;
     if (type == TY_STRING_ARRAY2) return TY_STRING_ARRAY;
+    if (type == TY_LONG_ARRAY2) return TY_LONG_ARRAY;
+    if (type == TY_FLOAT_ARRAY2) return TY_FLOAT_ARRAY;
+    if (type == TY_DOUBLE_ARRAY2) return TY_DOUBLE_ARRAY;
     if (type == TY_LONG_ARRAY) return TY_LONG;
     if (type == TY_FLOAT_ARRAY) return TY_FLOAT;
     if (type == TY_DOUBLE_ARRAY) return TY_DOUBLE;
@@ -131,7 +137,9 @@ static inline int ir_is_array(IrType type) {
            type == TY_FLOAT_ARRAY || type == TY_DOUBLE_ARRAY ||
            type == TY_INT_ARRAY2 ||
            type == TY_BYTE_ARRAY2 || type == TY_CHAR_ARRAY2 ||
-           type == TY_SHORT_ARRAY2 || type == TY_STRING_ARRAY2;
+           type == TY_SHORT_ARRAY2 || type == TY_STRING_ARRAY2 ||
+           type == TY_LONG_ARRAY2 || type == TY_FLOAT_ARRAY2 ||
+           type == TY_DOUBLE_ARRAY2;
 }
 
 /* 字符串字段由 IR 拥有，ir_free 统一释放 */
@@ -168,7 +176,8 @@ struct IrExpr {
         struct {
             IrType elem_type;
             IrExpr *size;
-            IrExpr *size2; /* 非 NULL 表示二维 multianewarray */
+            IrExpr *size2; /* 矩形第二维；锯齿为 NULL */
+            int dims;      /* 结果数组维度：1 或 2（含锯齿） */
         } new_array;
         struct { IrExpr *array; IrExpr *index; } at;
         struct { IrExpr *operand; char *type_name; } typeop; /* INSTANCEOF / CAST */

@@ -365,7 +365,7 @@ struct CsgCallSite {
     uint8_t state;                 /* INDY_LINK_NONE / OK / BAD */
     uint8_t kind;                  /* INDY_KIND_* */
     uint8_t arg_count;
-    char arg_kind[INDY_MAX_ARGS];  /* 'I' int，'Z' boolean，'S' String */
+    char arg_kind[INDY_MAX_ARGS];  /* 'I'/'J'/'F'/'D'/'Z'/'S' */
     const char *recipe;            /* 指向常量池 UTF8，随类存活 */
     uint16_t recipe_len;
     const char *kconst[INDY_MAX_CONSTS]; /* recipe 里 \u0002 对应的常量 */
@@ -391,7 +391,7 @@ static int heap_new_string(Vm *vm, const char *text, size_t len) {
     return h;
 }
 
-/* 按调用点描述符取出参数类型；只接受 int/boolean/String */
+/* 按调用点描述符取出参数类型；接受 int/long/float/double/boolean/String */
 static int parse_indy_desc(const char *desc, char *kinds, int cap) {
     if (!desc || desc[0] != '(') return -1;
     const char *p = desc + 1;
@@ -400,6 +400,15 @@ static int parse_indy_desc(const char *desc, char *kinds, int cap) {
         if (n >= cap) return -1;
         if (*p == 'I') {
             kinds[n++] = 'I';
+            p++;
+        } else if (*p == 'J') {
+            kinds[n++] = 'J';
+            p++;
+        } else if (*p == 'F') {
+            kinds[n++] = 'F';
+            p++;
+        } else if (*p == 'D') {
+            kinds[n++] = 'D';
             p++;
         } else if (*p == 'Z') {
             kinds[n++] = 'Z';
@@ -424,9 +433,9 @@ static int parse_indy_desc(const char *desc, char *kinds, int cap) {
     return n;
 }
 
-/* String.valueOf 的语义：int 十进制、boolean 小写字面量、null 是 "null" */
+/* String.valueOf 的语义：数值十进制、boolean 小写字面量、null 是 "null" */
 static int append_value(Vm *vm, Buffer *out, const Value *v, char kind) {
-    char tmp[16];
+    char tmp[64];
     if (kind == 'I' || kind == 'Z') {
         int32_t x;
         if (value_as_int(v, &x) != 0) return -1;
@@ -436,6 +445,25 @@ static int append_value(Vm *vm, Buffer *out, const Value *v, char kind) {
             return 0;
         }
         int n = snprintf(tmp, sizeof(tmp), "%d", x);
+        buf_bytes(out, (const uint8_t *)tmp, (size_t)n);
+        return 0;
+    }
+    if (kind == 'J') {
+        if (!v || v->kind != VAL_LONG) return -1;
+        int n = snprintf(tmp, sizeof(tmp), "%" PRId64, v->ldata);
+        buf_bytes(out, (const uint8_t *)tmp, (size_t)n);
+        return 0;
+    }
+    if (kind == 'F') {
+        float x;
+        if (value_as_float(v, &x) != 0) return -1;
+        int n = snprintf(tmp, sizeof(tmp), "%.9g", (double)x);
+        buf_bytes(out, (const uint8_t *)tmp, (size_t)n);
+        return 0;
+    }
+    if (kind == 'D') {
+        if (!v || v->kind != VAL_DOUBLE) return -1;
+        int n = snprintf(tmp, sizeof(tmp), "%.9g", v->ddata);
         buf_bytes(out, (const uint8_t *)tmp, (size_t)n);
         return 0;
     }
@@ -593,9 +621,22 @@ static int indy_link(LoadedClass *lc, uint16_t cp_index,
 /* 执行已链接的调用点：拼接出 String 并压栈 */
 static int indy_invoke(Vm *vm, Frame *f, struct CsgCallSite *cs) {
     int argc = cs->arg_count;
-    if (argc > 0 && f->sp < argc) return -1;
     Value argv[INDY_MAX_ARGS];
-    for (int i = argc - 1; i >= 0; i--) argv[i] = f->stack[--f->sp];
+    for (int i = argc - 1; i >= 0; i--) {
+        char k = cs->arg_kind[i];
+        if (k == 'J') {
+            int64_t lv;
+            if (pop_long(f, &lv) != 0) return -1;
+            argv[i] = v_long(lv);
+        } else if (k == 'D') {
+            double dv;
+            if (pop_double(f, &dv) != 0) return -1;
+            argv[i] = v_double(dv);
+        } else {
+            if (f->sp < 1) return -1;
+            argv[i] = f->stack[--f->sp];
+        }
+    }
 
     Buffer out;
     buf_init(&out);
@@ -2748,18 +2789,22 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = v_ref(h);
                 break;
             }
-            case 0xc5: { /* multianewarray：范围 A 仅 dims=2 */
-                if (f->pc + 3 > f->code_len || f->sp < 2 || !f->clazz) return -1;
+            case 0xc5: { /* multianewarray：dims=1 锯齿外层；dims=2 矩形 */
+                if (f->pc + 3 > f->code_len || !f->clazz) return -1;
                 uint16_t cls = rd_u2(f->code + f->pc);
                 f->pc += 2;
                 uint8_t dimensions = f->code[f->pc++];
-                if (dimensions != 2) {
+                if (dimensions != 1 && dimensions != 2) {
                     fprintf(stderr, "csgv: multianewarray dims=%u not supported\n", dimensions);
                     return -1;
                 }
+                if (f->sp < (int)dimensions) return -1;
                 const char *cls_name = cp_class_utf8(f->clazz, cls);
                 ObjKind inner = OBJ_FREE;
                 if (cls_name && strcmp(cls_name, "[[I") == 0) inner = OBJ_INT_ARRAY;
+                else if (cls_name && strcmp(cls_name, "[[J") == 0) inner = OBJ_LONG_ARRAY;
+                else if (cls_name && strcmp(cls_name, "[[F") == 0) inner = OBJ_FLOAT_ARRAY;
+                else if (cls_name && strcmp(cls_name, "[[D") == 0) inner = OBJ_DOUBLE_ARRAY;
                 else if (cls_name && strcmp(cls_name, "[[B") == 0) inner = OBJ_BYTE_ARRAY;
                 else if (cls_name && strcmp(cls_name, "[[C") == 0) inner = OBJ_CHAR_ARRAY;
                 else if (cls_name && strcmp(cls_name, "[[S") == 0) inner = OBJ_SHORT_ARRAY;
@@ -2770,14 +2815,22 @@ static int exec_loop(Vm *vm, int min_frames) {
                             cls_name ? cls_name : "?");
                     return -1;
                 }
-                int32_t d1, d0;
-                if (value_as_int(&f->stack[f->sp - 1], &d1) ||
-                    value_as_int(&f->stack[f->sp - 2], &d0)) {
-                    return -1;
-                }
-                if (d0 < 0 || d1 < 0) {
-                    fprintf(stderr, "csgv: negative array size\n");
-                    return -1;
+                int32_t d0, d1 = 0;
+                if (dimensions == 2) {
+                    if (value_as_int(&f->stack[f->sp - 1], &d1) ||
+                        value_as_int(&f->stack[f->sp - 2], &d0)) {
+                        return -1;
+                    }
+                    if (d0 < 0 || d1 < 0) {
+                        fprintf(stderr, "csgv: negative array size\n");
+                        return -1;
+                    }
+                } else {
+                    if (value_as_int(&f->stack[f->sp - 1], &d0)) return -1;
+                    if (d0 < 0) {
+                        fprintf(stderr, "csgv: negative array size\n");
+                        return -1;
+                    }
                 }
                 int outer_h = heap_alloc(vm, OBJ_REF_ARRAY);
                 if (outer_h < 0) return -1;
@@ -2788,6 +2841,13 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (!vm->heap[outer_h].refs) {
                     fprintf(stderr, "csgv: out of memory\n");
                     return -1;
+                }
+                if (dimensions == 1) {
+                    /* 锯齿：只建外层，行引用为 null */
+                    for (int32_t i = 0; i < d0; i++) vm->heap[outer_h].refs[i] = -1;
+                    f->sp -= 1;
+                    f->stack[f->sp++] = v_ref(outer_h);
+                    break;
                 }
                 for (int32_t i = 0; i < d0; i++) {
                     int ih = heap_alloc(vm, inner);
@@ -2801,6 +2861,27 @@ static int exec_loop(Vm *vm, int min_frames) {
                             return -1;
                         }
                         for (int32_t j = 0; j < d1; j++) vm->heap[ih].refs[j] = -1;
+                    } else if (inner == OBJ_LONG_ARRAY) {
+                        vm->heap[ih].longs =
+                            calloc((size_t)(d1 > 0 ? d1 : 1), sizeof(int64_t));
+                        if (!vm->heap[ih].longs) {
+                            fprintf(stderr, "csgv: out of memory\n");
+                            return -1;
+                        }
+                    } else if (inner == OBJ_FLOAT_ARRAY) {
+                        vm->heap[ih].floats =
+                            calloc((size_t)(d1 > 0 ? d1 : 1), sizeof(float));
+                        if (!vm->heap[ih].floats) {
+                            fprintf(stderr, "csgv: out of memory\n");
+                            return -1;
+                        }
+                    } else if (inner == OBJ_DOUBLE_ARRAY) {
+                        vm->heap[ih].doubles =
+                            calloc((size_t)(d1 > 0 ? d1 : 1), sizeof(double));
+                        if (!vm->heap[ih].doubles) {
+                            fprintf(stderr, "csgv: out of memory\n");
+                            return -1;
+                        }
                     } else {
                         vm->heap[ih].ints =
                             calloc((size_t)(d1 > 0 ? d1 : 1), sizeof(int32_t));

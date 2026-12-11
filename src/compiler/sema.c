@@ -380,6 +380,9 @@ static const char *ty_desc(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_CHAR_ARRAY2: return "[[C";
         case AST_TY_SHORT_ARRAY2: return "[[S";
         case AST_TY_STRING_ARRAY2: return "[[Ljava/lang/String;";
+        case AST_TY_LONG_ARRAY2: return "[[J";
+        case AST_TY_FLOAT_ARRAY2: return "[[F";
+        case AST_TY_DOUBLE_ARRAY2: return "[[D";
         case AST_TY_OBJECT:
             if (!t.cls) return "Ljava/lang/Object;";
             snprintf(buf, cap, "L%s;", t.cls);
@@ -713,6 +716,9 @@ static const char *ty_display(AstTypeRef t) {
         case AST_TY_CHAR_ARRAY2: return "char[][]";
         case AST_TY_SHORT_ARRAY2: return "short[][]";
         case AST_TY_STRING_ARRAY2: return "String[][]";
+        case AST_TY_LONG_ARRAY2: return "long[][]";
+        case AST_TY_FLOAT_ARRAY2: return "float[][]";
+        case AST_TY_DOUBLE_ARRAY2: return "double[][]";
         case AST_TY_OBJECT: return t.cls ? t.cls : "Object";
         case AST_TY_VOID: default: return "void";
     }
@@ -1162,6 +1168,9 @@ static AstTypeRef ty_from_desc(Sema *S, const char *desc) {
     if (*p == '[' && p[1] == '[' && p[2] == 'B') return ast_ty_builtin(AST_TY_BYTE_ARRAY2);
     if (*p == '[' && p[1] == '[' && p[2] == 'C') return ast_ty_builtin(AST_TY_CHAR_ARRAY2);
     if (*p == '[' && p[1] == '[' && p[2] == 'S') return ast_ty_builtin(AST_TY_SHORT_ARRAY2);
+    if (*p == '[' && p[1] == '[' && p[2] == 'J') return ast_ty_builtin(AST_TY_LONG_ARRAY2);
+    if (*p == '[' && p[1] == '[' && p[2] == 'F') return ast_ty_builtin(AST_TY_FLOAT_ARRAY2);
+    if (*p == '[' && p[1] == '[' && p[2] == 'D') return ast_ty_builtin(AST_TY_DOUBLE_ARRAY2);
     if (*p == '[' && p[1] == '[' && p[2] == 'L') return ast_ty_builtin(AST_TY_STRING_ARRAY2);
     if (*p == '[' && p[1] == 'I') return ast_ty_builtin(AST_TY_INT_ARRAY);
     if (*p == '[' && p[1] == 'B') return ast_ty_builtin(AST_TY_BYTE_ARRAY);
@@ -2052,9 +2061,10 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 }
                 AstTypeRef other = (l.kind == AST_TY_STRING) ? r : l;
                 if (other.kind != AST_TY_STRING && other.kind != AST_TY_INT &&
-                    other.kind != AST_TY_BOOL) {
+                    other.kind != AST_TY_LONG && other.kind != AST_TY_FLOAT &&
+                    other.kind != AST_TY_DOUBLE && other.kind != AST_TY_BOOL) {
                     fail_at(S, e->line, e->col,
-                            "string concatenation requires int, boolean, or String operand");
+                            "string concatenation requires int, long, float, double, boolean, or String operand");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 e->ty = ast_ty_builtin(AST_TY_STRING);
@@ -2348,31 +2358,19 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
             }
-            int is2 = e->u.new_array.size2 != NULL;
+            int is2 = e->u.new_array.dims >= 2;
             switch (e->u.new_array.elem_type.kind) {
                 case AST_TY_INT:
                     e->ty = ast_ty_builtin(is2 ? AST_TY_INT_ARRAY2 : AST_TY_INT_ARRAY);
                     break;
                 case AST_TY_LONG:
-                    if (is2) {
-                        fail_at(S, e->line, e->col, "long[][] not supported");
-                        return ast_ty_builtin(AST_TY_VOID);
-                    }
-                    e->ty = ast_ty_builtin(AST_TY_LONG_ARRAY);
+                    e->ty = ast_ty_builtin(is2 ? AST_TY_LONG_ARRAY2 : AST_TY_LONG_ARRAY);
                     break;
                 case AST_TY_FLOAT:
-                    if (is2) {
-                        fail_at(S, e->line, e->col, "float[][] not supported");
-                        return ast_ty_builtin(AST_TY_VOID);
-                    }
-                    e->ty = ast_ty_builtin(AST_TY_FLOAT_ARRAY);
+                    e->ty = ast_ty_builtin(is2 ? AST_TY_FLOAT_ARRAY2 : AST_TY_FLOAT_ARRAY);
                     break;
                 case AST_TY_DOUBLE:
-                    if (is2) {
-                        fail_at(S, e->line, e->col, "double[][] not supported");
-                        return ast_ty_builtin(AST_TY_VOID);
-                    }
-                    e->ty = ast_ty_builtin(AST_TY_DOUBLE_ARRAY);
+                    e->ty = ast_ty_builtin(is2 ? AST_TY_DOUBLE_ARRAY2 : AST_TY_DOUBLE_ARRAY);
                     break;
                 case AST_TY_BYTE:
                     e->ty = ast_ty_builtin(is2 ? AST_TY_BYTE_ARRAY2 : AST_TY_BYTE_ARRAY);

@@ -274,27 +274,19 @@ static AstExpr *parse_primary(Parser *ps) {
             return NULL;
         }
         AstExpr *size2 = NULL;
+        int dims = 1;
         if (accept(ps, "[")) {
-            if (elem.kind == AST_TY_LONG) {
-                fail(ps, "long[][] not supported");
-                return NULL;
-            }
-            if (elem.kind == AST_TY_FLOAT) {
-                fail(ps, "float[][] not supported");
-                return NULL;
-            }
-            if (elem.kind == AST_TY_DOUBLE) {
-                fail(ps, "double[][] not supported");
-                return NULL;
-            }
-            if (accept(ps, "]")) {
-                fail(ps, "jagged array creation not supported");
-                return NULL;
-            }
-            size2 = parse_expr(ps);
-            if (ps->failed) return NULL;
+            dims = 2;
             if (!accept(ps, "]")) {
-                fail(ps, "expected ']' after array size");
+                size2 = parse_expr(ps);
+                if (ps->failed) return NULL;
+                if (!accept(ps, "]")) {
+                    fail(ps, "expected ']' after array size");
+                    return NULL;
+                }
+            }
+            if (accept(ps, "[")) {
+                fail(ps, "3D array creation not supported");
                 return NULL;
             }
         }
@@ -304,6 +296,7 @@ static AstExpr *parse_primary(Parser *ps) {
         e->u.new_array.elem_type = elem;
         e->u.new_array.size = size;
         e->u.new_array.size2 = size2;
+        e->u.new_array.dims = dims;
         return e;
     }
     if (cur_is(ps, "null")) {
@@ -1397,11 +1390,15 @@ static int parse_modifiers(Parser *ps, int *saw_static, int *access,
     return any;
 }
 
-/* 已吃掉首个 '['：解析 ] 以及可选的第二层 [] */
+/* 已吃掉首个 '['：解析 ] 以及可选的第二层 []（三维拒绝） */
 static int finish_array_dims(Parser *ps, AstTypeRef *out, AstType one, AstType two) {
     if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
     if (accept(ps, "[")) {
         if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
+        if (accept(ps, "[")) {
+            fail(ps, "3D array type not supported");
+            return 0;
+        }
         *out = ast_ty_builtin(two);
     } else {
         *out = ast_ty_builtin(one);
@@ -1427,39 +1424,21 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
     }
     if (accept(ps, "long")) {
         if (accept(ps, "[")) {
-            if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
-            if (accept(ps, "[")) {
-                fail(ps, "long[][] not supported");
-                return 0;
-            }
-            *out = ast_ty_builtin(AST_TY_LONG_ARRAY);
-            return 1;
+            return finish_array_dims(ps, out, AST_TY_LONG_ARRAY, AST_TY_LONG_ARRAY2);
         }
         *out = ast_ty_builtin(AST_TY_LONG);
         return 1;
     }
     if (accept(ps, "float")) {
         if (accept(ps, "[")) {
-            if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
-            if (accept(ps, "[")) {
-                fail(ps, "float[][] not supported");
-                return 0;
-            }
-            *out = ast_ty_builtin(AST_TY_FLOAT_ARRAY);
-            return 1;
+            return finish_array_dims(ps, out, AST_TY_FLOAT_ARRAY, AST_TY_FLOAT_ARRAY2);
         }
         *out = ast_ty_builtin(AST_TY_FLOAT);
         return 1;
     }
     if (accept(ps, "double")) {
         if (accept(ps, "[")) {
-            if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
-            if (accept(ps, "[")) {
-                fail(ps, "double[][] not supported");
-                return 0;
-            }
-            *out = ast_ty_builtin(AST_TY_DOUBLE_ARRAY);
-            return 1;
+            return finish_array_dims(ps, out, AST_TY_DOUBLE_ARRAY, AST_TY_DOUBLE_ARRAY2);
         }
         *out = ast_ty_builtin(AST_TY_DOUBLE);
         return 1;

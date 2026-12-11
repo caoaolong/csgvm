@@ -29,6 +29,9 @@ static const char *type_name(AstTypeRef t) {
         case AST_TY_CHAR_ARRAY2:  return "char[][]";
         case AST_TY_SHORT_ARRAY2: return "short[][]";
         case AST_TY_STRING_ARRAY2: return "String[][]";
+        case AST_TY_LONG_ARRAY2:  return "long[][]";
+        case AST_TY_FLOAT_ARRAY2: return "float[][]";
+        case AST_TY_DOUBLE_ARRAY2: return "double[][]";
         case AST_TY_BOOL:         return "boolean";
         case AST_TY_OBJECT:       return t.cls ? t.cls : "Object";
         default:                  return "unknown";

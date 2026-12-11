@@ -143,6 +143,12 @@ static VType ir_to_vt(SmtCp *cp, IrType t) {
             return vt_obj(cp->ensure_class(cp, "[[S"));
         case TY_STRING_ARRAY2:
             return vt_obj(cp->ensure_class(cp, "[[Ljava/lang/String;"));
+        case TY_LONG_ARRAY2:
+            return vt_obj(cp->ensure_class(cp, "[[J"));
+        case TY_FLOAT_ARRAY2:
+            return vt_obj(cp->ensure_class(cp, "[[F"));
+        case TY_DOUBLE_ARRAY2:
+            return vt_obj(cp->ensure_class(cp, "[[D"));
         case TY_OBJECT:
             if (cp->this_class && cp->this_class[0]) {
                 return vt_obj(cp->ensure_class(cp, cp->this_class));
@@ -1159,13 +1165,9 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             int argc = 0;
             if (parse_method_desc(cp, desc, args, &argc, &ret) != 0) return -1;
             for (int i = argc - 1; i >= 0; i--) {
-                if (args[i].tag == VT_INT) {
-                    if (pop_expect(fr, VT_INT) != 0) return -1;
-                } else {
-                    if (pop_expect(fr, VT_OBJECT) != 0) return -1;
-                }
+                if (pop_cat(fr, args[i]) != 0) return -1;
             }
-            if (ret.tag != VT_TOP) return push(fr, ret);
+            if (ret.tag != VT_TOP) return push_cat(fr, ret);
             return 0;
         }
         default:
