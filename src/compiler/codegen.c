@@ -133,6 +133,12 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     case TY_BYTE: return TY_BYTE_ARRAY2;
                     case TY_CHAR: return TY_CHAR_ARRAY2;
                     case TY_SHORT: return TY_SHORT_ARRAY2;
+                    case TY_STRING: return TY_STRING_ARRAY2;
+                    case TY_OBJECT:
+                        if (e->u.new_array.elem_cls &&
+                            strcmp(e->u.new_array.elem_cls, "java/lang/String") == 0)
+                            return TY_STRING_ARRAY2;
+                        return TY_REF_ARRAY2;
                     default: return TY_STRING_ARRAY2;
                 }
             }
@@ -144,6 +150,12 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                 case TY_BYTE: return TY_BYTE_ARRAY;
                 case TY_CHAR: return TY_CHAR_ARRAY;
                 case TY_SHORT: return TY_SHORT_ARRAY;
+                case TY_STRING: return TY_STRING_ARRAY;
+                case TY_OBJECT:
+                    if (e->u.new_array.elem_cls &&
+                        strcmp(e->u.new_array.elem_cls, "java/lang/String") == 0)
+                        return TY_STRING_ARRAY;
+                    return TY_REF_ARRAY;
                 default: return TY_STRING_ARRAY;
             }
         case EX_ARRAY_LOAD:
@@ -250,6 +262,8 @@ static const char *field_desc(const IrProgram *program, IrType type) {
         case TY_CHAR_ARRAY2: return "[[C";
         case TY_SHORT_ARRAY2: return "[[S";
         case TY_STRING_ARRAY2: return "[[Ljava/lang/String;";
+        case TY_REF_ARRAY: return "[Ljava/lang/Object;";
+        case TY_REF_ARRAY2: return "[[Ljava/lang/Object;";
         case TY_OBJECT: {
             static char buf[128];
             if (!program || !program->class_name) return "Ljava/lang/Object;";
@@ -991,8 +1005,48 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             if (e->u.call.receiver) {
                 emit_expr(e->u.call.receiver, code, env, method);
             }
-            for (int i = 0; i < e->u.call.arg_count; i++) {
-                emit_expr(e->u.call.args[i], code, env, method);
+            int pack = e->u.call.varargs_pack_from;
+            if (pack < 0) {
+                for (int i = 0; i < e->u.call.arg_count; i++) {
+                    emit_expr(e->u.call.args[i], code, env, method);
+                }
+            } else {
+                for (int i = 0; i < pack; i++) {
+                    emit_expr(e->u.call.args[i], code, env, method);
+                }
+                int npack = e->u.call.arg_count - pack;
+                /* iconst / bipush 长度 + newarray/anewarray */
+                if (npack >= 0 && npack <= 5) buf_u1(code, (uint8_t)(0x03 + npack));
+                else if (npack >= -128 && npack <= 127) {
+                    buf_u1(code, 0x10);
+                    buf_u1(code, (uint8_t)(int8_t)npack);
+                } else {
+                    buf_u1(code, 0x11);
+                    buf_u2(code, (uint16_t)(int16_t)npack);
+                }
+                IrType et = e->u.call.varargs_elem;
+                if (env->new_array) {
+                    env->new_array(env->opaque, code, et, e->u.call.varargs_elem_cls,
+                                   1, 1);
+                }
+                uint8_t astore = 0x53; /* aastore */
+                if (et == TY_INT) astore = 0x4f;
+                else if (et == TY_LONG) astore = 0x50;
+                else if (et == TY_FLOAT) astore = 0x51;
+                else if (et == TY_DOUBLE) astore = 0x52;
+                else if (et == TY_BYTE) astore = 0x54;
+                else if (et == TY_CHAR) astore = 0x55;
+                else if (et == TY_SHORT) astore = 0x56;
+                for (int i = 0; i < npack; i++) {
+                    buf_u1(code, 0x59); /* dup */
+                    if (i <= 5) buf_u1(code, (uint8_t)(0x03 + i));
+                    else {
+                        buf_u1(code, 0x10);
+                        buf_u1(code, (uint8_t)(int8_t)i);
+                    }
+                    emit_expr(e->u.call.args[pack + i], code, env, method);
+                    buf_u1(code, astore);
+                }
             }
             if (e->u.call.name && e->u.call.desc) {
                 /* 目标类：优先用 sema 解析出的声明类，它保证常量池引用可解析 */
@@ -1066,7 +1120,8 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                 alloc_dims = 2;
             }
             int rank = e->u.new_array.dims >= 2 ? 2 : 1;
-            env->new_array(env->opaque, code, e->u.new_array.elem_type, alloc_dims, rank);
+            env->new_array(env->opaque, code, e->u.new_array.elem_type,
+                           e->u.new_array.elem_cls, alloc_dims, rank);
             break;
         }
         case EX_ARRAY_LOAD: {
@@ -1564,6 +1619,14 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
         case ST_THROW:
             emit_expr(s->expr, code, env, method);
             buf_u1(code, 0xbf); /* athrow */
+            break;
+        case ST_MONITORENTER:
+            emit_expr(s->expr, code, env, method);
+            buf_u1(code, 0xc2);
+            break;
+        case ST_MONITOREXIT:
+            emit_expr(s->expr, code, env, method);
+            buf_u1(code, 0xc3);
             break;
         case ST_TRY: {
             uint16_t try_start = (uint16_t)code->len;

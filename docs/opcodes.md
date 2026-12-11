@@ -10,7 +10,7 @@ csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.lengt
 
 ---
 
-## 一、已实现（91 条）
+## 一、已实现（93 条）
 
 ### 常量与栈操作
 
@@ -73,7 +73,7 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0x33` | baload | `byte[]`；有符号扩展为 int |
 | `0x34` | caload | `char[]`；零扩展为 int |
 | `0x35` | saload | `short[]`；有符号扩展为 int |
-| `0x32` | aaload | 仅 `String[]`；元素为空槽时压入 null |
+| `0x32` | aaload | `String[]` / `Object[]` / 本单元类 `T[]` 等引用数组；元素为空槽时压入 null |
 | `0x4f` | iastore | 同上，写入方向 |
 | `0x50` | lastore | `long[]` 写入 |
 | `0x51` | fastore | `float[]` 写入 |
@@ -81,15 +81,15 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0x54` | bastore | 截断为 `int8` |
 | `0x55` | castore | 截断为 `uint16` |
 | `0x56` | sastore | 截断为 `int16` |
-| `0x53` | aastore | 元素必须是 String 或 null，否则报错 |
+| `0x53` | aastore | 引用数组写入；按组件类型做子类型检查（协变数组写入失败抛 `ArrayStoreException`） |
 | `0xbc` | newarray | `atype`：5=char、6=float、7=double、8=byte、9=short、10=int、11=long；负长度报错 |
-| `0xbd` | anewarray | 只接受 `java/lang/String` |
-| `0xc5` | multianewarray | 矩形 `new T[m][n]`（`dimensions=2`）；锯齿 `new T[m][]`（`dimensions=1`，内层 null）；常量池为 `[[I` 等 |
+| `0xbd` | anewarray | `[Ljava/lang/String;`、`[Ljava/lang/Object;`、本单元 `[L…;` |
+| `0xc5` | multianewarray | 矩形 `new T[m][n]`（`dimensions=2`）；锯齿 `new T[m][]`（`dimensions=1`，内层 null）；常量池为 `[[I` / `[[L…;` 等 |
 | `0xbe` | arraylength | null 或非数组报错，不再压回数组引用 |
-| `0xc0` | checkcast | 引用向下转型；`null` 通过；失败抛 `ClassCastException`；目标含类、`Object`/`String`、数组二进制名（`[I`/`[[I` 等） |
-| `0xc1` | instanceof | 弹出引用、压入 int；`null` 为 0；目标含类、`Object`/`String`、数组（精确匹配；任意数组也是 `Object`） |
+| `0xc0` | checkcast | 引用向下转型；`null` 通过；失败抛 `ClassCastException`；目标含类、`Object`/`String`、数组二进制名（含引用数组协变） |
+| `0xc1` | instanceof | 弹出引用、压入 int；`null` 为 0；目标含类、`Object`/`String`、数组（引用数组按组件子类型；任意数组也是 `Object`） |
 
-数组对象落在 VM 堆表（一维基本/String 数组 + 二维外层 `OBJ_REF_ARRAY`）；栈上窄整数元素一律按 int。支持矩形与锯齿二维；三维未做。
+数组对象落在 VM 堆表（一维基本类型数组 + 引用数组带组件类型名 + 二维外层）；栈上窄整数元素一律按 int。支持 `Object[]` / 本单元 `T[]`/`T[][]` / `String[]`，以及 `String[]`→`Object[]` 等协变赋值；三维未做；任意 JDK 类数组仅限本单元类 + `Object`/`String`。
 
 ### 整数运算
 
@@ -184,13 +184,17 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 
 返回引用（String / 数组 / 对象）已支持，javac 编译的 `static String f() { return "hi"; }` 可直接执行。
 
-### 异常
+### 异常与监视器
 
 | Opcode | 助记符 | 说明 |
 |--------|--------|------|
 | `0xbf` | athrow | 弹出栈顶引用并栈展开；按 `exception_table` 匹配 handler，未捕获则向 stderr 打印异常类名并以非 0 退出 |
+| `0xc2` | monitorenter | 弹出引用；null 抛 `NullPointerException`；单线程可重入（每对象持有计数 +1） |
+| `0xc3` | monitorexit | 弹出引用；未持有则报错；持有计数 -1。`synchronized` 语句块经 try/finally 保证异常路径也会 exit |
 
-csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finally` 用复制块实现，无 `jsr`/`ret`；带 `finally` 时禁止 `return`/`break` 穿过）。`Code` 属性写出真实 `exception_table`（未捕获路径用 `catch_type=0`）；除零、null 字段/数组、越界、`checkcast` 失败等内建错误会构造 `rt/` 下的默认包异常类并走同一抛送路径。
+csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finally` 用复制块实现，无 `jsr`/`ret`；带 `finally` 时禁止 `return`/`break` 穿过——**永久简化**，见 README）。`Code` 属性写出真实 `exception_table`（未捕获路径用 `catch_type=0`）；除零、null 字段/数组、越界、`checkcast`/`aastore` 失败等内建错误会构造 `rt/` 下的默认包异常类并走同一抛送路径。
+
+方法修饰符 `synchronized` 写 `ACC_SYNCHRONIZED`；VM 在进帧时对 `this`（实例）或 `LoadedClass`（静态）加持有计数，退帧（含异常展开）时释放。无多线程、无 `wait`/`notify`。
 
 ### 字段与对象
 
@@ -425,7 +429,6 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 |------|------|
 | 三维数组 | `new T[m][n][p]` 与 `T[][][]` 未做 |
 | `0xc4` | wide：超过 255 的局部变量槽 |
-| `0xc2`、`0xc3` | monitorenter / monitorexit：synchronized |
 | `0xc8`、`0xc9` | goto_w / jsr_w：超长跳转 |
 | `0xa8`、`0xa9` | jsr / ret：已废弃的子程序跳转 |
 
@@ -433,10 +436,10 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
 
 ## 三、与 JVM 的语义差异
 
-L0 已定稿的四项（ConstantValue / finally×return·break / 覆写只比参数 / 数组无协变）以根目录 [`README.md`](../README.md)「已知语义差异」为准；下列为运行时与其它长期差异。
+L0/L1 已定稿差异（ConstantValue / finally×return·break 永久简化 / 覆写只比参数；数组协变已支持）以根目录 [`README.md`](../README.md)「已知语义差异」为准；下列为运行时与其它长期差异。
 
-1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw 与部分内建异常；`finally` 为复制块 + `catch_type=0`，无 `jsr`；带 `finally` 时禁止 `return`/`break` 穿过（与 Java 不同，见 README）；无 synchronized 与 JNI 异常约定。
-2. **接口与转型。** `checkcast`/`instanceof` 覆盖本单元类、`String`/`Object` 与教学子集数组（**精确匹配**，无 `String[]`↔`Object[]` 协变）；覆写只按「同名 + 同参数类型」，不检查返回类型兼容。默认方法冲突只报第一对。
+1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw、`synchronized`（单线程可重入）与部分内建异常；`finally` 为复制块 + `catch_type=0`，无 `jsr`；带 `finally` 时禁止 `return`/`break` 穿过（**永久简化**，见 README）。无 JNI 异常约定、无多线程 monitor。
+2. **接口与转型。** `checkcast`/`instanceof` 覆盖本单元类、`Object`/`String` 与教学子集数组（引用数组支持组件子类型协变）；覆写只按「同名 + 同参数类型」，不检查返回类型兼容。默认方法冲突只报第一对。
 3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一维/二维数组。
 4. **没有类加载的链接阶段。** `loader.c` 完成读取、解析与 `<clinit>` 初始化，但没有独立的验证 / 准备 / 解析三步，也没有双亲委派（`java/*` 一律拒绝从磁盘加载）。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。

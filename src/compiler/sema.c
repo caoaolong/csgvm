@@ -293,10 +293,22 @@ static int access_check(Sema *S, int access, const char *decl_cls,
     return -1;
 }
 
-static int ty_same(AstTypeRef a, AstTypeRef b) {    if (a.kind != b.kind) return 0;
-    if (a.kind != AST_TY_OBJECT) return 1;
-    if (!a.cls || !b.cls) return 0;
-    return strcmp(a.cls, b.cls) == 0;
+static int ty_same(AstTypeRef a, AstTypeRef b) {
+    if (a.kind == AST_TY_STRING_ARRAY && b.kind == AST_TY_REF_ARRAY &&
+        b.cls && strcmp(b.cls, "java/lang/String") == 0) return 1;
+    if (b.kind == AST_TY_STRING_ARRAY && a.kind == AST_TY_REF_ARRAY &&
+        a.cls && strcmp(a.cls, "java/lang/String") == 0) return 1;
+    if (a.kind == AST_TY_STRING_ARRAY2 && b.kind == AST_TY_REF_ARRAY2 &&
+        b.cls && strcmp(b.cls, "java/lang/String") == 0) return 1;
+    if (b.kind == AST_TY_STRING_ARRAY2 && a.kind == AST_TY_REF_ARRAY2 &&
+        a.cls && strcmp(a.cls, "java/lang/String") == 0) return 1;
+    if (a.kind != b.kind) return 0;
+    if (a.kind == AST_TY_OBJECT || a.kind == AST_TY_REF_ARRAY ||
+        a.kind == AST_TY_REF_ARRAY2) {
+        if (!a.cls || !b.cls) return 0;
+        return strcmp(a.cls, b.cls) == 0;
+    }
+    return 1;
 }
 
 static int is_ref_type(AstTypeRef t) {
@@ -308,7 +320,43 @@ static int is_java_object_type(AstTypeRef t) {
            (strcmp(t.cls, "Object") == 0 || strcmp(t.cls, "java/lang/Object") == 0);
 }
 
-/* 赋值兼容性（JLS 5.2 的简化版）：int/boolean 互通，引用类型按子类关系 */
+static int is_ref_array1(AstTypeRef t) {
+    return t.kind == AST_TY_REF_ARRAY || t.kind == AST_TY_STRING_ARRAY;
+}
+
+static int is_ref_array2(AstTypeRef t) {
+    return t.kind == AST_TY_REF_ARRAY2 || t.kind == AST_TY_STRING_ARRAY2;
+}
+
+static AstTypeRef ref_array1_elem(AstTypeRef t) {
+    if (t.kind == AST_TY_STRING_ARRAY) return ast_ty_builtin(AST_TY_STRING);
+    if (t.kind == AST_TY_REF_ARRAY) {
+        if (t.cls && strcmp(t.cls, "java/lang/String") == 0)
+            return ast_ty_builtin(AST_TY_STRING);
+        return ast_ty_object(t.cls);
+    }
+    return ast_ty_builtin(AST_TY_VOID);
+}
+
+static AstTypeRef ref_array2_elem(AstTypeRef t) {
+    if (t.kind == AST_TY_STRING_ARRAY2) return ast_ty_builtin(AST_TY_STRING_ARRAY);
+    if (t.kind == AST_TY_REF_ARRAY2) return ast_ty_ref_array(t.cls, 0);
+    return ast_ty_builtin(AST_TY_VOID);
+}
+
+static int class_name_is_sub(const Sema *S, const char *src, const char *dst) {
+    if (!src || !dst) return 0;
+    if (strcmp(src, dst) == 0) return 1;
+    if (strcmp(dst, "java/lang/Object") == 0 || strcmp(dst, "Object") == 0) return 1;
+    if (strcmp(src, "java/lang/String") == 0 &&
+        (strcmp(dst, "java/lang/Object") == 0 || strcmp(dst, "Object") == 0)) return 1;
+    int si = class_index(S, src);
+    int di = class_index(S, dst);
+    if (si >= 0 && di >= 0) return class_is_sub(S, si, di);
+    return binary_is_subtype_named(S, src, dst, 0);
+}
+
+/* 赋值兼容性（JLS 5.2 的简化版）：int/boolean 互通，引用类型按子类关系；引用数组协变 */
 static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     if (is_int_type(dst) && is_int_type(src)) return 1;
     if (is_long_type(dst) && is_long_type(src)) return 1;
@@ -323,15 +371,23 @@ static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
         return 1;
     }
     if (dst.kind == AST_TY_OBJECT && src.kind == AST_TY_OBJECT) {
-        int d = class_index(S, dst.cls);
-        int s = class_index(S, src.cls);
-        if (d >= 0 && s >= 0) return class_is_sub(S, s, d);
+        return class_name_is_sub(S, src.cls, dst.cls);
+    }
+    if (dst.kind == AST_TY_OBJECT && src.kind == AST_TY_STRING) {
+        return class_name_is_sub(S, "java/lang/String", dst.cls);
+    }
+    /* 引用数组协变：S[] → T[] 当 S <: T */
+    if (is_ref_array1(dst) && is_ref_array1(src)) {
+        return ty_assignable(S, ref_array1_elem(dst), ref_array1_elem(src));
+    }
+    if (is_ref_array2(dst) && is_ref_array2(src)) {
+        return ty_assignable(S, ref_array2_elem(dst), ref_array2_elem(src));
     }
     return 0;
 }
 
-/* 数组二进制名（[I / [[Ljava/lang/String; 等）→ AstTypeRef；非数组返回 VOID */
-static AstTypeRef ast_ty_from_array_binary(const char *bin) {
+/* 数组二进制名（[I / [LFoo; / [[Ljava/lang/String; 等）→ AstTypeRef */
+static AstTypeRef ast_ty_from_array_binary(Sema *S, const char *bin) {
     if (!bin || bin[0] != '[') return ast_ty_builtin(AST_TY_VOID);
     if (bin[1] == '[' && bin[2] == 'I' && !bin[3]) return ast_ty_builtin(AST_TY_INT_ARRAY2);
     if (bin[1] == '[' && bin[2] == 'J' && !bin[3]) return ast_ty_builtin(AST_TY_LONG_ARRAY2);
@@ -351,14 +407,33 @@ static AstTypeRef ast_ty_from_array_binary(const char *bin) {
     if (bin[1] == 'S' && !bin[2]) return ast_ty_builtin(AST_TY_SHORT_ARRAY);
     if (strncmp(bin, "[Ljava/lang/String;", 19) == 0 && !bin[19])
         return ast_ty_builtin(AST_TY_STRING_ARRAY);
+    /* [LName; 或 [[LName; */
+    int dims2 = 0;
+    const char *p = bin + 1;
+    if (*p == '[') { dims2 = 1; p++; }
+    if (*p == 'L') {
+        const char *end = strchr(p, ';');
+        if (end && end > p + 1) {
+            size_t n = (size_t)(end - p - 1);
+            char name[256];
+            if (n >= sizeof(name)) return ast_ty_builtin(AST_TY_VOID);
+            memcpy(name, p + 1, n);
+            name[n] = 0;
+            const char *interned = S ? sema_intern(S, name) : NULL;
+            if (!interned) return ast_ty_builtin(AST_TY_VOID);
+            if (strcmp(interned, "java/lang/String") == 0)
+                return ast_ty_builtin(dims2 ? AST_TY_STRING_ARRAY2 : AST_TY_STRING_ARRAY);
+            return ast_ty_ref_array(interned, dims2);
+        }
+    }
     return ast_ty_builtin(AST_TY_VOID);
 }
 
-static AstTypeRef ast_ty_from_binary(const char *bin) {
+static AstTypeRef ast_ty_from_binary(Sema *S, const char *bin) {
     if (bin && strcmp(bin, "java/lang/String") == 0)
         return ast_ty_builtin(AST_TY_STRING);
     if (bin && bin[0] == '[') {
-        AstTypeRef a = ast_ty_from_array_binary(bin);
+        AstTypeRef a = ast_ty_from_array_binary(S, bin);
         if (a.kind != AST_TY_VOID) return a;
     }
     return ast_ty_object(bin);
@@ -374,7 +449,7 @@ static int resolve_binary_type_name(Sema *S, const char *src, int line, int col,
     }
     /* 数组：parser 已写成 JVM 二进制名 */
     if (src[0] == '[') {
-        if (ast_ty_from_array_binary(src).kind == AST_TY_VOID) {
+        if (ast_ty_from_array_binary(S, src).kind == AST_TY_VOID) {
             fail_at(S, line, col, "unsupported array type");
             return -1;
         }
@@ -428,6 +503,14 @@ static const char *ty_desc(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_LONG_ARRAY2: return "[[J";
         case AST_TY_FLOAT_ARRAY2: return "[[F";
         case AST_TY_DOUBLE_ARRAY2: return "[[D";
+        case AST_TY_REF_ARRAY:
+            if (!t.cls) return "[Ljava/lang/Object;";
+            snprintf(buf, cap, "[L%s;", t.cls);
+            return buf;
+        case AST_TY_REF_ARRAY2:
+            if (!t.cls) return "[[Ljava/lang/Object;";
+            snprintf(buf, cap, "[[L%s;", t.cls);
+            return buf;
         case AST_TY_OBJECT:
             if (!t.cls) return "Ljava/lang/Object;";
             snprintf(buf, cap, "L%s;", t.cls);
@@ -544,7 +627,7 @@ static int field_lookup(const Sema *S, const char *cls_name, const char *name,
     return field_lookup_walk(S, class_index(S, cls_name), name, out, 0);
 }
 
-/* 实参能否匹配某个方法的形参表（JLS 15.12.2 适用性判定的简化版） */
+/* 实参能否精确匹配形参表（个数相同；varargs 末参可为数组整体传入） */
 static int params_applicable(const Sema *S, const AstMethod *m, AstExpr **args,
                              int argc) {
     if (m->param_count != argc) return 0;
@@ -555,9 +638,31 @@ static int params_applicable(const Sema *S, const AstMethod *m, AstExpr **args,
     return 1;
 }
 
-/* 方法查找的三种匹配强度（JLS 15.12.2 的简化）：
-   精确适用 > 参数个数相同 > 仅同名（用于给出 argument type mismatch）。 */
-enum { LOOK_EXACT = 0, LOOK_ARITY = 1, LOOK_ANY = 2 };
+/* varargs 打包适用：固定前缀 + 尾部元素可赋给组件类型（精确数组匹配不算打包） */
+static int params_applicable_varargs_pack(const Sema *S, const AstMethod *m,
+                                          AstExpr **args, int argc) {
+    if (!m->is_varargs || m->param_count < 1) return 0;
+    int fixed = m->param_count - 1;
+    if (argc < fixed) return 0;
+    for (int i = 0; i < fixed; i++) {
+        if (!args[i] || !ty_assignable(S, m->params[i].type, args[i]->ty)) return 0;
+    }
+    AstTypeRef arr = m->params[fixed].type;
+    if (argc == m->param_count && args[fixed] &&
+        ty_assignable(S, arr, args[fixed]->ty)) {
+        return 0; /* 应由精确匹配吃掉 */
+    }
+    AstTypeRef elem = ast_ty_element(arr);
+    if (elem.kind == AST_TY_VOID) return 0;
+    for (int i = fixed; i < argc; i++) {
+        if (!args[i] || !ty_assignable(S, elem, args[i]->ty)) return 0;
+    }
+    return 1;
+}
+
+/* 方法查找：精确适用 > varargs 打包 > 参数个数相同 > 仅同名。
+   同类多个 LOOK_EXACT 候选时取声明顺序第一个（教学简化，不做最具体）。 */
+enum { LOOK_EXACT = 0, LOOK_VARARGS = 1, LOOK_ARITY = 2, LOOK_ANY = 3 };
 
 /* 类型图上的深度优先查找：先本类型，再父类，最后父接口。
    与 JVMS 5.4.3.3 / 5.4.3.4 的顺序一致——类层次优先于接口。 */
@@ -572,6 +677,8 @@ static int lookup_walk(const Sema *S, int ci, const char *name, AstExpr **args,
         if (m->is_ctor) continue;
         int hit;
         if (mode == LOOK_EXACT) hit = params_applicable(S, m, args, argc);
+        else if (mode == LOOK_VARARGS)
+            hit = params_applicable_varargs_pack(S, m, args, argc);
         else if (mode == LOOK_ARITY) hit = (m->param_count == argc);
         else hit = 1;
         if (hit) {
@@ -603,6 +710,17 @@ static int method_lookup(const Sema *S, const char *cls_name, const char *name,
         if (lookup_walk(S, ci, name, args, argc, mode, out, 0)) return 1;
     }
     return 0;
+}
+
+static void call_set_varargs_pack(const Sema *S, AstExpr *e, const AstMethod *m) {
+    e->u.call.varargs_pack_from = -1;
+    e->u.call.varargs_elem = ast_ty_builtin(AST_TY_VOID);
+    if (!m || !m->is_varargs || m->param_count < 1) return;
+    if (params_applicable(S, m, e->u.call.args, e->u.call.arg_count)) return;
+    if (params_applicable_varargs_pack(S, m, e->u.call.args, e->u.call.arg_count)) {
+        e->u.call.varargs_pack_from = m->param_count - 1;
+        e->u.call.varargs_elem = ast_ty_element(m->params[m->param_count - 1].type);
+    }
 }
 
 /* 只在接口图里查方法：起点是指名的接口 I，走到它的父接口为止。
@@ -764,6 +882,8 @@ static const char *ty_display(AstTypeRef t) {
         case AST_TY_LONG_ARRAY2: return "long[][]";
         case AST_TY_FLOAT_ARRAY2: return "float[][]";
         case AST_TY_DOUBLE_ARRAY2: return "double[][]";
+        case AST_TY_REF_ARRAY: return t.cls ? t.cls : "Object[]"; /* 显示用组件名+[] 见下 */
+        case AST_TY_REF_ARRAY2: return t.cls ? t.cls : "Object[][]";
         case AST_TY_OBJECT: return t.cls ? t.cls : "Object";
         case AST_TY_VOID: default: return "void";
     }
@@ -1573,11 +1693,58 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             return 0;
         case AST_EX_NEW_ARRAY:
             if (resolve_expr(S, e->u.new_array.size) != 0) return -1;
-            if (e->u.new_array.size2) return resolve_expr(S, e->u.new_array.size2);
+            if (e->u.new_array.size2 &&
+                resolve_expr(S, e->u.new_array.size2) != 0) return -1;
+            /* 结果类型与 type_of 对齐，供后续字段/调用解析 */
+            {
+                int is2 = e->u.new_array.dims >= 2;
+                switch (e->u.new_array.elem_type.kind) {
+                    case AST_TY_INT:
+                        e->ty = ast_ty_builtin(is2 ? AST_TY_INT_ARRAY2 : AST_TY_INT_ARRAY);
+                        break;
+                    case AST_TY_LONG:
+                        e->ty = ast_ty_builtin(is2 ? AST_TY_LONG_ARRAY2 : AST_TY_LONG_ARRAY);
+                        break;
+                    case AST_TY_FLOAT:
+                        e->ty = ast_ty_builtin(is2 ? AST_TY_FLOAT_ARRAY2 : AST_TY_FLOAT_ARRAY);
+                        break;
+                    case AST_TY_DOUBLE:
+                        e->ty = ast_ty_builtin(is2 ? AST_TY_DOUBLE_ARRAY2 : AST_TY_DOUBLE_ARRAY);
+                        break;
+                    case AST_TY_BYTE:
+                        e->ty = ast_ty_builtin(is2 ? AST_TY_BYTE_ARRAY2 : AST_TY_BYTE_ARRAY);
+                        break;
+                    case AST_TY_CHAR:
+                        e->ty = ast_ty_builtin(is2 ? AST_TY_CHAR_ARRAY2 : AST_TY_CHAR_ARRAY);
+                        break;
+                    case AST_TY_SHORT:
+                        e->ty = ast_ty_builtin(is2 ? AST_TY_SHORT_ARRAY2 : AST_TY_SHORT_ARRAY);
+                        break;
+                    case AST_TY_STRING:
+                        e->ty = ast_ty_builtin(is2 ? AST_TY_STRING_ARRAY2 : AST_TY_STRING_ARRAY);
+                        break;
+                    case AST_TY_OBJECT: {
+                        const char *comp = e->u.new_array.elem_type.cls;
+                        if (!comp) comp = "java/lang/Object";
+                        if (strcmp(comp, "java/lang/String") == 0)
+                            e->ty = ast_ty_builtin(is2 ? AST_TY_STRING_ARRAY2
+                                                       : AST_TY_STRING_ARRAY);
+                        else
+                            e->ty = ast_ty_ref_array(comp, is2);
+                        break;
+                    }
+                    default:
+                        e->ty = ast_ty_builtin(AST_TY_VOID);
+                        break;
+                }
+            }
             return 0;
         case AST_EX_ARRAY_LOAD:
             if (resolve_expr(S, e->u.at.array) != 0) return -1;
-            return resolve_expr(S, e->u.at.index);
+            if (resolve_expr(S, e->u.at.index) != 0) return -1;
+            if (ast_ty_is_array(e->u.at.array->ty))
+                e->ty = ast_ty_element(e->u.at.array->ty);
+            return 0;
         default:
             fail_at(S, e->line, e->col, "unsupported expression");
             return -1;
@@ -1748,6 +1915,9 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
         }
         case AST_ST_THROW:
             return resolve_expr(S, s->expr);
+        case AST_ST_SYNC:
+            if (resolve_expr(S, s->expr) != 0) return -1;
+            return resolve_block(S, &s->then_block, 1);
         case AST_ST_TRY:
             if (resolve_block(S, &s->try_block, 1) != 0) return -1;
             for (int i = 0; i < s->catch_count; i++) {
@@ -1831,19 +2001,19 @@ static int forbid_ret_break_block(Sema *S, const AstBlock *b);
 
 static int check_args_against(Sema *S, AstExpr **args, int arg_count,
                               const AstMethod *callee, int line, int col) {
+    if (params_applicable(S, callee, args, arg_count)) return 0;
+    if (params_applicable_varargs_pack(S, callee, args, arg_count)) return 0;
+    if (callee->is_varargs && callee->param_count >= 1 &&
+        arg_count >= callee->param_count - 1) {
+        fail_at(S, line, col, "argument type mismatch");
+        return -1;
+    }
     if (callee->param_count != arg_count) {
         fail_at(S, line, col, "wrong number of arguments");
         return -1;
     }
-    for (int i = 0; i < callee->param_count; i++) {
-        AstTypeRef at = args[i]->ty;
-        AstTypeRef pt = callee->params[i].type;
-        if (!ty_assignable(S, pt, at)) {
-            fail_at(S, line, col, "argument type mismatch");
-            return -1;
-        }
-    }
-    return 0;
+    fail_at(S, line, col, "argument type mismatch");
+    return -1;
 }
 
 static int check_call_args(Sema *S, AstExpr *call, const AstMethod *callee) {
@@ -2212,6 +2382,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             return e->ty;
         }
         case AST_EX_CALL: {
+            e->u.call.varargs_pack_from = -1; /* 默认不打包；命中 varargs 后再改 */
             for (int i = 0; i < e->u.call.arg_count; i++) {
                 type_of(S, e->u.call.args[i]);
                 if (S->failed) return ast_ty_builtin(AST_TY_VOID);
@@ -2248,6 +2419,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     if (check_call_args(S, e, mr.method) != 0) {
                         return ast_ty_builtin(AST_TY_VOID);
                     }
+                    call_set_varargs_pack(S, e, mr.method);
                     e->u.call.decl_owner = dup_text(mr.owner->name);
                     e->u.call.desc = build_ast_descriptor(S, mr.method);
                     if (!e->u.call.decl_owner || !e->u.call.desc) {
@@ -2307,6 +2479,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 if (check_call_args(S, e, mr.method) != 0) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
+                call_set_varargs_pack(S, e, mr.method);
                 /* super.m() 与 private 方法都是「静态绑定」，
                    正是 JVM 把 invokespecial 留给它们的原因（JVMS 6.5）。 */
                 int is_special = e->u.call.receiver->kind == AST_EX_SUPER ||
@@ -2357,6 +2530,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             if (check_call_args(S, e, mr.method) != 0) {
                 return ast_ty_builtin(AST_TY_VOID);
             }
+            call_set_varargs_pack(S, e, mr.method);
             /* 无限定名调用的接收者是隐式 this，限定类型就是当前类型 */
             if (mr.method->is_static) {
                 e->u.call.decl_owner = dup_text(mr.owner->name);
@@ -2429,6 +2603,15 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 case AST_TY_STRING:
                     e->ty = ast_ty_builtin(is2 ? AST_TY_STRING_ARRAY2 : AST_TY_STRING_ARRAY);
                     break;
+                case AST_TY_OBJECT: {
+                    const char *comp = e->u.new_array.elem_type.cls;
+                    if (!comp) comp = "java/lang/Object";
+                    if (strcmp(comp, "java/lang/String") == 0)
+                        e->ty = ast_ty_builtin(is2 ? AST_TY_STRING_ARRAY2 : AST_TY_STRING_ARRAY);
+                    else
+                        e->ty = ast_ty_ref_array(comp, is2);
+                    break;
+                }
                 default:
                     fail_at(S, e->line, e->col, "unsupported array element type");
                     return ast_ty_builtin(AST_TY_VOID);
@@ -2524,7 +2707,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 fail_at(S, e->line, e->col, "cast requires reference operand");
                 return ast_ty_builtin(AST_TY_VOID);
             }
-            e->ty = ast_ty_from_binary(e->u.typeop.type_name);
+            e->ty = ast_ty_from_binary(S, e->u.typeop.type_name);
             return e->ty;
         }
         default:
@@ -2827,6 +3010,18 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "throw expression must be a Throwable subtype");
                 return -1;
             }
+            return 0;
+        }
+        case AST_ST_SYNC: {
+            AstTypeRef t = type_of(S, s->expr);
+            if (S->failed) return -1;
+            if (!is_ref_type(t) && !(t.kind == AST_TY_OBJECT && !t.cls)) {
+                fail_at(S, s->line, s->col, "synchronized requires a reference");
+                return -1;
+            }
+            if (typecheck_block(S, &s->then_block, 1) != 0) return -1;
+            /* 脱糖为 try/finally：禁止 return/break 穿过（与 finally 永久简化一致） */
+            if (forbid_ret_break_block(S, &s->then_block) != 0) return -1;
             return 0;
         }
         case AST_ST_TRY: {

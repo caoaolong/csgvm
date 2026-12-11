@@ -54,11 +54,15 @@ typedef enum {
     AST_TY_DOUBLE_ARRAY,
     AST_TY_LONG_ARRAY2,
     AST_TY_FLOAT_ARRAY2,
-    AST_TY_DOUBLE_ARRAY2
+    AST_TY_DOUBLE_ARRAY2,
+    /* 引用数组：cls 为组件类二进制名（java/lang/Object、Foo、java/lang/String） */
+    AST_TY_REF_ARRAY,
+    AST_TY_REF_ARRAY2
 } AstType;
 
 /* 源码级类型：种类 + 类名。
-   只有 AST_TY_OBJECT 需要类名（引用类型），其余内建类型 cls 恒为 NULL。
+   AST_TY_OBJECT / AST_TY_REF_ARRAY / AST_TY_REF_ARRAY2 需要类名（组件或引用类型），
+   其余内建类型 cls 恒为 NULL。
    cls 借用 AstProgram 持有的类名（类声明或类型表里的字符串），本结构不负责释放。 */
 typedef struct {
     AstType kind;
@@ -79,6 +83,13 @@ static inline AstTypeRef ast_ty_object(const char *cls) {
     return t;
 }
 
+static inline AstTypeRef ast_ty_ref_array(const char *comp_cls, int dims2) {
+    AstTypeRef t;
+    t.kind = dims2 ? AST_TY_REF_ARRAY2 : AST_TY_REF_ARRAY;
+    t.cls = comp_cls;
+    return t;
+}
+
 static inline int ast_ty_is_array(AstTypeRef t) {
     return t.kind == AST_TY_INT_ARRAY || t.kind == AST_TY_STRING_ARRAY ||
            t.kind == AST_TY_BYTE_ARRAY || t.kind == AST_TY_CHAR_ARRAY ||
@@ -88,7 +99,8 @@ static inline int ast_ty_is_array(AstTypeRef t) {
            t.kind == AST_TY_BYTE_ARRAY2 || t.kind == AST_TY_CHAR_ARRAY2 ||
            t.kind == AST_TY_SHORT_ARRAY2 || t.kind == AST_TY_STRING_ARRAY2 ||
            t.kind == AST_TY_LONG_ARRAY2 || t.kind == AST_TY_FLOAT_ARRAY2 ||
-           t.kind == AST_TY_DOUBLE_ARRAY2;
+           t.kind == AST_TY_DOUBLE_ARRAY2 ||
+           t.kind == AST_TY_REF_ARRAY || t.kind == AST_TY_REF_ARRAY2;
 }
 
 /* 数组的元素类型；二维外层元素是一维数组；窄整数一维元素视为 int；非数组返回 VOID */
@@ -101,6 +113,7 @@ static inline AstTypeRef ast_ty_element(AstTypeRef t) {
     if (t.kind == AST_TY_LONG_ARRAY2) return ast_ty_builtin(AST_TY_LONG_ARRAY);
     if (t.kind == AST_TY_FLOAT_ARRAY2) return ast_ty_builtin(AST_TY_FLOAT_ARRAY);
     if (t.kind == AST_TY_DOUBLE_ARRAY2) return ast_ty_builtin(AST_TY_DOUBLE_ARRAY);
+    if (t.kind == AST_TY_REF_ARRAY2) return ast_ty_ref_array(t.cls, 0);
     if (t.kind == AST_TY_LONG_ARRAY) return ast_ty_builtin(AST_TY_LONG);
     if (t.kind == AST_TY_FLOAT_ARRAY) return ast_ty_builtin(AST_TY_FLOAT);
     if (t.kind == AST_TY_DOUBLE_ARRAY) return ast_ty_builtin(AST_TY_DOUBLE);
@@ -109,6 +122,11 @@ static inline AstTypeRef ast_ty_element(AstTypeRef t) {
         return ast_ty_builtin(AST_TY_INT);
     }
     if (t.kind == AST_TY_STRING_ARRAY) return ast_ty_builtin(AST_TY_STRING);
+    if (t.kind == AST_TY_REF_ARRAY) {
+        if (t.cls && strcmp(t.cls, "java/lang/String") == 0)
+            return ast_ty_builtin(AST_TY_STRING);
+        return ast_ty_object(t.cls);
+    }
     return ast_ty_builtin(AST_TY_VOID);
 }
 
@@ -202,6 +220,8 @@ struct AstExpr {
             int arg_count;
             int invoke_kind;  /* AstCallKind，sema 填写 */
             int owner_iface;  /* 1=owner 是接口：静态方法要用 InterfaceMethodref */
+            int varargs_pack_from; /* >=0：从该下标起的实参打包为末参数组；-1=否 */
+            AstTypeRef varargs_elem; /* pack 时的元素类型 */
         } call;
         struct {
             AstTypeRef elem_type;
@@ -243,7 +263,8 @@ typedef enum {
     AST_ST_SWITCH,
     AST_ST_BREAK,
     AST_ST_TRY,    /* try_block + catches + 可选 finally */
-    AST_ST_THROW   /* expr */
+    AST_ST_THROW,  /* expr */
+    AST_ST_SYNC    /* synchronized (expr) block：expr + then_block */
 } AstStmtKind;
 
 typedef struct AstStmt AstStmt;
@@ -321,6 +342,8 @@ typedef struct {
     int is_ctor;          /* 1=构造器：名字存为 "<init>"、返回 void */
     int is_abstract;      /* 1=抽象方法：没有方法体（接口方法默认如此） */
     int is_default;       /* 1=接口 default 方法：有方法体，可被类继承 */
+    int is_varargs;       /* 1=末参为 Type...（类型已是对应数组） */
+    int is_synchronized;  /* 1=方法 ACC_SYNCHRONIZED */
     int access;           /* AstAccess */
     AstBlock body;
 } AstMethod;
@@ -345,6 +368,7 @@ typedef struct {
     int is_public;
     int is_interface;     /* 1=interface 声明 */
     int is_abstract;      /* 1=abstract class 声明（接口本身天然抽象） */
+    int is_enum;          /* 1=enum 半步：自包含 final 风格类，非 java.lang.Enum */
     int line;
     int col;
     AstField *fields;

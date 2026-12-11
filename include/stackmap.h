@@ -16,13 +16,22 @@ struct SmtCp {
     uint16_t (*ensure_class)(SmtCp *cp, const char *binary_name);
 };
 
+/* 异常表项：用于把受保护区间的局部变量状态合并进 handler 帧（synchronized/finally 需要） */
+typedef struct {
+    uint16_t start_pc;
+    uint16_t end_pc;
+    uint16_t handler_pc;
+} SmtExcRange;
+
 /* 根据字节码计算 StackMapTable 属性体（含 number_of_entries，不含 name/length）。
    无跳转目标时 *out_len=0 且 *out_attr=NULL，表示可不写该属性。
    失败返回 -1。成功时 *out_attr 由 malloc 分配，调用方 free。 */
+/* entry_local_cls 可与 entry_locals 平行：OBJECT/REF_ARRAY* 的类或组件二进制名，可为 NULL */
 int smt_build(const uint8_t *code, uint32_t code_len,
               uint16_t max_stack, uint16_t max_locals,
-              const IrType *entry_locals, int entry_local_count,
-              const uint16_t *handler_pcs, int handler_count,
+              const IrType *entry_locals, const char **entry_local_cls,
+              int entry_local_count,
+              const SmtExcRange *exc_ranges, int exc_count,
               SmtCp *cp,
               uint8_t **out_attr, uint32_t *out_len);
 

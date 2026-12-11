@@ -140,7 +140,8 @@ if (Test-Path -LiteralPath $RtSrc -PathType Container) {
         $rtOrder = @(
             'Throwable.java', 'Exception.java', 'RuntimeException.java',
             'ArithmeticException.java', 'NullPointerException.java',
-            'ArrayIndexOutOfBoundsException.java', 'ClassCastException.java')
+            'ArrayIndexOutOfBoundsException.java', 'ClassCastException.java',
+            'ArrayStoreException.java', 'AssertionError.java')
         foreach ($name in $rtOrder) {
             $p = Join-Path $RtSrc $name
             if (-not (Test-Path -LiteralPath $p)) { continue }

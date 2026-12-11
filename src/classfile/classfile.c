@@ -133,6 +133,18 @@ static const char *type_descriptor(IrType type, const char *class_name) {
         case TY_LONG_ARRAY2: return "[[J";
         case TY_FLOAT_ARRAY2: return "[[F";
         case TY_DOUBLE_ARRAY2: return "[[D";
+        case TY_REF_ARRAY: {
+            static char buf[256];
+            if (!class_name) return "[Ljava/lang/Object;";
+            snprintf(buf, sizeof(buf), "[L%s;", class_name);
+            return buf;
+        }
+        case TY_REF_ARRAY2: {
+            static char buf[256];
+            if (!class_name) return "[[Ljava/lang/Object;";
+            snprintf(buf, sizeof(buf), "[[L%s;", class_name);
+            return buf;
+        }
         case TY_OBJECT: {
             static char buf[128];
             if (!class_name) return "Ljava/lang/Object;";
@@ -455,9 +467,11 @@ static void invoke_static_cb(void *ctx, Buffer *code, const char *owner,
     buf_u2(code, ref);
 }
 
-static void new_array_cb(void *ctx, Buffer *code, IrType elem_type, int alloc_dims, int rank) {
+static void new_array_cb(void *ctx, Buffer *code, IrType elem_type, const char *elem_cls,
+                         int alloc_dims, int rank) {
     CgCtx *c = ctx;
     if (rank == 2) {
+        char abuf[256];
         const char *aname = "[[Ljava/lang/String;";
         switch (elem_type) {
             case TY_INT: aname = "[[I"; break;
@@ -467,6 +481,17 @@ static void new_array_cb(void *ctx, Buffer *code, IrType elem_type, int alloc_di
             case TY_BYTE: aname = "[[B"; break;
             case TY_CHAR: aname = "[[C"; break;
             case TY_SHORT: aname = "[[S"; break;
+            case TY_STRING: aname = "[[Ljava/lang/String;"; break;
+            case TY_OBJECT: {
+                const char *comp = elem_cls && elem_cls[0] ? elem_cls : "java/lang/Object";
+                if (strcmp(comp, "java/lang/String") == 0) {
+                    aname = "[[Ljava/lang/String;";
+                } else {
+                    snprintf(abuf, sizeof(abuf), "[[L%s;", comp);
+                    aname = abuf;
+                }
+                break;
+            }
             default: break;
         }
         uint16_t cls = cp_class(c->cp, c->n, aname);
@@ -492,7 +517,13 @@ static void new_array_cb(void *ctx, Buffer *code, IrType elem_type, int alloc_di
         buf_u1(code, atype);
         return;
     }
-    uint16_t cls = cp_class(c->cp, c->n, "java/lang/String");
+    const char *ename = "java/lang/String";
+    if (elem_type == TY_OBJECT) {
+        ename = elem_cls && elem_cls[0] ? elem_cls : "java/lang/Object";
+    } else if (elem_type == TY_STRING) {
+        ename = "java/lang/String";
+    }
+    uint16_t cls = cp_class(c->cp, c->n, ename);
     buf_u1(code, 0xbd);            /* anewarray */
     buf_u2(code, cls);
 }
@@ -875,6 +906,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         const IrMethod *m = &p->methods[i];
         if (m->is_abstract) continue;   /* 没有 Code，也就没有 StackMapTable */
         IrType *entry = NULL;
+        const char **entry_cls = NULL;
         int entry_count = 0;
         int has_this = (m->name && strcmp(m->name, "<init>") == 0) || !m->is_static;
         if (has_this) entry_count++;
@@ -883,7 +915,10 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
         if (entry_count > 0) {
             entry = malloc((size_t)entry_count * sizeof(*entry));
-            if (!entry) {
+            entry_cls = calloc((size_t)entry_count, sizeof(*entry_cls));
+            if (!entry || !entry_cls) {
+                free(entry);
+                free(entry_cls);
                 for (int j = 0; j < count; j++) {
                     buf_free(&codes[j]);
                     free(smts[j]);
@@ -894,26 +929,38 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                 return -1;
             }
             int at = 0;
-            if (has_this) entry[at++] = TY_OBJECT;
+            if (has_this) {
+                entry[at] = TY_OBJECT;
+                entry_cls[at] = p->class_name;
+                at++;
+            }
             for (int k = 0; k < m->param_count; k++) {
-                entry[at++] = m->params[k].type;
+                entry[at] = m->params[k].type;
+                entry_cls[at] = m->params[k].type_cls;
+                at++;
                 if (ir_type_slots(m->params[k].type) == 2) {
-                    entry[at++] = TY_VOID; /* TOP */
+                    entry[at] = TY_VOID; /* TOP */
+                    entry_cls[at] = NULL;
+                    at++;
                 }
             }
         }
-        uint16_t handler_buf[64];
-        int handler_n = 0;
-        for (uint16_t e = 0; e < method_exc_n[i] && handler_n < 64; e++) {
-            handler_buf[handler_n++] = method_exc[i][e].handler_pc;
+        SmtExcRange exc_buf[64];
+        int exc_n = 0;
+        for (uint16_t e = 0; e < method_exc_n[i] && exc_n < 64; e++) {
+            exc_buf[exc_n].start_pc = method_exc[i][e].start_pc;
+            exc_buf[exc_n].end_pc = method_exc[i][e].end_pc;
+            exc_buf[exc_n].handler_pc = method_exc[i][e].handler_pc;
+            exc_n++;
         }
         if (smt_build(codes[i].data, (uint32_t)codes[i].len,
                       mstack[i], mlocals[i],
-                      entry, entry_count, handler_buf, handler_n, &smt_cp,
+                      entry, entry_cls, entry_count, exc_buf, exc_n, &smt_cp,
                       &smts[i], &smt_lens[i]) != 0) {
             fprintf(stderr, "csgc: failed to build StackMapTable for method '%s'\n",
                     m->name ? m->name : "?");
             free(entry);
+            free(entry_cls);
             for (int j = 0; j < count; j++) {
                 buf_free(&codes[j]);
                 free(smts[j]);
@@ -924,6 +971,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             return -1;
         }
         free(entry);
+        free(entry_cls);
     }
 
     uint16_t *fname = NULL;
@@ -1038,6 +1086,9 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             /* 保持 access_bits 的结果 */
         } else if (p->methods[i].is_static) {
             acc |= ACC_STATIC;
+        }
+        if (p->methods[i].is_synchronized) {
+            acc |= ACC_SYNCHRONIZED;
         }
         if (p->methods[i].is_abstract) {
             /* 抽象方法只写方法头，没有 Code 属性（JVMS 4.6） */

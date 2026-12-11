@@ -23,8 +23,10 @@ typedef struct {
     void (*invoke_interface)(void *ctx, Buffer *code, const char *owner,
                              const char *name, const char *desc, int count);
     /* 分配数组：rank=1 → newarray/anewarray；rank=2+alloc_dims=2 → 矩形 multianewarray；
-       rank=2+alloc_dims=1 → 锯齿 multianewarray（dimensions=1，内层为 null） */
-    void (*new_array)(void *ctx, Buffer *code, IrType elem_type, int alloc_dims, int rank);
+       rank=2+alloc_dims=1 → 锯齿 multianewarray（dimensions=1，内层为 null）。
+       elem_cls：引用元素类二进制名（anewarray / 引用 multianewarray）；基本类型为 NULL */
+    void (*new_array)(void *ctx, Buffer *code, IrType elem_type, const char *elem_cls,
+                      int alloc_dims, int rank);
     void (*getstatic_field)(void *ctx, Buffer *code, const char *owner,
                             const char *name, const char *desc);
     void (*putstatic_field)(void *ctx, Buffer *code, const char *owner,

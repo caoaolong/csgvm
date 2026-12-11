@@ -94,6 +94,8 @@ typedef struct {
     uint32_t code_len;         /* 字节码长度 */
     uint32_t pc;               /* 程序计数器 */
     uint32_t caller_at;        /* 调用本帧的 invoke 指令 pc（栈展开用） */
+    int sync_handle;           /* ACC_SYNCHRONIZED 实例锁句柄；-1=无 */
+    LoadedClass *sync_class;   /* ACC_SYNCHRONIZED 静态锁；NULL=无 */
 } Frame;
 
 static int push_long(Frame *f, int64_t x) {
@@ -223,10 +225,12 @@ typedef struct {
     float *floats;        /* OBJ_FLOAT_ARRAY */
     double *doubles;      /* OBJ_DOUBLE_ARRAY */
     int32_t *refs;        /* OBJ_STRING_ARRAY / OBJ_REF_ARRAY：句柄，-1 表示 null */
-    uint8_t elem_kind;    /* OBJ_REF_ARRAY：子元素期望的 ObjKind */
+    uint8_t elem_kind;    /* OBJ_REF_ARRAY：子元素期望的 ObjKind（二维外层/一维引用） */
+    char *elem_cls;       /* 引用组件类二进制名；1D Object[]/Foo[] 或 2D Foo[][] */
     LoadedClass *inst_class; /* OBJ_INSTANCE 所属类 */
     ClValue *slots;       /* OBJ_INSTANCE 非 static 字段槽 */
     int slot_count;
+    int monitor_count;    /* synchronized 单线程可重入计数 */
 } Obj;
 
 typedef struct {
@@ -264,6 +268,7 @@ static void heap_release(Vm *vm) {
         free(vm->heap[i].floats);
         free(vm->heap[i].doubles);
         free(vm->heap[i].refs);
+        free(vm->heap[i].elem_cls);
         free(vm->heap[i].slots);
         vm->heap[i].text = NULL;
         vm->heap[i].text_owned = 0;
@@ -272,6 +277,7 @@ static void heap_release(Vm *vm) {
         vm->heap[i].floats = NULL;
         vm->heap[i].doubles = NULL;
         vm->heap[i].refs = NULL;
+        vm->heap[i].elem_cls = NULL;
         vm->heap[i].slots = NULL;
         vm->heap[i].inst_class = NULL;
         vm->heap[i].slot_count = 0;
@@ -736,6 +742,7 @@ static int branch_cond(uint8_t op, int32_t a, int32_t b) {
 static int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc);
 static int value_instanceof(Vm *vm, const Value *val, const char *target);
 static const char *cp_class_utf8(const ClassFile *cf, uint16_t index);
+static void frame_leave_sync(Vm *vm, Frame *f);
 
 static Value vm_alloc_exception(Vm *vm, const char *class_name) {
     if (!vm || !vm->loader || !class_name) return v_null();
@@ -769,6 +776,7 @@ static int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc) {
         }
         if (vm->frame_count <= 1) break;
         pc = f->caller_at;
+        frame_leave_sync(vm, f);
         vm->frame_count--;
     }
     const char *ename = "Throwable";
@@ -778,6 +786,76 @@ static int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc) {
     }
     fprintf(stderr, "%s\n", ename);
     return -1;
+}
+
+/* 单线程可重入：仅维护持有计数，无等待队列 */
+static int monitor_enter_ref(Vm *vm, Value v, uint32_t at) {
+    if (v.kind == VAL_NULL) {
+        return throw_exception_at(vm, vm_alloc_exception(vm, "NullPointerException"), at);
+    }
+    if (v.kind != VAL_REF) {
+        fprintf(stderr, "csgv: monitorenter requires a reference\n");
+        return -1;
+    }
+    Obj *o = heap_get(vm, v.data);
+    if (!o) {
+        fprintf(stderr, "csgv: monitorenter bad reference\n");
+        return -1;
+    }
+    o->monitor_count++;
+    return 0;
+}
+
+static int monitor_exit_ref(Vm *vm, Value v, uint32_t at) {
+    if (v.kind == VAL_NULL) {
+        return throw_exception_at(vm, vm_alloc_exception(vm, "NullPointerException"), at);
+    }
+    if (v.kind != VAL_REF) {
+        fprintf(stderr, "csgv: monitorexit requires a reference\n");
+        return -1;
+    }
+    Obj *o = heap_get(vm, v.data);
+    if (!o || o->monitor_count <= 0) {
+        fprintf(stderr, "csgv: monitorexit: object not locked\n");
+        return -1;
+    }
+    o->monitor_count--;
+    (void)at;
+    return 0;
+}
+
+static int frame_enter_sync(Vm *vm, Frame *nf) {
+    nf->sync_handle = -1;
+    nf->sync_class = NULL;
+    if (!nf->method || !(nf->method->access_flags & ACC_SYNCHRONIZED)) return 0;
+    if (nf->method->access_flags & ACC_STATIC) {
+        if (!nf->owner) return -1;
+        nf->sync_class = nf->owner;
+        nf->owner->monitor_count++;
+        return 0;
+    }
+    if (nf->locals[0].kind != VAL_REF) {
+        fprintf(stderr, "csgv: synchronized instance method without this\n");
+        return -1;
+    }
+    nf->sync_handle = nf->locals[0].data;
+    Obj *o = heap_get(vm, nf->sync_handle);
+    if (!o) return -1;
+    o->monitor_count++;
+    return 0;
+}
+
+static void frame_leave_sync(Vm *vm, Frame *f) {
+    if (!f) return;
+    if (f->sync_class) {
+        if (f->sync_class->monitor_count > 0) f->sync_class->monitor_count--;
+        f->sync_class = NULL;
+    }
+    if (f->sync_handle >= 0) {
+        Obj *o = heap_get(vm, f->sync_handle);
+        if (o && o->monitor_count > 0) o->monitor_count--;
+        f->sync_handle = -1;
+    }
 }
 
 static int binary_int(Vm *vm, Frame *f, uint8_t op, uint32_t at) {
@@ -1174,7 +1252,15 @@ static const char *cp_class_utf8(const ClassFile *cf, uint16_t index) {
     return cf_utf8(cf, e->u.class_ref.name_index);
 }
 
-/* 数组对象 → JVM 二进制名；buf 仅 OBJ_REF_ARRAY 拼描述符时使用 */
+static char *vm_dup_str(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+/* 数组对象 → JVM 二进制名；buf 仅拼描述符时使用 */
 static const char *obj_array_binary_name(const Obj *o, char *buf, size_t cap) {
     if (!o) return NULL;
     switch (o->kind) {
@@ -1187,6 +1273,14 @@ static const char *obj_array_binary_name(const Obj *o, char *buf, size_t cap) {
         case OBJ_SHORT_ARRAY: return "[S";
         case OBJ_STRING_ARRAY: return "[Ljava/lang/String;";
         case OBJ_REF_ARRAY: {
+            if (o->elem_cls) {
+                if (!buf || cap < 8) return NULL;
+                if (o->elem_kind == OBJ_REF_ARRAY)
+                    snprintf(buf, cap, "[[L%s;", o->elem_cls);
+                else
+                    snprintf(buf, cap, "[L%s;", o->elem_cls);
+                return buf;
+            }
             const char *inner = NULL;
             switch (o->elem_kind) {
                 case OBJ_INT_ARRAY: inner = "[I"; break;
@@ -1207,7 +1301,37 @@ static const char *obj_array_binary_name(const Obj *o, char *buf, size_t cap) {
     }
 }
 
-/* instanceof / checkcast：Object/String 特判；数组按二进制名精确匹配 */
+/* 引用数组协变：组件 S <: T ⇒ [LS; <: [LT;；二维递归 */
+static int array_binary_is_subtype(Vm *vm, const char *sub, const char *sup) {
+    if (!sub || !sup) return 0;
+    if (strcmp(sub, sup) == 0) return 1;
+    if (sub[0] != '[' || sup[0] != '[') return 0;
+    if (sub[1] == '[' && sup[1] == '[')
+        return array_binary_is_subtype(vm, sub + 1, sup + 1);
+    if (sub[1] != 'L' || sup[1] != 'L') return 0;
+    const char *se = strchr(sub + 2, ';');
+    const char *pe = strchr(sup + 2, ';');
+    if (!se || !pe) return 0;
+    size_t sn = (size_t)(se - (sub + 2));
+    size_t pn = (size_t)(pe - (sup + 2));
+    char sname[256], pname[256];
+    if (sn >= sizeof(sname) || pn >= sizeof(pname)) return 0;
+    memcpy(sname, sub + 2, sn); sname[sn] = 0;
+    memcpy(pname, sup + 2, pn); pname[pn] = 0;
+    if (strcmp(pname, "java/lang/Object") == 0) return 1;
+    if (strcmp(sname, pname) == 0) return 1;
+    if (cl_is_bootstrap_name(sname) || cl_is_bootstrap_name(pname)) {
+        if (strcmp(sname, "java/lang/String") == 0 &&
+            strcmp(pname, "java/lang/Object") == 0) return 1;
+        return 0;
+    }
+    LoadedClass *sc = cl_load(vm->loader, sname);
+    LoadedClass *pc = cl_load(vm->loader, pname);
+    if (!sc || !pc) return 0;
+    return class_is_subtype(vm, sc, pc);
+}
+
+/* instanceof / checkcast：Object/String 特判；引用数组按组件子类型（协变） */
 static int value_instanceof(Vm *vm, const Value *val, const char *target) {
     if (!target || val->kind == VAL_NULL) return 0;
     if (val->kind != VAL_REF) return 0;
@@ -1230,9 +1354,11 @@ static int value_instanceof(Vm *vm, const Value *val, const char *target) {
     }
     if (obj_is_prim_array(o->kind) || obj_is_ref_array(o->kind)) {
         if (strcmp(target, "java/lang/Object") == 0) return 1;
-        char buf[64];
+        char buf[256];
         const char *mine = obj_array_binary_name(o, buf, sizeof(buf));
-        return mine && strcmp(mine, target) == 0;
+        if (!mine) return 0;
+        if (target[0] != '[') return 0;
+        return array_binary_is_subtype(vm, mine, target);
     }
     return 0;
 }
@@ -1353,6 +1479,7 @@ static int ensure_initialized(Vm *vm, LoadedClass *lc) {
         nf.code_len = clinit->code_len;
         nf.pc = 0;
         nf.sp = 0;
+        if (frame_enter_sync(vm, &nf) != 0) return -1;
         vm->frames[vm->frame_count++] = nf;
         if (exec_loop(vm, base) != 0) return -1;
     }
@@ -1752,13 +1879,23 @@ static int exec_loop(Vm *vm, int min_frames) {
                         }
                         if (o->kind == OBJ_STRING_ARRAY) {
                             if (so->kind != OBJ_STRING) {
-                                fprintf(stderr, "csgv: aastore requires a String element\n");
-                                return -1;
+                                return throw_exception_at(
+                                    vm, vm_alloc_exception(vm, "ArrayStoreException"), at);
                             }
                         } else if (o->kind == OBJ_REF_ARRAY) {
-                            if (so->kind != o->elem_kind) {
-                                fprintf(stderr, "csgv: aastore array element kind mismatch\n");
-                                return -1;
+                            if (o->elem_cls) {
+                                char want[256];
+                                if (o->elem_kind == OBJ_REF_ARRAY)
+                                    snprintf(want, sizeof(want), "[L%s;", o->elem_cls);
+                                else
+                                    snprintf(want, sizeof(want), "%s", o->elem_cls);
+                                if (!value_instanceof(vm, &val, want)) {
+                                    return throw_exception_at(
+                                        vm, vm_alloc_exception(vm, "ArrayStoreException"), at);
+                                }
+                            } else if (so->kind != o->elem_kind) {
+                                return throw_exception_at(
+                                    vm, vm_alloc_exception(vm, "ArrayStoreException"), at);
                             }
                         }
                         o->refs[index] = val.data;
@@ -2119,6 +2256,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 break;
             }
             case 0xb1: /* return */
+                frame_leave_sync(vm, f);
                 if (vm->frame_count == 1) return 0;
                 vm->frame_count--;
                 break;
@@ -2444,6 +2582,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
                 nf.caller_at = at;
+                if (frame_enter_sync(vm, &nf) != 0) return -1;
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
@@ -2504,6 +2643,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
                 nf.caller_at = at;
+                if (frame_enter_sync(vm, &nf) != 0) return -1;
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
@@ -2546,6 +2686,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
                 nf.caller_at = at;
+                if (frame_enter_sync(vm, &nf) != 0) return -1;
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
@@ -2616,6 +2757,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 nf.code_len = callee->code_len;
                 nf.pc = 0;
                 nf.caller_at = at;
+                if (frame_enter_sync(vm, &nf) != 0) return -1;
                 vm->frames[vm->frame_count++] = nf;
                 break;
             }
@@ -2636,6 +2778,7 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0xad: { /* lreturn */
                 int64_t lv;
                 if (pop_long(f, &lv) != 0) return -1;
+                frame_leave_sync(vm, f);
                 if (vm->frame_count == 1) {
                     printf("Result: %" PRId64 "\n", lv);
                     return 0;
@@ -2648,6 +2791,7 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0xaf: { /* dreturn */
                 double dv;
                 if (pop_double(f, &dv) != 0) return -1;
+                frame_leave_sync(vm, f);
                 if (vm->frame_count == 1) {
                     printf("Result: ");
                     print_double(dv);
@@ -2663,6 +2807,7 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0xb0: { /* areturn：返回引用，javac 用于返回 String/对象的方法 */
                 if (f->sp < 1) return -1;
                 Value value = f->stack[--f->sp];
+                frame_leave_sync(vm, f);
                 if (vm->frame_count == 1) {
                     if (op == 0xb0) printf("Result: <reference>\n");
                     else if (value.kind == VAL_INT) printf("Result: %d\n", value.data);
@@ -2839,6 +2984,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (f->sp < (int)dimensions) return -1;
                 const char *cls_name = cp_class_utf8(f->clazz, cls);
                 ObjKind inner = OBJ_FREE;
+                char *ref_comp = NULL; /* 非 NULL：[[LComp; 引用二维 */
                 if (cls_name && strcmp(cls_name, "[[I") == 0) inner = OBJ_INT_ARRAY;
                 else if (cls_name && strcmp(cls_name, "[[J") == 0) inner = OBJ_LONG_ARRAY;
                 else if (cls_name && strcmp(cls_name, "[[F") == 0) inner = OBJ_FLOAT_ARRAY;
@@ -2848,7 +2994,24 @@ static int exec_loop(Vm *vm, int min_frames) {
                 else if (cls_name && strcmp(cls_name, "[[S") == 0) inner = OBJ_SHORT_ARRAY;
                 else if (cls_name && strcmp(cls_name, "[[Ljava/lang/String;") == 0)
                     inner = OBJ_STRING_ARRAY;
-                else {
+                else if (cls_name && cls_name[0] == '[' && cls_name[1] == '[' &&
+                         cls_name[2] == 'L') {
+                    const char *end = strchr(cls_name + 3, ';');
+                    if (!end || end[1] != 0) {
+                        fprintf(stderr, "csgv: unsupported multianewarray class %s\n",
+                                cls_name);
+                        return -1;
+                    }
+                    size_t n = (size_t)(end - (cls_name + 3));
+                    ref_comp = malloc(n + 1);
+                    if (!ref_comp) {
+                        fprintf(stderr, "csgv: out of memory\n");
+                        return -1;
+                    }
+                    memcpy(ref_comp, cls_name + 3, n);
+                    ref_comp[n] = 0;
+                    inner = OBJ_REF_ARRAY;
+                } else {
                     fprintf(stderr, "csgv: unsupported multianewarray class %s\n",
                             cls_name ? cls_name : "?");
                     return -1;
@@ -2857,23 +3020,34 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (dimensions == 2) {
                     if (value_as_int(&f->stack[f->sp - 1], &d1) ||
                         value_as_int(&f->stack[f->sp - 2], &d0)) {
+                        free(ref_comp);
                         return -1;
                     }
                     if (d0 < 0 || d1 < 0) {
+                        free(ref_comp);
                         fprintf(stderr, "csgv: negative array size\n");
                         return -1;
                     }
                 } else {
-                    if (value_as_int(&f->stack[f->sp - 1], &d0)) return -1;
+                    if (value_as_int(&f->stack[f->sp - 1], &d0)) {
+                        free(ref_comp);
+                        return -1;
+                    }
                     if (d0 < 0) {
+                        free(ref_comp);
                         fprintf(stderr, "csgv: negative array size\n");
                         return -1;
                     }
                 }
                 int outer_h = heap_alloc(vm, OBJ_REF_ARRAY);
-                if (outer_h < 0) return -1;
+                if (outer_h < 0) {
+                    free(ref_comp);
+                    return -1;
+                }
                 vm->heap[outer_h].length = d0;
                 vm->heap[outer_h].elem_kind = (uint8_t)inner;
+                vm->heap[outer_h].elem_cls = ref_comp;
+                ref_comp = NULL;
                 vm->heap[outer_h].refs =
                     malloc((size_t)(d0 > 0 ? d0 : 1) * sizeof(int32_t));
                 if (!vm->heap[outer_h].refs) {
@@ -2891,7 +3065,16 @@ static int exec_loop(Vm *vm, int min_frames) {
                     int ih = heap_alloc(vm, inner);
                     if (ih < 0) return -1;
                     vm->heap[ih].length = d1;
-                    if (inner == OBJ_STRING_ARRAY) {
+                    if (inner == OBJ_STRING_ARRAY || inner == OBJ_REF_ARRAY) {
+                        if (inner == OBJ_REF_ARRAY) {
+                            vm->heap[ih].elem_kind = OBJ_INSTANCE;
+                            vm->heap[ih].elem_cls =
+                                vm_dup_str(vm->heap[outer_h].elem_cls);
+                            if (!vm->heap[ih].elem_cls) {
+                                fprintf(stderr, "csgv: out of memory\n");
+                                return -1;
+                            }
+                        }
                         vm->heap[ih].refs =
                             malloc((size_t)(d1 > 0 ? d1 : 1) * sizeof(int32_t));
                         if (!vm->heap[ih].refs) {
@@ -2934,7 +3117,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = v_ref(outer_h);
                 break;
             }
-            case 0xbd: { /* anewarray：只支持 String 元素 */
+            case 0xbd: { /* anewarray：String 或任意引用组件类 */
                 if (f->pc + 2 > f->code_len || f->sp < 1 || !f->clazz) return -1;
                 uint16_t cls = rd_u2(f->code + f->pc);
                 f->pc += 2;
@@ -2942,7 +3125,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (cls > 0 && cls < f->clazz->cp_count && f->clazz->cp[cls].tag == 7) {
                     cls_name = cf_utf8(f->clazz, f->clazz->cp[cls].u.class_ref.name_index);
                 }
-                if (!cls_name || strcmp(cls_name, "java/lang/String") != 0) {
+                if (!cls_name || cls_name[0] == '[') {
                     fprintf(stderr, "csgv: unsupported array class %s\n",
                             cls_name ? cls_name : "?");
                     return -1;
@@ -2953,9 +3136,18 @@ static int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: negative array size: %d\n", len);
                     return -1;
                 }
-                int h = heap_alloc(vm, OBJ_STRING_ARRAY);
+                int is_string = strcmp(cls_name, "java/lang/String") == 0;
+                int h = heap_alloc(vm, is_string ? OBJ_STRING_ARRAY : OBJ_REF_ARRAY);
                 if (h < 0) return -1;
                 vm->heap[h].length = len;
+                if (!is_string) {
+                    vm->heap[h].elem_kind = OBJ_INSTANCE;
+                    vm->heap[h].elem_cls = vm_dup_str(cls_name);
+                    if (!vm->heap[h].elem_cls) {
+                        fprintf(stderr, "csgv: out of memory\n");
+                        return -1;
+                    }
+                }
                 vm->heap[h].refs = malloc((size_t)(len > 0 ? len : 1) * sizeof(int32_t));
                 if (!vm->heap[h].refs) {
                     fprintf(stderr, "csgv: out of memory\n");
@@ -2995,6 +3187,18 @@ static int exec_loop(Vm *vm, int min_frames) {
                     if (target < 0 || (uint32_t)target >= f->code_len) return -1;
                     f->pc = (uint32_t)target;
                 }
+                break;
+            }
+            case 0xc2: { /* monitorenter */
+                if (f->sp < 1) return -1;
+                Value v = f->stack[--f->sp];
+                if (monitor_enter_ref(vm, v, at) != 0) return -1;
+                break;
+            }
+            case 0xc3: { /* monitorexit */
+                if (f->sp < 1) return -1;
+                Value v = f->stack[--f->sp];
+                if (monitor_exit_ref(vm, v, at) != 0) return -1;
                 break;
             }
             case 0xc0: { /* checkcast */
@@ -3186,8 +3390,15 @@ int vm_run_class(const char *classpath, const char *entry, int trace) {
     root->code_len = m->code_len;
     root->pc = 0;
     root->sp = 0;
+    root->sync_handle = -1;
+    root->sync_class = NULL;
     vm.frame_count = 1;
     init_root_params(&vm, root, m, &main_lc->cf);
+    if (frame_enter_sync(&vm, root) != 0) {
+        heap_release(&vm);
+        cl_free(loader);
+        return -1;
+    }
 
     int rc = execute(&vm);
     heap_release(&vm);

@@ -101,7 +101,9 @@ typedef enum {
     TY_DOUBLE_ARRAY,
     TY_LONG_ARRAY2,
     TY_FLOAT_ARRAY2,
-    TY_DOUBLE_ARRAY2
+    TY_DOUBLE_ARRAY2,
+    TY_REF_ARRAY,         /* 引用数组；组件类名见 IrParam/locals 的 type_cls */
+    TY_REF_ARRAY2
 } IrType;
 
 /* 类别 1 占 1 槽；long/double（类别 2）占 2 槽 */
@@ -119,6 +121,7 @@ static inline IrType ir_element_type(IrType type) {
     if (type == TY_LONG_ARRAY2) return TY_LONG_ARRAY;
     if (type == TY_FLOAT_ARRAY2) return TY_FLOAT_ARRAY;
     if (type == TY_DOUBLE_ARRAY2) return TY_DOUBLE_ARRAY;
+    if (type == TY_REF_ARRAY2) return TY_REF_ARRAY;
     if (type == TY_LONG_ARRAY) return TY_LONG;
     if (type == TY_FLOAT_ARRAY) return TY_FLOAT;
     if (type == TY_DOUBLE_ARRAY) return TY_DOUBLE;
@@ -127,6 +130,7 @@ static inline IrType ir_element_type(IrType type) {
         return TY_INT;
     }
     if (type == TY_STRING_ARRAY) return TY_STRING;
+    if (type == TY_REF_ARRAY) return TY_OBJECT;
     return TY_VOID;
 }
 
@@ -139,7 +143,8 @@ static inline int ir_is_array(IrType type) {
            type == TY_BYTE_ARRAY2 || type == TY_CHAR_ARRAY2 ||
            type == TY_SHORT_ARRAY2 || type == TY_STRING_ARRAY2 ||
            type == TY_LONG_ARRAY2 || type == TY_FLOAT_ARRAY2 ||
-           type == TY_DOUBLE_ARRAY2;
+           type == TY_DOUBLE_ARRAY2 ||
+           type == TY_REF_ARRAY || type == TY_REF_ARRAY2;
 }
 
 /* 字符串字段由 IR 拥有，ir_free 统一释放 */
@@ -172,9 +177,13 @@ struct IrExpr {
             int arg_count;
             int invoke_kind;  /* IrCallKind：virtual / special / static / interface */
             int owner_iface;  /* 1=owner 是接口：静态调用用 InterfaceMethodref */
+            int varargs_pack_from; /* >=0：打包尾部实参为数组；-1=否 */
+            IrType varargs_elem;   /* 打包元素类型 */
+            char *varargs_elem_cls; /* 引用元素类名，可 NULL */
         } call;
         struct {
             IrType elem_type;
+            char *elem_cls; /* 引用元素类二进制名；基本类型为 NULL */
             IrExpr *size;
             IrExpr *size2; /* 矩形第二维；锯齿为 NULL */
             int dims;      /* 结果数组维度：1 或 2（含锯齿） */
@@ -214,7 +223,9 @@ typedef enum {
     ST_SWITCH,
     ST_BREAK,
     ST_TRY,
-    ST_THROW
+    ST_THROW,
+    ST_MONITORENTER, /* expr：锁对象 */
+    ST_MONITOREXIT
 } IrStmtKind;
 
 typedef struct IrStmt IrStmt;
@@ -271,6 +282,7 @@ struct IrStmt {
 typedef struct {
     char **names;
     IrType *types;
+    char **type_cls;  /* 与 types 平行：OBJECT/REF_ARRAY* 的类或组件名 */
     int count;        /* 当前作用域链可见的变量数 */
     int max_count;    /* 历史峰值，用于 max_locals */
     int cap;
@@ -280,6 +292,7 @@ typedef struct {
 typedef struct {
     char *name;
     IrType type;
+    char *type_cls;   /* OBJECT/REF_ARRAY* 的类或组件名 */
 } IrParam;
 
 typedef struct {
@@ -291,6 +304,7 @@ typedef struct {
     int param_count;
     int is_static;
     int is_abstract;  /* 1=抽象方法：没有 Code 属性 */
+    int is_synchronized; /* 1=ACC_SYNCHRONIZED；由 VM 在进出方法时加解锁 */
     int access;       /* AstAccess：写出 class 文件时的访问标志 */
     char *desc;       /* 方法描述符，Lower 按 AST 类型算好 */
     IrLocals locals;

@@ -187,7 +187,8 @@ if (Test-Path -LiteralPath $RtSrc -PathType Container) {
     $rtOrder = @(
         'Throwable.java', 'Exception.java', 'RuntimeException.java',
         'ArithmeticException.java', 'NullPointerException.java',
-        'ArrayIndexOutOfBoundsException.java', 'ClassCastException.java')
+        'ArrayIndexOutOfBoundsException.java', 'ClassCastException.java',
+        'ArrayStoreException.java', 'AssertionError.java')
     $rtFiles = New-Object System.Collections.Generic.List[object]
     foreach ($name in $rtOrder) {
         $p = Join-Path $RtSrc $name

@@ -33,6 +33,8 @@ static const char *type_name(IrType t) {
         case TY_LONG_ARRAY2:  return "long[][]";
         case TY_FLOAT_ARRAY2: return "float[][]";
         case TY_DOUBLE_ARRAY2: return "double[][]";
+        case TY_REF_ARRAY:    return "Object[]";
+        case TY_REF_ARRAY2:   return "Object[][]";
         case TY_BOOL:         return "boolean";
         case TY_OBJECT:       return "Object";
         default:              return "unknown";

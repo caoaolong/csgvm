@@ -108,14 +108,32 @@ static char *try_parse_typeop_type(Parser *ps) {
     } else if (accept(ps, "String")) {
         if (!accept(ps, "[")) return dup_text("String");
         one = AST_TY_STRING_ARRAY; two = AST_TY_STRING_ARRAY2;
+    } else if (accept(ps, "Object")) {
+        if (!accept(ps, "[")) return dup_text("Object");
+        /* 直接产出 JVM 数组二进制名 */
+        if (!accept(ps, "]")) { ps->pos = save; return NULL; }
+        if (accept(ps, "[")) {
+            if (!accept(ps, "]") || accept(ps, "[")) { ps->pos = save; return NULL; }
+            return dup_text("[[Ljava/lang/Object;");
+        }
+        return dup_text("[Ljava/lang/Object;");
     } else if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
                parser_is_type_name(ps, ps->t[ps->pos].text)) {
         const char *name = ps->t[ps->pos].text;
         ps->pos++;
         if (accept(ps, "[")) {
-            /* 仅支持 String[]，任意类的数组不做 */
-            ps->pos = save;
-            return NULL;
+            char buf[256];
+            const char *bin = name;
+            if (strcmp(name, "String") == 0) bin = "java/lang/String";
+            else if (strcmp(name, "Object") == 0) bin = "java/lang/Object";
+            if (!accept(ps, "]")) { ps->pos = save; return NULL; }
+            if (accept(ps, "[")) {
+                if (!accept(ps, "]") || accept(ps, "[")) { ps->pos = save; return NULL; }
+                snprintf(buf, sizeof(buf), "[[L%s;", bin);
+            } else {
+                snprintf(buf, sizeof(buf), "[L%s;", bin);
+            }
+            return dup_text(buf);
         }
         return dup_text(name);
     } else {
@@ -343,8 +361,18 @@ static AstExpr *parse_primary(Parser *ps) {
         else if (accept(ps, "char")) elem = ast_ty_builtin(AST_TY_CHAR);
         else if (accept(ps, "short")) elem = ast_ty_builtin(AST_TY_SHORT);
         else if (accept(ps, "String")) elem = ast_ty_builtin(AST_TY_STRING);
-        else {
-            fail(ps, "array element type must be int, long, float, double, byte, char, short, or String");
+        else if (accept(ps, "Object")) elem = ast_ty_object("java/lang/Object");
+        else if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
+            const AstClass *cl = ast_find_class(ps->p, ps->t[ps->pos].text);
+            if (cl) {
+                elem = ast_ty_object(cl->name);
+                ps->pos++;
+            } else {
+                fail(ps, "array element type must be a known type");
+                return NULL;
+            }
+        } else {
+            fail(ps, "array element type must be int, long, float, double, byte, char, short, String, Object, or a class");
             return NULL;
         }
         if (!accept(ps, "[")) {
@@ -1090,6 +1118,56 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         return;
     }
 
+    /* synchronized (expr) { ... } */
+    if (cur_is(ps, "synchronized")) {
+        ps->pos++;
+        expect(ps, "(");
+        AstExpr *lock = parse_expr(ps);
+        if (ps->failed) return;
+        expect(ps, ")");
+        out->kind = AST_ST_SYNC;
+        out->expr = lock;
+        out->then_block = parse_block(ps);
+        return;
+    }
+
+    /* assert expr; → if (!expr) throw new AssertionError();（始终检查，无 -ea） */
+    if (cur_is(ps, "assert")) {
+        const Token *at = cur_tok(ps);
+        ps->pos++;
+        AstExpr *cond = parse_expr(ps);
+        if (ps->failed) return;
+        accept(ps, ";");
+        AstExpr *notc = new_node(AST_EX_NOT);
+        if (!notc) { fail(ps, "out of memory"); return; }
+        notc->line = at->line;
+        notc->col = at->col;
+        notc->u.operand = cond;
+
+        AstExpr *ne = new_node(AST_EX_NEW_OBJECT);
+        if (!ne) { fail(ps, "out of memory"); return; }
+        ne->line = at->line;
+        ne->col = at->col;
+        ne->u.new_object.cls = dup_text("AssertionError");
+        ne->u.new_object.desc = NULL;
+        ne->u.new_object.args = NULL;
+        ne->u.new_object.arg_count = 0;
+        if (!ne->u.new_object.cls) { fail(ps, "out of memory"); return; }
+
+        AstStmt *th = calloc(1, sizeof(AstStmt));
+        if (!th) { fail(ps, "out of memory"); return; }
+        th->kind = AST_ST_THROW;
+        th->line = at->line;
+        th->col = at->col;
+        th->expr = ne;
+
+        out->kind = AST_ST_IF;
+        out->expr = notc;
+        out->then_block.items = th;
+        out->then_block.count = 1;
+        return;
+    }
+
     if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
         (tok_is(ps, ps->pos + 1, "(") ||
          (tok_is(ps, ps->pos + 1, ".") &&
@@ -1103,13 +1181,17 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         return;
     }
 
+    /* 局部声明：基本类型 / String / Object / 本单元类，以及它们的 [] / [][] */
     if (cur_is(ps, "int") || cur_is(ps, "long") || cur_is(ps, "float") ||
         cur_is(ps, "double") ||
         cur_is(ps, "boolean") ||
         cur_is(ps, "String") ||
+        cur_is(ps, "Object") ||
         cur_is(ps, "byte") || cur_is(ps, "char") || cur_is(ps, "short") ||
         (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
-         ps->t[ps->pos + 1].kind == TK_IDENT)) {
+         (ps->t[ps->pos + 1].kind == TK_IDENT ||
+          (tok_is(ps, ps->pos + 1, "[") &&
+           ast_find_class(ps->p, ps->t[ps->pos].text))))) {
         AstTypeRef type;
         if (!parse_type(ps, &type)) {
             fail(ps, "expected variable type");
@@ -1224,10 +1306,177 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
     }
 }
 
+/* for-each 合成名计数，保证同方法内不撞名 */
+static int g_foreach_id;
+
+/* 把 for (Type x : arr) body 脱糖成索引 for */
+static int parse_foreach(Parser *ps, AstStmt *out, AstTypeRef elem_ty,
+                         const char *var_name, const Token *var_tok) {
+    AstExpr *arr = parse_expr(ps);
+    if (ps->failed || !arr) return -1;
+    expect(ps, ")");
+    AstBlock user = parse_block(ps);
+    if (ps->failed) return -1;
+
+    char iname[32], aname[32];
+    int id = g_foreach_id++;
+    snprintf(iname, sizeof(iname), "$fe_i%d", id);
+    snprintf(aname, sizeof(aname), "$fe_a%d", id);
+
+    /* { ArrTy $a = arr; for (int $i=0; $i < $a.length; $i=$i+1) { T x=$a[$i]; body } } */
+    AstStmt *items = calloc(2, sizeof(AstStmt));
+    if (!items) { fail(ps, "out of memory"); return -1; }
+
+    /* 数组临时：类型在 sema 用右值类型；这里先记 OBJECT 占位，DECL 用 VOID 会失败——
+       用与元素相关的数组类型不可靠，改用「不写死」：声明为与 arr 同型靠 sema。
+       教学简化：要求循环变量类型已知，数组临时用循环变量类型的一维数组描述困难，
+       故直接用 for 三次访问 arr（副作用数组表达式教学上少见）。 */
+    free(items);
+
+    AstStmt *init = calloc(1, sizeof(AstStmt));
+    AstStmt *update = calloc(1, sizeof(AstStmt));
+    if (!init || !update) {
+        free(init); free(update);
+        fail(ps, "out of memory");
+        return -1;
+    }
+    init->kind = AST_ST_DECL;
+    init->line = var_tok->line;
+    init->col = var_tok->col;
+    init->type = ast_ty_builtin(AST_TY_INT);
+    init->name = dup_text(iname);
+    {
+        AstExpr *z = new_node(AST_EX_INT);
+        if (!z || !init->name) { fail(ps, "out of memory"); return -1; }
+        z->line = var_tok->line; z->col = var_tok->col;
+        z->u.int_value = 0;
+        init->expr = z;
+    }
+
+    AstExpr *idx_name = new_node(AST_EX_NAME);
+    AstExpr *arr_len_base = new_node(AST_EX_NAME);
+    /* 条件用副本：length 与下标各需一份 arr 树——简单名则复制名字；否则只允许简单名 arr */
+    if (arr->kind != AST_EX_NAME) {
+        fail_at(ps, arr->line, arr->col, "for-each array expression must be a variable");
+        return -1;
+    }
+    if (!idx_name || !arr_len_base) { fail(ps, "out of memory"); return -1; }
+    idx_name->line = var_tok->line; idx_name->col = var_tok->col;
+    idx_name->u.name.name = dup_text(iname);
+    idx_name->u.name.is_field = 0;
+    arr_len_base->line = arr->line; arr_len_base->col = arr->col;
+    arr_len_base->u.name.name = dup_text(arr->u.name.name);
+    arr_len_base->u.name.is_field = 0;
+
+    AstExpr *len = new_node(AST_EX_ARRAY_LENGTH);
+    if (!len || !idx_name->u.name.name || !arr_len_base->u.name.name) {
+        fail(ps, "out of memory");
+        return -1;
+    }
+    len->line = arr->line; len->col = arr->col;
+    len->u.operand = arr_len_base;
+
+    AstExpr *cond = new_node(AST_EX_CMP);
+    if (!cond) { fail(ps, "out of memory"); return -1; }
+    cond->line = var_tok->line; cond->col = var_tok->col;
+    cond->u.cmp.op = AST_CMP_LT;
+    cond->u.cmp.lhs = idx_name;
+    cond->u.cmp.rhs = len;
+    cond->u.cmp.is_ref = 0;
+
+    /* update: $i = $i + 1 */
+    {
+        AstExpr *lhs = new_node(AST_EX_NAME);
+        AstExpr *one = new_node(AST_EX_INT);
+        AstExpr *add = new_node(AST_EX_BIN);
+        if (!lhs || !one || !add) { fail(ps, "out of memory"); return -1; }
+        lhs->line = var_tok->line; lhs->col = var_tok->col;
+        lhs->u.name.name = dup_text(iname);
+        lhs->u.name.is_field = 0;
+        one->u.int_value = 1;
+        one->line = var_tok->line; one->col = var_tok->col;
+        add->line = var_tok->line; add->col = var_tok->col;
+        add->u.bin.op = AST_OP_ADD;
+        add->u.bin.lhs = lhs;
+        add->u.bin.rhs = one;
+        update->kind = AST_ST_ASSIGN;
+        update->line = var_tok->line;
+        update->col = var_tok->col;
+        update->name = dup_text(iname);
+        update->expr = add;
+        if (!update->name || !lhs->u.name.name) { fail(ps, "out of memory"); return -1; }
+    }
+
+    AstStmt *decl = calloc(1, sizeof(AstStmt));
+    if (!decl) { fail(ps, "out of memory"); return -1; }
+    decl->kind = AST_ST_DECL;
+    decl->line = var_tok->line;
+    decl->col = var_tok->col;
+    decl->type = elem_ty;
+    decl->name = dup_text(var_name);
+    {
+        AstExpr *abase = new_node(AST_EX_NAME);
+        AstExpr *iuse = new_node(AST_EX_NAME);
+        AstExpr *load = new_node(AST_EX_ARRAY_LOAD);
+        if (!abase || !iuse || !load || !decl->name) {
+            fail(ps, "out of memory");
+            return -1;
+        }
+        abase->u.name.name = dup_text(arr->u.name.name);
+        abase->u.name.is_field = 0;
+        abase->line = arr->line; abase->col = arr->col;
+        iuse->u.name.name = dup_text(iname);
+        iuse->u.name.is_field = 0;
+        iuse->line = var_tok->line; iuse->col = var_tok->col;
+        load->line = var_tok->line; load->col = var_tok->col;
+        load->u.at.array = abase;
+        load->u.at.index = iuse;
+        decl->expr = load;
+        if (!abase->u.name.name || !iuse->u.name.name) {
+            fail(ps, "out of memory");
+            return -1;
+        }
+    }
+
+    AstStmt *body_items = calloc((size_t)(user.count + 1), sizeof(AstStmt));
+    if (!body_items) { fail(ps, "out of memory"); return -1; }
+    body_items[0] = *decl;
+    free(decl);
+    for (int i = 0; i < user.count; i++) body_items[i + 1] = user.items[i];
+    free(user.items);
+
+    out->kind = AST_ST_FOR;
+    out->for_init = init;
+    out->for_cond = cond;
+    out->for_update = update;
+    out->for_body.items = body_items;
+    out->for_body.count = user.count + 1;
+    /* arr 由 ast_alloc_expr 登记，勿手动 free；未挂入树的节点由 ast_free 统一回收 */
+    (void)arr;
+    return 0;
+}
+
 static void parse_for(Parser *ps, AstStmt *out) {
     ps->pos++;                 /* for */
     expect(ps, "(");
     if (ps->failed) return;
+
+    /* for (Type x : arr) — 增强 for，仅数组 */
+    {
+        int save = ps->pos;
+        AstTypeRef ety;
+        if (parse_type(ps, &ety) && ps->pos < ps->n &&
+            ps->t[ps->pos].kind == TK_IDENT) {
+            const Token *vtok = &ps->t[ps->pos];
+            const char *vname = vtok->text;
+            ps->pos++;
+            if (accept(ps, ":")) {
+                if (parse_foreach(ps, out, ety, vname, vtok) != 0) return;
+                return;
+            }
+        }
+        ps->pos = save;
+    }
 
     AstStmt *init = NULL;
     if (!cur_is(ps, ";")) {
@@ -1447,17 +1696,18 @@ static AstBlock parse_block(Parser *ps) {
    abstract 与 default 只对方法有意义（JLS 8.4.3 / 9.4）。 */
 static int parse_modifiers(Parser *ps, int *saw_static, int *access,
                            int *saw_abstract, int *saw_default,
-                           int *saw_final) {
+                           int *saw_final, int *saw_synchronized) {
     int any = 0;
     if (saw_static) *saw_static = 0;
     if (access) *access = AST_ACCESS_PACKAGE;
     if (saw_abstract) *saw_abstract = 0;
     if (saw_default) *saw_default = 0;
     if (saw_final) *saw_final = 0;
+    if (saw_synchronized) *saw_synchronized = 0;
     while (cur_is(ps, "public") || cur_is(ps, "private") ||
            cur_is(ps, "protected") || cur_is(ps, "static") ||
            cur_is(ps, "final") || cur_is(ps, "abstract") ||
-           cur_is(ps, "default")) {
+           cur_is(ps, "default") || cur_is(ps, "synchronized")) {
         if (cur_is(ps, "static")) {
             if (saw_static) *saw_static = 1;
         } else if (cur_is(ps, "abstract")) {
@@ -1466,6 +1716,8 @@ static int parse_modifiers(Parser *ps, int *saw_static, int *access,
             if (saw_default) *saw_default = 1;
         } else if (cur_is(ps, "final")) {
             if (saw_final) *saw_final = 1;
+        } else if (cur_is(ps, "synchronized")) {
+            if (saw_synchronized) *saw_synchronized = 1;
         } else if (access) {
             if (cur_is(ps, "public")) *access = AST_ACCESS_PUBLIC;
             else if (cur_is(ps, "private")) *access = AST_ACCESS_PRIVATE;
@@ -1489,6 +1741,22 @@ static int finish_array_dims(Parser *ps, AstTypeRef *out, AstType one, AstType t
         *out = ast_ty_builtin(two);
     } else {
         *out = ast_ty_builtin(one);
+    }
+    return 1;
+}
+
+/* 引用类型数组：组件类二进制名 + [] / [][] */
+static int finish_ref_array_dims(Parser *ps, AstTypeRef *out, const char *comp) {
+    if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
+    if (accept(ps, "[")) {
+        if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
+        if (accept(ps, "[")) {
+            fail(ps, "3D array type not supported");
+            return 0;
+        }
+        *out = ast_ty_ref_array(comp, 1);
+    } else {
+        *out = ast_ty_ref_array(comp, 0);
     }
     return 1;
 }
@@ -1546,6 +1814,9 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
         return 1;
     }
     if (accept(ps, "Object")) {
+        if (accept(ps, "[")) {
+            return finish_ref_array_dims(ps, out, "java/lang/Object");
+        }
         *out = ast_ty_object("java/lang/Object");
         return 1;
     }
@@ -1553,23 +1824,71 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
     if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
         const AstClass *cl = ast_find_class(ps->p, ps->t[ps->pos].text);
         if (cl) {
+            const char *cname = cl->name;
             ps->pos++;
-            *out = ast_ty_object(cl->name);
+            if (accept(ps, "[")) {
+                return finish_ref_array_dims(ps, out, cname);
+            }
+            *out = ast_ty_object(cname);
             return 1;
         }
     }
     return 0;
 }
 
+/* 吃掉 Type... 的三个 '.'（lexer 拆成三个符号） */
+static int accept_ellipsis(Parser *ps) {
+    if (tok_is(ps, ps->pos, ".") && tok_is(ps, ps->pos + 1, ".") &&
+        tok_is(ps, ps->pos + 2, ".")) {
+        ps->pos += 3;
+        return 1;
+    }
+    return 0;
+}
+
+/* 元素类型 → 一维数组类型（varargs 形参） */
+static AstTypeRef type_as_array1(AstTypeRef elem) {
+    switch (elem.kind) {
+        case AST_TY_INT: return ast_ty_builtin(AST_TY_INT_ARRAY);
+        case AST_TY_LONG: return ast_ty_builtin(AST_TY_LONG_ARRAY);
+        case AST_TY_FLOAT: return ast_ty_builtin(AST_TY_FLOAT_ARRAY);
+        case AST_TY_DOUBLE: return ast_ty_builtin(AST_TY_DOUBLE_ARRAY);
+        case AST_TY_BYTE: return ast_ty_builtin(AST_TY_BYTE_ARRAY);
+        case AST_TY_CHAR: return ast_ty_builtin(AST_TY_CHAR_ARRAY);
+        case AST_TY_SHORT: return ast_ty_builtin(AST_TY_SHORT_ARRAY);
+        case AST_TY_STRING: return ast_ty_builtin(AST_TY_STRING_ARRAY);
+        case AST_TY_OBJECT:
+            if (elem.cls && strcmp(elem.cls, "java/lang/String") == 0)
+                return ast_ty_builtin(AST_TY_STRING_ARRAY);
+            return ast_ty_ref_array(elem.cls ? elem.cls : "java/lang/Object", 0);
+        default:
+            return ast_ty_builtin(AST_TY_VOID);
+    }
+}
+
 static void parse_params(Parser *ps, AstMethod *m) {
     if (!accept(ps, "(")) { fail(ps, "expected '('"); return; }
     while (!ps->failed && ps->pos < ps->n && !cur_is(ps, ")")) {
+        if (m->is_varargs) {
+            fail(ps, "varargs parameter must be the last parameter");
+            return;
+        }
         AstTypeRef type;
         if (!parse_type(ps, &type)) {
             fail(ps, "expected parameter type");
             return;
         }
         if (type.kind == AST_TY_VOID) { fail(ps, "void parameter"); return; }
+        int is_va = 0;
+        if (accept_ellipsis(ps)) {
+            AstTypeRef arr = type_as_array1(type);
+            if (arr.kind == AST_TY_VOID) {
+                fail(ps, "unsupported varargs element type");
+                return;
+            }
+            type = arr;
+            is_va = 1;
+        }
         if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
             fail(ps, "expected parameter name");
             return;
@@ -1581,10 +1900,199 @@ static void parse_params(Parser *ps, AstMethod *m) {
         if (!m->params[m->param_count].name) { fail(ps, "out of memory"); return; }
         m->params[m->param_count].type = type;
         m->param_count++;
+        if (is_va) m->is_varargs = 1;
         ps->pos++;
         if (!accept(ps, ",")) break;
     }
     expect(ps, ")");
+}
+
+/* enum E { A, B } → 自包含类：name/ordinal 字段、私有构造、静态常量、values/name/ordinal */
+static void parse_enum_body(Parser *ps, AstClass *cl) {
+    char *names[64];
+    int nconst = 0;
+    while (!ps->failed && ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
+        if (nconst >= 64) { fail(ps, "too many enum constants"); return; }
+        names[nconst] = dup_text(ps->t[ps->pos].text);
+        if (!names[nconst]) { fail(ps, "out of memory"); return; }
+        nconst++;
+        ps->pos++;
+        if (accept(ps, ",")) continue;
+        break;
+    }
+    accept(ps, ";");
+    /* 跳过可选的额外成员直至 } —— 半步 enum 不解析自定义方法 */
+    while (!ps->failed && ps->pos < ps->n && !cur_is(ps, "}")) ps->pos++;
+
+    /* String name; int ordinal; */
+    AstField *fields = calloc((size_t)(2 + nconst), sizeof(AstField));
+    AstMethod *methods = calloc(4, sizeof(AstMethod));
+    if (!fields || !methods) {
+        fail(ps, "out of memory");
+        free(fields); free(methods);
+        for (int i = 0; i < nconst; i++) free(names[i]);
+        return;
+    }
+    cl->fields = fields;
+    cl->field_count = 2 + nconst;
+    /* 字段名避开与 name()/ordinal() 冲突（本工程禁止同名字段/方法） */
+    fields[0].name = dup_text("$name");
+    fields[0].type = ast_ty_builtin(AST_TY_STRING);
+    fields[0].access = AST_ACCESS_PRIVATE;
+    fields[1].name = dup_text("$ordinal");
+    fields[1].type = ast_ty_builtin(AST_TY_INT);
+    fields[1].access = AST_ACCESS_PRIVATE;
+
+    /* private E(String name, int ordinal) { this.name=name; this.ordinal=ordinal; } */
+    AstMethod *ctor = &methods[0];
+    memset(ctor, 0, sizeof(*ctor));
+    ctor->name = dup_text("<init>");
+    ctor->is_ctor = 1;
+    ctor->access = AST_ACCESS_PRIVATE;
+    ctor->return_type = ast_ty_builtin(AST_TY_VOID);
+    ctor->params = calloc(2, sizeof(AstParam));
+    ctor->param_count = 2;
+    ctor->params[0].name = dup_text("name");
+    ctor->params[0].type = ast_ty_builtin(AST_TY_STRING);
+    ctor->params[1].name = dup_text("ordinal");
+    ctor->params[1].type = ast_ty_builtin(AST_TY_INT);
+    {
+        AstStmt *body = calloc(2, sizeof(AstStmt));
+        AstExpr *th0 = new_node(AST_EX_NAME);
+        AstExpr *nv0 = new_node(AST_EX_NAME);
+        AstExpr *th1 = new_node(AST_EX_NAME);
+        AstExpr *nv1 = new_node(AST_EX_NAME);
+        if (!body || !th0 || !nv0 || !th1 || !nv1) { fail(ps, "out of memory"); return; }
+        th0->u.name.name = dup_text("this");
+        nv0->u.name.name = dup_text("name");
+        th1->u.name.name = dup_text("this");
+        nv1->u.name.name = dup_text("ordinal");
+        body[0].kind = AST_ST_FIELD_STORE;
+        body[0].object = th0;
+        body[0].name = dup_text("$name");
+        body[0].expr = nv0;
+        body[1].kind = AST_ST_FIELD_STORE;
+        body[1].object = th1;
+        body[1].name = dup_text("$ordinal");
+        body[1].expr = nv1;
+        ctor->body.items = body;
+        ctor->body.count = 2;
+    }
+
+    for (int i = 0; i < nconst; i++) {
+        AstField *f = &fields[2 + i];
+        f->name = names[i];
+        f->type = ast_ty_object(cl->name);
+        f->is_static = 1;
+        f->access = AST_ACCESS_PUBLIC;
+        AstExpr *ne = new_node(AST_EX_NEW_OBJECT);
+        if (!ne) { fail(ps, "out of memory"); return; }
+        ne->u.new_object.cls = dup_text(cl->name);
+        ne->u.new_object.arg_count = 2;
+        ne->u.new_object.args = calloc(2, sizeof(AstExpr *));
+        AstExpr *sn = new_node(AST_EX_STRING);
+        AstExpr *ord = new_node(AST_EX_INT);
+        if (!ne->u.new_object.cls || !ne->u.new_object.args || !sn || !ord) {
+            fail(ps, "out of memory");
+            return;
+        }
+        sn->u.string = dup_text(names[i]);
+        ord->u.int_value = i;
+        ne->u.new_object.args[0] = sn;
+        ne->u.new_object.args[1] = ord;
+        f->init = ne;
+    }
+
+    /* public String name() { return this.name; } */
+    AstMethod *mn = &methods[1];
+    memset(mn, 0, sizeof(*mn));
+    mn->name = dup_text("name");
+    mn->return_type = ast_ty_builtin(AST_TY_STRING);
+    mn->access = AST_ACCESS_PUBLIC;
+    {
+        AstStmt *st = calloc(1, sizeof(AstStmt));
+        AstExpr *th = new_node(AST_EX_NAME);
+        AstExpr *fld = new_node(AST_EX_FIELD);
+        if (!st || !th || !fld) { fail(ps, "out of memory"); return; }
+        th->u.name.name = dup_text("this");
+        fld->u.field.object = th;
+        fld->u.field.name = dup_text("$name");
+        st->kind = AST_ST_RETURN;
+        st->expr = fld;
+        mn->body.items = st;
+        mn->body.count = 1;
+    }
+
+    AstMethod *mo = &methods[2];
+    memset(mo, 0, sizeof(*mo));
+    mo->name = dup_text("ordinal");
+    mo->return_type = ast_ty_builtin(AST_TY_INT);
+    mo->access = AST_ACCESS_PUBLIC;
+    {
+        AstStmt *st = calloc(1, sizeof(AstStmt));
+        AstExpr *th = new_node(AST_EX_NAME);
+        AstExpr *fld = new_node(AST_EX_FIELD);
+        if (!st || !th || !fld) { fail(ps, "out of memory"); return; }
+        th->u.name.name = dup_text("this");
+        fld->u.field.object = th;
+        fld->u.field.name = dup_text("$ordinal");
+        st->kind = AST_ST_RETURN;
+        st->expr = fld;
+        mo->body.items = st;
+        mo->body.count = 1;
+    }
+
+    /* public static E[] values() { E[] a = new E[n]; a[i]=E.Ci; return a; } */
+    AstMethod *mv = &methods[3];
+    memset(mv, 0, sizeof(*mv));
+    mv->name = dup_text("values");
+    mv->return_type = ast_ty_ref_array(cl->name, 0);
+    mv->is_static = 1;
+    mv->access = AST_ACCESS_PUBLIC;
+    {
+        int ns = 2 + nconst;
+        AstStmt *st = calloc((size_t)ns, sizeof(AstStmt));
+        if (!st) { fail(ps, "out of memory"); return; }
+        st[0].kind = AST_ST_DECL;
+        st[0].type = ast_ty_ref_array(cl->name, 0);
+        st[0].name = dup_text("$va");
+        {
+            AstExpr *na = new_node(AST_EX_NEW_ARRAY);
+            AstExpr *sz = new_node(AST_EX_INT);
+            if (!na || !sz || !st[0].name) { fail(ps, "out of memory"); return; }
+            sz->u.int_value = nconst;
+            na->u.new_array.elem_type = ast_ty_object(cl->name);
+            na->u.new_array.size = sz;
+            na->u.new_array.dims = 1;
+            st[0].expr = na;
+        }
+        for (int i = 0; i < nconst; i++) {
+            AstExpr *ix = new_node(AST_EX_INT);
+            AstExpr *cv = new_node(AST_EX_NAME);
+            if (!ix || !cv) { fail(ps, "out of memory"); return; }
+            ix->u.int_value = i;
+            cv->u.name.name = dup_text(names[i]);
+            /* 静态字段简单名：sema 解析为本类静态字段 */
+            st[1 + i].kind = AST_ST_ARRAY_STORE;
+            st[1 + i].name = dup_text("$va");
+            st[1 + i].index = ix;
+            st[1 + i].expr = cv;
+            if (!st[1 + i].name || !cv->u.name.name) {
+                fail(ps, "out of memory");
+                return;
+            }
+        }
+        AstExpr *retn = new_node(AST_EX_NAME);
+        if (!retn) { fail(ps, "out of memory"); return; }
+        retn->u.name.name = dup_text("$va");
+        st[1 + nconst].kind = AST_ST_RETURN;
+        st[1 + nconst].expr = retn;
+        mv->body.items = st;
+        mv->body.count = ns;
+    }
+
+    cl->methods = methods;
+    cl->method_count = 4;
 }
 
 /* 解析一个类的成员表（'{' 之后到匹配的 '}' 之前） */
@@ -1595,9 +2103,10 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
         int is_abstract = 0;
         int is_default = 0;
         int is_final = 0;
+        int is_synchronized = 0;
         int access = AST_ACCESS_PACKAGE;
         parse_modifiers(ps, &is_static, &access, &is_abstract, &is_default,
-                        &is_final);
+                        &is_final, &is_synchronized);
 
         /* 接口成员隐式 public（JLS 9.3、9.4）：没写访问修饰符时补上 */
         if (cl->is_interface && access == AST_ACCESS_PACKAGE) {
@@ -1681,6 +2190,7 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             m->col = name_col;
             m->return_type = ty;
             m->is_static = is_static;
+            m->is_synchronized = is_synchronized;
             m->access = access;
 
             parse_params(ps, m);
@@ -1844,7 +2354,8 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
     for (int i = 0; i + 1 < n && !ps.failed; i++) {
         if (t[i].kind == TK_LITERAL || t[i].kind == TK_EOF) continue;
         int is_iface = strcmp(t[i].text, "interface") == 0;
-        if (!is_iface && strcmp(t[i].text, "class") != 0) continue;
+        int is_enum = strcmp(t[i].text, "enum") == 0;
+        if (!is_iface && !is_enum && strcmp(t[i].text, "class") != 0) continue;
         if (t[i + 1].kind != TK_IDENT) continue;
 
         /* 关键字前的修饰符：public / abstract / final */
@@ -1858,6 +2369,11 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
         if (is_iface && is_final) {
             fail_at(&ps, t[i].line, t[i].col,
                     "illegal combination of modifiers: interface and final");
+            break;
+        }
+        if (is_enum && is_abstract) {
+            fail_at(&ps, t[i].line, t[i].col,
+                    "illegal combination of modifiers: enum and abstract");
             break;
         }
 
@@ -1875,6 +2391,7 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
         cl->col = t[i].col;
         cl->is_public = is_public;
         cl->is_interface = is_iface;
+        cl->is_enum = is_enum;
         cl->is_abstract = is_iface || is_abstract;
         if (!cl->name) {
             fail_at(&ps, t[i].line, t[i].col, "out of memory");
@@ -1885,9 +2402,9 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
             break;
         }
 
-        /* 头部：class C extends S implements I, J / interface I extends A, B */
+        /* 头部：class C extends S implements I, J / interface I extends A, B；enum 无继承 */
         int j = i + 2;
-        if (!is_iface && j + 1 < n && t[j].kind == TK_IDENT &&
+        if (!is_iface && !is_enum && j + 1 < n && t[j].kind == TK_IDENT &&
             strcmp(t[j].text, "extends") == 0 && t[j + 1].kind == TK_IDENT) {
             cl->super_name = dup_text(t[j + 1].text);
             if (!cl->super_name) {
@@ -1896,7 +2413,7 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
             }
             j += 2;
         }
-        if (j < n && t[j].kind == TK_IDENT &&
+        if (!is_enum && j < n && t[j].kind == TK_IDENT &&
             ((!is_iface && strcmp(t[j].text, "implements") == 0) ||
              (is_iface && strcmp(t[j].text, "extends") == 0))) {
             ps.pos = j + 1;
@@ -1907,7 +2424,8 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
         int brace = find_tok(t, n, "{", j);
         if (brace < 0) {
             fail_at(&ps, t[i].line, t[i].col,
-                    is_iface ? "missing interface body" : "missing class body");
+                    is_iface ? "missing interface body"
+                             : (is_enum ? "missing enum body" : "missing class body"));
             break;
         }
         p->class_count++;
@@ -1933,7 +2451,8 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
     /* 第 1 遍：按源码顺序解析每个类体 */
     for (int c = 0; c < p->class_count && !ps.failed; c++) {
         ps.pos = braces[c] + 1;
-        parse_class_body(&ps, &p->classes[c]);
+        if (p->classes[c].is_enum) parse_enum_body(&ps, &p->classes[c]);
+        else parse_class_body(&ps, &p->classes[c]);
         if (ps.failed) break;
         expect(&ps, "}");
     }

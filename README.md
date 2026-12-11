@@ -10,18 +10,22 @@
 
 ---
 
-## 已知语义差异（L0 定稿）
+## 已知语义差异（定稿）
 
 下列差异**有意保留**为教学简化，不视为回归缺陷；要改须同步改里程碑与用例。细节亦见 [`docs/opcodes.md`](docs/opcodes.md)「与 JVM 的语义差异」。
 
 | 项 | csgc / csgv 行为 | 与 javac / Java 的差别 | 锁定 |
 |----|------------------|------------------------|------|
 | **ConstantValue** | `static final` 常量一律在 `<clinit>` 里 `putstatic`；使用处走 `getstatic`。不写、不读 `ConstantValue` 属性。 | javac 常写 `ConstantValue` 并把使用折成立即数 | `tests/cases/diff_clinit_const`；smoke 用 csgp 断言无 `ConstantValue` |
-| **finally × return/break** | 带 `finally` 的 try/catch/finally 内禁止 `return`/`break`（复制块实现，避免控制流穿过） | Java 允许，finally 仍执行 | `try_finally_return` / `try_finally_break` |
-| **覆写判定** | 只按「同名 + 参数类型」认定覆写，**不检查**返回类型兼容性 | JLS 要求返回类型可替换（含协变返回）；不兼容应报错 | 见下「缺口」；修正排 M1/语义债 |
-| **数组协变** | 无 `Object[]` / 任意类的 `T[]`；`instanceof`/`checkcast`/赋值均为数组类型**精确匹配**；`String[]` 可赋给 `Object`，但不能当 `Object[]` | Java 允许 `String[]` ↔ `Object[]` 等协变 | 语言面尚无表达路径；完整协变排 **M1** |
+| **finally × return/break** | 带 `finally` 的 try/catch/finally 内禁止 `return`/`break`（复制块实现）。**永久简化**，不做完整 Java「穿过 finally 仍执行」语义。 | Java 允许，finally 仍执行 | `try_finally_return` / `try_finally_break` |
+| **覆写判定** | 只按「同名 + 参数类型」认定覆写，**不检查**返回类型兼容性 | JLS 要求返回类型可替换（含协变返回）；不兼容应报错 | 语义债；修复时补拒绝用例 |
+| **assert** | 默认**始终检查**；无 `-ea` / `-da` 门控 | 需 `-ea` 才启用 | 教学简化 |
+| **enum** | 自包含 `final class` + `values`/`$ordinal`/`$name` 最小集；**不**继承 `java/lang/Enum` | 完整 JLS enum 挂 `Enum` 父类 | 半步实现；见 `enum_basic` |
+| **synchronized** | 单线程可重入（对象/类持有计数）；无多线程、无 `wait`/`notify` | 完整管程与 JMM | `sync_block` / `sync_reenter` / `sync_throw` |
 
-**覆写缺口说明：** 当前可能接受 Java 会拒绝的「同参、返回类型不兼容」声明；不新增「非法却通过」的绿测，以免误导。修复时补拒绝用例。
+**数组协变（L1 已支持）：** `Object[]`、本单元 `T[]`/`T[][]`、`String[]`→`Object[]` 等；`instanceof`/`checkcast`/`aastore` 按组件子类型检查。三维与任意 JDK 类数组仍不做。
+
+**覆写缺口说明：** 当前可能接受 Java 会拒绝的「同参、返回类型不兼容」声明；不新增「非法却通过」的绿测，以免误导。
 
 ---
 
@@ -38,7 +42,7 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 ### 现状
 
-已有：类/继承/接口/虚分派、`long`/`float`/`double`、一维与二维（矩形+锯齿）数组、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`（含数组精确匹配）、try/catch/finally 教学实现、StackMap、多文件类加载雏形。
+已有：类/继承/接口/虚分派、`long`/`float`/`double`、一维与二维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、多文件类加载雏形。
 
 长期可不做满：产品级 GC、JIT、模块系统、完整反射/Unsafe、全量 `java.*`、完整字节码验证器、`jsr`/`ret` 遗产路径。
 
@@ -77,23 +81,26 @@ flowchart TB
 #### L0 — 巩固（已完成）
 
 - 以 `docs/opcodes.md` + 回归用例为契约。
-- 四项已知差异已定稿（见上文「已知语义差异」）。
+- 已知差异已定稿（见上文「已知语义差异」）。
 - smoke 已固定：`make smoke` → javac→csgv；有 JDK 时另跑 csgc→java（`-Xverify:all`）。
 
-#### L1 — csgc 对标 javac（语言）
+#### L1 — csgc 对标 javac（语言）（教学子集已完成）
 
-1. **类型补洞**：数组协变、`Object[]` / 引用数组族；任意类的 `T[]`/`T[][]`；装箱仅在有最小运行时类时做。
-2. **成员与语法糖**：重载；`enum`；内部类/匿名类；`assert`、可变参数、`for-each`。
-3. **`synchronized`**：产出 `monitorenter`/`monitorexit`；csgv 可先单线程可重入。
-4. **异常收口**：`finally` 完整语义或永久简化并文档化；multi-catch、try-with-resources 后置。
-5. **后置**：generics、annotation、module、record、sealed、pattern switch。
+**已完成：**
+
+1. **类型补洞**：数组协变、`Object[]` / 本单元 `T[]`/`T[][]`（含 `String[]` 互通）。
+2. **成员与语法糖**：重载收口；`enum` 半步；`assert`（始终检查）；可变参数；`for-each`（仅数组）。
+3. **`synchronized`**：语句块 → `monitorenter`/`monitorexit`；方法 → `ACC_SYNCHRONIZED`；csgv 单线程可重入（含异常释放锁）。
+4. **异常收口**：`finally` **永久简化**（禁止 return/break 穿过），已写入本文与 opcodes。
+
+**后置（本轮明确不做）：** 内部类、匿名类、装箱（`rt/` 无 `Integer` 等）、multi-catch、try-with-resources、generics、annotation、module、record、sealed、pattern switch。
 
 #### L2 — csgv 对标 JVM（运行时）
 
 1. **类加载**：准备与解析拆开；教学版双亲委派；自研最小 `java/lang/*` 桩（不挂真实 JDK）。
 2. **执行引擎**：按方法 `max_stack`/`max_locals` 建帧；`wide`/超长跳转仅在需要跑 javac 大方法时做。
-3. **对象与数组**：组件类型/维度元数据；`multianewarray` 通用化。
-4. **并发子集**：先保证 synchronized 单线程语义（含异常释放锁），再谈多线程；不做完整 JMM。
+3. **对象与数组**：进一步通用化维度/JDK 类数组（三维等）。
+4. **并发子集**：在单线程 synchronized 之上再谈多线程；不做完整 JMM。
 5. **库边界**：白名单本地/内建 + `rt/` 自研桩，不链真实 `rt.jar`。
 
 #### L3 — 现代 Java / javac 深互通
@@ -114,20 +121,18 @@ flowchart TB
 
 ### 里程碑
 
-| 里程碑 | 主题 | csgc | csgv |
-|--------|------|------|------|
-| **M1** | 类型与数组闭环 | 类数组、`Object[]`、协变、`aastore` 检查 | 数组组件类型元数据 |
-| **M2** | 同步与异常收口 | `synchronized`、finally 策略定稿 | monitor；异常路径放锁 |
-| **M3** | 类加载像 JVM | 初始化顺序用例 | 准备+解析；最小 java.lang 桩 |
-| **M4** | Lambda | 脱糖或直接 indy | `LambdaMetafactory` + MH 子集 |
-| **M5** | 选修 | generics 擦除 / record… | GC 或验证器二选一 |
+| 里程碑 | 主题 | 状态 |
+|--------|------|------|
+| **M1**（原 M1+M2 教学子集） | 数组协变、糖、`synchronized`、finally 永久简化 | **已完成** |
+| **M3** | 类加载像 JVM：准备+解析；最小 java.lang 桩 | 下一阶段 |
+| **M4** | Lambda：脱糖或 indy + `LambdaMetafactory` | 待定 |
+| **M5** | 选修：generics 擦除 / record / GC 或验证器 | 待定 |
 
 **硬原则**
 
 - 可降级为已有字节码的糖，优先只改 csgc。
 - 新 opcode 或新对象模型：`csgc` + `csgv` + `csgp` + `opcodes.md` + 用例一起做。
 - 「能跑 javac」与「多语法」冲突时，先保执行语义，再加糖。
-- 排期默认 **M1 → M2 → M3 → M4**；开工时点名里程碑即可。
 
 ### 非目标
 

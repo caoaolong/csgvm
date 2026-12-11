@@ -108,6 +108,8 @@ static const char *opcode_name(uint8_t op) {
         case 0xbe: return "arraylength";
         case 0xc0: return "checkcast";
         case 0xc1: return "instanceof";
+        case 0xc2: return "monitorenter";
+        case 0xc3: return "monitorexit";
         case 0xc6: return "ifnull";
         case 0xc7: return "ifnonnull";
         default:   return NULL;

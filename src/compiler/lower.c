@@ -173,6 +173,14 @@ static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_LONG_ARRAY2: return "[[J";
         case AST_TY_FLOAT_ARRAY2: return "[[F";
         case AST_TY_DOUBLE_ARRAY2: return "[[D";
+        case AST_TY_REF_ARRAY:
+            if (!t.cls) return "[Ljava/lang/Object;";
+            snprintf(buf, cap, "[L%s;", t.cls);
+            return buf;
+        case AST_TY_REF_ARRAY2:
+            if (!t.cls) return "[[Ljava/lang/Object;";
+            snprintf(buf, cap, "[[L%s;", t.cls);
+            return buf;
         case AST_TY_OBJECT:
             if (!t.cls) return "Ljava/lang/Object;";
             snprintf(buf, cap, "L%s;", t.cls);
@@ -270,29 +278,55 @@ static int locals_ensure(Lower *L, int need, int line, int col) {
     IrType *types = realloc(l->types, (size_t)cap * sizeof(*types));
     if (!types) { fail_at(L, line, col, "out of memory"); return -1; }
     l->types = types;
-    for (int i = l->cap; i < cap; i++) l->names[i] = NULL;
+    char **type_cls = realloc(l->type_cls, (size_t)cap * sizeof(*type_cls));
+    if (!type_cls) { fail_at(L, line, col, "out of memory"); return -1; }
+    l->type_cls = type_cls;
+    for (int i = l->cap; i < cap; i++) {
+        l->names[i] = NULL;
+        l->type_cls[i] = NULL;
+    }
     l->cap = cap;
     return 0;
 }
 
-static int locals_add(Lower *L, const char *name, IrType type, int line, int col) {
+static char *dup_type_cls(AstTypeRef t) {
+    if (t.kind == AST_TY_OBJECT || t.kind == AST_TY_REF_ARRAY ||
+        t.kind == AST_TY_REF_ARRAY2) {
+        return t.cls ? dup_text(t.cls) : NULL;
+    }
+    return NULL;
+}
+
+static int locals_add_cls(Lower *L, const char *name, IrType type, const char *cls,
+                          int line, int col) {
     IrLocals *l = &L->method->locals;
     /* 同作用域重定义已由 sema 拒绝；此处只分配 slot。long 再占一格 TOP。 */
     int width = ir_type_slots(type);
     if (locals_ensure(L, width, line, col) != 0) return -1;
+    if (!l->type_cls) {
+        l->type_cls = calloc((size_t)l->cap, sizeof(*l->type_cls));
+        if (!l->type_cls) { fail_at(L, line, col, "out of memory"); return -1; }
+    }
     free(l->names[l->count]);
+    free(l->type_cls[l->count]);
     l->names[l->count] = dup_text(name);
     if (!l->names[l->count]) { fail_at(L, line, col, "out of memory"); return -1; }
     l->types[l->count] = type;
+    l->type_cls[l->count] = cls ? dup_text(cls) : NULL;
     int slot = l->base + l->count;
     l->count++;
     if (width == 2) {
         l->names[l->count] = NULL;
         l->types[l->count] = TY_VOID; /* 类别 2 的第二槽：StackMap 记为 TOP */
+        l->type_cls[l->count] = NULL;
         l->count++;
     }
     if (l->count > l->max_count) l->max_count = l->count;
     return slot;
+}
+
+static int locals_add(Lower *L, const char *name, IrType type, int line, int col) {
+    return locals_add_cls(L, name, type, NULL, line, col);
 }
 
 static int block_append(IrBlock *b, const IrStmt *s) {
@@ -489,6 +523,14 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->u.call.desc = e->u.call.desc ? dup_text(e->u.call.desc) : NULL;
             n->u.call.invoke_kind = e->u.call.invoke_kind;
             n->u.call.owner_iface = e->u.call.owner_iface;
+            n->u.call.varargs_pack_from = e->u.call.varargs_pack_from;
+            n->u.call.varargs_elem = map_type(e->u.call.varargs_elem);
+            n->u.call.varargs_elem_cls = NULL;
+            if (e->u.call.varargs_pack_from >= 0 &&
+                e->u.call.varargs_elem.kind == AST_TY_OBJECT &&
+                e->u.call.varargs_elem.cls) {
+                n->u.call.varargs_elem_cls = dup_text(e->u.call.varargs_elem.cls);
+            }
             if (!n->u.call.name || (e->u.call.owner && !n->u.call.owner) ||
                 (e->u.call.desc && !n->u.call.desc)) {
                 fail_at(L, e->line, e->col, "out of memory");
@@ -522,6 +564,15 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             IrExpr *n = new_ir(EX_NEW_ARRAY);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
             n->u.new_array.elem_type = map_type(e->u.new_array.elem_type);
+            n->u.new_array.elem_cls = NULL;
+            if (e->u.new_array.elem_type.kind == AST_TY_OBJECT &&
+                e->u.new_array.elem_type.cls) {
+                n->u.new_array.elem_cls = dup_text(e->u.new_array.elem_type.cls);
+                if (!n->u.new_array.elem_cls) {
+                    fail_at(L, e->line, e->col, "out of memory");
+                    return NULL;
+                }
+            }
             n->u.new_array.size = size;
             n->u.new_array.size2 = size2;
             n->u.new_array.dims = e->u.new_array.dims;
@@ -811,6 +862,58 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             out->expr = e;
             return 0;
         }
+        case AST_ST_SYNC: {
+            /* synchronized (e) { B } → { T t=e; monitorenter t; try B finally monitorexit t; } */
+            IrExpr *lock = lower_expr(L, s->expr);
+            if (!lock) return -1;
+            int slot = locals_add(L, "$sync", TY_OBJECT, s->line, s->col);
+            if (slot < 0) return -1;
+            IrStmt *items = calloc(3, sizeof(IrStmt));
+            if (!items) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+            items[0].kind = ST_DECL;
+            items[0].slot = slot;
+            items[0].type = TY_OBJECT;
+            items[0].expr = lock;
+            items[0].line = s->line;
+            items[0].col = s->col;
+            {
+                IrExpr *ld = new_ir(EX_LOCAL);
+                if (!ld) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+                ld->u.slot = slot;
+                ld->local_type = TY_OBJECT;
+                items[1].kind = ST_MONITORENTER;
+                items[1].expr = ld;
+                items[1].line = s->line;
+                items[1].col = s->col;
+            }
+            items[2].kind = ST_TRY;
+            items[2].catch_count = 0;
+            items[2].catches = NULL;
+            items[2].has_finally = 1;
+            items[2].line = s->line;
+            items[2].col = s->col;
+            if (lower_block(L, &s->then_block, &items[2].then_block, 1) != 0) return -1;
+            {
+                int fslot = locals_add(L, "$syncExc", TY_OBJECT, s->line, s->col);
+                if (fslot < 0) return -1;
+                items[2].finally_slot = fslot;
+                IrStmt *fx = calloc(1, sizeof(IrStmt));
+                IrExpr *ld = new_ir(EX_LOCAL);
+                if (!fx || !ld) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+                ld->u.slot = slot;
+                ld->local_type = TY_OBJECT;
+                fx->kind = ST_MONITOREXIT;
+                fx->expr = ld;
+                fx->line = s->line;
+                fx->col = s->col;
+                items[2].finally_block.items = fx;
+                items[2].finally_block.count = 1;
+            }
+            out->kind = ST_BLOCK;
+            out->then_block.items = items;
+            out->then_block.count = 3;
+            return 0;
+        }
         case AST_ST_TRY: {
             if (lower_block(L, &s->try_block, &out->then_block, 1) != 0) return -1;
             out->kind = ST_TRY;
@@ -867,7 +970,12 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             return lower_for(L, s, out);
         case AST_ST_DECL: {
             IrType type = map_type(s->type);
-            int slot = locals_add(L, s->name, type, s->line, s->col);
+            const char *cls = NULL;
+            if (s->type.kind == AST_TY_OBJECT || s->type.kind == AST_TY_REF_ARRAY ||
+                s->type.kind == AST_TY_REF_ARRAY2) {
+                cls = s->type.cls;
+            }
+            int slot = locals_add_cls(L, s->name, type, cls, s->line, s->col);
             if (slot < 0) return -1;
             IrExpr *e = lower_expr(L, s->expr);
             if (!e) return -1;
@@ -1122,6 +1230,7 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
     m->return_type = map_type(am->return_type);
     m->is_static = am->is_static;
     m->is_abstract = am->is_abstract;
+    m->is_synchronized = am->is_synchronized;
     m->access = am->access;
     m->desc = build_method_desc(am);
     if (!m->desc) {
@@ -1144,6 +1253,7 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
                 return -1;
             }
             m->params[i].type = map_type(am->params[i].type);
+            m->params[i].type_cls = dup_type_cls(am->params[i].type);
             m->param_count++;
         }
     }
@@ -1158,7 +1268,8 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
     m->locals.cap = local_slots > 0 ? local_slots : 1;
     m->locals.names = calloc((size_t)m->locals.cap, sizeof(char *));
     m->locals.types = calloc((size_t)m->locals.cap, sizeof(IrType));
-    if (!m->locals.names || !m->locals.types) {
+    m->locals.type_cls = calloc((size_t)m->locals.cap, sizeof(char *));
+    if (!m->locals.names || !m->locals.types || !m->locals.type_cls) {
         fail_at(L, am->line, am->col, "out of memory");
         return -1;
     }
@@ -1177,10 +1288,15 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
             fail_at(L, am->line, am->col, "out of memory");
             return -1;
         }
-        m->locals.types[slot++] = m->params[i].type;
+        m->locals.types[slot] = m->params[i].type;
+        m->locals.type_cls[slot] =
+            m->params[i].type_cls ? dup_text(m->params[i].type_cls) : NULL;
+        slot++;
         if (ir_type_slots(m->params[i].type) == 2) {
             m->locals.names[slot] = NULL;
-            m->locals.types[slot++] = TY_VOID;
+            m->locals.types[slot] = TY_VOID;
+            m->locals.type_cls[slot] = NULL;
+            slot++;
         }
     }
 

@@ -104,7 +104,7 @@ static int vt_merge(VType *dst, VType src) {
     return 1;
 }
 
-static VType ir_to_vt(SmtCp *cp, IrType t) {
+static VType ir_to_vt(SmtCp *cp, IrType t, const char *cls) {
     switch (t) {
         case TY_INT:
         case TY_BOOL:
@@ -149,7 +149,22 @@ static VType ir_to_vt(SmtCp *cp, IrType t) {
             return vt_obj(cp->ensure_class(cp, "[[F"));
         case TY_DOUBLE_ARRAY2:
             return vt_obj(cp->ensure_class(cp, "[[D"));
+        case TY_REF_ARRAY: {
+            char buf[256];
+            const char *comp = cls && cls[0] ? cls : "java/lang/Object";
+            snprintf(buf, sizeof(buf), "[L%s;", comp);
+            return vt_obj(cp->ensure_class(cp, buf));
+        }
+        case TY_REF_ARRAY2: {
+            char buf[256];
+            const char *comp = cls && cls[0] ? cls : "java/lang/Object";
+            snprintf(buf, sizeof(buf), "[[L%s;", comp);
+            return vt_obj(cp->ensure_class(cp, buf));
+        }
         case TY_OBJECT:
+            if (cls && cls[0]) {
+                return vt_obj(cp->ensure_class(cp, cls));
+            }
             if (cp->this_class && cp->this_class[0]) {
                 return vt_obj(cp->ensure_class(cp, cp->this_class));
             }
@@ -479,6 +494,7 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
         case 0x8b: case 0x8c: case 0x8d: case 0x8e: case 0x8f: case 0x90:
         case 0x94: case 0x95: case 0x96: case 0x97: case 0x98:
         case 0xac: case 0xad: case 0xae: case 0xaf: case 0xb0: case 0xb1: case 0xbe: case 0xbf:
+        case 0xc2: case 0xc3: /* monitorenter / monitorexit */
             return 1;
         case 0x10: case 0x12: case 0x15: case 0x16: case 0x17: case 0x18: case 0x19:
         case 0x36: case 0x37: case 0x38: case 0x39: case 0x3a: case 0xbc:
@@ -1142,6 +1158,9 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
         case 0xbe:
             if (pop_expect(fr, VT_OBJECT) != 0) return -1;
             return push(fr, vt_int());
+        case 0xc2: /* monitorenter */
+        case 0xc3: /* monitorexit */
+            return pop_expect(fr, VT_OBJECT);
         case 0xc0: {
             uint16_t cls = rd16(code + pc + 1);
             if (pop_expect(fr, VT_OBJECT) != 0) return -1;
@@ -1176,11 +1195,32 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
     }
 }
 
+/* 受保护区间内每条指令都可能转入 handler：用指令前局部变量 + Throwable */
+static int merge_exc_handlers(SmtCp *cp, uint32_t pc, const Frame *fr_before,
+                              const SmtExcRange *exc_ranges, int exc_count,
+                              TargetFrame *tf, int *tf_count,
+                              int *work_pcs, int *work_n, int work_cap) {
+    if (!exc_ranges || exc_count <= 0) return 0;
+    uint16_t thr = cp->ensure_class(cp, "Throwable");
+    if (thr == 0) return -1;
+    for (int i = 0; i < exc_count; i++) {
+        if (pc < exc_ranges[i].start_pc || pc >= exc_ranges[i].end_pc) continue;
+        Frame hf = *fr_before;
+        hf.sp = 0;
+        if (push(&hf, vt_obj(thr)) != 0) return -1;
+        if (install_target(tf, tf_count, exc_ranges[i].handler_pc, &hf,
+                           work_pcs, work_n, work_cap) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 static int process_block(SmtCp *cp, const uint8_t *code, uint32_t code_len,
                          uint8_t *is_target, uint32_t start_pc, Frame start_frame,
                          TargetFrame *tf, int *tf_count,
                          int *work_pcs, int *work_n, int work_cap,
-                         const Frame *entry_frame) {
+                         const Frame *entry_frame,
+                         const SmtExcRange *exc_ranges, int exc_count) {
     uint32_t pc = start_pc;
     Frame fr = start_frame;
     while (pc < code_len) {
@@ -1196,11 +1236,15 @@ static int process_block(SmtCp *cp, const uint8_t *code, uint32_t code_len,
             return 0;
         }
 
+        Frame fr_before = fr;
         int no_ft = 0;
         uint32_t br_list[SMT_MAX_BRANCHES];
         int br_n = 0;
         if (apply_insn(cp, code, code_len, pc, &fr, &no_ft, br_list, &br_n,
                        SMT_MAX_BRANCHES) != 0)
+            return -1;
+        if (merge_exc_handlers(cp, pc, &fr_before, exc_ranges, exc_count,
+                               tf, tf_count, work_pcs, work_n, work_cap) != 0)
             return -1;
 
         int len = insn_length(code, code_len, pc);
@@ -1258,8 +1302,9 @@ static int cmp_u32(const void *a, const void *b) {
 
 int smt_build(const uint8_t *code, uint32_t code_len,
               uint16_t max_stack, uint16_t max_locals,
-              const IrType *entry_locals, int entry_local_count,
-              const uint16_t *handler_pcs, int handler_count,
+              const IrType *entry_locals, const char **entry_local_cls,
+              int entry_local_count,
+              const SmtExcRange *exc_ranges, int exc_count,
               SmtCp *cp,
               uint8_t **out_attr, uint32_t *out_len) {
     (void)max_stack;
@@ -1275,9 +1320,9 @@ int smt_build(const uint8_t *code, uint32_t code_len,
         free(is_target);
         return -1;
     }
-    if (handler_pcs && handler_count > 0) {
-        for (int h = 0; h < handler_count; h++) {
-            uint32_t hp = handler_pcs[h];
+    if (exc_ranges && exc_count > 0) {
+        for (int h = 0; h < exc_count; h++) {
+            uint32_t hp = exc_ranges[h].handler_pc;
             if (hp < code_len) is_target[hp] = 1;
         }
     }
@@ -1294,7 +1339,8 @@ int smt_build(const uint8_t *code, uint32_t code_len,
     Frame entry;
     frame_clear(&entry, max_locals);
     for (int i = 0; i < entry_local_count && i < max_locals; i++) {
-        entry.locals[i] = ir_to_vt(cp, entry_locals[i]);
+        const char *cls = entry_local_cls ? entry_local_cls[i] : NULL;
+        entry.locals[i] = ir_to_vt(cp, entry_locals[i], cls);
         if (entry.locals[i].tag == VT_OBJECT && entry.locals[i].cp_index == 0) {
             free(is_target);
             return -1;
@@ -1310,27 +1356,12 @@ int smt_build(const uint8_t *code, uint32_t code_len,
         return -1;
     }
 
-    if (handler_pcs && handler_count > 0) {
-        Frame hf = entry;
-        hf.sp = 0;
-        uint16_t thr = cp->ensure_class(cp, "Throwable");
-        if (thr == 0 || push(&hf, vt_obj(thr)) != 0) {
-            free(tf);
-            free(is_target);
-            return -1;
-        }
-        for (int h = 0; h < handler_count; h++) {
-            if (install_target(tf, &tf_count, handler_pcs[h], &hf, work_pcs, &work_n,
-                               1024) != 0) {
-                free(tf);
-                free(is_target);
-                return -1;
-            }
-        }
-    }
+    /* handler 帧由受保护区间的异常边合并得到（含 mid-method 局部如 $sync），
+       不再用入口帧预装——否则 TOP 与引用合并仍为 TOP，monitorexit 会失败 */
 
     if (process_block(cp, code, code_len, is_target, 0, entry,
-                      tf, &tf_count, work_pcs, &work_n, 1024, &entry) != 0) {
+                      tf, &tf_count, work_pcs, &work_n, 1024, &entry,
+                      exc_ranges, exc_count) != 0) {
         free(tf);
         free(is_target);
         return -1;
@@ -1342,7 +1373,8 @@ int smt_build(const uint8_t *code, uint32_t code_len,
         TargetFrame *t = find_target(tf, tf_count, (uint32_t)pc);
         if (!t) continue;
         if (process_block(cp, code, code_len, is_target, (uint32_t)pc, t->frame,
-                          tf, &tf_count, work_pcs, &work_n, 1024, &entry) != 0) {
+                          tf, &tf_count, work_pcs, &work_n, 1024, &entry,
+                          exc_ranges, exc_count) != 0) {
             free(tf);
             free(is_target);
             return -1;

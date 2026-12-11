@@ -31,6 +31,7 @@ static void free_expr(IrExpr *e) {
             free(e->u.call.decl_owner);
             free(e->u.call.name);
             free(e->u.call.desc);
+            free(e->u.call.varargs_elem_cls);
             free(e->u.call.args);
             break;
         case EX_STATIC:
@@ -50,6 +51,9 @@ static void free_expr(IrExpr *e) {
         case EX_INSTANCEOF:
         case EX_CAST:
             free(e->u.typeop.type_name);
+            break;
+        case EX_NEW_ARRAY:
+            free(e->u.new_array.elem_cls);
             break;
         default:
             break;
@@ -99,13 +103,18 @@ static void free_method(IrMethod *m) {
     if (!m) return;
     free(m->name);
     free(m->desc);
-    for (int i = 0; i < m->param_count; i++) free(m->params[i].name);
+    for (int i = 0; i < m->param_count; i++) {
+        free(m->params[i].name);
+        free(m->params[i].type_cls);
+    }
     free(m->params);
     for (int i = 0; i < m->locals.max_count && m->locals.names; i++) {
         free(m->locals.names[i]);
+        if (m->locals.type_cls) free(m->locals.type_cls[i]);
     }
     free(m->locals.names);
     free(m->locals.types);
+    free(m->locals.type_cls);
     for (int i = 0; i < m->stmt_count; i++) {
         free(m->stmts[i].field_name);
         free(m->stmts[i].field_desc);

@@ -45,6 +45,7 @@ typedef struct LoadedClass {
        （NULL 表示父类是 java/lang/Object 或无法解析） */
     struct LoadedClass *super;
     int super_linked;
+    int monitor_count; /* 静态 synchronized 单线程可重入计数 */
 } LoadedClass;
 
 typedef struct ClassLoader ClassLoader;
