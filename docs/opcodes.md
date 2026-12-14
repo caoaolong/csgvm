@@ -23,7 +23,7 @@ csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.lengt
 | `0x10` | bipush | `int8` 立即数 |
 | `0x11` | sipush | `int16` 立即数（大端） |
 | `0x09`–`0x0a` | lconst_0 / lconst_1 | 压入 long 0/1 |
-| `0x12` | ldc | `u1` 常量池下标；仅 Integer 与 String |
+| `0x12` | ldc | `u1` 常量池下标；Integer / Float / String / Class / MethodType / MethodHandle |
 | `0x13` | ldc_w | 同上，`u2` 常量池下标（javac 在池超过 255 项时使用） |
 | `0x0e`–`0x0f` | dconst_0 / dconst_1 | 压入 double 0/1 |
 | `0x14` | ldc2_w | `u2` 常量池下标；`CONSTANT_Long` / `CONSTANT_Double` |
@@ -447,7 +447,7 @@ L0/L1 已定稿差异（ConstantValue / finally×return·break 永久简化 / �
 3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一至三维数组。
 4. **类加载为教学双亲委派（L2a）。** Bootstrap → Application：`java/*` 只由 Bootstrap 定义（白名单目前仅 `java/lang/Object`，合成或 `CSG_BOOTSTRAP` 根）；App 从不从 `-cp` 加载引导名。生命周期拆成 Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；符号解析仍懒（首次用时）。无完整校验器、无真实 JDK/`rt.jar`；默认包异常桩走 App 的 `rt/`。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
-6. **常量用 `<clinit>` 而不是 `ConstantValue`。** csgc 不写该属性；csgv 亦不依赖它。javac 产物若把常量折成立即数，csgv 仍可执行；若仅靠 `ConstantValue`、无 `<clinit>` 赋值且运行期 `getstatic`，则不在当前保证范围。
+6. **ConstantValue：csgc 不写，csgv 在 Prepare 读取并应用。** csgc 的 `static final` 仍走 `<clinit>` + `putstatic`。javac 产物的 `ConstantValue`（`I/J/F/D/String`）在准备阶段写入静态槽，故无 putstatic 的 `getstatic` 也可读到。`ldc` Class 支持引用类型与数组；基本类型 / `void` 的 `.class` 与 javac 一样走 `Wrapper.TYPE`（csgv 特判），不用 `ldc "I"`。MethodType / MethodHandle 可 `ldc` 压栈并 `println`，不实现 `invoke*`。
 
 ## 四、运行时限制
 

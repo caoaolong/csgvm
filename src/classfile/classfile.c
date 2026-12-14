@@ -450,6 +450,48 @@ static void push_string_cb(void *ctx, const char *text, Buffer *code) {
     }
 }
 
+static void push_class_cb(void *ctx, const char *binary_name, Buffer *code) {
+    CgCtx *c = ctx;
+    /* 基本类型 / void：与 javac 一致，getstatic Wrapper.TYPE，不用 ldc "I" */
+    static const struct {
+        const char *bin;
+        const char *owner;
+    } prims[] = {
+        {"I", "java/lang/Integer"}, {"J", "java/lang/Long"},
+        {"F", "java/lang/Float"},   {"D", "java/lang/Double"},
+        {"Z", "java/lang/Boolean"}, {"B", "java/lang/Byte"},
+        {"C", "java/lang/Character"}, {"S", "java/lang/Short"},
+        {"V", "java/lang/Void"},
+    };
+    if (binary_name) {
+        for (size_t i = 0; i < sizeof(prims) / sizeof(prims[0]); i++) {
+            if (strcmp(binary_name, prims[i].bin) == 0) {
+                uint16_t fr = cp_fieldref(c->cp, c->n, prims[i].owner, "TYPE",
+                                          "Ljava/lang/Class;");
+                if (!fr) {
+                    fprintf(stderr, "csgc: constant pool overflow\n");
+                    return;
+                }
+                buf_u1(code, 0xb2); /* getstatic */
+                buf_u2(code, fr);
+                return;
+            }
+        }
+    }
+    uint16_t idx = cp_class(c->cp, c->n, binary_name);
+    if (!idx) {
+        fprintf(stderr, "csgc: constant pool overflow\n");
+        return;
+    }
+    if (idx > 255) {
+        buf_u1(code, 0x13);
+        buf_u2(code, idx);
+    } else {
+        buf_u1(code, 0x12);
+        buf_u1(code, (uint8_t)idx);
+    }
+}
+
 static void ensure_print_refs(CgCtx *c) {
     if (!c->field_ref) {
         c->field_ref = cp_fieldref(c->cp, c->n, "java/lang/System", "out", "Ljava/io/PrintStream;");
@@ -879,6 +921,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     env.push_float = push_float_cb;
     env.push_double = push_double_cb;
     env.push_string = push_string_cb;
+    env.push_class = push_class_cb;
     env.getstatic_out = getstatic_out_cb;
     env.invoke_println = invoke_println_cb;
     env.invoke_static = invoke_static_cb;
@@ -1433,13 +1476,20 @@ int cf_read(const uint8_t *d, size_t len, ClassFile *cf) {
             cf->fields[i].access_flags = rd_u2(d + p);
             cf->fields[i].name_index = rd_u2(d + p + 2);
             cf->fields[i].desc_index = rd_u2(d + p + 4);
+            cf->fields[i].constantvalue_index = 0;
             uint16_t attrs = rd_u2(d + p + 6);
             p += 8;
             for (uint16_t a = 0; a < attrs; a++) {
                 if (p + 6 > len) return -1;
+                uint16_t aname = rd_u2(d + p);
                 uint32_t alen = rd_u4(d + p + 2);
                 p += 6;
                 if (alen > len - p) return -1;
+                const char *an = cf_utf8(cf, aname);
+                if (an && strcmp(an, "ConstantValue") == 0) {
+                    if (alen != 2) return -1;
+                    cf->fields[i].constantvalue_index = rd_u2(d + p);
+                }
                 p += alen;
             }
         }

@@ -24,6 +24,7 @@ static void free_expr(IrExpr *e) {
     if (!e) return;
     switch (e->kind) {
         case EX_STRING:
+        case EX_CLASS_LIT:
             free(e->u.string);
             break;
         case EX_CALL:

@@ -1664,6 +1664,115 @@ static int resolve_expr(Sema *S, AstExpr *e) {
         case AST_EX_NULL:
             e->ty = ast_ty_object(NULL);
             return 0;
+        case AST_EX_CLASS_LIT: {
+            /* parser 暂存源类型名（可带 [] 后缀）；这里规范成 JVM 二进制名 */
+            const char *src = e->u.class_lit.binary_name;
+            if (!src) {
+                fail_at(S, e->line, e->col, "invalid class literal");
+                return -1;
+            }
+            int dims = 0;
+            size_t len = strlen(src);
+            while (len >= 2 && src[len - 2] == '[' && src[len - 1] == ']') {
+                dims++;
+                len -= 2;
+                if (dims > 3) {
+                    fail_at(S, e->line, e->col, "4D array class literal not supported");
+                    return -1;
+                }
+            }
+            char base[256];
+            if (len == 0 || len >= sizeof(base)) {
+                fail_at(S, e->line, e->col, "invalid class literal");
+                return -1;
+            }
+            memcpy(base, src, len);
+            base[len] = 0;
+
+            char elem[256];
+            int is_ref = 0;
+            if (strcmp(base, "int") == 0) {
+                strcpy(elem, "I");
+            } else if (strcmp(base, "long") == 0) {
+                strcpy(elem, "J");
+            } else if (strcmp(base, "float") == 0) {
+                strcpy(elem, "F");
+            } else if (strcmp(base, "double") == 0) {
+                strcpy(elem, "D");
+            } else if (strcmp(base, "boolean") == 0) {
+                strcpy(elem, "Z");
+            } else if (strcmp(base, "byte") == 0) {
+                strcpy(elem, "B");
+            } else if (strcmp(base, "char") == 0) {
+                strcpy(elem, "C");
+            } else if (strcmp(base, "short") == 0) {
+                strcpy(elem, "S");
+            } else if (strcmp(base, "void") == 0) {
+                if (dims != 0) {
+                    fail_at(S, e->line, e->col, "void array class literal is illegal");
+                    return -1;
+                }
+                strcpy(elem, "V");
+            } else if (strcmp(base, "String") == 0) {
+                strcpy(elem, "java/lang/String");
+                is_ref = 1;
+            } else if (strcmp(base, "Object") == 0) {
+                strcpy(elem, "java/lang/Object");
+                is_ref = 1;
+            } else if (ast_find_class(S->program, base) ||
+                       (S->cls && S->cls->name && strcmp(S->cls->name, base) == 0)) {
+                if (strlen(base) >= sizeof(elem)) {
+                    fail_at(S, e->line, e->col, "type name too long");
+                    return -1;
+                }
+                strcpy(elem, base);
+                is_ref = 1;
+            } else {
+                fail_at(S, e->line, e->col, "unknown type in class literal");
+                return -1;
+            }
+
+            char out[512];
+            size_t at = 0;
+            for (int d = 0; d < dims; d++) {
+                if (at + 1 >= sizeof(out)) {
+                    fail_at(S, e->line, e->col, "class literal name too long");
+                    return -1;
+                }
+                out[at++] = '[';
+            }
+            if (is_ref && dims > 0) {
+                if (at + strlen(elem) + 3 >= sizeof(out)) {
+                    fail_at(S, e->line, e->col, "class literal name too long");
+                    return -1;
+                }
+                out[at++] = 'L';
+                memcpy(out + at, elem, strlen(elem));
+                at += strlen(elem);
+                out[at++] = ';';
+                out[at] = 0;
+            } else if (is_ref && dims == 0) {
+                if (strlen(elem) >= sizeof(out)) {
+                    fail_at(S, e->line, e->col, "class literal name too long");
+                    return -1;
+                }
+                strcpy(out, elem);
+            } else {
+                if (at + strlen(elem) + 1 >= sizeof(out)) {
+                    fail_at(S, e->line, e->col, "class literal name too long");
+                    return -1;
+                }
+                memcpy(out + at, elem, strlen(elem) + 1);
+            }
+            free(e->u.class_lit.binary_name);
+            e->u.class_lit.binary_name = dup_text(out);
+            if (!e->u.class_lit.binary_name) {
+                fail_at(S, e->line, e->col, "out of memory");
+                return -1;
+            }
+            e->ty = ast_ty_object("java/lang/Class");
+            return 0;
+        }
         case AST_EX_CAST: {
             if (resolve_expr(S, e->u.typeop.operand) != 0) return -1;
             /* 基本类型强转保留关键字；引用强转规范成二进制名 */
@@ -3338,6 +3447,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
         }
         case AST_EX_NULL:
             e->ty = ast_ty_object(NULL);
+            return e->ty;
+        case AST_EX_CLASS_LIT:
+            e->ty = ast_ty_object("java/lang/Class");
             return e->ty;
         case AST_EX_INSTANCEOF: {
             AstTypeRef ot = type_of(S, e->u.typeop.operand);

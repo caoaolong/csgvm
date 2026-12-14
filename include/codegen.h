@@ -12,6 +12,8 @@ typedef struct {
     void (*push_float)(void *ctx, float value, Buffer *code);
     void (*push_double)(void *ctx, double value, Buffer *code);
     void (*push_string)(void *ctx, const char *text, Buffer *code);
+    /* CONSTANT_Class + ldc / ldc_w（类字面量 T.class） */
+    void (*push_class)(void *ctx, const char *binary_name, Buffer *code);
     void (*getstatic_out)(void *ctx, Buffer *code);
     void (*invoke_println)(void *ctx, Buffer *code, IrType type);
     /* owner_iface=1 时用 InterfaceMethodref（接口静态方法，Java 8+） */

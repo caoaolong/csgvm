@@ -210,7 +210,8 @@ typedef enum {
     AST_EX_IFACE_SUPER,    /* I.super：同上，但限定类型是接口（JLS 15.12.1） */
     AST_EX_INSTANCEOF,     /* operand instanceof TypeName */
     AST_EX_CAST,           /* (TypeName) operand */
-    AST_EX_NULL            /* null 字面量 */
+    AST_EX_NULL,           /* null 字面量 */
+    AST_EX_CLASS_LIT       /* T.class / int.class：载荷 u.class_lit.binary_name */
 } AstExprKind;
 
 typedef struct AstExpr AstExpr;
@@ -267,6 +268,7 @@ struct AstExpr {
         } new_object;
         struct { AstExpr *array; AstExpr *index; } at;
         struct { AstExpr *operand; char *type_name; } typeop; /* INSTANCEOF / CAST */
+        struct { char *binary_name; } class_lit; /* AST_EX_CLASS_LIT */
         struct {
             AstExpr *object;
             char *name;

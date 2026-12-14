@@ -119,6 +119,8 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
             return TY_BOOL;
         case EX_STRING:
             return TY_STRING;
+        case EX_CLASS_LIT:
+            return TY_OBJECT;
         case EX_CONCAT:
             return TY_STRING;
         case EX_LAMBDA:
@@ -373,6 +375,7 @@ int cg_expr_stack(const IrExpr *e) {
         case EX_INT:
         case EX_FLOAT:
         case EX_STRING:
+        case EX_CLASS_LIT:
         case EX_BOOL:
         case EX_NULL:
             return 1;
@@ -972,6 +975,13 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             break;
         case EX_STRING:
             env->push_string(env->opaque, e->u.string, code);
+            break;
+        case EX_CLASS_LIT:
+            if (env->push_class && e->u.string) {
+                env->push_class(env->opaque, e->u.string, code);
+            } else {
+                type_error("class literal requires push_class");
+            }
             break;
         case EX_CONCAT: {
             /* javac 的做法：字符串字面量直接并进 recipe，其余成为 \u0001 参数 */

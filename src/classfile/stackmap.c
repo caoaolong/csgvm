@@ -678,6 +678,10 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (tag == 8) {
                 return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/String")));
             }
+            /* Class / MethodType / MethodHandle：均按引用 */
+            if (tag == 7 || tag == 15 || tag == 16) {
+                return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/Object")));
+            }
             fprintf(stderr, "csgc: unsupported ldc cp tag %u\n", tag);
             return -1;
         }
@@ -688,6 +692,9 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (tag == 4) return push(fr, vt_float());
             if (tag == 8) {
                 return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/String")));
+            }
+            if (tag == 7 || tag == 15 || tag == 16) {
+                return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/Object")));
             }
             fprintf(stderr, "csgc: unsupported ldc_w cp tag %u\n", tag);
             return -1;

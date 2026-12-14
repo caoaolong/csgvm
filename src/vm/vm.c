@@ -237,7 +237,10 @@ typedef enum {
     OBJ_DOUBLE_ARRAY,
     OBJ_STRING_ARRAY,
     OBJ_REF_ARRAY,        /* 二维外层等：refs[] 存子数组句柄 */
-    OBJ_INSTANCE
+    OBJ_INSTANCE,
+    OBJ_CLASS,            /* ldc Class：text=二进制名 */
+    OBJ_METHOD_TYPE,      /* ldc MethodType：text=方法描述符 */
+    OBJ_METHOD_HANDLE     /* ldc MethodHandle：text=可读摘要 */
 } ObjKind;
 
 static int obj_is_prim_array(uint8_t kind) {
@@ -1905,7 +1908,169 @@ static Obj *instance_of(Vm *vm, const Value *v, const char *opname) {
     return o;
 }
 
-static int prepare_statics(LoadedClass *lc) {
+static int intern_class_obj(Vm *vm, const char *binary_name) {
+    if (!vm || !binary_name) return -1;
+    for (int i = 0; i < vm->heap_count; i++) {
+        if (vm->heap[i].kind == OBJ_CLASS && vm->heap[i].text &&
+            strcmp(vm->heap[i].text, binary_name) == 0) {
+            return i;
+        }
+    }
+    int handle = heap_alloc(vm, OBJ_CLASS);
+    if (handle < 0) return -1;
+    char *copy = vm_dup_str(binary_name);
+    if (!copy) {
+        fprintf(stderr, "csgv: out of memory for Class\n");
+        return -1;
+    }
+    vm->heap[handle].text = copy;
+    vm->heap[handle].text_owned = 1;
+    return handle;
+}
+
+static int intern_method_type(Vm *vm, const char *desc) {
+    if (!vm || !desc) return -1;
+    for (int i = 0; i < vm->heap_count; i++) {
+        if (vm->heap[i].kind == OBJ_METHOD_TYPE && vm->heap[i].text &&
+            strcmp(vm->heap[i].text, desc) == 0) {
+            return i;
+        }
+    }
+    int handle = heap_alloc(vm, OBJ_METHOD_TYPE);
+    if (handle < 0) return -1;
+    char *copy = vm_dup_str(desc);
+    if (!copy) {
+        fprintf(stderr, "csgv: out of memory for MethodType\n");
+        return -1;
+    }
+    vm->heap[handle].text = copy;
+    vm->heap[handle].text_owned = 1;
+    return handle;
+}
+
+static int make_method_handle(Vm *vm, ClassFile *cf, uint16_t idx) {
+    uint8_t kind = 0;
+    uint16_t ref = 0;
+    if (cf_method_handle(cf, idx, &kind, &ref) != 0) {
+        fprintf(stderr, "csgv: bad MethodHandle constant\n");
+        return -1;
+    }
+    if (ref == 0 || ref >= cf->cp_count) return -1;
+    CpEntry *re = &cf->cp[ref];
+    const char *owner = NULL;
+    const char *name = NULL;
+    const char *desc = NULL;
+    if (re->tag == 9 || re->tag == 10 || re->tag == 11) {
+        owner = cf_ref_class_name(cf, ref);
+        uint16_t nat = re->u.ref.name_and_type_index;
+        if (nat == 0 || nat >= cf->cp_count || cf->cp[nat].tag != 12) return -1;
+        name = cf_utf8(cf, cf->cp[nat].u.nat.name_index);
+        desc = cf_utf8(cf, cf->cp[nat].u.nat.desc_index);
+    } else {
+        fprintf(stderr, "csgv: MethodHandle ref tag %d unsupported\n", re->tag);
+        return -1;
+    }
+    if (!owner || !name || !desc) return -1;
+    char buf[512];
+    snprintf(buf, sizeof(buf), "kind=%u %s.%s:%s", (unsigned)kind, owner, name, desc);
+    int handle = heap_alloc(vm, OBJ_METHOD_HANDLE);
+    if (handle < 0) return -1;
+    char *copy = vm_dup_str(buf);
+    if (!copy) {
+        fprintf(stderr, "csgv: out of memory for MethodHandle\n");
+        return -1;
+    }
+    vm->heap[handle].text = copy;
+    vm->heap[handle].text_owned = 1;
+    return handle;
+}
+
+/* ConstantValue：Prepare 时写入静态槽（JVMS 4.7.2 / 5.4.2） */
+static int apply_constantvalue(Vm *vm, LoadedClass *lc, int field_index, int si,
+                               int nstatic) {
+    FieldInfo *fi = &lc->cf.fields[field_index];
+    uint16_t cvi = fi->constantvalue_index;
+    if (cvi == 0) return 0;
+    if (cvi >= lc->cf.cp_count) {
+        fprintf(stderr, "csgv: bad ConstantValue index\n");
+        return -1;
+    }
+    const char *desc = cf_utf8(&lc->cf, fi->desc_index);
+    if (!desc || !desc[0]) {
+        fprintf(stderr, "csgv: ConstantValue field missing descriptor\n");
+        return -1;
+    }
+    CpEntry *e = &lc->cf.cp[cvi];
+    if (desc[0] == 'I' || desc[0] == 'Z' || desc[0] == 'B' || desc[0] == 'C' ||
+        desc[0] == 'S') {
+        if (e->tag != 3) {
+            fprintf(stderr, "csgv: ConstantValue type mismatch for int-like field\n");
+            return -1;
+        }
+        lc->statics[si].kind = VAL_INT;
+        lc->statics[si].data =
+            (int32_t)(((uint32_t)e->u.integer.hi << 16) | e->u.integer.lo);
+        return 0;
+    }
+    if (desc[0] == 'J') {
+        if (e->tag != 5) {
+            fprintf(stderr, "csgv: ConstantValue type mismatch for long field\n");
+            return -1;
+        }
+        lc->statics[si].kind = VAL_LONG;
+        lc->statics[si].ldata =
+            ((int64_t)(uint64_t)e->u.lval.hi << 32) | (int64_t)(uint64_t)e->u.lval.lo;
+        if (si + 1 < nstatic) {
+            lc->statics[si + 1].kind = VAL_TOP;
+            lc->statics[si + 1].data = 0;
+        }
+        return 0;
+    }
+    if (desc[0] == 'F') {
+        if (e->tag != 4) {
+            fprintf(stderr, "csgv: ConstantValue type mismatch for float field\n");
+            return -1;
+        }
+        uint32_t bits =
+            ((uint32_t)e->u.integer.hi << 16) | (uint32_t)e->u.integer.lo;
+        float fv = 0.0f;
+        memcpy(&fv, &bits, sizeof(fv));
+        lc->statics[si].kind = VAL_FLOAT;
+        lc->statics[si].fdata = fv;
+        return 0;
+    }
+    if (desc[0] == 'D') {
+        if (e->tag != 6) {
+            fprintf(stderr, "csgv: ConstantValue type mismatch for double field\n");
+            return -1;
+        }
+        uint64_t bits = ((uint64_t)e->u.lval.hi << 32) | (uint64_t)e->u.lval.lo;
+        double dv = 0.0;
+        memcpy(&dv, &bits, sizeof(dv));
+        lc->statics[si].kind = VAL_DOUBLE;
+        lc->statics[si].ddata = dv;
+        if (si + 1 < nstatic) {
+            lc->statics[si + 1].kind = VAL_TOP;
+            lc->statics[si + 1].data = 0;
+        }
+        return 0;
+    }
+    if (strcmp(desc, "Ljava/lang/String;") == 0) {
+        if (e->tag != 8) {
+            fprintf(stderr, "csgv: ConstantValue type mismatch for String field\n");
+            return -1;
+        }
+        int h = intern_string(vm, &lc->cf, cvi);
+        if (h < 0) return -1;
+        lc->statics[si].kind = VAL_REF;
+        lc->statics[si].data = h;
+        return 0;
+    }
+    fprintf(stderr, "csgv: unsupported ConstantValue descriptor %s\n", desc);
+    return -1;
+}
+
+static int prepare_statics(Vm *vm, LoadedClass *lc) {
     if (!lc) return -1;
     if (lc->statics) return 0;
     int nstatic = count_static_slots(&lc->cf);
@@ -1947,11 +2112,12 @@ static int prepare_statics(LoadedClass *lc) {
             lc->statics[si].kind = VAL_NULL;
             lc->statics[si].data = 0;
         }
+        if (apply_constantvalue(vm, lc, (int)i, si, nstatic) != 0) return -1;
     }
     return 0;
 }
 
-/* ldc / ldc_w 共用：把常量池项压栈（int/float 常量或 String 引用） */
+/* ldc / ldc_w：Integer/Float/String/Class/MethodType/MethodHandle */
 static int push_ldc(Vm *vm, Frame *f, uint16_t idx) {
     if (idx == 0 || idx >= f->clazz->cp_count) return -1;
     CpEntry *e = &f->clazz->cp[idx];
@@ -1974,6 +2140,34 @@ static int push_ldc(Vm *vm, Frame *f, uint16_t idx) {
         f->stack[f->sp++] = v_ref(handle);
         return 0;
     }
+    if (e->tag == 7) {
+        const char *name = cf_utf8(f->clazz, e->u.class_ref.name_index);
+        if (!name) {
+            fprintf(stderr, "csgv: bad Class constant\n");
+            return -1;
+        }
+        int handle = intern_class_obj(vm, name);
+        if (handle < 0) return -1;
+        f->stack[f->sp++] = v_ref(handle);
+        return 0;
+    }
+    if (e->tag == 16) {
+        const char *desc = cf_utf8(f->clazz, e->u.class_ref.name_index);
+        if (!desc) {
+            fprintf(stderr, "csgv: bad MethodType constant\n");
+            return -1;
+        }
+        int handle = intern_method_type(vm, desc);
+        if (handle < 0) return -1;
+        f->stack[f->sp++] = v_ref(handle);
+        return 0;
+    }
+    if (e->tag == 15) {
+        int handle = make_method_handle(vm, f->clazz, idx);
+        if (handle < 0) return -1;
+        f->stack[f->sp++] = v_ref(handle);
+        return 0;
+    }
     fprintf(stderr, "csgv: unsupported ldc constant (tag %d)\n", e->tag);
     return -1;
 }
@@ -1982,10 +2176,9 @@ static int exec_loop(Vm *vm, int min_frames);
 
 /* 准备：分配静态槽默认值；不跑 <clinit>。幂等。 */
 static int ensure_prepared(Vm *vm, LoadedClass *lc) {
-    (void)vm;
     if (!lc) return -1;
     if (lc->prep_state == CL_PREP_DONE) return 0;
-    if (prepare_statics(lc) != 0) return -1;
+    if (prepare_statics(vm, lc) != 0) return -1;
     lc->prep_state = CL_PREP_DONE;
     return 0;
 }
@@ -2837,6 +3030,25 @@ static int exec_loop(Vm *vm, int min_frames) {
                     f->stack[f->sp++] = v_null();
                     break;
                 }
+                /* 基本类型 / void 的 Class 字面量：javac 用 Wrapper.TYPE */
+                if (strcmp(name, "TYPE") == 0) {
+                    const char *bin = NULL;
+                    if (strcmp(owner, "java/lang/Integer") == 0) bin = "I";
+                    else if (strcmp(owner, "java/lang/Long") == 0) bin = "J";
+                    else if (strcmp(owner, "java/lang/Float") == 0) bin = "F";
+                    else if (strcmp(owner, "java/lang/Double") == 0) bin = "D";
+                    else if (strcmp(owner, "java/lang/Boolean") == 0) bin = "Z";
+                    else if (strcmp(owner, "java/lang/Byte") == 0) bin = "B";
+                    else if (strcmp(owner, "java/lang/Character") == 0) bin = "C";
+                    else if (strcmp(owner, "java/lang/Short") == 0) bin = "S";
+                    else if (strcmp(owner, "java/lang/Void") == 0) bin = "V";
+                    if (bin) {
+                        int h = intern_class_obj(vm, bin);
+                        if (h < 0) return -1;
+                        f->stack[f->sp++] = v_ref(h);
+                        break;
+                    }
+                }
                 LoadedClass *lc = cl_load(vm->loader, owner);
                 if (!lc) return -1;
                 LoadedClass *decl = NULL;
@@ -3083,6 +3295,24 @@ static int exec_loop(Vm *vm, int min_frames) {
                             const char *text = value_as_string(vm, &value);
                             if (!text) return -1;
                             printf("%s\n", text);
+                        } else if (value.kind == VAL_REF || value.kind == VAL_NULL) {
+                            /* Object / Class / MethodType / MethodHandle 等引用 */
+                            if (value.kind == VAL_NULL) {
+                                printf("null\n");
+                            } else {
+                                Obj *o = heap_get(vm, value.data);
+                                if (o && (o->kind == OBJ_CLASS ||
+                                          o->kind == OBJ_METHOD_TYPE ||
+                                          o->kind == OBJ_METHOD_HANDLE ||
+                                          o->kind == OBJ_STRING)) {
+                                    printf("%s\n", o->text ? o->text : "");
+                                } else if (o && o->kind == OBJ_INSTANCE &&
+                                           o->inst_class && o->inst_class->name) {
+                                    printf("%s\n", o->inst_class->name);
+                                } else {
+                                    printf("object\n");
+                                }
+                            }
                         } else {
                             int32_t x;
                             if (value_as_int(&value, &x)) return -1;

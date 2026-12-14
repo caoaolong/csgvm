@@ -28,7 +28,8 @@ typedef enum {
     EX_LAMBDA,        /* lambda / 方法引用：捕获值 + invokedynamic 到 LambdaMetafactory */
     EX_INSTANCEOF,    /* u.typeop：operand + 目标类二进制名 */
     EX_CAST,          /* u.typeop：operand + 目标类二进制名 */
-    EX_NULL           /* aconst_null */
+    EX_NULL,          /* aconst_null */
+    EX_CLASS_LIT      /* u.string：CONSTANT_Class 二进制名（如 Foo / I / [I） */
 } IrExprKind;
 
 typedef enum {

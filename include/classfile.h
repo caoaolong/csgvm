@@ -49,6 +49,7 @@ typedef struct {
     uint16_t access_flags;
     uint16_t name_index;
     uint16_t desc_index;
+    uint16_t constantvalue_index; /* ConstantValue 属性的 CP 下标；0=无 */
 } FieldInfo;
 
 /* 类级 BootstrapMethods 属性的一条：引导方法句柄 + 静态参数 */

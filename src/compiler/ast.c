@@ -40,6 +40,9 @@ static void free_expr(AstExpr *e) {
             free(e->u.field.name);
             free(e->u.field.decl_owner);
             break;
+        case AST_EX_CLASS_LIT:
+            free(e->u.class_lit.binary_name);
+            break;
         case AST_EX_IFACE_SUPER:
             free(e->u.iface_super);
             break;

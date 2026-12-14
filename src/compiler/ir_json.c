@@ -85,6 +85,7 @@ static const char *expr_kind_name(IrExprKind k) {
         case EX_INSTANCEOF:   return "EX_INSTANCEOF";
         case EX_CAST:         return "EX_CAST";
         case EX_NULL:         return "EX_NULL";
+        case EX_CLASS_LIT:    return "EX_CLASS_LIT";
         case EX_CONCAT:       return "EX_CONCAT";
         default:              return "UNKNOWN";
     }
@@ -185,6 +186,9 @@ static cJSON *expr_to_json(const IrExpr *e) {
             break;
         case EX_STRING:
             cJSON_AddStringToObject(o, "value", safe(e->u.string));
+            break;
+        case EX_CLASS_LIT:
+            cJSON_AddStringToObject(o, "binary_name", safe(e->u.string));
             break;
         case EX_LOCAL:
             cJSON_AddNumberToObject(o, "slot", e->u.slot);

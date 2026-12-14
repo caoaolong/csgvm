@@ -16,7 +16,7 @@
 
 | 项 | csgc / csgv 行为 | 与 javac / Java 的差别 | 锁定 |
 |----|------------------|------------------------|------|
-| **ConstantValue** | `static final` 常量一律在 `<clinit>` 里 `putstatic`；使用处走 `getstatic`。不写、不读 `ConstantValue` 属性。 | javac 常写 `ConstantValue` 并把使用折成立即数 | `tests/cases/diff_clinit_const`；smoke 用 csgp 断言无 `ConstantValue` |
+| **ConstantValue** | **csgc** 仍不写该属性：`static final` 在 `<clinit>` 里 `putstatic`。**csgv** 在 Prepare 读取并应用 javac 的 `ConstantValue`（`I/J/F/D/String`）。 | javac 常写 `ConstantValue`；使用处或折成立即数或 `getstatic` | `diff_clinit_const`；smoke `cv_static`（javac→csgv）+ csgc 产物仍无该属性 |
 | **finally × return/break** | 带 `finally` 的 try/catch/finally 内禁止 `return`/`break`（复制块实现）。**永久简化**，不做完整 Java「穿过 finally 仍执行」语义。 | Java 允许，finally 仍执行 | `try_finally_return` / `try_finally_break` |
 | **覆写判定** | 只按「同名 + 参数类型」认定覆写，**不检查**返回类型兼容性 | JLS 要求返回类型可替换（含协变返回）；不兼容应报错 | 语义债；修复时补拒绝用例 |
 | **assert** | 默认**始终检查**；无 `-ea` / `-da` 门控 | 需 `-ea` 才启用 | 教学简化 |
@@ -124,7 +124,7 @@ flowchart TB
 1. **indy 第二阶段（M4 已完成）**：`LambdaMetafactory.metafactory`（lambda / 方法引用）——csgc 产出标准 `invokedynamic`，csgv 在链接期合成代理类并转发到目标方法。
    - 支持：无捕获/捕获局部变量/捕获 `this`、表达式体/块体、静态/绑定实例/未绑定实例方法引用、构造器引用。
    - 限制：函数式接口须在本编译单元声明；不实现 `altMetafactory`、桥方法与序列化；不强制 effectively final。
-2. **常量**：`ldc` 对 `Class`/`MethodType`/`MethodHandle`；读取 javac 的 `ConstantValue`。
+2. **常量（已完成）**：`ldc` 支持 `Class` / `MethodType` / `MethodHandle`；csgv Prepare 应用 javac `ConstantValue`；csgc 支持 `T.class`（基本类型走 `Wrapper.TYPE`）。
 3. **选修**：record / sealed / switch 模式。
 
 #### L4 — 系统课选修

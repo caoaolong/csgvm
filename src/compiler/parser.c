@@ -765,6 +765,58 @@ static AstExpr *parse_postfix(Parser *ps) {
                 strcmp(n->u.method_ref.name, "new") == 0;
             ps->pos++;
             e = n;
+        } else if (e->kind == AST_EX_NAME && e->u.name.name &&
+                   cur_is(ps, "[") && tok_is(ps, ps->pos + 1, "]")) {
+            /* Type[]…[].class 必须先于 a[i]：空括号维是类字面量，不是下标 */
+            int dims = 0;
+            int save = ps->pos;
+            while (cur_is(ps, "[") && tok_is(ps, ps->pos + 1, "]")) {
+                ps->pos += 2;
+                dims++;
+                if (dims > 3) {
+                    fail(ps, "4D array class literal not supported");
+                    return NULL;
+                }
+            }
+            if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "class") &&
+                !tok_is(ps, ps->pos + 2, "(")) {
+                const Token *dot = &ps->t[ps->pos];
+                ps->pos += 2;
+                AstExpr *n = new_node(AST_EX_CLASS_LIT);
+                if (!n) { fail(ps, "out of memory"); return NULL; }
+                mark_pos(n, dot);
+                {
+                    size_t len = strlen(e->u.name.name) + (size_t)dims * 2 + 1;
+                    char *buf = malloc(len);
+                    if (!buf) { fail(ps, "out of memory"); return NULL; }
+                    strcpy(buf, e->u.name.name);
+                    for (int d = 0; d < dims; d++) strcat(buf, "[]");
+                    n->u.class_lit.binary_name = buf;
+                }
+                n->ty = ast_ty_object("java/lang/Class");
+                e = n;
+            } else {
+                ps->pos = save;
+                /* 不是类字面量则走普通 a[i]；下面 accept "[" */
+                AstExpr *index = NULL;
+                if (!accept(ps, "[")) {
+                    fail(ps, "expected '['");
+                    return NULL;
+                }
+                index = parse_expr(ps);
+                if (ps->failed) return NULL;
+                if (!accept(ps, "]")) {
+                    fail(ps, "expected ']'");
+                    return NULL;
+                }
+                AstExpr *n = new_node(AST_EX_ARRAY_LOAD);
+                if (!n) { fail(ps, "out of memory"); return NULL; }
+                n->line = e->line;
+                n->col = e->col;
+                n->u.at.array = e;
+                n->u.at.index = index;
+                e = n;
+            }
         } else if (accept(ps, "[")) {
             AstExpr *index = parse_expr(ps);
             if (ps->failed) return NULL;
@@ -823,6 +875,25 @@ static AstExpr *parse_postfix(Parser *ps) {
             if (parse_arg_list(ps, &n->u.call.args, &n->u.call.arg_count) != 0) {
                 return NULL;
             }
+            e = n;
+        } else if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "class") &&
+                   !tok_is(ps, ps->pos + 2, "(")) {
+            /* Type.class / int.class / void.class */
+            if (e->kind != AST_EX_NAME || !e->u.name.name) {
+                fail(ps, "class literal requires a type name");
+                return NULL;
+            }
+            const Token *dot = &ps->t[ps->pos];
+            ps->pos += 2;
+            AstExpr *n = new_node(AST_EX_CLASS_LIT);
+            if (!n) { fail(ps, "out of memory"); return NULL; }
+            mark_pos(n, dot);
+            n->u.class_lit.binary_name = dup_text(e->u.name.name);
+            if (!n->u.class_lit.binary_name) {
+                fail(ps, "out of memory");
+                return NULL;
+            }
+            n->ty = ast_ty_object("java/lang/Class");
             e = n;
         } else if (cur_is(ps, ".") &&
                    ps->pos + 1 < ps->n && ps->t[ps->pos + 1].kind == TK_IDENT &&

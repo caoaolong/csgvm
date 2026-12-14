@@ -247,8 +247,8 @@ else {
     }
 }
 
-# ---------- ConstantValue 断言（仅 csgc 产物） ----------
-Write-Output "`n— csgc 无 ConstantValue —"
+# ---------- ConstantValue 断言（csgc 不写；javac 产物须可读） ----------
+Write-Output "`n— ConstantValue 契约 —"
 $cvSrc = Join-Path $SmokeDir 'clinit_const.java'
 $cvDir = Join-Path $WorkDir 'cvcheck'
 New-Item -ItemType Directory -Path $cvDir -Force | Out-Null
@@ -272,6 +272,48 @@ else {
     }
     else {
         Write-Ok 'csgc/ConstantValue' '无 ConstantValue，有 <clinit>'
+    }
+}
+
+if ($javac) {
+    $cvJavacDir = Join-Path $WorkDir 'cv_javac'
+    New-Item -ItemType Directory -Path $cvJavacDir -Force | Out-Null
+    $cvJSrc = Join-Path $SmokeDir 'cv_static.java'
+    $jc = Invoke-Native -Exe $javac -ArgumentList @(
+        '-encoding', 'UTF-8', '-d', $cvJavacDir, $cvJSrc)
+    if ($jc.ExitCode -ne 0) {
+        Write-Fail 'javac/ConstantValue' 'javac 编译 cv_static 失败' ($jc.StdErr + $jc.StdOut)
+    }
+    else {
+        $cvJClass = Join-Path $cvJavacDir 'CvStatic.class'
+        $dumpJ = Invoke-Native -Exe $csgp -ArgumentList @($cvJClass, '-v')
+        if ($dumpJ.ExitCode -ne 0 -or $dumpJ.StdOut -notmatch 'ConstantValue') {
+            Write-Fail 'javac/ConstantValue' 'javac 产物应含 ConstantValue（csgp 可见）'
+        }
+        else {
+            Write-Ok 'javac/ConstantValue' '产物含 ConstantValue'
+        }
+    }
+}
+
+# ---------- ldc MethodType / MethodHandle（夹具 class） ----------
+Write-Output "`n— ldc MethodType/MethodHandle —"
+$ldcFix = Join-Path $Root 'tests\fixtures\LdcConsts.class'
+if (-not (Test-Path -LiteralPath $ldcFix)) {
+    Write-Skip 'csgv/ldc_mh_mt' '缺少 tests/fixtures/LdcConsts.class'
+}
+else {
+    $run = Invoke-Native -Exe $csgv -ArgumentList @($ldcFix)
+    $want = Get-Normalized "(I)V`nkind=6 java/lang/Math.abs:(I)I"
+    $got = Get-Normalized $run.StdOut
+    if ($run.ExitCode -ne 0) {
+        Write-Fail 'csgv/ldc_mh_mt' 'csgv 运行失败' $run.StdErr
+    }
+    elseif ($want -ne $got) {
+        Write-Fail 'csgv/ldc_mh_mt' '输出与期望不一致' ("want=$want`ngot=$got")
+    }
+    else {
+        Write-Ok 'csgv/ldc_mh_mt' 'MethodType+MethodHandle ldc'
     }
 }
 

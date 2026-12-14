@@ -974,6 +974,18 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             }
             return n;
         }
+        case AST_EX_CLASS_LIT: {
+            IrExpr *n = new_ir(EX_CLASS_LIT);
+            if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            n->u.string = e->u.class_lit.binary_name
+                              ? dup_text(e->u.class_lit.binary_name) : NULL;
+            if (!n->u.string) {
+                fail_at(L, e->line, e->col, "out of memory");
+                return NULL;
+            }
+            n->local_type = TY_OBJECT;
+            return n;
+        }
         case AST_EX_NULL: {
             IrExpr *n = new_ir(EX_NULL);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
