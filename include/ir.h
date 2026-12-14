@@ -25,6 +25,7 @@ typedef enum {
     EX_NEW,           /* new 本类：无额外载荷 */
     EX_FIELD,         /* 实例字段读取：u.field.object != NULL */
     EX_CONCAT,        /* u.concat：parts 依次拼成 String（invokedynamic） */
+    EX_LAMBDA,        /* lambda / 方法引用：捕获值 + invokedynamic 到 LambdaMetafactory */
     EX_INSTANCEOF,    /* u.typeop：operand + 目标类二进制名 */
     EX_CAST,          /* u.typeop：operand + 目标类二进制名 */
     EX_NULL           /* aconst_null */
@@ -215,6 +216,19 @@ struct IrExpr {
         struct { IrExpr *array; IrExpr *index; } at;
         struct { IrExpr *operand; char *type_name; } typeop; /* INSTANCEOF / CAST */
         struct { IrExpr **parts; int count; } concat;
+        struct {
+            char *iface;       /* 目标函数式接口二进制名 */
+            char *sam_name;    /* 抽象方法名（invokedynamic 的 name） */
+            char *sam_desc;    /* 抽象方法描述符（MethodType 常量） */
+            char *impl_owner;  /* 实现方法声明类 */
+            char *impl_name;
+            char *impl_desc;
+            int ref_kind;      /* JVMS MethodHandle reference_kind */
+            int impl_owner_iface; /* 1=impl_owner 是接口 */
+            IrExpr **captures; /* lambda 捕获值；方法引用的绑定接收者也是捕获 */
+            char **cap_descs;  /* 与 captures 平行：JVM 描述符（indy 参数类型） */
+            int capture_count;
+        } lambda;
         struct {
             IrExpr *object; /* EX_FIELD 接收者；EX_STATIC 为 NULL */
             char *name;

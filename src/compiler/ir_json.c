@@ -67,6 +67,7 @@ static const char *expr_kind_name(IrExprKind k) {
         case EX_DOUBLE:       return "EX_DOUBLE";
         case EX_STRING:       return "EX_STRING";
         case EX_LOCAL:        return "EX_LOCAL";
+        case EX_LAMBDA:       return "EX_LAMBDA";
         case EX_BIN:          return "EX_BIN";
         case EX_NEG:          return "EX_NEG";
         case EX_BITNOT:       return "EX_BITNOT";

@@ -22,6 +22,9 @@
 | **assert** | 默认**始终检查**；无 `-ea` / `-da` 门控 | 需 `-ea` 才启用 | 教学简化 |
 | **enum** | 自包含 `final class` + `values`/`$ordinal`/`$name` 最小集；**不**继承 `java/lang/Enum` | 完整 JLS enum 挂 `Enum` 父类 | 半步实现；见 `enum_basic` |
 | **synchronized** | 单线程可重入（对象/类持有计数）；无多线程、无 `wait`/`notify` | 完整管程与 JMM | `sync_block` / `sync_reenter` / `sync_throw` |
+| **Lambda 捕获** | 捕获值在 lambda 创建时按值复制；**不强制 effectively final**（JLS 15.27.2） | 捕获变量之后重新赋值应编译失败 | 语义债；修复时补拒绝用例 |
+| **函数式接口** | 只支持**本编译单元**声明的接口，取唯一的抽象方法；不支持 JDK 的 `Runnable`/`Comparator` 等引导类接口 | 任意 `@FunctionalInterface` 与泛型 SAM | 教学简化；见 `lambda_*` 用例 |
+| **Lambda 引导** | 只实现 `LambdaMetafactory.metafactory`；不实现 `altMetafactory`、桥方法、marker、序列化 | 完整 `altMetafactory` 语义 | 教学子集 |
 
 **数组协变（L1 已支持）：** `Object[]`、本单元 `T[]`/`T[][]`/`T[][][]`、`String[]`→`Object[]` 等；`instanceof`/`checkcast`/`aastore` 按组件子类型检查。四维与任意 JDK 类数组仍不做。
 
@@ -42,7 +45,7 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 ### 现状
 
-已有：类/继承/接口/虚分派、`long`/`float`/`double`、一至三维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩。
+已有：类/继承/接口/虚分派、`long`/`float`/`double`、一至三维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩、**lambda 与方法引用**（`LambdaMetafactory` + 运行时合成代理类）。
 
 长期可不做满：产品级 GC、JIT、模块系统、完整反射/Unsafe、全量 `java.*`、完整字节码验证器、`jsr`/`ret` 遗产路径。
 
@@ -118,7 +121,9 @@ flowchart TB
 
 #### L3 — 现代 Java / javac 深互通
 
-1. **indy 第二阶段**：`LambdaMetafactory`（lambda / 方法引用）— csgc 与 csgv 必须同开。
+1. **indy 第二阶段（M4 已完成）**：`LambdaMetafactory.metafactory`（lambda / 方法引用）——csgc 产出标准 `invokedynamic`，csgv 在链接期合成代理类并转发到目标方法。
+   - 支持：无捕获/捕获局部变量/捕获 `this`、表达式体/块体、静态/绑定实例/未绑定实例方法引用、构造器引用。
+   - 限制：函数式接口须在本编译单元声明；不实现 `altMetafactory`、桥方法与序列化；不强制 effectively final。
 2. **常量**：`ldc` 对 `Class`/`MethodType`/`MethodHandle`；读取 javac 的 `ConstantValue`。
 3. **选修**：record / sealed / switch 模式。
 
@@ -140,7 +145,7 @@ flowchart TB
 | **L2a / M3** | 双亲委派、Prepare/Initialize、Object 桩 | **已完成** |
 | **L2b** | 按 `max_stack`/`max_locals` 建帧 | **已完成** |
 | **L2c** | 三维数组（矩形+锯齿，`multianewarray`≤3） | **已完成** |
-| **M4** | Lambda：脱糖或 indy + `LambdaMetafactory` | 待定 |
+| **M4** | Lambda：脱糖或 indy + `LambdaMetafactory` | **已完成**（`metafactory` 子集） |
 | **M5** | 选修：generics 擦除 / record / GC 或验证器 | 待定 |
 
 **硬原则**

@@ -355,8 +355,130 @@ static AstExpr *make_cmp(AstCmpOp op, AstExpr *lhs, AstExpr *rhs) {
     return e;
 }
 
+/* 判断 pos 处是否是 lambda 的箭头 "->"（lexer 把两个字符拆成两个 token） */
+static int arrow_at(const Parser *ps, int pos) {
+    return tok_is(ps, pos, "-") && tok_is(ps, pos + 1, ">");
+}
+
+/* 前瞻：当前位置是否以 lambda 表达式开头。括号要配平，避免把 (a+b) 当形参表。 */
+static int lambda_ahead(const Parser *ps) {
+    if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+        arrow_at(ps, ps->pos + 1)) {
+        return 1;
+    }
+    if (!cur_is(ps, "(")) return 0;
+    int depth = 0;
+    for (int i = ps->pos; i < ps->n; i++) {
+        if (ps->t[i].kind == TK_EOF) break;
+        if (strcmp(ps->t[i].text, "(") == 0) {
+            depth++;
+        } else if (strcmp(ps->t[i].text, ")") == 0) {
+            depth--;
+            if (depth == 0) return arrow_at(ps, i + 1);
+        }
+    }
+    return 0;
+}
+
+static int lambda_add_param(AstExpr *e, char *name, AstTypeRef type) {
+    int n = e->u.lambda.param_count;
+    char **names = realloc(e->u.lambda.param_names, (size_t)(n + 1) * sizeof(*names));
+    if (!names) return -1;
+    e->u.lambda.param_names = names;
+    AstTypeRef *types = realloc(e->u.lambda.param_types,
+                                (size_t)(n + 1) * sizeof(*types));
+    if (!types) return -1;
+    e->u.lambda.param_types = types;
+    e->u.lambda.param_names[n] = name;
+    e->u.lambda.param_types[n] = type;
+    e->u.lambda.param_count = n + 1;
+    return 0;
+}
+
+/* (x, y) -> expr / x -> { ... }：形参类型可省略，由 sema 按目标接口补全。 */
+static AstExpr *parse_lambda(Parser *ps) {
+    const Token *start = cur_tok(ps);
+    AstExpr *e = new_node(AST_EX_LAMBDA);
+    if (!e) { fail(ps, "out of memory"); return NULL; }
+    mark_pos(e, start);
+    e->u.lambda.iface = ast_ty_builtin(AST_TY_VOID);
+    e->u.lambda.ret_type = ast_ty_builtin(AST_TY_VOID);
+
+    if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+        arrow_at(ps, ps->pos + 1)) {
+        char *name = dup_text(ps->t[ps->pos].text);
+        if (!name) { fail(ps, "out of memory"); return NULL; }
+        if (lambda_add_param(e, name, ast_ty_builtin(AST_TY_VOID)) != 0) {
+            free(name);
+            fail(ps, "out of memory");
+            return NULL;
+        }
+        ps->pos += 3; /* name - > */
+    } else {
+        expect(ps, "(");
+        while (!ps->failed && !cur_is(ps, ")")) {
+            int save = ps->pos;
+            AstTypeRef ty = ast_ty_builtin(AST_TY_VOID);
+            int typed = 0;
+            if (parse_type(ps, &ty)) {
+                if (ty.kind != AST_TY_VOID && ps->pos < ps->n &&
+                    ps->t[ps->pos].kind == TK_IDENT) {
+                    typed = 1;
+                } else {
+                    ps->pos = save;
+                }
+            }
+            if (!typed) {
+                if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+                    fail(ps, "expected lambda parameter name");
+                    return NULL;
+                }
+                ty = ast_ty_builtin(AST_TY_VOID);
+            }
+            char *name = dup_text(ps->t[ps->pos].text);
+            if (!name) { fail(ps, "out of memory"); return NULL; }
+            ps->pos++;
+            if (lambda_add_param(e, name, ty) != 0) {
+                free(name);
+                fail(ps, "out of memory");
+                return NULL;
+            }
+            if (!accept(ps, ",")) break;
+        }
+        if (ps->failed) return NULL;
+        expect(ps, ")");
+        if (!accept(ps, "-") || !accept(ps, ">")) {
+            fail(ps, "expected '->' after lambda parameters");
+            return NULL;
+        }
+    }
+
+    if (cur_is(ps, "{")) {
+        AstBlock body = parse_block(ps);
+        if (ps->failed) {
+            free(body.items);
+            return NULL;
+        }
+        e->u.lambda.body_items = body.items;
+        e->u.lambda.body_count = body.count;
+    } else {
+        AstExpr *value = parse_expr(ps);
+        if (!value) return NULL;
+        AstStmt *ret = calloc(1, sizeof(*ret));
+        if (!ret) { fail(ps, "out of memory"); return NULL; }
+        ret->kind = AST_ST_RETURN;
+        ret->line = value->line;
+        ret->col = value->col;
+        ret->expr = value;
+        e->u.lambda.body_items = ret;
+        e->u.lambda.body_count = 1;
+    }
+    return e;
+}
+
 static AstExpr *parse_primary(Parser *ps) {
     if (ps->failed) return NULL;
+    if (lambda_ahead(ps)) return parse_lambda(ps);
     const Token *t = cur_tok(ps);
     if (cur_is(ps, "new")) {
         ps->pos++;
@@ -614,7 +736,36 @@ static AstExpr *parse_primary(Parser *ps) {
 static AstExpr *parse_postfix(Parser *ps) {
     AstExpr *e = parse_primary(ps);
     while (!ps->failed && e) {
-        if (accept(ps, "[")) {
+        if (cur_is(ps, ":") && tok_is(ps, ps->pos + 1, ":")) {
+            /* Type::m / expr::m / Type::new（JLS 15.13） */
+            ps->pos += 2;
+            if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+                fail(ps, "expected method name after '::'");
+                return NULL;
+            }
+            AstExpr *n = new_node(AST_EX_METHOD_REF);
+            if (!n) { fail(ps, "out of memory"); return NULL; }
+            n->line = e->line;
+            n->col = e->col;
+            if (e->kind == AST_EX_NAME && e->u.name.name) {
+                /* 先当作类型名；sema 若发现它是局部/字段，会改按接收者处理 */
+                n->u.method_ref.is_type = 1;
+                n->u.method_ref.type_name = dup_text(e->u.name.name);
+                if (!n->u.method_ref.type_name) {
+                    fail(ps, "out of memory");
+                    return NULL;
+                }
+            } else {
+                n->u.method_ref.is_type = 0;
+                n->u.method_ref.receiver = e;
+            }
+            n->u.method_ref.name = dup_text(ps->t[ps->pos].text);
+            if (!n->u.method_ref.name) { fail(ps, "out of memory"); return NULL; }
+            n->u.method_ref.is_ctor =
+                strcmp(n->u.method_ref.name, "new") == 0;
+            ps->pos++;
+            e = n;
+        } else if (accept(ps, "[")) {
             AstExpr *index = parse_expr(ps);
             if (ps->failed) return NULL;
             if (!accept(ps, "]")) {
@@ -695,6 +846,7 @@ static AstExpr *parse_postfix(Parser *ps) {
 
 static AstExpr *parse_unary(Parser *ps) {
     if (ps->failed) return NULL;
+    if (lambda_ahead(ps)) return parse_lambda(ps);
     const Token *t = cur_tok(ps);
     if (accept(ps, "-")) {
         AstExpr *operand = parse_unary(ps);

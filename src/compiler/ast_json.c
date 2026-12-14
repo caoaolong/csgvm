@@ -66,6 +66,8 @@ static const char *expr_kind_name(AstExprKind k) {
         case AST_EX_FLOAT:        return "AST_EX_FLOAT";
         case AST_EX_DOUBLE:       return "AST_EX_DOUBLE";
         case AST_EX_STRING:       return "AST_EX_STRING";
+        case AST_EX_LAMBDA:       return "AST_EX_LAMBDA";
+        case AST_EX_METHOD_REF:   return "AST_EX_METHOD_REF";
         case AST_EX_NAME:         return "AST_EX_NAME";
         case AST_EX_BIN:          return "AST_EX_BIN";
         case AST_EX_NEG:          return "AST_EX_NEG";

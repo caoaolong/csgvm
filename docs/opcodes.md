@@ -411,11 +411,15 @@ CONSTANT_InvokeDynamic → bootstrap_method_attr_index → BootstrapMethods[i]
    → 参数列表（javac 用第 0 个 String 参数承载 recipe）
 ```
 
+静态参数按 JVMS 解析：支持 `String`、`Integer`、`CONSTANT_MethodType(16)` 与 `CONSTANT_MethodHandle(15)`；`LambdaMetafactory` 需要后两者。
+
 链接结果按**常量池下标**缓存在 `LoadedClass.call_sites`，与 HotSpot 的 `ConstantPoolCacheEntry` 等价：引导方法只跑一次，之后每次执行都是直接调用目标；链接失败也缓存，不重复报同一份错误。
 
 `makeConcatWithConstants` 的 recipe 按 JDK 规范解释：`\u0001` 占位一个动态参数（按描述符类型转成文本，`int`/`long` 用十进制，`float`/`double` 用 `%.9g`，`boolean` 用 `true`/`false`、引用为 null 时输出 `null`），`\u0002` 占位 `BootstrapMethods` 里的静态常量。recipe 的占位符个数必须与调用点描述符的参数个数、静态常量个数分别相等，否则在链接期报错——与 JDK 抛 `StringConcatException` 的时机一致。`J`/`D` 在操作数栈占两槽，弹参时按类别 2 处理。
 
-`LambdaMetafactory` 会明确报「not implemented yet」：那需要接口、虚分派与捕获变量，是独立的下一层。
+`LambdaMetafactory.metafactory` 已实现（M4）：链接期读取 `samMethodType`、`implMethod`、`instantiatedMethodType` 三个静态参数，在 VM 内合成一个实现返回接口的代理类；捕获参数作为代理对象字段，SAM 方法把字段与参数转发到 `implMethod`（支持 `REF_invokeStatic`/`invokeVirtual`/`invokeSpecial`/`invokeInterface`/`newInvokeSpecial`）。只支持 `metafactory`；`altMetafactory`、桥方法、marker 与序列化未实现。代理类不写回磁盘，只存在于 `LoadedClass` 数组里。
+
+csgc 对 lambda 表达式生成同类 `private static` 合成方法（捕获值 + SAM 形参 → SAM 返回），并以 `REF_invokeStatic` 作为实现句柄；方法引用直接使用目标方法的句柄，绑定接收者作为捕获参数。
 
 ---
 

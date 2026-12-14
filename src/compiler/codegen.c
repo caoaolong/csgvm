@@ -121,6 +121,8 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
             return TY_STRING;
         case EX_CONCAT:
             return TY_STRING;
+        case EX_LAMBDA:
+            return TY_OBJECT;
         case EX_LOCAL:
             return e->local_type;   /* 解析期已确定 */
         case EX_NEW_ARRAY:
@@ -489,6 +491,15 @@ int cg_expr_stack(const IrExpr *e) {
             int depth = 0;
             for (int i = 0; i < e->u.concat.count; i++) {
                 depth += cg_expr_stack(e->u.concat.parts[i]);
+                if (depth > 255) return 255;
+            }
+            return depth > 0 ? depth : 1;
+        }
+        case EX_LAMBDA: {
+            /* 捕获值依次压栈后 invokedynamic 消费并压回一个引用 */
+            int depth = 0;
+            for (int i = 0; i < e->u.lambda.capture_count; i++) {
+                depth += cg_expr_stack(e->u.lambda.captures[i]);
                 if (depth > 255) return 255;
             }
             return depth > 0 ? depth : 1;
@@ -1019,6 +1030,57 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                 }
             }
             buf_free(&recipe);
+            break;
+        }
+        case EX_LAMBDA: {
+            if (!e->u.lambda.iface || !e->u.lambda.sam_name ||
+                !e->u.lambda.sam_desc || !e->u.lambda.impl_owner ||
+                !e->u.lambda.impl_name || !e->u.lambda.impl_desc) {
+                type_error("incomplete lambda expression");
+                break;
+            }
+            for (int i = 0; i < e->u.lambda.capture_count; i++) {
+                emit_expr(e->u.lambda.captures[i], code, env, method);
+            }
+            char desc[1024];
+            size_t at = 0;
+            desc[at++] = '(';
+            for (int i = 0; i < e->u.lambda.capture_count; i++) {
+                const char *d = e->u.lambda.cap_descs ? e->u.lambda.cap_descs[i]
+                                                      : NULL;
+                if (!d) {
+                    type_error("missing lambda capture descriptor");
+                    return;
+                }
+                size_t n = strlen(d);
+                if (at + n + 8 >= sizeof(desc)) {
+                    type_error("lambda descriptor too long");
+                    return;
+                }
+                memcpy(desc + at, d, n);
+                at += n;
+            }
+            desc[at++] = ')';
+            desc[at++] = 'L';
+            size_t n = strlen(e->u.lambda.iface);
+            if (at + n + 2 >= sizeof(desc)) {
+                type_error("lambda interface name too long");
+                return;
+            }
+            memcpy(desc + at, e->u.lambda.iface, n);
+            at += n;
+            desc[at++] = ';';
+            desc[at] = 0;
+            if (env->invoke_dynamic_lambda) {
+                env->invoke_dynamic_lambda(env->opaque, code, e->u.lambda.iface,
+                                           e->u.lambda.sam_name,
+                                           e->u.lambda.sam_desc, desc,
+                                           e->u.lambda.impl_owner,
+                                           e->u.lambda.impl_name,
+                                           e->u.lambda.impl_desc,
+                                           e->u.lambda.ref_kind,
+                                           e->u.lambda.impl_owner_iface);
+            }
             break;
         }
         case EX_LOCAL:

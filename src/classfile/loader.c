@@ -13,7 +13,7 @@
 struct ClassLoader {
     char **roots;
     int root_count;
-    LoadedClass *classes;
+    LoadedClass **classes;
     int class_count;
     int class_cap;
     ClassLoader *parent; /* App → Bootstrap；Bootstrap 为 NULL */
@@ -175,6 +175,53 @@ static uint8_t *build_java_lang_object_bytes(size_t *out_len) {
 static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
                                  const char *path_for_err);
 
+static LoadedClass *loader_new_class(ClassLoader *cl) {
+    if (!cl) return NULL;
+    if (cl->class_count >= cl->class_cap) {
+        int cap = cl->class_cap ? cl->class_cap * 2 : 8;
+        LoadedClass **tmp = realloc(cl->classes, (size_t)cap * sizeof(*tmp));
+        if (!tmp) return NULL;
+        cl->classes = tmp;
+        cl->class_cap = cap;
+    }
+    LoadedClass *lc = calloc(1, sizeof(*lc));
+    if (!lc) return NULL;
+    cl->classes[cl->class_count++] = lc;
+    return lc;
+}
+
+/* 把一个 VM 合成的 ClassFile 登记成 LoadedClass（无磁盘字节）。 */
+LoadedClass *cl_define_synthetic(ClassLoader *cl, ClassFile *cf, const char *name) {
+    if (!cl || !cf || !name) {
+        if (cf) cf_free(cf);
+        return NULL;
+    }
+    LoadedClass *hit = cl_find(cl, name);
+    if (hit) {
+        cf_free(cf);
+        return hit;
+    }
+    LoadedClass *lc = loader_new_class(cl);
+    if (!lc) {
+        fprintf(stderr, "loader: out of memory\n");
+        cf_free(cf);
+        return NULL;
+    }
+    lc->name = dup_str(name);
+    if (!lc->name) {
+        cl->class_count--;
+        free(lc);
+        cf_free(cf);
+        fprintf(stderr, "loader: out of memory\n");
+        return NULL;
+    }
+    lc->cf = *cf;
+    cf->cp = NULL;
+    cf->cp_count = 0;
+    lc->bytes = NULL;
+    return lc;
+}
+
 static LoadedClass *ensure_synthetic_object(ClassLoader *boot) {
     if (!boot) return NULL;
     LoadedClass *hit = cl_find(boot, "java/lang/Object");
@@ -246,11 +293,14 @@ void cl_free(ClassLoader *cl) {
     if (!cl) return;
     ClassLoader *parent = cl->parent;
     for (int i = 0; i < cl->class_count; i++) {
-        free(cl->classes[i].name);
-        cf_free(&cl->classes[i].cf);
-        free(cl->classes[i].bytes);
-        free(cl->classes[i].statics);
-        free(cl->classes[i].call_sites); /* 调用点数据都指向常量池，只需释放数组 */
+        LoadedClass *lc = cl->classes[i];
+        if (!lc) continue;
+        free(lc->name);
+        cf_free(&lc->cf);
+        free(lc->bytes);
+        free(lc->statics);
+        free(lc->call_sites); /* 调用点数据都指向常量池，只需释放数组 */
+        free(lc);
     }
     free(cl->classes);
     free_roots(cl);
@@ -262,7 +312,10 @@ void cl_free(ClassLoader *cl) {
 LoadedClass *cl_find(ClassLoader *cl, const char *binary_name) {
     if (!cl || !binary_name) return NULL;
     for (int i = 0; i < cl->class_count; i++) {
-        if (strcmp(cl->classes[i].name, binary_name) == 0) return &cl->classes[i];
+        if (cl->classes[i] && cl->classes[i]->name &&
+            strcmp(cl->classes[i]->name, binary_name) == 0) {
+            return cl->classes[i];
+        }
     }
     return NULL;
 }
@@ -305,11 +358,14 @@ int cl_find_class_file(const char *classpath, const char *binary_name,
     }
     /* tmp 无 parent，直接释放自身 */
     for (int i = 0; i < tmp->class_count; i++) {
-        free(tmp->classes[i].name);
-        cf_free(&tmp->classes[i].cf);
-        free(tmp->classes[i].bytes);
-        free(tmp->classes[i].statics);
-        free(tmp->classes[i].call_sites);
+        LoadedClass *lc = tmp->classes[i];
+        if (!lc) continue;
+        free(lc->name);
+        cf_free(&lc->cf);
+        free(lc->bytes);
+        free(lc->statics);
+        free(lc->call_sites);
+        free(lc);
     }
     free(tmp->classes);
     free_roots(tmp);
@@ -320,24 +376,19 @@ int cl_find_class_file(const char *classpath, const char *binary_name,
 /* 对读入的类进行定义解析和缓存登记 */
 static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
                                  const char *path_for_err) {
-    if (cl->class_count >= cl->class_cap) {
-        int cap = cl->class_cap ? cl->class_cap * 2 : 8;
-        LoadedClass *tmp = realloc(cl->classes, (size_t)cap * sizeof(*tmp));
-        if (!tmp) {
-            free(data);
-            fprintf(stderr, "loader: out of memory\n");
-            return NULL;
-        }
-        cl->classes = tmp;
-        cl->class_cap = cap;
+    LoadedClass *lc = loader_new_class(cl);
+    if (!lc) {
+        free(data);
+        fprintf(stderr, "loader: out of memory\n");
+        return NULL;
     }
-    LoadedClass *lc = &cl->classes[cl->class_count];
-    memset(lc, 0, sizeof(*lc));
     lc->bytes = data;
     if (cf_read(data, len, &lc->cf) != 0) {
         fprintf(stderr, "loader: invalid class file: %s\n",
                 path_for_err ? path_for_err : "<unknown>");
+        cl->class_count--;
         free(data);
+        free(lc);
         return NULL;
     }
     const char *real = cf_class_name(&lc->cf);
@@ -345,7 +396,9 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
         fprintf(stderr, "loader: missing this_class in %s\n",
                 path_for_err ? path_for_err : "<unknown>");
         cf_free(&lc->cf);
+        cl->class_count--;
         free(data);
+        free(lc);
         return NULL;
     }
     /* App 不得定义引导类（即使用户 cl_load_file 指过去） */
@@ -353,24 +406,29 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
         fprintf(stderr, "loader: bootstrap class '%s' must be defined by Bootstrap\n",
                 real);
         cf_free(&lc->cf);
+        cl->class_count--;
         free(data);
+        free(lc);
         return NULL;
     }
     /* 已按真实类名缓存则复用而丢弃本次读入 */
     LoadedClass *hit = cl_find(cl, real);
     if (hit) {
         cf_free(&lc->cf);
+        cl->class_count--;
         free(data);
+        free(lc);
         return hit;
     }
     lc->name = dup_str(real);
     if (!lc->name) {
         cf_free(&lc->cf);
+        cl->class_count--;
         free(data);
+        free(lc);
         fprintf(stderr, "loader: out of memory\n");
         return NULL;
     }
-    cl->class_count++;
     return lc;
 }
 

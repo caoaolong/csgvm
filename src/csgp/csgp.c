@@ -400,7 +400,13 @@ static void print_cp(const ClassFile *cf) {
                        cf_utf8(cf, e->u.class_ref.name_index));
                 break;
             case 7: case 16: case 19: case 20:
-                printf("    #%-2u tag=%u name=#%u\n", i, e->tag, e->u.class_ref.name_index);
+                if (e->tag == 16) {
+                    printf("    #%-2u MethodType %s\n", i,
+                           cf_utf8(cf, e->u.class_ref.name_index));
+                } else {
+                    printf("    #%-2u tag=%u name=#%u\n", i, e->tag,
+                           e->u.class_ref.name_index);
+                }
                 break;
             case 9: case 10: case 11: case 12: case 17: case 18:
                 printf("    #%-2u tag=%u #%u,#%u\n", i, e->tag,
@@ -456,6 +462,17 @@ static void print_bootstraps(const ClassFile *cf) {
                 printf("      arg %u: Integer %d\n", a,
                        (int32_t)(((uint32_t)cf->cp[idx].u.integer.hi << 16) |
                                  cf->cp[idx].u.integer.lo));
+            } else if (idx > 0 && idx < cf->cp_count && cf->cp[idx].tag == 16) {
+                printf("      arg %u: MethodType %s\n", a,
+                       cf_utf8(cf, cf->cp[idx].u.class_ref.name_index));
+            } else if (idx > 0 && idx < cf->cp_count && cf->cp[idx].tag == 15) {
+                uint8_t k = 0;
+                uint16_t r = 0;
+                if (cf_method_handle(cf, idx, &k, &r) == 0) {
+                    printf("      arg %u: MethodHandle kind=%u ref=#%u\n", a, k, r);
+                } else {
+                    printf("      arg %u: #%u\n", a, idx);
+                }
             } else {
                 printf("      arg %u: #%u\n", a, idx);
             }

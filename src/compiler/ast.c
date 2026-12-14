@@ -52,6 +52,32 @@ static void free_expr(AstExpr *e) {
         case AST_EX_CAST:
             free(e->u.typeop.type_name);
             break;
+        case AST_EX_LAMBDA: {
+            for (int i = 0; i < e->u.lambda.param_count; i++) {
+                free(e->u.lambda.param_names[i]);
+            }
+            free(e->u.lambda.param_names);
+            free(e->u.lambda.param_types);
+            free(e->u.lambda.body_items);
+            free(e->u.lambda.sam_name);
+            free(e->u.lambda.sam_desc);
+            for (int i = 0; i < e->u.lambda.cap_count; i++) {
+                free(e->u.lambda.cap_names[i]);
+            }
+            free(e->u.lambda.cap_names);
+            free(e->u.lambda.cap_types);
+            free(e->u.lambda.impl_name);
+            break;
+        }
+        case AST_EX_METHOD_REF:
+            free(e->u.method_ref.type_name);
+            free(e->u.method_ref.name);
+            free(e->u.method_ref.sam_name);
+            free(e->u.method_ref.sam_desc);
+            free(e->u.method_ref.impl_owner);
+            free(e->u.method_ref.impl_name);
+            free(e->u.method_ref.impl_desc);
+            break;
         default:
             break;
     }

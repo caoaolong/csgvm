@@ -109,6 +109,12 @@ static uint16_t cp_invoke_dynamic(CpItem *cp, int *n, uint16_t bsm, uint16_t nat
     return cp_add(cp, n, 18, bsm, nat, NULL);
 }
 
+/* CONSTANT_MethodType(16)：唯一的 u2 是方法描述符的 Utf8 下标 */
+static uint16_t cp_method_type(CpItem *cp, int *n, const char *desc) {
+    uint16_t di = cp_utf8(cp, n, desc);
+    return cp_add(cp, n, 16, di, 0, NULL);
+}
+
 static const char *type_descriptor(IrType type, const char *class_name) {
     switch (type) {
         case TY_INT: return "I";
@@ -398,6 +404,13 @@ typedef struct {
 #define BSM_CONCAT_DESC                                                        \
     "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;"               \
     "Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)"      \
+    "Ljava/lang/invoke/CallSite;"
+
+/* LambdaMetafactory.metafactory 的固定签名 */
+#define BSM_LAMBDA_DESC                                                        \
+    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;"               \
+    "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;"               \
+    "Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)"            \
     "Ljava/lang/invoke/CallSite;"
 
 static void push_int_cb(void *ctx, int32_t value, Buffer *code) {
@@ -726,6 +739,45 @@ static void invoke_dynamic_concat_cb(void *ctx, Buffer *code, const char *desc,
     buf_u1(code, 0);
 }
 
+/* lambda / 方法引用 → invokedynamic + LambdaMetafactory.metafactory */
+static void invoke_dynamic_lambda_cb(void *ctx, Buffer *code, const char *iface,
+                                     const char *sam_name, const char *sam_desc,
+                                     const char *indy_desc, const char *impl_owner,
+                                     const char *impl_name, const char *impl_desc,
+                                     int ref_kind, int impl_owner_iface) {
+    CgCtx *c = ctx;
+    if (!iface || !sam_name || !sam_desc || !indy_desc || !impl_owner ||
+        !impl_name || !impl_desc || ref_kind < 1 || ref_kind > 9) {
+        fprintf(stderr, "csgc: invalid lambda call site\n");
+        return;
+    }
+    uint16_t bsm_ref = cp_methodref(c->cp, c->n, "java/lang/invoke/LambdaMetafactory",
+                                    "metafactory", BSM_LAMBDA_DESC);
+    uint16_t bsm_handle = cp_method_handle(c->cp, c->n, 6 /* REF_invokeStatic */,
+                                           bsm_ref);
+    uint16_t sam_type = cp_method_type(c->cp, c->n, sam_desc);
+    uint16_t inst_type = cp_method_type(c->cp, c->n, sam_desc);
+    uint16_t impl_ref = (ref_kind == 9 || impl_owner_iface)
+                            ? cp_ifacemethodref(c->cp, c->n, impl_owner, impl_name,
+                                                impl_desc)
+                            : cp_methodref(c->cp, c->n, impl_owner, impl_name,
+                                           impl_desc);
+    uint16_t impl_handle = cp_method_handle(c->cp, c->n, (uint8_t)ref_kind, impl_ref);
+    uint16_t extra[2] = { impl_handle, inst_type };
+    uint16_t bsm = add_bootstrap(c, bsm_handle, sam_type, extra, 2);
+    uint16_t nat = cp_nat(c->cp, c->n, sam_name, indy_desc);
+    uint16_t indy = cp_invoke_dynamic(c->cp, c->n, bsm, nat);
+    if (!bsm_ref || !bsm_handle || !sam_type || !inst_type || !impl_ref ||
+        !impl_handle || !nat || !indy) {
+        fprintf(stderr, "csgc: constant pool overflow\n");
+        return;
+    }
+    buf_u1(code, 0xba);
+    buf_u2(code, indy);
+    buf_u1(code, 0);
+    buf_u1(code, 0);
+}
+
 /* AstAccess/IrAccess → class 文件的 access_flags 位 */
 static uint16_t access_bits(int access) {
     switch (access) {
@@ -840,6 +892,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     env.getfield = getfield_cb;
     env.putfield = putfield_cb;
     env.invoke_dynamic_concat = invoke_dynamic_concat_cb;
+    env.invoke_dynamic_lambda = invoke_dynamic_lambda_cb;
     env.checkcast = checkcast_cb;
     env.instanceof_cls = instanceof_cb;
     env.class_cp_index = class_cp_index_cb;

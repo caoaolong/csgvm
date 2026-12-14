@@ -190,6 +190,8 @@ typedef enum {
     AST_EX_FLOAT,         /* float 字面量（带 f/F 后缀） */
     AST_EX_DOUBLE,        /* double 字面量（裸小数或 d/D） */
     AST_EX_STRING,
+    AST_EX_LAMBDA,        /* (params) -> expr / { ... }：目标类型由上下文给出 */
+    AST_EX_METHOD_REF,    /* Type::m / expr::m / Type::new */
     AST_EX_NAME,          /* 标识符，尚未绑定 slot */
     AST_EX_BIN,
     AST_EX_NEG,
@@ -212,6 +214,7 @@ typedef enum {
 } AstExprKind;
 
 typedef struct AstExpr AstExpr;
+typedef struct AstStmt AstStmt;
 struct AstExpr {
     AstExprKind kind;
     int line;
@@ -270,6 +273,39 @@ struct AstExpr {
             char *decl_owner; /* sema 解析出的字段声明类 */
             int is_static;    /* 1=Type.NAME 形式的静态字段访问 */
         } field;              /* AST_EX_FIELD */
+        struct {
+            char **param_names;   /* lambda 形参名 */
+            AstTypeRef *param_types; /* 显式类型；未写时为 AST_TY_VOID，由目标类型推断 */
+            int param_count;
+            AstStmt *body_items;  /* lambda 体语句（表达式体已改写成 return） */
+            int body_count;
+            AstTypeRef iface;     /* 目标函数式接口（sema 填写） */
+            char *sam_name;       /* 唯一抽象方法名（sema 填写） */
+            char *sam_desc;       /* 唯一抽象方法描述符（sema 填写） */
+            AstTypeRef ret_type;  /* 唯一抽象方法返回类型（sema 填写） */
+            char **cap_names;     /* 捕获的局部变量名；"this" 表示外围实例 */
+            AstTypeRef *cap_types;
+            int cap_count;
+            int cap_cap;
+            char *impl_name;      /* lower 生成的合成方法名 */
+            int impl_owner_iface; /* 1=合成方法属于接口（InterfaceMethodref） */
+        } lambda;
+        struct {
+            int is_type;          /* 1=Type::m，0=expr::m */
+            char *type_name;      /* is_type 时的源码类型名 */
+            AstExpr *receiver;    /* 非类型限定时的接收者表达式 */
+            char *name;           /* 方法名；构造器引用为 "new" */
+            int is_ctor;
+            AstTypeRef iface;     /* 目标函数式接口 */
+            char *sam_name;
+            char *sam_desc;
+            AstTypeRef sam_ret;
+            char *impl_owner;     /* 目标方法声明类（sema 填写） */
+            char *impl_name;      /* 目标方法名（构造器为 <init>） */
+            char *impl_desc;
+            int ref_kind;         /* JVMS MethodHandle reference_kind */
+            int impl_owner_iface; /* 1=声明方法是接口（InterfaceMethodref） */
+        } method_ref;
         char *iface_super;    /* AST_EX_IFACE_SUPER：I.super 里的接口名 I */
     } u;
 };
@@ -294,12 +330,10 @@ typedef enum {
     AST_ST_SYNC    /* synchronized (expr) block：expr + then_block */
 } AstStmtKind;
 
-typedef struct AstStmt AstStmt;
 typedef struct {
     AstStmt *items;
     int count;
 } AstBlock;
-
 typedef struct {
     char *type_name;  /* catch 类型简单名 */
     char *var_name;   /* 绑定变量 */

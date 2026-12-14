@@ -11,6 +11,9 @@ typedef struct {
     int mark_count;
     int mark_cap;
     int failed;
+    IrProgram *program;   /* 用于追加 lambda 合成方法 */
+    int method_cap;
+    int lambda_counter;
 } Lower;
 
 static IrExpr *lower_expr(Lower *L, const AstExpr *e);
@@ -349,6 +352,189 @@ static int block_append(IrBlock *b, const IrStmt *s) {
     return 0;
 }
 
+/* 由若干源码类型拼一个方法描述符：(captures... + params...)ret */
+static char *desc_from_types(AstTypeRef *types, int count, AstTypeRef ret) {
+    char buf[1024];
+    size_t at = 0;
+    buf[at++] = '(';
+    for (int i = 0; i < count; i++) {
+        char one[128];
+        const char *d = desc_of(types[i], one, sizeof(one));
+        size_t n = strlen(d);
+        if (at + n + 8 >= sizeof(buf)) return NULL;
+        memcpy(buf + at, d, n);
+        at += n;
+    }
+    buf[at++] = ')';
+    char one[128];
+    const char *d = desc_of(ret, one, sizeof(one));
+    size_t n = strlen(d);
+    if (at + n + 1 >= sizeof(buf)) return NULL;
+    memcpy(buf + at, d, n);
+    at += n;
+    buf[at] = 0;
+    return dup_text(buf);
+}
+
+/* 为 lambda 体生成同类的 private static 合成方法：
+   参数依次是捕获值 + 函数式接口形参；返回类型即 SAM 返回类型。 */
+static IrMethod *lower_lambda_method(Lower *L, const AstExpr *lam) {
+    if (!L->program || L->program->method_count >= L->method_cap) {
+        fail_at(L, lam->line, lam->col, "too many lambda expressions in one class");
+        return NULL;
+    }
+    char namebuf[64];
+    snprintf(namebuf, sizeof(namebuf), "lambda$%d", L->lambda_counter++);
+    IrMethod *m = &L->program->methods[L->program->method_count++];
+    memset(m, 0, sizeof(*m));
+    m->name = dup_text(namebuf);
+    m->line = lam->line;
+    m->col = lam->col;
+    m->return_type = map_type(lam->u.lambda.ret_type);
+    m->is_static = 1;
+    m->access = (L->program && L->program->is_interface) ? IR_ACCESS_PUBLIC
+                                                         : IR_ACCESS_PRIVATE;
+    if (!m->name) {
+        fail_at(L, lam->line, lam->col, "out of memory");
+        return NULL;
+    }
+
+    int cap_n = lam->u.lambda.cap_count;
+    int par_n = lam->u.lambda.param_count;
+    int total = cap_n + par_n;
+    AstTypeRef *all_types = NULL;
+    if (total > 0) {
+        all_types = calloc((size_t)total, sizeof(*all_types));
+        if (!all_types) {
+            fail_at(L, lam->line, lam->col, "out of memory");
+            return NULL;
+        }
+    }
+    for (int i = 0; i < cap_n; i++) all_types[i] = lam->u.lambda.cap_types[i];
+    for (int i = 0; i < par_n; i++) all_types[cap_n + i] = lam->u.lambda.param_types[i];
+    m->desc = desc_from_types(all_types, total, lam->u.lambda.ret_type);
+    free(all_types);
+    if (!m->desc) {
+        fail_at(L, lam->line, lam->col, "lambda descriptor too long");
+        return NULL;
+    }
+
+    if (total > 0) {
+        m->params = calloc((size_t)total, sizeof(IrParam));
+        if (!m->params) {
+            fail_at(L, lam->line, lam->col, "out of memory");
+            return NULL;
+        }
+    }
+    for (int i = 0; i < cap_n; i++) {
+        m->params[m->param_count].name = dup_text(lam->u.lambda.cap_names[i]);
+        m->params[m->param_count].type = map_type(lam->u.lambda.cap_types[i]);
+        m->params[m->param_count].type_cls = dup_type_cls(lam->u.lambda.cap_types[i]);
+        if (!m->params[m->param_count].name) {
+            fail_at(L, lam->line, lam->col, "out of memory");
+            return NULL;
+        }
+        m->param_count++;
+    }
+    for (int i = 0; i < par_n; i++) {
+        m->params[m->param_count].name = dup_text(lam->u.lambda.param_names[i]);
+        m->params[m->param_count].type = map_type(lam->u.lambda.param_types[i]);
+        m->params[m->param_count].type_cls = dup_type_cls(lam->u.lambda.param_types[i]);
+        if (!m->params[m->param_count].name) {
+            fail_at(L, lam->line, lam->col, "out of memory");
+            return NULL;
+        }
+        m->param_count++;
+    }
+
+    /* 建局部变量表：base=0；参数槽由 locals_add_cls 顺序分配 */
+    int slots = 0;
+    for (int i = 0; i < m->param_count; i++) slots += ir_type_slots(m->params[i].type);
+    m->locals.base = 0;
+    m->locals.count = 0;
+    m->locals.max_count = 0;
+    m->locals.cap = slots > 0 ? slots : 1;
+    m->locals.names = calloc((size_t)m->locals.cap, sizeof(char *));
+    m->locals.types = calloc((size_t)m->locals.cap, sizeof(IrType));
+    m->locals.type_cls = calloc((size_t)m->locals.cap, sizeof(char *));
+    if (!m->locals.names || !m->locals.types || !m->locals.type_cls) {
+        fail_at(L, lam->line, lam->col, "out of memory");
+        return NULL;
+    }
+
+    IrMethod *saved_method = L->method;
+    int saved_marks = L->mark_count;
+    L->method = m;
+    L->mark_count = 0;
+    for (int i = 0; i < m->param_count; i++) {
+        if (locals_add_cls(L, m->params[i].name, m->params[i].type,
+                           m->params[i].type_cls, lam->line, lam->col) < 0) {
+            L->method = saved_method;
+            L->mark_count = saved_marks;
+            return NULL;
+        }
+    }
+
+    AstBlock body;
+    body.items = lam->u.lambda.body_items;
+    body.count = lam->u.lambda.body_count;
+    IrBlock lowered = {0};
+    if (lower_block(L, &body, &lowered, 1) != 0) {
+        free(lowered.items);
+        L->method = saved_method;
+        L->mark_count = saved_marks;
+        return NULL;
+    }
+    m->stmts = lowered.items;
+    m->stmt_count = lowered.count;
+    L->method = saved_method;
+    L->mark_count = saved_marks;
+    return m;
+}
+
+/* 捕获值在「lambda 出现的位置」求值，必须用当前方法的局部变量表。 */
+static int collect_lambda_captures(Lower *L, const AstExpr *lam, IrExpr ***out,
+                                   int *count) {
+    *out = NULL;
+    *count = 0;
+    int n = lam->u.lambda.cap_count;
+    if (n <= 0) return 0;
+    IrExpr **caps = calloc((size_t)n, sizeof(*caps));
+    if (!caps) {
+        fail_at(L, lam->line, lam->col, "out of memory");
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        const char *name = lam->u.lambda.cap_names[i];
+        int slot = locals_find(&L->method->locals, name);
+        if (slot < 0 && strcmp(name, "this") == 0) {
+            slot = L->method->locals.base;
+        }
+        if (slot < 0) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "internal error: unresolved capture '%s'", name);
+            fail_at(L, lam->line, lam->col, msg);
+            free(caps);
+            return -1;
+        }
+        IrExpr *c = new_ir(EX_LOCAL);
+        if (!c) {
+            fail_at(L, lam->line, lam->col, "out of memory");
+            free(caps);
+            return -1;
+        }
+        c->u.slot = slot;
+        int idx = slot - L->method->locals.base;
+        c->local_type = (idx >= 0 && idx < L->method->locals.count)
+                            ? L->method->locals.types[idx]
+                            : map_type(lam->u.lambda.cap_types[i]);
+        caps[i] = c;
+    }
+    *out = caps;
+    *count = n;
+    return 0;
+}
+
 static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
     if (!e || L->failed) return NULL;
     switch (e->kind) {
@@ -433,6 +619,112 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->local_type = (idx >= 0 && idx < L->method->locals.count)
                                 ? L->method->locals.types[idx]
                                 : map_type(e->ty);
+            return n;
+        }
+        case AST_EX_LAMBDA: {
+            IrExpr **caps = NULL;
+            int cap_n = 0;
+            if (collect_lambda_captures(L, e, &caps, &cap_n) != 0) return NULL;
+            IrMethod *m = lower_lambda_method(L, e);
+            if (!m) {
+                free(caps);
+                return NULL;
+            }
+            IrExpr *n = new_ir(EX_LAMBDA);
+            if (!n) {
+                fail_at(L, e->line, e->col, "out of memory");
+                free(caps);
+                return NULL;
+            }
+            n->u.lambda.iface = e->u.lambda.iface.cls
+                                    ? dup_text(e->u.lambda.iface.cls) : NULL;
+            n->u.lambda.sam_name = e->u.lambda.sam_name
+                                       ? dup_text(e->u.lambda.sam_name) : NULL;
+            n->u.lambda.sam_desc = e->u.lambda.sam_desc
+                                       ? dup_text(e->u.lambda.sam_desc) : NULL;
+            n->u.lambda.impl_owner = dup_text(L->program->class_name);
+            n->u.lambda.impl_name = dup_text(m->name);
+            n->u.lambda.impl_desc = dup_text(m->desc);
+            n->u.lambda.ref_kind = 6; /* REF_invokeStatic */
+            n->u.lambda.impl_owner_iface = e->u.lambda.impl_owner_iface;
+            n->u.lambda.captures = caps;
+            n->u.lambda.capture_count = cap_n;
+            if (cap_n > 0) {
+                n->u.lambda.cap_descs = calloc((size_t)cap_n, sizeof(char *));
+                if (!n->u.lambda.cap_descs) {
+                    fail_at(L, e->line, e->col, "out of memory");
+                    return NULL;
+                }
+                for (int i = 0; i < cap_n; i++) {
+                    char dbuf[128];
+                    n->u.lambda.cap_descs[i] =
+                        dup_text(desc_of(e->u.lambda.cap_types[i], dbuf, sizeof(dbuf)));
+                    if (!n->u.lambda.cap_descs[i]) {
+                        fail_at(L, e->line, e->col, "out of memory");
+                        return NULL;
+                    }
+                }
+            }
+            if (!n->u.lambda.iface || !n->u.lambda.sam_name ||
+                !n->u.lambda.sam_desc || !n->u.lambda.impl_owner ||
+                !n->u.lambda.impl_name || !n->u.lambda.impl_desc) {
+                fail_at(L, e->line, e->col, "out of memory");
+                return NULL;
+            }
+            return n;
+        }
+        case AST_EX_METHOD_REF: {
+            IrExpr *recv = NULL;
+            if (e->u.method_ref.receiver) {
+                recv = lower_expr(L, e->u.method_ref.receiver);
+                if (!recv) return NULL;
+            }
+            IrExpr *n = new_ir(EX_LAMBDA);
+            if (!n) {
+                fail_at(L, e->line, e->col, "out of memory");
+                return NULL;
+            }
+            n->u.lambda.iface = e->u.method_ref.iface.cls
+                                    ? dup_text(e->u.method_ref.iface.cls) : NULL;
+            n->u.lambda.sam_name = e->u.method_ref.sam_name
+                                       ? dup_text(e->u.method_ref.sam_name) : NULL;
+            n->u.lambda.sam_desc = e->u.method_ref.sam_desc
+                                       ? dup_text(e->u.method_ref.sam_desc) : NULL;
+            n->u.lambda.impl_owner = e->u.method_ref.impl_owner
+                                         ? dup_text(e->u.method_ref.impl_owner) : NULL;
+            n->u.lambda.impl_name = e->u.method_ref.impl_name
+                                        ? dup_text(e->u.method_ref.impl_name) : NULL;
+            n->u.lambda.impl_desc = e->u.method_ref.impl_desc
+                                        ? dup_text(e->u.method_ref.impl_desc) : NULL;
+            n->u.lambda.ref_kind = e->u.method_ref.ref_kind;
+            n->u.lambda.impl_owner_iface = e->u.method_ref.impl_owner_iface;
+            if (recv) {
+                n->u.lambda.captures = calloc(1, sizeof(IrExpr *));
+                if (!n->u.lambda.captures) {
+                    fail_at(L, e->line, e->col, "out of memory");
+                    return NULL;
+                }
+                n->u.lambda.captures[0] = recv;
+                n->u.lambda.capture_count = 1;
+                n->u.lambda.cap_descs = calloc(1, sizeof(char *));
+                if (!n->u.lambda.cap_descs) {
+                    fail_at(L, e->line, e->col, "out of memory");
+                    return NULL;
+                }
+                char dbuf[128];
+                n->u.lambda.cap_descs[0] =
+                    dup_text(desc_of(e->u.method_ref.receiver->ty, dbuf, sizeof(dbuf)));
+                if (!n->u.lambda.cap_descs[0]) {
+                    fail_at(L, e->line, e->col, "out of memory");
+                    return NULL;
+                }
+            }
+            if (!n->u.lambda.iface || !n->u.lambda.sam_name ||
+                !n->u.lambda.sam_desc || !n->u.lambda.impl_owner ||
+                !n->u.lambda.impl_name || !n->u.lambda.impl_desc) {
+                fail_at(L, e->line, e->col, "out of memory");
+                return NULL;
+            }
             return n;
         }
         case AST_EX_NEG: {
@@ -1410,7 +1702,8 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
         if (ast->fields[i].init && ast->fields[i].is_static) clinit_needed = 1;
     }
     int extra_methods = clinit_needed ? 1 : 0;
-    int method_cap = ast->method_count + extra_methods;
+    /* lambda 体会追加 private static 合成方法；一次编译单元里最多 256 个 */
+    int method_cap = ast->method_count + extra_methods + 256;
     if (method_cap > 0) {
         out->methods = calloc((size_t)method_cap, sizeof(IrMethod));
         if (!out->methods) {
@@ -1418,6 +1711,9 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
             return -1;
         }
     }
+    L.program = out;
+    L.method_cap = method_cap;
+    L.lambda_counter = 0;
 
     if (clinit_needed) {
         IrMethod *cm = &out->methods[out->method_count++];
@@ -1465,13 +1761,13 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
     }
 
     for (int i = 0; i < ast->method_count; i++) {
-        if (lower_method(&L, ast, &ast->methods[i],
-                         &out->methods[out->method_count]) != 0) {
+        /* 先占住槽位：lower_method 内部可能为 lambda 追加合成方法，
+           不能让它们覆盖当前方法 */
+        IrMethod *slot = &out->methods[out->method_count++];
+        if (lower_method(&L, ast, &ast->methods[i], slot) != 0) {
             free(L.marks);
-            out->method_count++;
             return -1;
         }
-        out->method_count++;
     }
 
     free(L.marks);

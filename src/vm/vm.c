@@ -413,10 +413,12 @@ struct CsgCallSite {
     uint16_t recipe_len;
     const char *kconst[INDY_MAX_CONSTS]; /* recipe 里 \u0002 对应的常量 */
     uint8_t kconst_count;
+    LoadedClass *lambda_class;     /* INDY_KIND_LAMBDA：运行时合成的代理类 */
+    uint8_t lambda_bound_receiver; /* 绑定方法引用：创建时检查接收者非 null */
 };
 
 enum { INDY_LINK_NONE = 0, INDY_LINK_OK = 1, INDY_LINK_BAD = 2 };
-enum { INDY_KIND_CONCAT_CONST = 1, INDY_KIND_CONCAT = 2 };
+enum { INDY_KIND_CONCAT_CONST = 1, INDY_KIND_CONCAT = 2, INDY_KIND_LAMBDA = 3 };
 
 /* 分配一个由堆对象拥有的字符串（拼接结果每次都是新对象） */
 static int heap_new_string(Vm *vm, const char *text, size_t len) {
@@ -579,8 +581,435 @@ static int link_concat(ClassFile *cf, struct CsgCallSite *cs, const char *desc,
     return 0;
 }
 
+/* ---------------- LambdaMetafactory：运行时合成代理类 ---------------- */
+
+static int find_field_index(const ClassFile *cf, const char *name);
+static int instance_slot_index(const ClassFile *cf, int field_index);
+static int instance_base(Vm *vm, LoadedClass *lc);
+static int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc);
+static int desc_arg_slots(const char *d);
+static int desc_is_wide(const char *desc);
+static int desc_slot_width(const char *desc);
+static Value vm_alloc_exception(Vm *vm, const char *class_name);
+static int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc);
+
+/* 动态追加常量池项（合成类不会写回磁盘，只需让 VM 自己能解析） */
+static void syn_cp_ensure(ClassFile *cf) {
+    if (cf->cp_count == 0) {
+        cf->cp = calloc(1, sizeof(CpEntry));
+        if (cf->cp) cf->cp_count = 1;
+    }
+}
+
+static uint16_t syn_cp_add(ClassFile *cf, uint8_t tag, uint16_t a, uint16_t b,
+                           const char *utf8) {
+    syn_cp_ensure(cf);
+    if (!cf->cp) return 0;
+    CpEntry *tmp = realloc(cf->cp, (size_t)(cf->cp_count + 1) * sizeof(CpEntry));
+    if (!tmp) return 0;
+    cf->cp = tmp;
+    CpEntry *e = &cf->cp[cf->cp_count];
+    memset(e, 0, sizeof(*e));
+    e->tag = tag;
+    if (tag == 1) {
+        size_t n = strlen(utf8 ? utf8 : "");
+        e->u.utf8.bytes = malloc(n + 1);
+        if (!e->u.utf8.bytes) return 0;
+        memcpy(e->u.utf8.bytes, utf8 ? utf8 : "", n + 1);
+        e->u.utf8.len = (uint16_t)n;
+    } else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) {
+        e->u.class_ref.name_index = a;
+    } else if (tag == 15) {
+        e->u.handle.ref_kind = (uint8_t)a;
+        e->u.handle.ref_index = b;
+    } else {
+        e->u.ref.class_index = a;
+        e->u.ref.name_and_type_index = b;
+    }
+    return cf->cp_count++;
+}
+
+static uint16_t syn_cp_utf8(ClassFile *cf, const char *s) {
+    return syn_cp_add(cf, 1, 0, 0, s);
+}
+
+static uint16_t syn_cp_class(ClassFile *cf, const char *name) {
+    uint16_t ni = syn_cp_utf8(cf, name);
+    return syn_cp_add(cf, 7, ni, 0, NULL);
+}
+
+static uint16_t syn_cp_nat(ClassFile *cf, const char *name, const char *desc) {
+    uint16_t ni = syn_cp_utf8(cf, name);
+    uint16_t di = syn_cp_utf8(cf, desc);
+    return syn_cp_add(cf, 12, ni, di, NULL);
+}
+
+static uint16_t syn_cp_ref(ClassFile *cf, uint8_t tag, const char *cls,
+                           const char *name, const char *desc) {
+    uint16_t ci = syn_cp_class(cf, cls);
+    uint16_t ni = syn_cp_nat(cf, name, desc);
+    return syn_cp_add(cf, tag, ci, ni, NULL);
+}
+
+/* 字段/方法描述符里的一个类型 → 下一个类型的位置 */
+static const char *desc_type_end(const char *p) {
+    if (!p || !*p) return p;
+    while (*p == '[') p++;
+    if (*p == 'L') {
+        while (*p && *p != ';') p++;
+        if (*p == ';') p++;
+        return p;
+    }
+    return p + 1;
+}
+
+static int parse_factory_desc(const char *desc, char *kinds, int cap) {
+    if (!desc || desc[0] != '(') return -1;
+    const char *p = desc + 1;
+    int n = 0;
+    while (*p && *p != ')') {
+        if (n >= cap) return -1;
+        kinds[n++] = *p;
+        p = desc_type_end(p);
+    }
+    return *p == ')' ? n : -1;
+}
+
+static uint8_t desc_load_opcode(const char *p) {
+    if (*p == 'J') return 0x16;
+    if (*p == 'F') return 0x17;
+    if (*p == 'D') return 0x18;
+    if (*p == 'L' || *p == '[') return 0x19;
+    return 0x15;
+}
+
+/* 生成 lambda 代理类：实现 iface，SAM 方法把捕获字段 + 参数转发给 impl。 */
+static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
+                                       const char *sam_name, const char *sam_desc,
+                                       const char *factory_desc,
+                                       const char *impl_owner, const char *impl_name,
+                                       const char *impl_desc, uint8_t ref_kind,
+                                       int impl_owner_iface) {
+    static int lambda_seq;
+    if (!vm || !vm->loader || !iface || !sam_name || !sam_desc || !factory_desc ||
+        !impl_owner || !impl_name || !impl_desc) {
+        return NULL;
+    }
+    char cname[64];
+    for (int attempt = 0; attempt < 100000; attempt++) {
+        snprintf(cname, sizeof(cname), "$$Lambda$%d", lambda_seq++);
+        if (!cl_find_any(vm->loader, cname)) break;
+    }
+
+    ClassFile cf;
+    memset(&cf, 0, sizeof(cf));
+    uint16_t this_cls = syn_cp_class(&cf, cname);
+    uint16_t super_cls = syn_cp_class(&cf, "java/lang/Object");
+    uint16_t iface_cls = syn_cp_class(&cf, iface);
+    if (!this_cls || !super_cls || !iface_cls) {
+        cf_free(&cf);
+        return NULL;
+    }
+    cf.access_flags = 0x0021; /* public super */
+    cf.this_class = this_cls;
+    cf.super_class = super_cls;
+    cf.interfaces_count = 1;
+    cf.interfaces = calloc(1, sizeof(uint16_t));
+    if (!cf.interfaces) { cf_free(&cf); return NULL; }
+    cf.interfaces[0] = iface_cls;
+
+    /* 捕获参数 → 私有字段 arg$0.. */
+    const char *caps[64];
+    const char *cape[64];
+    int cap_n = 0;
+    const char *p = factory_desc + 1;
+    while (*p && *p != ')') {
+        if (cap_n >= 64) {
+            fprintf(stderr, "csgv: too many lambda captures\n");
+            cf_free(&cf);
+            return NULL;
+        }
+        caps[cap_n] = p;
+        cape[cap_n] = desc_type_end(p);
+        cap_n++;
+        p = cape[cap_n - 1];
+    }
+    cf.fields_count = (uint16_t)cap_n;
+    if (cap_n > 0) {
+        cf.fields = calloc((size_t)cap_n, sizeof(FieldInfo));
+        if (!cf.fields) { cf_free(&cf); return NULL; }
+    }
+    for (int i = 0; i < cap_n; i++) {
+        char fname[32];
+        snprintf(fname, sizeof(fname), "arg$%d", i);
+        size_t dlen = (size_t)(cape[i] - caps[i]);
+        char dbuf[256];
+        if (dlen >= sizeof(dbuf)) {
+            fprintf(stderr, "csgv: lambda capture descriptor too long\n");
+            cf_free(&cf);
+            return NULL;
+        }
+        memcpy(dbuf, caps[i], dlen);
+        dbuf[dlen] = 0;
+        cf.fields[i].access_flags = 0x0012; /* private final */
+        cf.fields[i].name_index = syn_cp_utf8(&cf, fname);
+        cf.fields[i].desc_index = syn_cp_utf8(&cf, dbuf);
+        if (!cf.fields[i].name_index || !cf.fields[i].desc_index) {
+            cf_free(&cf);
+            return NULL;
+        }
+    }
+
+    /* SAM 方法体 */
+    uint16_t sam_name_i = syn_cp_utf8(&cf, sam_name);
+    uint16_t sam_desc_i = syn_cp_utf8(&cf, sam_desc);
+    Buffer code;
+    buf_init(&code);
+    int stack = 0;
+    int slot = 1;
+
+    if (ref_kind == 8) {
+        uint16_t owner_i = syn_cp_class(&cf, impl_owner);
+        buf_u1(&code, 0xbb); /* new */
+        buf_u2(&code, owner_i);
+        buf_u1(&code, 0x59); /* dup */
+        stack = 2;
+    }
+    for (int i = 0; i < cap_n; i++) {
+        buf_u1(&code, 0x2a); /* aload_0 */
+        char fname[32];
+        snprintf(fname, sizeof(fname), "arg$%d", i);
+        size_t dlen = (size_t)(cape[i] - caps[i]);
+        char dbuf[256];
+        memcpy(dbuf, caps[i], dlen);
+        dbuf[dlen] = 0;
+        uint16_t fr = syn_cp_ref(&cf, 9, cname, fname, dbuf);
+        buf_u1(&code, 0xb4); /* getfield */
+        buf_u2(&code, fr);
+        stack += desc_slot_width(dbuf);
+    }
+    {
+        const char *q = sam_desc + 1;
+        while (*q && *q != ')') {
+            buf_u1(&code, desc_load_opcode(q));
+            buf_u1(&code, (uint8_t)slot);
+            stack += desc_is_wide(q) ? 2 : 1;
+            slot += desc_is_wide(q) ? 2 : 1;
+            q = desc_type_end(q);
+        }
+    }
+
+    uint16_t impl_ref = 0;
+    uint8_t impl_ref_tag = (ref_kind == 9 || (impl_owner_iface &&
+                                              (ref_kind == 6 || ref_kind == 7)))
+                                ? 11
+                                : 10;
+    if (ref_kind == 6) {
+        impl_ref = syn_cp_ref(&cf, impl_ref_tag, impl_owner, impl_name, impl_desc);
+        buf_u1(&code, 0xb8);
+        buf_u2(&code, impl_ref);
+    } else if (ref_kind == 5) {
+        impl_ref = syn_cp_ref(&cf, impl_ref_tag, impl_owner, impl_name, impl_desc);
+        buf_u1(&code, 0xb6);
+        buf_u2(&code, impl_ref);
+    } else if (ref_kind == 7) {
+        impl_ref = syn_cp_ref(&cf, impl_ref_tag, impl_owner, impl_name, impl_desc);
+        buf_u1(&code, 0xb7);
+        buf_u2(&code, impl_ref);
+    } else if (ref_kind == 9) {
+        impl_ref = syn_cp_ref(&cf, 11, impl_owner, impl_name, impl_desc);
+        int count = 1 + desc_arg_slots(impl_desc);
+        if (count > 255) count = 255;
+        buf_u1(&code, 0xb9);
+        buf_u2(&code, impl_ref);
+        buf_u1(&code, (uint8_t)count);
+        buf_u1(&code, 0);
+    } else if (ref_kind == 8) {
+        impl_ref = syn_cp_ref(&cf, 10, impl_owner, "<init>", impl_desc);
+        buf_u1(&code, 0xb7);
+        buf_u2(&code, impl_ref);
+    } else {
+        fprintf(stderr, "csgv: unsupported lambda impl handle kind %u\n", ref_kind);
+        buf_free(&code);
+        cf_free(&cf);
+        return NULL;
+    }
+
+    const char *ret = strchr(sam_desc, ')');
+    ret = ret ? ret + 1 : "V";
+    if (*ret == 'V') buf_u1(&code, 0xb1);
+    else if (*ret == 'J') buf_u1(&code, 0xad);
+    else if (*ret == 'F') buf_u1(&code, 0xae);
+    else if (*ret == 'D') buf_u1(&code, 0xaf);
+    else if (*ret == 'L' || *ret == '[') buf_u1(&code, 0xb0);
+    else buf_u1(&code, 0xac);
+
+    cf.methods_count = 1;
+    cf.methods = calloc(1, sizeof(MethodInfo));
+    if (!cf.methods) {
+        buf_free(&code);
+        cf_free(&cf);
+        return NULL;
+    }
+    MethodInfo *m = &cf.methods[0];
+    m->access_flags = 0x0001; /* public */
+    m->name_index = sam_name_i;
+    m->desc_index = sam_desc_i;
+    m->max_stack = (uint16_t)(stack + 2 > 255 ? 255 : stack + 2);
+    m->max_locals = (uint16_t)(slot > 255 ? 255 : slot);
+    m->code_len = (uint32_t)code.len;
+    m->code = code.data; /* 所有权转移 */
+    code.data = NULL;
+    buf_free(&code);
+
+    LoadedClass *lc = cl_define_synthetic(vm->loader, &cf, cname);
+    if (!lc) {
+        fprintf(stderr, "csgv: failed to define lambda class %s\n", cname);
+        return NULL;
+    }
+    return lc;
+}
+
+static const char *cf_method_type_desc(const ClassFile *cf, uint16_t index) {
+    if (!cf || index == 0 || index >= cf->cp_count) return NULL;
+    const CpEntry *e = &cf->cp[index];
+    if (e->tag != 16) return NULL;
+    return cf_utf8(cf, e->u.class_ref.name_index);
+}
+
+static int link_lambda(Vm *vm, ClassFile *cf, struct CsgCallSite *cs,
+                       const char *name, const char *desc,
+                       const BootstrapMethod *bsm) {
+    if (bsm->arg_count < 3) {
+        fprintf(stderr, "csgv: LambdaMetafactory needs 3 bootstrap arguments\n");
+        return -1;
+    }
+    const char *sam_desc = cf_method_type_desc(cf, bsm->args[0]);
+    const char *inst_desc = cf_method_type_desc(cf, bsm->args[2]);
+    uint8_t impl_kind = 0;
+    uint16_t impl_ref_index = 0;
+    if (!sam_desc || !inst_desc ||
+        cf_method_handle(cf, bsm->args[1], &impl_kind, &impl_ref_index) != 0) {
+        fprintf(stderr, "csgv: LambdaMetafactory bootstrap arguments are malformed\n");
+        return -1;
+    }
+    (void)inst_desc;
+    const char *impl_desc = NULL;
+    const char *impl_name = ref_full(cf, impl_ref_index, &impl_desc);
+    const char *impl_owner = cf_ref_class_name(cf, impl_ref_index);
+    if (!impl_name || !impl_desc || !impl_owner) {
+        fprintf(stderr, "csgv: LambdaMetafactory impl handle is malformed\n");
+        return -1;
+    }
+    const char *ret = strchr(desc, ')');
+    if (!ret || ret[1] != 'L') {
+        fprintf(stderr, "csgv: lambda call site must return an interface\n");
+        return -1;
+    }
+    const char *semi = strchr(ret + 2, ';');
+    if (!semi || semi == ret + 2) {
+        fprintf(stderr, "csgv: bad lambda interface descriptor %s\n", desc);
+        return -1;
+    }
+    char iface[256];
+    size_t n = (size_t)(semi - (ret + 2));
+    if (n >= sizeof(iface)) {
+        fprintf(stderr, "csgv: lambda interface name too long\n");
+        return -1;
+    }
+    memcpy(iface, ret + 2, n);
+    iface[n] = 0;
+
+    int cap_n = parse_factory_desc(desc, cs->arg_kind, INDY_MAX_ARGS);
+    if (cap_n < 0) {
+        fprintf(stderr, "csgv: bad lambda factory descriptor %s\n", desc);
+        return -1;
+    }
+    cs->arg_count = (uint8_t)cap_n;
+    cs->lambda_bound_receiver =
+        (uint8_t)(cap_n > 0 && (impl_kind == 5 || impl_kind == 7 || impl_kind == 9));
+    int impl_owner_iface =
+        (impl_ref_index > 0 && impl_ref_index < cf->cp_count &&
+         cf->cp[impl_ref_index].tag == 11);
+
+    LoadedClass *lc = build_lambda_class(vm, iface, name, sam_desc, desc,
+                                         impl_owner, impl_name, impl_desc,
+                                         impl_kind, impl_owner_iface);
+    if (!lc) return -1;
+    cs->lambda_class = lc;
+    cs->kind = INDY_KIND_LAMBDA;
+    return 0;
+}
+
+/* 分配代理对象并写入捕获值 */
+static int lambda_invoke(Vm *vm, Frame *f, struct CsgCallSite *cs) {
+    Value caps[INDY_MAX_ARGS];
+    int n = cs->arg_count;
+    for (int i = n - 1; i >= 0; i--) {
+        char k = cs->arg_kind[i];
+        if (k == 'J') {
+            int64_t lv;
+            if (pop_long(f, &lv) != 0) return -1;
+            caps[i] = v_long(lv);
+        } else if (k == 'D') {
+            double dv;
+            if (pop_double(f, &dv) != 0) return -1;
+            caps[i] = v_double(dv);
+        } else {
+            if (f->sp < 1) return -1;
+            caps[i] = f->stack[--f->sp];
+        }
+    }
+    LoadedClass *lc = cs->lambda_class;
+    if (!lc) return -1;
+    if (cs->lambda_bound_receiver && n > 0 && caps[0].kind == VAL_NULL) {
+        return throw_exception_at(vm, vm_alloc_exception(vm, "NullPointerException"),
+                                  f->pc);
+    }
+    int h = heap_alloc(vm, OBJ_INSTANCE);
+    if (h < 0) return -1;
+    Obj *o = &vm->heap[h];
+    o->inst_class = lc;
+    if (init_instance_slots(vm, o, lc) != 0) return -1;
+    int base = instance_base(vm, lc);
+    for (int i = 0; i < n; i++) {
+        char fname[32];
+        snprintf(fname, sizeof(fname), "arg$%d", i);
+        int fi = find_field_index(&lc->cf, fname);
+        if (fi < 0) {
+            fprintf(stderr, "csgv: missing lambda capture field %s\n", fname);
+            return -1;
+        }
+        int si = base + instance_slot_index(&lc->cf, fi);
+        if (si < 0 || si >= o->slot_count) return -1;
+        char k = cs->arg_kind[i];
+        if (k == 'J') {
+            o->slots[si].kind = VAL_LONG;
+            o->slots[si].ldata = caps[i].ldata;
+            o->slots[si + 1].kind = VAL_TOP;
+            o->slots[si + 1].data = 0;
+        } else if (k == 'D') {
+            o->slots[si].kind = VAL_DOUBLE;
+            o->slots[si].ddata = caps[i].ddata;
+            o->slots[si + 1].kind = VAL_TOP;
+            o->slots[si + 1].data = 0;
+        } else if (k == 'F') {
+            o->slots[si].kind = VAL_FLOAT;
+            o->slots[si].fdata = caps[i].fdata;
+        } else if (k == 'L' || k == '[') {
+            o->slots[si].kind = caps[i].kind;
+            o->slots[si].data = caps[i].data;
+        } else {
+            o->slots[si].kind = VAL_INT;
+            o->slots[si].data = caps[i].data;
+        }
+    }
+    f->stack[f->sp++] = v_ref(h);
+    return 0;
+}
+
 /* 解析一次并缓存：JPMS 的链接语义是「每个常量池项一次引导调用」 */
-static int indy_link(LoadedClass *lc, uint16_t cp_index,
+static int indy_link(Vm *vm, LoadedClass *lc, uint16_t cp_index,
                      struct CsgCallSite **out) {
     if (!lc) return -1;
     ClassFile *cf = &lc->cf;
@@ -653,8 +1082,14 @@ static int indy_link(LoadedClass *lc, uint16_t cp_index,
         return 0;
     }
     if (strcmp(bowner, "java/lang/invoke/LambdaMetafactory") == 0) {
-        fprintf(stderr, "csgv: lambda via %s.%s is not implemented yet\n", bowner, bname);
-        return -1;
+        if (strcmp(bname, "metafactory") != 0) {
+            fprintf(stderr, "csgv: unsupported LambdaMetafactory method %s\n", bname);
+            return -1;
+        }
+        if (link_lambda(vm, cf, cs, name, desc, bsm) != 0) return -1;
+        cs->state = INDY_LINK_OK;
+        *out = cs;
+        return 0;
     }
     fprintf(stderr, "csgv: unsupported bootstrap method %s.%s (invokedynamic %s)\n",
             bowner, bname, name ? name : "?");
@@ -663,6 +1098,7 @@ static int indy_link(LoadedClass *lc, uint16_t cp_index,
 
 /* 执行已链接的调用点：拼接出 String 并压栈 */
 static int indy_invoke(Vm *vm, Frame *f, struct CsgCallSite *cs) {
+    if (cs->kind == INDY_KIND_LAMBDA) return lambda_invoke(vm, f, cs);
     int argc = cs->arg_count;
     Value argv[INDY_MAX_ARGS];
     for (int i = argc - 1; i >= 0; i--) {
@@ -2875,7 +3311,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 f->pc += 4;
                 struct CsgCallSite *cs = NULL;
-                if (indy_link(f->owner, idx, &cs) != 0) return -1;
+                if (indy_link(vm, f->owner, idx, &cs) != 0) return -1;
                 if (indy_invoke(vm, f, cs) != 0) return -1;
                 break;
             }

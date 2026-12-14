@@ -48,6 +48,21 @@ static void free_expr(IrExpr *e) {
         case EX_CONCAT:
             free(e->u.concat.parts);
             break;
+        case EX_LAMBDA:
+            free(e->u.lambda.iface);
+            free(e->u.lambda.sam_name);
+            free(e->u.lambda.sam_desc);
+            free(e->u.lambda.impl_owner);
+            free(e->u.lambda.impl_name);
+            free(e->u.lambda.impl_desc);
+            free(e->u.lambda.captures);
+            if (e->u.lambda.cap_descs) {
+                for (int i = 0; i < e->u.lambda.capture_count; i++) {
+                    free(e->u.lambda.cap_descs[i]);
+                }
+                free(e->u.lambda.cap_descs);
+            }
+            break;
         case EX_INSTANCEOF:
         case EX_CAST:
             free(e->u.typeop.type_name);

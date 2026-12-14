@@ -45,6 +45,14 @@ typedef struct {
     void (*invoke_dynamic_concat)(void *ctx, Buffer *code, const char *desc,
                                   const char *recipe, int recipe_len,
                                   const char *const *consts, int const_count);
+    /* lambda / 方法引用：invokedynamic 到 LambdaMetafactory.metafactory。
+       indy_desc 是捕获参数 + 返回接口；sam_desc 是函数式接口方法描述符；
+       ref_kind 是 JVMS MethodHandle reference_kind（5/6/7/8/9）。 */
+    void (*invoke_dynamic_lambda)(void *ctx, Buffer *code, const char *iface,
+                                  const char *sam_name, const char *sam_desc,
+                                  const char *indy_desc, const char *impl_owner,
+                                  const char *impl_name, const char *impl_desc,
+                                  int ref_kind, int impl_owner_iface);
     void (*checkcast)(void *ctx, Buffer *code, const char *binary_name);
     void (*instanceof_cls)(void *ctx, Buffer *code, const char *binary_name);
     /* 常量池 CONSTANT_Class，写出异常表 catch_type 时需要 */
