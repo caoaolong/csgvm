@@ -10,9 +10,16 @@
 typedef struct {
     char **names;
     AstTypeRef *types;
+    int *uids;              /* 局部声明唯一编号，用于 effectively final */
     int count;
     int cap;
 } SemaLocals;
+
+/* resolve 期记下的捕获点：方法结束时对照 mutated_uids 做 effectively final 检查 */
+typedef struct {
+    AstExpr *site;          /* lambda 或方法引用节点（定位诊断） */
+    int uid;
+} EfinalCap;
 
 /* 类型表的一项：一个已声明的类型（类或接口）。
    类的 super 指父类，接口的 super 恒为 -1（父接口都记在 ifaces 里），
@@ -61,6 +68,14 @@ typedef struct {
     /* lambda 体的 return 目标类型（覆盖当前方法返回类型） */
     AstTypeRef ret_override;
     int has_ret_override;
+    /* effectively final：当前方法内局部赋值与捕获登记 */
+    int next_local_uid;
+    int *mutated_uids;
+    int mutated_count;
+    int mutated_cap;
+    EfinalCap *efinal_caps;
+    int efinal_count;
+    int efinal_cap;
 } Sema;
 
 static void fail_at(Sema *S, int line, int col, const char *msg) {
@@ -635,6 +650,58 @@ static int lambda_add_capture(AstExpr *lam, const char *name, AstTypeRef type) {
     return 0;
 }
 
+static int uid_is_mutated(const Sema *S, int uid) {
+    for (int i = 0; i < S->mutated_count; i++) {
+        if (S->mutated_uids[i] == uid) return 1;
+    }
+    return 0;
+}
+
+static void note_local_assign(Sema *S, int idx) {
+    if (!S || idx < 0 || idx >= S->locals.count) return;
+    if (S->locals.names[idx] && strcmp(S->locals.names[idx], "this") == 0) return;
+    int uid = S->locals.uids[idx];
+    if (uid_is_mutated(S, uid)) return;
+    if (S->mutated_count >= S->mutated_cap) {
+        int cap = S->mutated_cap ? S->mutated_cap * 2 : 8;
+        int *tmp = realloc(S->mutated_uids, (size_t)cap * sizeof(*tmp));
+        if (!tmp) return;
+        S->mutated_uids = tmp;
+        S->mutated_cap = cap;
+    }
+    S->mutated_uids[S->mutated_count++] = uid;
+}
+
+/* 登记一处对局部的捕获，方法 resolve 结束后再对照赋值做 effectively final。 */
+static void note_efinal_capture(Sema *S, int idx, AstExpr *site) {
+    if (!S || !site || idx < 0 || idx >= S->locals.count) return;
+    if (S->locals.names[idx] && strcmp(S->locals.names[idx], "this") == 0) return;
+    if (S->efinal_count >= S->efinal_cap) {
+        int cap = S->efinal_cap ? S->efinal_cap * 2 : 8;
+        EfinalCap *tmp = realloc(S->efinal_caps, (size_t)cap * sizeof(*tmp));
+        if (!tmp) return;
+        S->efinal_caps = tmp;
+        S->efinal_cap = cap;
+    }
+    S->efinal_caps[S->efinal_count].site = site;
+    S->efinal_caps[S->efinal_count].uid = S->locals.uids[idx];
+    S->efinal_count++;
+}
+
+static int check_efinal_captures(Sema *S) {
+    for (int i = 0; i < S->efinal_count; i++) {
+        EfinalCap *c = &S->efinal_caps[i];
+        if (!uid_is_mutated(S, c->uid)) continue;
+        const char *msg =
+            (c->site && c->site->kind == AST_EX_METHOD_REF)
+                ? "local variables referenced from a method reference must be final or effectively final"
+                : "local variables referenced from a lambda expression must be final or effectively final";
+        fail_at(S, c->site ? c->site->line : 1, c->site ? c->site->col : 1, msg);
+        return -1;
+    }
+    return 0;
+}
+
 /* 名字解析到局部槽 idx 后，把它记进所有「看不到该槽」的外围 lambda。
    idx 属于某一层 lambda 的形参时，更外层不需要捕获它。 */
 static void lambda_note_local(Sema *S, int idx) {
@@ -646,6 +713,7 @@ static void lambda_note_local(Sema *S, int idx) {
             S->failed = 1;
             return;
         }
+        note_efinal_capture(S, idx, S->lambdas[d].node);
     }
 }
 
@@ -676,12 +744,22 @@ static int locals_add(Sema *S, const char *name, AstTypeRef type, int line, int 
         AstTypeRef *types = realloc(l->types, (size_t)cap * sizeof(*types));
         if (!types) { fail_at(S, line, col, "out of memory"); return -1; }
         l->types = types;
+        int *uids = realloc(l->uids, (size_t)cap * sizeof(*uids));
+        if (!uids) { fail_at(S, line, col, "out of memory"); return -1; }
+        l->uids = uids;
         l->cap = cap;
     }
     l->names[l->count] = (char *)name; /* 借用 AST 中的名字，不负责释放 */
     l->types[l->count] = type;
+    l->uids[l->count] = S->next_local_uid++;
     l->count++;
     return l->count - 1;
+}
+
+static void efinal_reset(Sema *S) {
+    S->next_local_uid = 1;
+    S->mutated_count = 0;
+    S->efinal_count = 0;
 }
 
 static void locals_reset(Sema *S) {
@@ -692,11 +770,21 @@ static void locals_reset(Sema *S) {
 static void locals_free(Sema *S) {
     free(S->locals.names);
     free(S->locals.types);
+    free(S->locals.uids);
     free(S->marks);
+    free(S->mutated_uids);
+    free(S->efinal_caps);
     memset(&S->locals, 0, sizeof(S->locals));
     S->marks = NULL;
     S->mark_count = 0;
     S->mark_cap = 0;
+    S->mutated_uids = NULL;
+    S->mutated_count = 0;
+    S->mutated_cap = 0;
+    S->efinal_caps = NULL;
+    S->efinal_count = 0;
+    S->efinal_cap = 0;
+    S->next_local_uid = 0;
     for (int i = 0; i < S->scratch_count; i++) free(S->scratch[i]);
     free(S->scratch);
     S->scratch = NULL;
@@ -1037,6 +1125,70 @@ static int method_same_signature(const AstMethod *a, const AstMethod *b) {
         if (!ty_same(a->params[k].type, b->params[k].type)) return 0;
     }
     return 1;
+}
+
+/* 覆写返回类型：相同，或引用类型协变（子返回可赋给父返回）；void 仅对 void。 */
+static int return_override_ok(const Sema *S, AstTypeRef parent, AstTypeRef child) {
+    if (parent.kind == AST_TY_VOID && child.kind == AST_TY_VOID) return 1;
+    if (parent.kind == AST_TY_VOID || child.kind == AST_TY_VOID) return 0;
+    if (ty_same(parent, child)) return 1;
+    if (is_ref_type(parent) && is_ref_type(child)) {
+        return ty_assignable(S, parent, child);
+    }
+    return 0;
+}
+
+static int check_one_override_return(Sema *S, const AstMethod *child,
+                                     const AstMethod *parent) {
+    if (return_override_ok(S, parent->return_type, child->return_type)) return 0;
+    char msg[192];
+    snprintf(msg, sizeof(msg), "return type %s is not compatible with %s",
+             ty_display(child->return_type), ty_display(parent->return_type));
+    fail_at(S, child->line, child->col, msg);
+    return -1;
+}
+
+/* 沿 from 的接口图查同签名祖先方法的返回类型。 */
+static int check_iface_override_returns(Sema *S, const AstMethod *m, int from,
+                                        int depth) {
+    if (from < 0 || depth > 32) return 0;
+    const ClassInfo *info = &S->classes[from];
+    for (int k = 0; k < info->iface_count; k++) {
+        int ii = info->ifaces[k];
+        const AstClass *iface = S->classes[ii].decl;
+        for (int j = 0; j < iface->method_count; j++) {
+            const AstMethod *om = &iface->methods[j];
+            if (om->is_static) continue;
+            if (!method_same_signature(m, om)) continue;
+            if (check_one_override_return(S, m, om) != 0) return -1;
+        }
+        if (check_iface_override_returns(S, m, ii, depth + 1) != 0) return -1;
+    }
+    return 0;
+}
+
+/* 对类/接口自身每个实例方法，沿超类与父接口检查覆写返回类型兼容性。 */
+static int check_override_returns(Sema *S, int ci) {
+    const AstClass *cl = S->classes[ci].decl;
+    for (int i = 0; i < cl->method_count; i++) {
+        const AstMethod *m = &cl->methods[i];
+        if (m->is_static) continue;
+        if (m->name && m->name[0] == '<') continue; /* <init> */
+        int guard = 0;
+        for (int c = S->classes[ci].super; c >= 0 && guard++ <= S->class_count;
+             c = S->classes[c].super) {
+            const AstClass *sup = S->classes[c].decl;
+            for (int j = 0; j < sup->method_count; j++) {
+                const AstMethod *om = &sup->methods[j];
+                if (om->is_static) continue;
+                if (!method_same_signature(m, om)) continue;
+                if (check_one_override_return(S, m, om) != 0) return -1;
+            }
+            if (check_iface_override_returns(S, m, c, 0) != 0) return -1;
+        }
+        if (check_iface_override_returns(S, m, ci, 0) != 0) return -1;
+    }
+    return 0;
 }
 
 /* 在类继承链上找 req 的具体实现；抽象声明或 static 都不算实现
@@ -2011,9 +2163,18 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                     e->u.method_ref.is_type = 0;
                     e->u.method_ref.receiver = recv;
                     if (resolve_expr(S, recv) != 0) return -1;
+                    {
+                        int lidx = locals_find(&S->locals, name);
+                        if (lidx >= 0) note_efinal_capture(S, lidx, e);
+                    }
                 }
             } else if (e->u.method_ref.receiver) {
                 if (resolve_expr(S, e->u.method_ref.receiver) != 0) return -1;
+                AstExpr *recv = e->u.method_ref.receiver;
+                if (recv->kind == AST_EX_NAME && recv->u.name.name) {
+                    int lidx = locals_find(&S->locals, recv->u.name.name);
+                    if (lidx >= 0) note_efinal_capture(S, lidx, e);
+                }
             }
             return 0;
         }
@@ -2112,6 +2273,7 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             if (idx >= 0) {
                 s->name_is_field = 0;
                 s->type = S->locals.types[idx];
+                note_local_assign(S, idx);
                 return resolve_expr(S, s->expr);
             }
             FieldRef fr;
@@ -2317,8 +2479,10 @@ static int resolve_block(Sema *S, AstBlock *b, int push_scope) {
 
 static int resolve_method(Sema *S, AstMethod *m) {
     S->method = m;
+    efinal_reset(S);
     if (init_method_params(S, m) != 0) return -1;
-    return resolve_block(S, &m->body, 1);
+    if (resolve_block(S, &m->body, 1) != 0) return -1;
+    return check_efinal_captures(S);
 }
 
 static int pass_resolve(Sema *S, AstClass *cl) {
@@ -4126,6 +4290,10 @@ int sema_analyze(AstProgram *program, const char *classpath) {
     /* 具体类必须实现全部抽象方法（含接口里的） */
     for (int i = 0; i < program->class_count; i++) {
         if (check_abstract_impl(&S, i) != 0) goto done;
+    }
+    /* 覆写返回类型须兼容（含引用协变） */
+    for (int i = 0; i < program->class_count; i++) {
+        if (check_override_returns(&S, i) != 0) goto done;
     }
     /* 两个无关父接口给了同签名的默认方法时必须自己覆写（JLS 9.4.1.3） */
     for (int i = 0; i < program->class_count; i++) {

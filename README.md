@@ -18,17 +18,15 @@
 |----|------------------|------------------------|------|
 | **ConstantValue** | **csgc** 仍不写该属性：`static final` 在 `<clinit>` 里 `putstatic`。**csgv** 在 Prepare 读取并应用 javac 的 `ConstantValue`（`I/J/F/D/String`）。 | javac 常写 `ConstantValue`；使用处或折成立即数或 `getstatic` | `diff_clinit_const`；smoke `cv_static`（javac→csgv）+ csgc 产物仍无该属性 |
 | **finally × return/break** | 带 `finally` 的 try/catch/finally 内禁止 `return`/`break`（复制块实现）。**永久简化**，不做完整 Java「穿过 finally 仍执行」语义。 | Java 允许，finally 仍执行 | `try_finally_return` / `try_finally_break` |
-| **覆写判定** | 只按「同名 + 参数类型」认定覆写，**不检查**返回类型兼容性 | JLS 要求返回类型可替换（含协变返回）；不兼容应报错 | 语义债；修复时补拒绝用例 |
+| **覆写判定** | 同名 + 参数类型，且返回类型兼容（引用可协变；`void` 仅对 `void`） | 与 JLS 覆写返回类型规则对齐（不做 bridge） | `override_ret_bad` |
 | **assert** | 默认**始终检查**；无 `-ea` / `-da` 门控 | 需 `-ea` 才启用 | 教学简化 |
 | **enum** | 自包含 `final class` + `values`/`$ordinal`/`$name` 最小集；**不**继承 `java/lang/Enum` | 完整 JLS enum 挂 `Enum` 父类 | 半步实现；见 `enum_basic` |
 | **synchronized** | 单线程可重入（对象/类持有计数）；无多线程、无 `wait`/`notify` | 完整管程与 JMM | `sync_block` / `sync_reenter` / `sync_throw` |
-| **Lambda 捕获** | 捕获值在 lambda 创建时按值复制；**不强制 effectively final**（JLS 15.27.2） | 捕获变量之后重新赋值应编译失败 | 语义债；修复时补拒绝用例 |
+| **Lambda 捕获** | 捕获值在创建时按值复制；捕获的局部须 **effectively final**（含方法引用接收者） | 与 JLS 15.27.2 对齐 | `lambda_efinal_bad` |
 | **函数式接口** | 只支持**本编译单元**声明的接口，取唯一的抽象方法；不支持 JDK 的 `Runnable`/`Comparator` 等引导类接口 | 任意 `@FunctionalInterface` 与泛型 SAM | 教学简化；见 `lambda_*` 用例 |
 | **Lambda 引导** | 只实现 `LambdaMetafactory.metafactory`；不实现 `altMetafactory`、桥方法、marker、序列化 | 完整 `altMetafactory` 语义 | 教学子集 |
 
 **数组协变（L1 已支持）：** `Object[]`、本单元 `T[]`/`T[][]`/`T[][][]`、`String[]`→`Object[]` 等；`instanceof`/`checkcast`/`aastore` 按组件子类型检查。四维与任意 JDK 类数组仍不做。
-
-**覆写缺口说明：** 当前可能接受 Java 会拒绝的「同参、返回类型不兼容」声明；不新增「非法却通过」的绿测，以免误导。
 
 ---
 
@@ -123,7 +121,7 @@ flowchart TB
 
 1. **indy 第二阶段（M4 已完成）**：`LambdaMetafactory.metafactory`（lambda / 方法引用）——csgc 产出标准 `invokedynamic`，csgv 在链接期合成代理类并转发到目标方法。
    - 支持：无捕获/捕获局部变量/捕获 `this`、表达式体/块体、静态/绑定实例/未绑定实例方法引用、构造器引用。
-   - 限制：函数式接口须在本编译单元声明；不实现 `altMetafactory`、桥方法与序列化；不强制 effectively final。
+   - 限制：函数式接口须在本编译单元声明；不实现 `altMetafactory`、桥方法与序列化；捕获局部须 effectively final。
 2. **常量（已完成）**：`ldc` 支持 `Class` / `MethodType` / `MethodHandle`；csgv Prepare 应用 javac `ConstantValue`；csgc 支持 `T.class`（基本类型走 `Wrapper.TYPE`）。
 3. **选修**：record / sealed / switch 模式。
 
