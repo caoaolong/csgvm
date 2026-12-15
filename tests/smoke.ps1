@@ -20,8 +20,10 @@ try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catc
 $Root     = Split-Path -Parent $PSScriptRoot
 $SmokeDir = Join-Path $Root 'tests\smoke'
 $WorkDir  = Join-Path $Root 'build\smoke'
-$RtSrc    = Join-Path $Root 'rt'
+$RtSrc    = Join-Path $Root 'rt\java\lang'
 $RtDir    = Join-Path $Root 'build\rt'
+$BootDir  = Join-Path $RtDir 'bootstrap'
+$RtPkgDir = Join-Path $BootDir 'java\lang'
 
 $script:Pass = 0
 $script:Fail = 0
@@ -133,22 +135,22 @@ if (-not (Test-Path -LiteralPath $SmokeDir -PathType Container)) {
 $cases = @(Get-ChildItem -LiteralPath $SmokeDir -File -Filter '*.java' | Sort-Object Name)
 if ($cases.Count -eq 0) { throw "smoke 目录没有 .java" }
 
-# rt 默认包异常（csgv 跑异常用例需要；smoke 正例也挂上无妨）
+# rt 异常层次：源码在 rt/java/lang（包声明 java.lang），产物进 Bootstrap 根
+# build/rt/bootstrap/java/lang，由引导类加载器定义。
 if (Test-Path -LiteralPath $RtSrc -PathType Container) {
-    if (-not (Test-Path -LiteralPath $RtDir -PathType Container)) {
-        New-Item -ItemType Directory -Path $RtDir -Force | Out-Null
-        $rtOrder = @(
-            'Throwable.java', 'Exception.java', 'RuntimeException.java',
-            'ArithmeticException.java', 'NullPointerException.java',
-            'ArrayIndexOutOfBoundsException.java', 'ClassCastException.java',
-            'ArrayStoreException.java', 'AssertionError.java')
-        foreach ($name in $rtOrder) {
-            $p = Join-Path $RtSrc $name
-            if (-not (Test-Path -LiteralPath $p)) { continue }
-            $r = Invoke-Native -Exe $csgc -ArgumentList @(
-                '-cp', $RtDir, $p, '-o', (Join-Path $RtDir ([System.IO.Path]::GetFileNameWithoutExtension($name) + '.class')))
-            if ($r.ExitCode -ne 0) { throw "编译 rt/$name 失败" }
-        }
+    New-Item -ItemType Directory -Path $RtPkgDir -Force | Out-Null
+    $env:CSG_BOOTSTRAP = $BootDir
+    $rtOrder = @(
+        'Throwable.java', 'Exception.java', 'RuntimeException.java',
+        'ArithmeticException.java', 'NullPointerException.java',
+        'ArrayIndexOutOfBoundsException.java', 'ClassCastException.java',
+        'ArrayStoreException.java', 'AssertionError.java')
+    foreach ($name in $rtOrder) {
+        $p = Join-Path $RtSrc $name
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        $r = Invoke-Native -Exe $csgc -ArgumentList @(
+            '-cp', $BootDir, $p, '-o', (Join-Path $RtPkgDir ([System.IO.Path]::GetFileNameWithoutExtension($name) + '.class')))
+        if ($r.ExitCode -ne 0) { throw "编译 rt/java/lang/$name 失败" }
     }
 }
 

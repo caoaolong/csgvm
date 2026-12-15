@@ -178,15 +178,15 @@ if (-not (Test-Path -LiteralPath $CaseDir -PathType Container)) {
     throw "找不到用例目录：$CaseDir"
 }
 
-# 默认包异常层次（Throwable 等）在 rt/，先编到 build/rt，全量用例共享 App classpath。
-# Bootstrap 根 build/rt/bootstrap：java/lang/Object 由 VM 合成；目录供 CSG_BOOTSTRAP 指向。
-$RtSrc = Join-Path $Root 'rt'
+# java.lang 异常层次在 rt/java/lang（带 package 声明），由 csgc 编译到
+# build/rt/bootstrap/java/lang/，运行时只允许 Bootstrap 定义 java/* 名。
+$RtSrc = Join-Path $Root 'rt\java\lang'
 $RtDir = Join-Path $Root 'build\rt'
 $BootDir = Join-Path $RtDir 'bootstrap'
+$RtPkgDir = Join-Path $BootDir 'java\lang'
 if (Test-Path -LiteralPath $RtSrc -PathType Container) {
     if (Test-Path -LiteralPath $RtDir) { Remove-Item -LiteralPath $RtDir -Recurse -Force }
-    New-Item -ItemType Directory -Path $RtDir -Force | Out-Null
-    New-Item -ItemType Directory -Path $BootDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $RtPkgDir -Force | Out-Null
     $env:CSG_BOOTSTRAP = $BootDir
     $rtOrder = @(
         'Throwable.java', 'Exception.java', 'RuntimeException.java',
@@ -200,9 +200,9 @@ if (Test-Path -LiteralPath $RtSrc -PathType Container) {
     }
     foreach ($rt in $rtFiles) {
         $rtCompile = Invoke-Native -Exe $csgc -ArgumentList @(
-            '-cp', $RtDir, $rt.FullName, '-o', (Join-Path $RtDir "$($rt.BaseName).class"))
+            '-cp', $BootDir, $rt.FullName, '-o', (Join-Path $RtPkgDir "$($rt.BaseName).class"))
         if ($rtCompile.ExitCode -ne 0) {
-            throw "编译 rt/$($rt.Name) 失败"
+            throw "编译 rt/java/lang/$($rt.Name) 失败"
         }
     }
 }
@@ -231,8 +231,9 @@ foreach ($group in $groups) {
 
     $sep = [System.IO.Path]::PathSeparator
     $caseCp = $outDir
-    if (Test-Path -LiteralPath $RtDir -PathType Container) {
-        $caseCp = "$RtDir$sep$outDir"
+    if (Test-Path -LiteralPath $BootDir -PathType Container) {
+        # 编译期也要能看到 java/lang/*.class，才能按 JLS 隐式 java.lang 解析名字
+        $caseCp = "$BootDir$sep$outDir"
     }
 
     # 第一遍：全部编译；失败的（非 .err 用例）留到第二遍重试
@@ -312,12 +313,14 @@ foreach ($group in $groups) {
             # Windows 大小写不敏感会掩盖这个差异，所以统一复制成 <类名>.class
             # 到独立目录，避免与源文件同名时互相覆盖。
             $jdkDir = Join-Path $outDir '_jdk'
-            New-Item -ItemType Directory -Path $jdkDir -Force | Out-Null
-            Copy-Item -LiteralPath $classPath -Destination (Join-Path $jdkDir "$binary.class") -Force
+            # 带包的类必须按 java/lang/X.class 的目录结构落盘，java 才能按类名加载
+            $destFile = Join-Path $jdkDir (($binary -replace '/', '\') + '.class')
+            New-Item -ItemType Directory -Path (Split-Path -Parent $destFile) -Force | Out-Null
+            Copy-Item -LiteralPath $classPath -Destination $destFile -Force
             $sep = [System.IO.Path]::PathSeparator
             $jc = Invoke-Native -Exe $java -ArgumentList @(
                 '-Xverify:all', '-Duser.language=en', '-Duser.country=US',
-                '-cp', "$jdkDir$sep$outDir", $binary)
+                '-cp', $jdkDir, $binary)
             if ($jc.ExitCode -ne 0) {
                 Write-Fail $name 'Jdk: 产物未通过 java -Xverify:all'
                 Write-Lines $jc.StdErr

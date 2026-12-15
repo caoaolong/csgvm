@@ -966,7 +966,7 @@ static int lambda_invoke(Vm *vm, Frame *f, struct CsgCallSite *cs) {
     LoadedClass *lc = cs->lambda_class;
     if (!lc) return -1;
     if (cs->lambda_bound_receiver && n > 0 && caps[0].kind == VAL_NULL) {
-        return throw_exception_at(vm, vm_alloc_exception(vm, "NullPointerException"),
+        return throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"),
                                   f->pc);
     }
     int h = heap_alloc(vm, OBJ_INSTANCE);
@@ -1259,7 +1259,7 @@ static int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc) {
         pc = f->caller_at;
         frame_pop(vm, f);
     }
-    const char *ename = "Throwable";
+    const char *ename = "java/lang/Throwable";
     if (exc.kind == VAL_REF) {
         Obj *o = heap_get(vm, exc.data);
         if (o && o->inst_class && o->inst_class->name) ename = o->inst_class->name;
@@ -1271,7 +1271,7 @@ static int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc) {
 /* 单线程可重入：仅维护持有计数，无等待队列 */
 static int monitor_enter_ref(Vm *vm, Value v, uint32_t at) {
     if (v.kind == VAL_NULL) {
-        return throw_exception_at(vm, vm_alloc_exception(vm, "NullPointerException"), at);
+        return throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at);
     }
     if (v.kind != VAL_REF) {
         fprintf(stderr, "csgv: monitorenter requires a reference\n");
@@ -1288,7 +1288,7 @@ static int monitor_enter_ref(Vm *vm, Value v, uint32_t at) {
 
 static int monitor_exit_ref(Vm *vm, Value v, uint32_t at) {
     if (v.kind == VAL_NULL) {
-        return throw_exception_at(vm, vm_alloc_exception(vm, "NullPointerException"), at);
+        return throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at);
     }
     if (v.kind != VAL_REF) {
         fprintf(stderr, "csgv: monitorexit requires a reference\n");
@@ -1394,15 +1394,16 @@ static int binary_int(Vm *vm, Frame *f, uint8_t op, uint32_t at) {
         case 0x68: r = a * b; break;
         case 0x6c:
             if (b == 0) {
-                return throw_exception_at(vm, vm_alloc_exception(vm, "ArithmeticException"),
-                                        at);
+                /* 抛出后不压结果：栈上只留 handler 需要的异常对象 */
+                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArithmeticException"), at) != 0) return -1;
+                return 0;
             }
             r = (a == INT32_MIN && b == -1) ? INT32_MIN : a / b;
             break;
         case 0x70:
             if (b == 0) {
-                return throw_exception_at(vm, vm_alloc_exception(vm, "ArithmeticException"),
-                                        at);
+                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArithmeticException"), at) != 0) return -1;
+                return 0;
             }
             r = (a == INT32_MIN && b == -1) ? 0 : a % b;
             break;
@@ -1848,11 +1849,8 @@ static int array_binary_is_subtype(Vm *vm, const char *sub, const char *sup) {
     memcpy(pname, sup + 2, pn); pname[pn] = 0;
     if (strcmp(pname, "java/lang/Object") == 0) return 1;
     if (strcmp(sname, pname) == 0) return 1;
-    if (cl_is_bootstrap_name(sname) || cl_is_bootstrap_name(pname)) {
-        if (strcmp(sname, "java/lang/String") == 0 &&
-            strcmp(pname, "java/lang/Object") == 0) return 1;
-        return 0;
-    }
+    /* 引导类（java/lang 下）同样走真实类层次（父类由 Bootstrap 从 build/rt/bootstrap 加载），
+       不再对引导类名做特判——这正是 catch (java/lang/X) 能匹配的前提。 */
     LoadedClass *sc = cl_load(vm->loader, sname);
     LoadedClass *pc = cl_load(vm->loader, pname);
     if (!sc || !pc) return 0;
@@ -1867,10 +1865,7 @@ static int value_instanceof(Vm *vm, const Value *val, const char *target) {
     if (!o) return 0;
     if (o->kind == OBJ_INSTANCE && o->inst_class) {
         if (target[0] == '[') return 0;
-        if (cl_is_bootstrap_name(target)) {
-            if (strcmp(target, "java/lang/Object") == 0) return 1;
-            return 0;
-        }
+        if (strcmp(target, "java/lang/Object") == 0) return 1;
         LoadedClass *lc = cl_load(vm->loader, target);
         if (!lc) return 0;
         return class_is_subtype(vm, o->inst_class, lc);
@@ -2196,15 +2191,11 @@ static int ensure_initialized(Vm *vm, LoadedClass *lc) {
         const char *sname = cf_utf8(&lc->cf,
                                     lc->cf.cp[lc->cf.super_class].u.class_ref.name_index);
         if (sname && sname[0]) {
-            if (strcmp(sname, "java/lang/Object") == 0) {
-                LoadedClass *obj = cl_load(vm->loader, "java/lang/Object");
-                if (obj && ensure_initialized(vm, obj) != 0) return -1;
-            } else if (!cl_is_bootstrap_name(sname) ||
-                       cl_is_bootstrap_whitelist(sname)) {
-                LoadedClass *sup = cl_load(vm->loader, sname);
-                if (!sup) return -1;
-                if (ensure_initialized(vm, sup) != 0) return -1;
-            }
+            /* 引导类（java/lang 下）与普通类同一套规则：加载并初始化父类。
+               java/lang/Object 由 VM 合成，同样走这里。 */
+            LoadedClass *sup = cl_load(vm->loader, sname);
+            if (!sup) return -1;
+            if (ensure_initialized(vm, sup) != 0) return -1;
         }
     }
 
@@ -2249,7 +2240,10 @@ static int exec_loop(Vm *vm, int min_frames) {
         if (vm->frame_count <= min_frames) return 0;
         Frame *f = &vm->frames[vm->frame_count - 1];
         if (f->sp < 0 || f->sp > f->stack_cap) {
-            fprintf(stderr, "csgv: operand stack overflow\n");
+            const char *mn = (f->method && f->clazz)
+                                 ? cf_utf8(f->clazz, f->method->name_index) : NULL;
+            fprintf(stderr, "csgv: operand stack overflow (sp=%d cap=%d method=%s pc=%u)\n",
+                    f->sp, f->stack_cap, mn ? mn : "?", f->pc);
             return -1;
         }
         if (f->pc >= f->code_len) {
@@ -2426,9 +2420,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int32_t index;
                 if (value_as_int(&iv, &index)) return -1;
                 if (av.kind == VAL_NULL) {
-                    return throw_exception_at(vm,
-                                              vm_alloc_exception(vm, "NullPointerException"),
-                                              at);
+                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return -1;
+                    break;
                 }
                 Obj *o = heap_get(vm, av.data);
                 if (!o) {
@@ -2453,8 +2446,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                     if (!o) return -1;
                 }
                 if (index < 0 || index >= o->length) {
-                    return throw_exception_at(
-                        vm, vm_alloc_exception(vm, "ArrayIndexOutOfBoundsException"), at);
+                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayIndexOutOfBoundsException"), at) != 0) return -1;
+                    break;
                 }
                 if (op == 0x32) {
                     int32_t handle = o->refs[index];
@@ -2590,9 +2583,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int32_t index;
                 if (value_as_int(&iv, &index)) return -1;
                 if (av.kind == VAL_NULL) {
-                    return throw_exception_at(vm,
-                                              vm_alloc_exception(vm, "NullPointerException"),
-                                              at);
+                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return -1;
+                    break;
                 }
                 Obj *o = heap_get(vm, av.data);
                 if (!o) {
@@ -2617,8 +2609,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                     if (!o) return -1;
                 }
                 if (index < 0 || index >= o->length) {
-                    return throw_exception_at(
-                        vm, vm_alloc_exception(vm, "ArrayIndexOutOfBoundsException"), at);
+                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayIndexOutOfBoundsException"), at) != 0) return -1;
+                    break;
                 }
                 if (op == 0x53) {
                     if (val.kind == VAL_NULL) {
@@ -2631,8 +2623,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                         }
                         if (o->kind == OBJ_STRING_ARRAY) {
                             if (so->kind != OBJ_STRING) {
-                                return throw_exception_at(
-                                    vm, vm_alloc_exception(vm, "ArrayStoreException"), at);
+                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayStoreException"), at) != 0) return -1;
+                                break;
                             }
                         } else if (o->kind == OBJ_REF_ARRAY) {
                             if (o->elem_cls) {
@@ -2644,12 +2636,12 @@ static int exec_loop(Vm *vm, int min_frames) {
                                 else
                                     snprintf(want, sizeof(want), "%s", o->elem_cls);
                                 if (!value_instanceof(vm, &val, want)) {
-                                    return throw_exception_at(
-                                        vm, vm_alloc_exception(vm, "ArrayStoreException"), at);
+                                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayStoreException"), at) != 0) return -1;
+                                    break;
                                 }
                             } else if (so->kind != o->elem_kind) {
-                                return throw_exception_at(
-                                    vm, vm_alloc_exception(vm, "ArrayStoreException"), at);
+                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayStoreException"), at) != 0) return -1;
+                                break;
                             }
                         }
                         o->refs[index] = val.data;
@@ -2702,8 +2694,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 else if (op == 0x69) r = a * b;
                 else if (op == 0x6d || op == 0x71) {
                     if (b == 0) {
-                        return throw_exception_at(
-                            vm, vm_alloc_exception(vm, "ArithmeticException"), at);
+                        if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArithmeticException"), at) != 0) return -1;
+                        break;
                     }
                     /* LONG_MIN / -1 按 JVM 规则保持 LONG_MIN；% 为 0 */
                     if (a == INT64_MIN && b == -1) {
@@ -3145,9 +3137,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 Value recv = f->stack[--f->sp];
                 if (recv.kind == VAL_NULL) {
-                    return throw_exception_at(vm,
-                                              vm_alloc_exception(vm, "NullPointerException"),
-                                              at);
+                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return -1;
+                    break;
                 }
                 Obj *inst = instance_of(vm, &recv, "getfield");
                 if (!inst || !inst->inst_class) return -1;
@@ -3223,9 +3214,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 Value recv = f->stack[--f->sp];
                 if (recv.kind == VAL_NULL) {
-                    return throw_exception_at(vm,
-                                              vm_alloc_exception(vm, "NullPointerException"),
-                                              at);
+                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return -1;
+                    break;
                 }
                 Obj *inst = instance_of(vm, &recv, "putfield");
                 if (!inst || !inst->inst_class) return -1;
@@ -4052,9 +4042,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (f->sp < 1) return -1;
                 Value av = f->stack[f->sp - 1];
                 if (av.kind == VAL_NULL) {
-                    return throw_exception_at(vm,
-                                              vm_alloc_exception(vm, "NullPointerException"),
-                                              at);
+                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return -1;
+                    break;
                 }
                 Obj *o = heap_get(vm, av.data);
                 if (!o || (!obj_is_prim_array(o->kind) && !obj_is_ref_array(o->kind))) {
@@ -4103,9 +4092,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 Value *top = &f->stack[f->sp - 1];
                 if (top->kind == VAL_NULL) break;
                 if (!value_instanceof(vm, top, target)) {
-                    return throw_exception_at(vm,
-                                              vm_alloc_exception(vm, "ClassCastException"),
-                                              at);
+                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ClassCastException"), at) != 0) return -1;
+                    break;
                 }
                 break;
             }

@@ -3,6 +3,7 @@
 #include "classfile.h"
 #include "csg.h"
 #include "loader.h"
+#include "names.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -266,15 +267,19 @@ static int type_is_throwable(Sema *S, AstTypeRef t) {
         char path[512];
         if (cl_find_class_file(S->classpath, t.cls, path, sizeof(path)) != 0) return 0;
     }
-    return binary_is_subtype_named(S, t.cls, "Throwable", 0);
+    return binary_is_subtype_named(S, t.cls, "java/lang/Throwable", 0) ||
+           binary_is_subtype_named(S, t.cls, "Throwable", 0);
 }
 
-/* 两个类是否同一个包。本工程没有 package 声明，所有类都落在默认包里，
-   所以这里恒为真；保留这个函数是为了让 JLS 6.6 的判定结构完整可读。 */
+/* 两个类是否同一个包（JLS 6.6）。名字都是二进制名，取最后一个 '/' 之前的部分比较；
+   默认包（没有 '/'）之间视为同包。 */
 static int same_package(const char *a, const char *b) {
-    (void)a;
-    (void)b;
-    return 1;
+    if (!a || !b) return 0;
+    const char *sa = strrchr(a, '/');
+    const char *sb = strrchr(b, '/');
+    size_t na = sa ? (size_t)(sa - a) : 0;
+    size_t nb = sb ? (size_t)(sb - b) : 0;
+    return na == nb && (na == 0 || strncmp(a, b, na) == 0);
 }
 
 /* JLS 6.6 的访问判定：当前类（S->cls）能否访问 decl_cls 里声明的成员。
@@ -1659,9 +1664,12 @@ static AstTypeRef ty_from_desc(Sema *S, const char *desc) {
     return ast_ty_builtin(AST_TY_INT);
 }
 
-/* 从 classpath 加载类文件并按名查找方法；成功时 *out_desc 为 malloc 的描述符。 */
+/* 从 classpath 加载类文件并按名 + 参数个数查找方法；成功时 *out_desc 为 malloc 的描述符。
+   want_arity < 0 表示不限参数个数。同名重载按参数个数选——参数类型层面的重载决议
+   只在本编译单元内的类上完整实现，外部类见 README「已知语义差异」。 */
 static int resolve_external_method(Sema *S, const char *owner, const char *name,
-                                   char **out_desc, AstTypeRef *out_ret, int *out_arity) {
+                                   int want_arity, char **out_desc,
+                                   AstTypeRef *out_ret, int *out_arity) {
     char path[512];
     if (cl_find_class_file(S->classpath, owner, path, sizeof(path)) != 0) {
         return -1;
@@ -1675,14 +1683,19 @@ static int resolve_external_method(Sema *S, const char *owner, const char *name,
         free(bytes);
         return -1;
     }
-    const MethodInfo *m = cf_find_method_named(&cf, name);
-    if (!m) {
-        cf_free(&cf);
-        free(bytes);
-        return -1;
+    const MethodInfo *m = NULL;
+    const char *desc = NULL;
+    for (int i = 0; i < (int)cf.methods_count; i++) {
+        const char *nm = cf_utf8(&cf, cf.methods[i].name_index);
+        if (!nm || strcmp(nm, name) != 0) continue;
+        const char *d = cf_utf8(&cf, cf.methods[i].desc_index);
+        if (!d) continue;
+        if (want_arity >= 0 && desc_arg_count(d) != want_arity) continue;
+        m = &cf.methods[i];
+        desc = d;
+        break;
     }
-    const char *desc = cf_utf8(&cf, m->desc_index);
-    if (!desc) {
+    if (!m) {
         cf_free(&cf);
         free(bytes);
         return -1;
@@ -1760,7 +1773,8 @@ static int try_external_static_call(Sema *S, AstExpr *e) {
     char *desc = NULL;
     AstTypeRef ret = ast_ty_builtin(AST_TY_VOID);
     int arity = -1;
-    if (resolve_external_method(S, owner, e->u.call.name, &desc, &ret, &arity) != 0) {
+    if (resolve_external_method(S, owner, e->u.call.name, e->u.call.arg_count,
+                                &desc, &ret, &arity) != 0) {
         return 0;
     }
     free(desc);
@@ -3050,8 +3064,8 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 char *desc = NULL;
                 AstTypeRef ret = ast_ty_builtin(AST_TY_VOID);
                 int arity = -1;
-                if (resolve_external_method(S, cls, "<init>", &desc, &ret, &arity) !=
-                        0 ||
+                if (resolve_external_method(S, cls, "<init>", e->u.new_object.arg_count,
+                                            &desc, &ret, &arity) != 0 ||
                     arity != e->u.new_object.arg_count) {
                     free(desc);
                     char msg[192];
@@ -3375,7 +3389,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 AstTypeRef ret = ast_ty_builtin(AST_TY_VOID);
                 int arity = -1;
                 if (resolve_external_method(S, e->u.call.owner, e->u.call.name,
-                                            &desc, &ret, &arity) != 0) {
+                                            e->u.call.arg_count, &desc, &ret, &arity) != 0) {
                     char msg[160];
                     snprintf(msg, sizeof(msg), "unknown method '%s.%s'",
                              e->u.call.owner, e->u.call.name);
@@ -3921,7 +3935,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 char *desc = NULL;
                 AstTypeRef ret = ast_ty_builtin(AST_TY_VOID);
                 int arity = -1;
-                if (resolve_external_method(S, target, "<init>", &desc, &ret,
+                if (resolve_external_method(S, target, "<init>", s->arg_count, &desc, &ret,
                                             &arity) != 0 ||
                     arity != s->arg_count) {
                     free(desc);
@@ -4272,12 +4286,29 @@ int sema_analyze(AstProgram *program, const char *classpath) {
     memset(&S, 0, sizeof(S));
     S.src_name = program->src_name ? program->src_name : "<input>";
     S.program = program;
-    S.classpath = (classpath && classpath[0]) ? classpath : ".";
+    const char *cp = (classpath && classpath[0]) ? classpath : ".";
+    /* 编译期类路径 = Bootstrap 根 + 用户 -cp：javac 同样隐式包含平台类库，
+       否则 java/lang 下的父类与成员查不到。 */
+    const char *boot = getenv("CSG_BOOTSTRAP");
+    if (!boot || !boot[0]) boot = "build/rt/bootstrap";
+    char *cpbuf = malloc(strlen(cp) + strlen(boot) + 2);
+    if (!cpbuf) return -1;
+    snprintf(cpbuf, strlen(cp) + strlen(boot) + 2, "%s;%s", boot, cp);
+    S.classpath = cpbuf;
+
+    /* JLS 6.5.5：先把简单名解析成二进制名，之后全流程只用二进制名 */
+    if (resolve_unit_names(program, S.classpath) != 0) {
+        free(cpbuf);
+        return -1;
+    }
 
     S.class_count = program->class_count;
     if (S.class_count > 0) {
         S.classes = calloc((size_t)S.class_count, sizeof(*S.classes));
-        if (!S.classes) return -1;
+        if (!S.classes) {
+            free(cpbuf);
+            return -1;
+        }
         for (int i = 0; i < S.class_count; i++) {
             S.classes[i].decl = &program->classes[i];
             S.classes[i].super = -1;
@@ -4314,5 +4345,6 @@ done:
     locals_free(&S);
     for (int i = 0; i < S.class_count; i++) free(S.classes[i].ifaces);
     free(S.classes);
+    free(cpbuf);
     return rc;
 }

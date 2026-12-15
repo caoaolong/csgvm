@@ -75,7 +75,7 @@ LoadedClass *cl_find_any(ClassLoader *cl, const char *binary_name);
 
 /* java/lang、java/io 等引导类名：须由 Bootstrap 定义，App 不得从磁盘加载 */
 int cl_is_bootstrap_name(const char *binary_name);
-/* 本轮 Bootstrap 白名单：目前仅 java/lang/Object */
+/* 没有源文件的内建引导类：目前仅 java/lang/Object（由 VM 合成字节码） */
 int cl_is_bootstrap_whitelist(const char *binary_name);
 
 /* 在 classpath 上查找 name.class，找到则把绝对/拼接路径写入 path_buf。成功返回 0。 */

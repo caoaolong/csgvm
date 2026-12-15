@@ -158,6 +158,8 @@ static void free_method(AstMethod *m) {
 
 void ast_free(AstProgram *program) {
     if (!program) return;
+    free(program->pkg);
+    program->pkg = NULL;
     for (int i = 0; i < g_expr_count; i++) free_expr(g_exprs[i]);
     free(g_exprs);
     g_exprs = NULL;

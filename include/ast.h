@@ -443,6 +443,7 @@ typedef struct {
 
 typedef struct {
     const char *src_name;
+    char *pkg;            /* 包名（二进制形式 a/b）；NULL 表示默认包 */
     AstClass *classes;
     int class_count;
 } AstProgram;

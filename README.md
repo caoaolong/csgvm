@@ -25,6 +25,8 @@
 | **Lambda 捕获** | 捕获值在创建时按值复制；捕获的局部须 **effectively final**（含方法引用接收者） | 与 JLS 15.27.2 对齐 | `lambda_efinal_bad` |
 | **函数式接口** | 只支持**本编译单元**声明的接口，取唯一的抽象方法；不支持 JDK 的 `Runnable`/`Comparator` 等引导类接口 | 任意 `@FunctionalInterface` 与泛型 SAM | 教学简化；见 `lambda_*` 用例 |
 | **Lambda 引导** | 只实现 `LambdaMetafactory.metafactory`；不实现 `altMetafactory`、桥方法、marker、序列化 | 完整 `altMetafactory` 语义 | 教学子集 |
+| **包与名称解析** | 支持 `package a.b;`；简单类名按「本单元声明 → 同包 → 隐式 `java.lang` → 默认包」解析。**不支持** `import`、嵌套类、跨包同名类 | 完整 JLS 6.5.5（含单类型导入、按需导入、嵌套类） | `pkg_basic` |
+| **异常层次宿主** | `java.lang.*` 异常层次是真正的 Bootstrap 类（二进制名 `java/lang/X`，源码在 `rt/java/lang/`）；`AssertionError` 仍挂 `RuntimeException` | `java.lang` 由 JDK 提供 | `pkg_basic` / smoke `TryCatch` |
 
 **数组协变（L1 已支持）：** `Object[]`、本单元 `T[]`/`T[][]`/`T[][][]`、`String[]`→`Object[]` 等；`instanceof`/`checkcast`/`aastore` 按组件子类型检查。四维与任意 JDK 类数组仍不做。
 
@@ -43,7 +45,7 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 ### 现状
 
-已有：类/继承/接口/虚分派、`long`/`float`/`double`、一至三维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩、**lambda 与方法引用**（`LambdaMetafactory` + 运行时合成代理类）。
+已有：类/继承/接口/虚分派、`long`/`float`/`double`、一至三维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩、**`package` 声明 + JLS 简化版名称解析**、**`java/lang/*` 异常层次进 Bootstrap**、**lambda 与方法引用**（`LambdaMetafactory` + 运行时合成代理类）。
 
 长期可不做满：产品级 GC、JIT、模块系统、完整反射/Unsafe、全量 `java.*`、完整字节码验证器、`jsr`/`ret` 遗产路径。
 
@@ -102,8 +104,8 @@ flowchart TB
 
 1. **双亲委派**：Bootstrap → Application；`java/*` 只由 Bootstrap 定义，App 从不从 `-cp` 加载引导名。
 2. **生命周期**：Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；解析仍懒。
-3. **最小桩**：Bootstrap 白名单目前仅 `java/lang/Object`（合成字节码；源码文档见 `rt/bootstrap/`）。`String`/`System.out`/`println` 仍为 VM 内建特判。
-4. **库边界**：默认包异常继续 [`rt/`](rt/) 进 App classpath；不链真实 JDK / `rt.jar`。引导根：`CSG_BOOTSTRAP` 或 `build/rt/bootstrap`。
+3. **Bootstrap 内容**：引导根目录下的类都可加载——`java/lang/*` 异常层次（`Throwable`/`Exception`/`RuntimeException` 及各运行时异常，源码在 [`rt/java/lang/`](rt/java/lang/)）已是真类文件；`java/lang/Object` 仍由 VM 合成（源码文档见 `rt/bootstrap/`），不落磁盘。`String`/`System.out`/`println` 仍为 VM 内建特判。
+4. **库边界**：不链真实 JDK / `rt.jar`。引导根：`CSG_BOOTSTRAP` 或 `build/rt/bootstrap`；编译期 csgc 把 `CSG_BOOTSTRAP` 拼在 `-cp` 前面查父类与成员。
 
 **L2b（已完成）— 按方法建帧**
 
@@ -115,7 +117,8 @@ flowchart TB
 
 3. **对象与数组（L2c，已完成）**：三维矩形/锯齿数组（`multianewarray` dims≤3）。
 4. **并发子集（L2d）**：单线程 synchronized 之上再谈多线程；不做完整 JMM。
-5. 异常层次迁入 `java/lang/*`、完整 `String`/`System` 类文件化。
+5. **异常层次进 `java/lang/*`（已完成，S1）**：`Throwable`/`Exception`/`RuntimeException` 与各运行时异常是 Bootstrap 里的真类，javac 的 try/catch 产物可在 csgv 上正常捕获；前置的 `package` 声明 + 名称解析也已完成。
+6. **完整的 `String` / `System` 类文件化（S2/S3）**：需要先有 native 机制，再做 `System`/`PrintStream` 类文件化，最后把 `String` 对象化。
 
 #### L3 — 现代 Java / javac 深互通
 
@@ -144,6 +147,8 @@ flowchart TB
 | **L2b** | 按 `max_stack`/`max_locals` 建帧 | **已完成** |
 | **L2c** | 三维数组（矩形+锯齿，`multianewarray`≤3） | **已完成** |
 | **M4** | Lambda：脱糖或 indy + `LambdaMetafactory` | **已完成**（`metafactory` 子集） |
+| **S1** | `package` 声明 + 名称解析；`java/lang/*` 异常层次进 Bootstrap | **已完成** |
+| **S2/S3** | native 机制 + `System`/`PrintStream` 类文件化；`String` 对象化 | 待定 |
 | **M5** | 选修：generics 擦除 / record / GC 或验证器 | 待定 |
 
 **硬原则**

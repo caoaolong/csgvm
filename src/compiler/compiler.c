@@ -13,6 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <direct.h>
+#define CSG_MKDIR(p) _mkdir(p)
+#else
+#include <sys/stat.h>
+#define CSG_MKDIR(p) mkdir((p), 0755)
+#endif
 
 /* 由输出路径推导旁路文件：替换最后一段扩展名为 suffix
    （如 ".ir.json" / ".ast.json" / ".class.json"）；
@@ -44,6 +51,20 @@ static const char *dir_of(const char *path, char *buf, size_t cap) {
     if (!sep) return ".";
     *sep = 0;
     return buf;
+}
+
+/* 递归创建目录（相当于 mkdir -p）：path 是文件路径，只建它所在的部分 */
+static void ensure_parent_dirs(const char *path) {
+    if (!path) return;
+    char buf[1024];
+    snprintf(buf, sizeof(buf), "%s", path);
+    for (char *q = buf + 1; *q; q++) {
+        if (*q != '/' && *q != '\\') continue;
+        char saved = *q;
+        *q = 0;
+        CSG_MKDIR(buf);
+        *q = saved;
+    }
 }
 
 static int dump_sidecars(const char *class_path, const AstProgram *ast,
@@ -178,12 +199,15 @@ int compile_source_to_class(const char *src_path, const char *out_path,
         buf_init(&out);
         rc = cf_write_program(&program, &out);
         if (rc == 0) {
+            /* 包里的类写到 <out_root>/<pkg>/Name.class，父目录按需创建 */
+            ensure_parent_dirs(path);
             rc = write_file(path, out.data, out.len);
             if (rc == 0) printf("csgc: wrote %s (%zu bytes)\n", path, out.len);
         }
         /* 多类时 -o 指向主类的别名路径，保持单类用法不变 */
         if (rc == 0 && out_root && out_path && ci == primary &&
             strcmp(path, out_path) != 0) {
+            ensure_parent_dirs(out_path);
             rc = write_file(out_path, out.data, out.len);
             if (rc == 0) printf("csgc: wrote %s (%zu bytes)\n", out_path, out.len);
         }

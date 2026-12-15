@@ -1230,10 +1230,18 @@ static int merge_exc_handlers(SmtCp *cp, uint32_t pc, const Frame *fr_before,
                               TargetFrame *tf, int *tf_count,
                               int *work_pcs, int *work_n, int work_cap) {
     if (!exc_ranges || exc_count <= 0) return 0;
-    uint16_t thr = cp->ensure_class(cp, "Throwable");
-    if (thr == 0) return -1;
     for (int i = 0; i < exc_count; i++) {
         if (pc < exc_ranges[i].start_pc || pc >= exc_ranges[i].end_pc) continue;
+        /* handler 帧的操作数栈类型就是异常表的 catch_type（JVMS 4.10.1.9）；
+           catch-all（finally）用 Throwable。 */
+        uint16_t thr = 0;
+        if (exc_ranges[i].catch_type &&
+            cp->get_tag(cp, exc_ranges[i].catch_type) == 7) {
+            const char *nm = cp->get_utf8(cp, cp->get_a(cp, exc_ranges[i].catch_type));
+            if (nm) thr = cp->ensure_class(cp, nm);
+        }
+        if (thr == 0) thr = cp->ensure_class(cp, "java/lang/Throwable");
+        if (thr == 0) return -1;
         Frame hf = *fr_before;
         hf.sp = 0;
         if (push(&hf, vt_obj(thr)) != 0) return -1;

@@ -463,15 +463,8 @@ static LoadedClass *cl_load_bootstrap(ClassLoader *boot, const char *binary_name
     LoadedClass *hit = cl_find(boot, binary_name);
     if (hit) return hit;
 
-    if (!cl_is_bootstrap_whitelist(binary_name)) {
-        fprintf(stderr,
-                "loader: bootstrap class '%s' is not in the teaching whitelist "
-                "(only java/lang/Object)\n",
-                binary_name);
-        return NULL;
-    }
-
-    /* 白名单：优先磁盘桩，否则合成（Object 已在 create 时合成） */
+    /* 引导类以磁盘为准：rt/java/lang 由 csgc 编译到 build/rt/bootstrap/java/lang。
+       java/lang/Object 没有源文件，由 VM 合成。 */
     hit = load_from_own_roots(boot, binary_name, 0);
     if (hit) return hit;
     if (strcmp(binary_name, "java/lang/Object") == 0)

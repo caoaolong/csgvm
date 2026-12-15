@@ -16,11 +16,13 @@ struct SmtCp {
     uint16_t (*ensure_class)(SmtCp *cp, const char *binary_name);
 };
 
-/* 异常表项：用于把受保护区间的局部变量状态合并进 handler 帧（synchronized/finally 需要） */
+/* 异常表项：用于把受保护区间的局部变量状态合并进 handler 帧（synchronized/finally 需要）。
+   catch_type 是常量池里 CONSTANT_Class 的下标；0 表示 catch-all（finally 用的 any handler）。 */
 typedef struct {
     uint16_t start_pc;
     uint16_t end_pc;
     uint16_t handler_pc;
+    uint16_t catch_type;
 } SmtExcRange;
 
 /* 根据字节码计算 StackMapTable 属性体（含 number_of_entries，不含 name/length）。

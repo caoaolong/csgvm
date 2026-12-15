@@ -1067,6 +1067,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             exc_buf[exc_n].start_pc = method_exc[i][e].start_pc;
             exc_buf[exc_n].end_pc = method_exc[i][e].end_pc;
             exc_buf[exc_n].handler_pc = method_exc[i][e].handler_pc;
+            exc_buf[exc_n].catch_type = method_exc[i][e].catch_type;
             exc_n++;
         }
         if (smt_build(codes[i].data, (uint32_t)codes[i].len,

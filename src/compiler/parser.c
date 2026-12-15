@@ -2639,6 +2639,41 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
     ps.p = p;
     ps.failed = 0;
 
+    /* package 声明（JLS 7.3）：只能在编译单元最前面，形如 package a.b.c; */
+    if (n > 1 && t[0].kind == TK_IDENT && strcmp(t[0].text, "package") == 0) {
+        int i = 1;
+        char buf[256];
+        size_t at = 0;
+        buf[0] = 0;
+        while (i < n && t[i].kind == TK_IDENT) {
+            size_t len = strlen(t[i].text);
+            if (at + len + 2 >= sizeof(buf)) {
+                fail_at(&ps, t[i].line, t[i].col, "package name too long");
+                return -1;
+            }
+            if (at > 0) buf[at++] = '/';
+            memcpy(buf + at, t[i].text, len);
+            at += len;
+            buf[at] = 0;
+            i++;
+            if (i < n && t[i].kind == TK_SYMBOL && strcmp(t[i].text, ".") == 0) {
+                i++;
+                continue;
+            }
+            break;
+        }
+        if (i >= n || t[i].kind != TK_SYMBOL || strcmp(t[i].text, ";") != 0) {
+            fail_at(&ps, t[i < n ? i : n - 1].line, t[i < n ? i : n - 1].col,
+                    "expected ';' after package declaration");
+            return -1;
+        }
+        p->pkg = dup_text(buf);
+        if (!p->pkg) {
+            fail_at(&ps, t[0].line, t[0].col, "out of memory");
+            return -1;
+        }
+    }
+
     /* 第 0 遍：先收集所有顶层类型声明（类与接口），使类型、extends 与
        implements 都支持前向引用（javac 的做法是先建符号表再解析成员） */
     int *braces = NULL;

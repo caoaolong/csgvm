@@ -192,7 +192,7 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0xc2` | monitorenter | 弹出引用；null 抛 `NullPointerException`；单线程可重入（每对象持有计数 +1） |
 | `0xc3` | monitorexit | 弹出引用；未持有则报错；持有计数 -1。`synchronized` 语句块经 try/finally 保证异常路径也会 exit |
 
-csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finally` 用复制块实现，无 `jsr`/`ret`；带 `finally` 时禁止 `return`/`break` 穿过——**永久简化**，见 README）。`Code` 属性写出真实 `exception_table`（未捕获路径用 `catch_type=0`）；除零、null 字段/数组、越界、`checkcast`/`aastore` 失败等内建错误会构造 `rt/` 下的默认包异常类并走同一抛送路径。
+csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finally` 用复制块实现，无 `jsr`/`ret`；带 `finally` 时禁止 `return`/`break` 穿过——**永久简化**，见 README）。`Code` 属性写出真实 `exception_table`（未捕获路径用 `catch_type=0`）；除零、null 字段/数组、越界、`checkcast`/`aastore` 失败等内建错误会构造 **Bootstrap 里的 `java/lang/*` 异常类**（Java 源码见 `rt/java/lang/`）并走同一抛送路径。抛送落点只看 `exception_table`：命中 `catch_type` 的 handler 时把操作数栈清成「只压异常对象」再跳到 `handler_pc`（`sp=0` 后压 1 槽），因此 handler 的第一条指令总能按 StackMapTable 的期望看到 `sp=1`；`catch_type=0` 是 catch-all。`value_instanceof` 对 `java/lang/*` 不再有硬编码分支，异常类型匹配完全走常量池点名的类与其 `super` 链。
 
 方法修饰符 `synchronized` 写 `ACC_SYNCHRONIZED`；VM 在进帧时对 `this`（实例）或 `LoadedClass`（静态）加持有计数，退帧（含异常展开）时释放。无多线程、无 `wait`/`notify`。
 
@@ -289,7 +289,7 @@ Vault.java:4: error: secret has private access in Vault
 Vault.java:4: error: reveal() has private access in Vault
 ```
 
-本工程没有 `package` 声明，所有类同属默认包，因此包可见与 protected 的「同包」分支恒真——真正会被拒绝的只有 private 跨类访问（含子类访问父类 private，因为 private 不参与继承）。判定结构仍按 JLS 写全（`same_package` / `class_is_sub`），将来引入包时只改 `same_package` 一处。写出 class 文件时按同一套值翻译成 `ACC_PUBLIC` / `ACC_PRIVATE` / `ACC_PROTECTED`（包可见则三个位都不置），`javap -p` 与 javac 的产物逐项一致。
+编译单元可以写 `package a.b;`：`parser` 把点分名归一成二进制前缀（`a/b`）存进 `AstProgram.pkg`，随后 `resolve_unit_names()`（`src/compiler/names.c`）在 `sema` 之前扫描一遍 AST，把源码里的**简单类名**改写成二进制名。解析顺序按 JLS 6.5.5 的教学子集：本编译单元声明 → 同包（`<pkg>/X` 能在 classpath 上找到）→ 隐式 `java.lang`（`CSG_BOOTSTRAP` 根或 classpath 上的 `java/lang/X`）→ 默认包（兼容既有用例）；未命中的保留原名，由 `sema` 报「unknown class」。同一单元内 `same_package` 按最后一个 `/` 之前的前缀比较，包可见与 protected 的「同包」分支因此有了真实语义。**不做** `import`、嵌套类、跨包同名类；包名只影响二进制名与输出目录，不改变访问控制里的其它分支。写出 class 文件时按同一套值翻译成 `ACC_PUBLIC` / `ACC_PRIVATE` / `ACC_PROTECTED`（包可见则三个位都不置），`javap -p` 与 javac 的产物逐项一致；包内多类按 `ensure_parent_dirs()` 自动建目录。
 
 #### 编译器侧：接口与抽象类（JLS 8.1.1 / 9.1）
 
@@ -442,10 +442,10 @@ csgc 对 lambda 表达式生成同类 `private static` 合成方法（捕获值 
 
 L0/L1 已定稿差异（ConstantValue / finally×return·break 永久简化 / 覆写只比参数；数组协变已支持）以根目录 [`README.md`](../README.md)「已知语义差异」为准；下列为运行时与其它长期差异。
 
-1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw、`synchronized`（单线程可重入）与部分内建异常；`finally` 为复制块 + `catch_type=0`，无 `jsr`；带 `finally` 时禁止 `return`/`break` 穿过（**永久简化**，见 README）。无 JNI 异常约定、无多线程 monitor。
+1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw、`synchronized`（单线程可重入）与 `java/lang` 下的异常层次（`Throwable` → `Exception` → `RuntimeException` 及各子类，含 `String` 消息构造器）；`finally` 为复制块 + `catch_type=0`，无 `jsr`；带 `finally` 时禁止 `return`/`break` 穿过（**永久简化**，见 README）。无 checked throws 检查、无 JNI 异常约定、无多线程 monitor。
 2. **接口与转型。** `checkcast`/`instanceof` 覆盖本单元类、`Object`/`String` 与教学子集数组（引用数组支持组件子类型协变）；覆写只按「同名 + 同参数类型」，不检查返回类型兼容。默认方法冲突只报第一对。
 3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一至三维数组。
-4. **类加载为教学双亲委派（L2a）。** Bootstrap → Application：`java/*` 只由 Bootstrap 定义（白名单目前仅 `java/lang/Object`，合成或 `CSG_BOOTSTRAP` 根）；App 从不从 `-cp` 加载引导名。生命周期拆成 Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；符号解析仍懒（首次用时）。无完整校验器、无真实 JDK/`rt.jar`；默认包异常桩走 App 的 `rt/`。
+4. **类加载为教学双亲委派（L2a）。** Bootstrap → Application：`java/*` 只由 Bootstrap 定义（引导根目录里的任意类均可加载；`java/lang/Object` 仍由 VM 合成、不落磁盘，其余 `java/lang/*` 来自 `CSG_BOOTSTRAP` 根下的真实 class 文件，源码见 `rt/java/lang/`）；App 从不从 `-cp` 加载引导名。生命周期拆成 Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；符号解析仍懒（首次用时）。无完整校验器、无真实 JDK/`rt.jar`；`String` 与 `System.out`/`println` 仍是 VM 内建特判（待后续里程碑类文件化）。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
 6. **ConstantValue：csgc 不写，csgv 在 Prepare 读取并应用。** csgc 的 `static final` 仍走 `<clinit>` + `putstatic`。javac 产物的 `ConstantValue`（`I/J/F/D/String`）在准备阶段写入静态槽，故无 putstatic 的 `getstatic` 也可读到。`ldc` Class 支持引用类型与数组；基本类型 / `void` 的 `.class` 与 javac 一样走 `Wrapper.TYPE`（csgv 特判），不用 `ldc "I"`。MethodType / MethodHandle 可 `ldc` 压栈并 `println`，不实现 `invoke*`。
 
