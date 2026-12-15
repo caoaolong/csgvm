@@ -188,7 +188,8 @@ if (Test-Path -LiteralPath $RtRoot -PathType Container) {
     if (Test-Path -LiteralPath $RtDir) { Remove-Item -LiteralPath $RtDir -Recurse -Force }
     New-Item -ItemType Directory -Path $BootDir -Force | Out-Null
     $env:CSG_BOOTSTRAP = $BootDir
-    # 依赖顺序：异常层次先（Exception 依赖 Throwable），然后 PrintStream 先于 System
+    # 依赖顺序：异常层次先（Exception 依赖 Throwable），String 是常用描述符类型，
+    # 然后 PrintStream 先于 System。
     $rtFirst = @(
         'java\lang\Throwable.java', 'java\lang\Exception.java',
         'java\lang\RuntimeException.java', 'java\lang\ArithmeticException.java',
@@ -196,6 +197,7 @@ if (Test-Path -LiteralPath $RtRoot -PathType Container) {
         'java\lang\ArrayIndexOutOfBoundsException.java',
         'java\lang\ClassCastException.java', 'java\lang\ArrayStoreException.java',
         'java\lang\AssertionError.java',
+        'java\lang\String.java',
         'java\io\PrintStream.java', 'java\lang\System.java')
     $rtList = New-Object System.Collections.Generic.List[string]
     foreach ($rel in $rtFirst) {

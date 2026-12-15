@@ -335,11 +335,31 @@ static int value_as_int(const Value *v, int32_t *out) {
     return 0;
 }
 
+/* S3 起字符串是 java/lang/String 的真实实例；OBJ_STRING 仅作为迁移期旧形态保留。 */
+static int string_is_real(const Obj *o) {
+    return o && o->kind == OBJ_INSTANCE && o->inst_class &&
+           o->inst_class->name &&
+           strcmp(o->inst_class->name, "java/lang/String") == 0;
+}
+
+static int string_is_object(const Obj *o) {
+    return o && (o->kind == OBJ_STRING || string_is_real(o));
+}
+
+static const char *string_text_of(const Obj *o) {
+    if (!string_is_object(o)) return NULL;
+    return o->text ? o->text : "";
+}
+
+static int ensure_initialized(Vm *vm, LoadedClass *lc);
+static int string_alloc(Vm *vm, const char *text, size_t len);
+
 static const char *value_as_string(Vm *vm, const Value *v) {
     if (v->kind == VAL_NULL) return "null";
     if (v->kind == VAL_REF) {
         Obj *o = heap_get(vm, v->data);
-        if (o && o->kind == OBJ_STRING) return o->text ? o->text : "";
+        const char *s = string_text_of(o);
+        if (s) return s;
     }
     fprintf(stderr, "csgv: invalid reference value\n");
     return NULL;
@@ -351,18 +371,14 @@ static int intern_string(Vm *vm, ClassFile *cf, uint16_t cp_index) {
     if (e->tag != 8) return -1;
     const char *text = cf_utf8(cf, e->u.class_ref.name_index);
     if (!text) return -1;
-    /* 按文本去重，避免多类常量池下标碰撞 */
+    /* 按文本全局去重，避免多类常量池下标碰撞；ldc 字符串具有驻留身份。 */
     for (int i = 0; i < vm->heap_count; i++) {
-        if (vm->heap[i].kind == OBJ_STRING && vm->heap[i].text &&
-            strcmp(vm->heap[i].text, text) == 0) {
+        Obj *o = &vm->heap[i];
+        if (string_is_object(o) && o->text && strcmp(o->text, text) == 0) {
             return i;
         }
     }
-    int handle = heap_alloc(vm, OBJ_STRING);
-    if (handle < 0) return -1;
-    vm->heap[handle].cp_index = cp_index;
-    vm->heap[handle].text = text;
-    return handle;
+    return string_alloc(vm, text, strlen(text));
 }
 
 /* 取数组对象并校验类型：null、非数组、元素类型不符分别报错 */
@@ -423,20 +439,9 @@ struct CsgCallSite {
 enum { INDY_LINK_NONE = 0, INDY_LINK_OK = 1, INDY_LINK_BAD = 2 };
 enum { INDY_KIND_CONCAT_CONST = 1, INDY_KIND_CONCAT = 2, INDY_KIND_LAMBDA = 3 };
 
-/* 分配一个由堆对象拥有的字符串（拼接结果每次都是新对象） */
+/* 分配一个新的非驻留字符串（拼接结果每次都是新对象）。 */
 static int heap_new_string(Vm *vm, const char *text, size_t len) {
-    int h = heap_alloc(vm, OBJ_STRING);
-    if (h < 0) return -1;
-    char *copy = malloc(len + 1);
-    if (!copy) {
-        fprintf(stderr, "csgv: out of memory\n");
-        return -1;
-    }
-    if (len > 0 && text) memcpy(copy, text, len);
-    copy[len] = 0;
-    vm->heap[h].text = copy;
-    vm->heap[h].text_owned = 1;
-    return h;
+    return string_alloc(vm, text, len);
 }
 
 /* 按调用点描述符取出参数类型；接受 int/long/float/double/boolean/String */
@@ -1583,6 +1588,124 @@ static int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc) {
     return init_own_slots(vm, o, lc);
 }
 
+/* ---------- java/lang/String 真实对象 ---------- */
+
+static LoadedClass *string_class(Vm *vm) {
+    if (!vm || !vm->loader) return NULL;
+    LoadedClass *lc = cl_load(vm->loader, "java/lang/String");
+    if (!lc) return NULL;
+    if (ensure_initialized(vm, lc) != 0) return NULL;
+    return lc;
+}
+
+/* 把 UTF-8（含 class 文件 modified UTF-8 的常见编码）解码为 UTF-16 code units。
+   调用方保证 out 至少有 len 个 int32_t 槽：4 字节补充字符展开成代理对后仍不超过
+   原始字节数。 */
+static int utf8_decode_to_units(const uint8_t *p, size_t len,
+                               int32_t *out, int32_t *out_count) {
+    size_t i = 0;
+    int32_t n = 0;
+    while (i < len) {
+        uint32_t cp = 0;
+        size_t extra = 0;
+        uint8_t b = p[i];
+        if (b < 0x80) {
+            cp = b;
+        } else if ((b & 0xE0) == 0xC0) {
+            extra = 1;
+            cp = b & 0x1F;
+        } else if ((b & 0xF0) == 0xE0) {
+            extra = 2;
+            cp = b & 0x0F;
+        } else if ((b & 0xF8) == 0xF0) {
+            extra = 3;
+            cp = b & 0x07;
+        } else {
+            return -1;
+        }
+        if (i + extra >= len) return -1;
+        for (size_t k = 1; k <= extra; k++) {
+            if ((p[i + k] & 0xC0) != 0x80) return -1;
+            cp = (cp << 6) | (p[i + k] & 0x3F);
+        }
+        i += extra + 1;
+
+        if (cp <= 0xFFFF) {
+            out[n++] = (int32_t)cp;
+        } else if (cp <= 0x10FFFF) {
+            cp -= 0x10000;
+            out[n++] = (int32_t)(0xD800 + (cp >> 10));
+            out[n++] = (int32_t)(0xDC00 + (cp & 0x3FF));
+        } else {
+            return -1;
+        }
+    }
+    if (out_count) *out_count = n;
+    return 0;
+}
+
+/* 创建一个 java/lang/String 实例：真实对象槽 + char[] value + VM UTF-8 缓存。
+   不做驻留去重；调用方按需先查 intern 表。 */
+static int string_alloc(Vm *vm, const char *text, size_t len) {
+    if (!vm) return -1;
+    if (!text) {
+        text = "";
+        len = 0;
+    }
+
+    LoadedClass *lc = string_class(vm);
+    if (!lc) {
+        fprintf(stderr, "csgv: cannot load java/lang/String\n");
+        return -1;
+    }
+
+    int h = heap_alloc(vm, OBJ_INSTANCE);
+    if (h < 0) return -1;
+    Obj *so = &vm->heap[h];
+    so->inst_class = lc;
+    if (init_instance_slots(vm, so, lc) != 0) return -1;
+
+    LoadedClass *value_decl = NULL;
+    int value_fi = -1;
+    if (field_find_chain(vm, lc, "value", &value_decl, &value_fi) != 0) {
+        fprintf(stderr, "csgv: java/lang/String.value field is missing\n");
+        return -1;
+    }
+    int value_si = instance_base(vm, value_decl) +
+                   instance_slot_index(&value_decl->cf, value_fi);
+    if (value_si < 0 || value_si >= so->slot_count) return -1;
+
+    int ah = heap_alloc(vm, OBJ_CHAR_ARRAY);
+    if (ah < 0) return -1;
+    Obj *ao = &vm->heap[ah];
+    ao->length = 0;
+    ao->ints = malloc((len > 0 ? len : 1) * sizeof(int32_t));
+    if (!ao->ints) {
+        fprintf(stderr, "csgv: out of memory for String.value\n");
+        return -1;
+    }
+    int32_t units = 0;
+    if (utf8_decode_to_units((const uint8_t *)text, len, ao->ints, &units) != 0) {
+        fprintf(stderr, "csgv: malformed UTF-8 in String constant\n");
+        return -1;
+    }
+    ao->length = units;
+
+    so->slots[value_si].kind = VAL_REF;
+    so->slots[value_si].data = ah;
+
+    char *copy = malloc(len + 1);
+    if (!copy) {
+        fprintf(stderr, "csgv: out of memory for String text cache\n");
+        return -1;
+    }
+    if (len > 0) memcpy(copy, text, len);
+    copy[len] = '\0';
+    so->text = copy;
+    so->text_owned = 1;
+    return h;
+}
+
 /* 接口列表里的第 i 项解析成 LoadedClass（cf.interfaces[i] 是 Class 下标） */
 static LoadedClass *iface_at(Vm *vm, LoadedClass *lc, int i) {
     if (!vm->loader || !lc) return NULL;
@@ -2301,7 +2424,7 @@ static int native_put_value(Vm *vm, FILE *out, Value v, char type) {
             }
             Obj *o = heap_get(vm, v.data);
             if (o && (o->kind == OBJ_CLASS || o->kind == OBJ_METHOD_TYPE ||
-                      o->kind == OBJ_METHOD_HANDLE || o->kind == OBJ_STRING)) {
+                      o->kind == OBJ_METHOD_HANDLE || string_is_object(o))) {
                 fputs(o->text ? o->text : "", out);
             } else if (o && o->kind == OBJ_INSTANCE && o->inst_class &&
                        o->inst_class->name) {
@@ -2357,7 +2480,96 @@ static int native_printstream(Vm *vm, Frame *f, LoadedClass *decl,
     return 0;
 }
 
+/* java/lang/String 的第一组 native 方法。与 PrintStream 不同，这些方法有返回值：
+   实现自行弹掉接收者/参数，并把一个结果压回调用者操作数栈。 */
+static Obj *string_value_array(Vm *vm, Obj *so) {
+    if (!string_is_real(so)) return NULL;
+    LoadedClass *decl = NULL;
+    int fi = -1;
+    if (field_find_chain(vm, so->inst_class, "value", &decl, &fi) != 0) return NULL;
+    int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
+    if (si < 0 || si >= so->slot_count) return NULL;
+    ClValue *v = &so->slots[si];
+    if (v->kind != VAL_REF || v->data < 0) return NULL;
+    Obj *arr = heap_get(vm, v->data);
+    if (!arr || arr->kind != OBJ_CHAR_ARRAY || !arr->ints) return NULL;
+    return arr;
+}
+
+static int native_string_length(Vm *vm, Frame *f, LoadedClass *decl,
+                                const MethodInfo *m, int argc) {
+    (void)decl;
+    (void)m;
+    if (argc != 0 || f->sp < 1) return -1;
+    Value recv = f->stack[--f->sp];
+    Obj *so = heap_get(vm, recv.data);
+    Obj *value = string_value_array(vm, so);
+    if (!value) return -1;
+    if (f->sp >= f->stack_cap) return -1;
+    f->stack[f->sp++] = v_int(value->length);
+    return 0;
+}
+
+static int native_string_hash_code(Vm *vm, Frame *f, LoadedClass *decl,
+                                  const MethodInfo *m, int argc) {
+    (void)decl;
+    (void)m;
+    if (argc != 0 || f->sp < 1) return -1;
+    Value recv = f->stack[--f->sp];
+    Obj *so = heap_get(vm, recv.data);
+    Obj *value = string_value_array(vm, so);
+    if (!value) return -1;
+
+    /* JDK String.hashCode：h = 31*h + s[i]。用无符号运算避免有符号溢出 UB，
+       最后按 Java int 的二进制值转回 int32_t。 */
+    uint32_t h = 0;
+    for (int32_t i = 0; i < value->length; i++) {
+        h = 31u * h + (uint32_t)value->ints[i];
+    }
+    if (f->sp >= f->stack_cap) return -1;
+    f->stack[f->sp++] = v_int((int32_t)h);
+    return 0;
+}
+
+static int native_string_equals(Vm *vm, Frame *f, LoadedClass *decl,
+                               const MethodInfo *m, int argc) {
+    (void)decl;
+    (void)m;
+    if (argc != 1 || f->sp < 2) return -1;
+
+    Value arg = f->stack[--f->sp];
+    Value recv = f->stack[--f->sp];
+    Obj *self = heap_get(vm, recv.data);
+    Obj *other = (arg.kind == VAL_REF && arg.data >= 0) ? heap_get(vm, arg.data) : NULL;
+
+    int equal = 0;
+    if (arg.kind != VAL_NULL && other && string_is_object(other)) {
+        if (recv.data == arg.data) {
+            equal = 1;
+        } else {
+            Obj *a = string_value_array(vm, self);
+            Obj *b = string_value_array(vm, other);
+            if (a && b && a->length == b->length) {
+                equal = 1;
+                for (int32_t i = 0; i < a->length; i++) {
+                    if (a->ints[i] != b->ints[i]) {
+                        equal = 0;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (f->sp >= f->stack_cap) return -1;
+    f->stack[f->sp++] = v_int(equal ? 1 : 0);
+    return 0;
+}
+
 static const NativeEntry NATIVES[] = {
+    {"java/lang/String", "length", "()I", native_string_length},
+    {"java/lang/String", "equals", "(Ljava/lang/Object;)Z", native_string_equals},
+    {"java/lang/String", "hashCode", "()I", native_string_hash_code},
     {"java/io/PrintStream", "print", "()V", native_printstream},
     {"java/io/PrintStream", "print", "(Ljava/lang/String;)V", native_printstream},
     {"java/io/PrintStream", "print", "(I)V", native_printstream},
@@ -2788,7 +3000,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                             return -1;
                         }
                         if (o->kind == OBJ_STRING_ARRAY) {
-                            if (so->kind != OBJ_STRING) {
+                            if (!string_is_object(so)) {
                                 if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayStoreException"), at) != 0) return -1;
                                 break;
                             }

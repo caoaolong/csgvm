@@ -167,6 +167,7 @@ if (Test-Path -LiteralPath $RtRoot -PathType Container) {
         'java\lang\ArrayIndexOutOfBoundsException.java',
         'java\lang\ClassCastException.java', 'java\lang\ArrayStoreException.java',
         'java\lang\AssertionError.java',
+        'java\lang\String.java',
         'java\io\PrintStream.java', 'java\lang\System.java')
     $rtList = New-Object System.Collections.Generic.List[string]
     foreach ($rel in $rtFirst) {

@@ -32,6 +32,7 @@
 | **打印排版** | `print`/`println` 直接按描述符排版：`Z`→`true`/`false`、`C`→单字符、`B/S/I`→十进制、`J`→十进制、`F`/`D`→`%.9g`、`null`→`null`、实例→类名、`String`→内容；无 `printf`/`format`、无 `System.in` | `PrintStream` 走 `String.valueOf` + `Charset` + 本地化 | smoke `NativePrint` |
 | **`char` 标量** | csgc 只在数组元素上支持 `char`，没有 `char` 局部/字段/参数，因此 `PrintStream` 不声明 `print(char)`/`println(char)`（javac 产物的 `(C)V` 调用 csgv 仍能执行） | 完整基本类型 | `chararr`；smoke `NativePrint` |
 | **`final` 语义** | 字段与局部 `final` 已支持：class 写 `ACC_FINAL`；final 局部声明后不可再赋值；`static final` 只能声明处初始化，实例 `final` 只能在声明处或**本类**构造器里赋值一次（方法内赋值、构造器二次赋值、已有初始化表达式再赋、子类写父类 final 均编译报错）。**未做**：final 形参、final 方法/类的 `ACC_FINAL`、blank final「每个构造器必赋值」的确定赋值分析（漏赋时保持零默认值） | JLS 4.12.4 / 8.3.1.2 / 8.8 | `final_basic`、`final_local_assign`、`final_field_assign`、`final_field_twice`、`final_field_init_ctor` |
+| **`String` 对象化（S3 第一阶段）** | `java/lang/String` 是 Bootstrap 真类，内部为 `private final char[] value`；`ldc`/String `ConstantValue`/拼接结果都是真实 `String` 实例，驻留字面量按文本去重；`length`/`equals`/`hashCode` 走 native 注册表。csgc 对 String 实例方法按 `String.class` 描述符生成普通 `invokevirtual`。**未做**：`new String(...)` 构造器、`charAt`/`substring`/`indexOf`/`valueOf`/`intern`、`StringBuilder` 与完整字符编码 API | JDK 完整 `String` API；JDK 9+ 紧凑 `byte[] + coder` 表示 | `string_methods`；smoke `StringMethods`（javac→csgv、csgc→java 两轨） |
 
 **数组协变（L1 已支持）：** `Object[]`、本单元 `T[]`/`T[][]`/`T[][][]`、`String[]`→`Object[]` 等；`instanceof`/`checkcast`/`aastore` 按组件子类型检查。四维与任意 JDK 类数组仍不做。
 
@@ -50,7 +51,7 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 ### 现状
 
-已有：类/继承/接口/虚分派、`long`/`float`/`double`、一至三维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩、**`package` 声明 + JLS 简化版名称解析**、**`java/lang/*` 异常层次进 Bootstrap**、**lambda 与方法引用**（`LambdaMetafactory` + 运行时合成代理类）、**native 机制与 `System`/`PrintStream` 类文件化**（原生注册表代替 JNI）。
+已有：类/继承/接口/虚分派、`long`/`float`/`double`、一至三维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩、**`package` 声明 + JLS 简化版名称解析**、**`java/lang/*` 异常层次进 Bootstrap**、**lambda 与方法引用**（`LambdaMetafactory` + 运行时合成代理类）、**native 机制与 `System`/`PrintStream` 类文件化**（原生注册表代替 JNI）、**`String` 第一阶段对象化**（`char[] value` + `length`/`equals`/`hashCode`）。
 
 长期可不做满：产品级 GC、JIT、模块系统、完整反射/Unsafe、全量 `java.*`、完整字节码验证器、`jsr`/`ret` 遗产路径。
 
@@ -109,7 +110,7 @@ flowchart TB
 
 1. **双亲委派**：Bootstrap → Application；`java/*` 只由 Bootstrap 定义，App 从不从 `-cp` 加载引导名。
 2. **生命周期**：Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；解析仍懒。
-3. **Bootstrap 内容**：引导根目录下的类都可加载——`java/lang/*` 异常层次（`Throwable`/`Exception`/`RuntimeException` 及各运行时异常，源码在 [`rt/java/lang/`](rt/java/lang/)）、`java/lang/System`、`java/io/PrintStream` 已是真类文件；`java/lang/Object` 仍由 VM 合成（源码文档见 `rt/bootstrap/`），不落磁盘。`String` 仍是 VM 内建对象（S3 对象化）。
+3. **Bootstrap 内容**：引导根目录下的类都可加载——`java/lang/*` 异常层次（`Throwable`/`Exception`/`RuntimeException` 及各运行时异常，源码在 [`rt/java/lang/`](rt/java/lang/)）、`java/lang/String`、`java/lang/System`、`java/io/PrintStream` 已是真类文件；`java/lang/Object` 仍由 VM 合成（源码文档见 `rt/bootstrap/`），不落磁盘。`String` 第一阶段为 `char[] value` 真实实例，但 API 仍是教学子集。
 4. **库边界**：不链真实 JDK / `rt.jar`。引导根：`CSG_BOOTSTRAP` 或 `build/rt/bootstrap`；编译期 csgc 把 `CSG_BOOTSTRAP` 拼在 `-cp` 前面查父类与成员。
 
 **L2b（已完成）— 按方法建帧**
@@ -123,7 +124,8 @@ flowchart TB
 3. **对象与数组（L2c，已完成）**：三维矩形/锯齿数组（`multianewarray` dims≤3）。
 4. **并发子集（L2d）**：单线程 synchronized 之上再谈多线程；不做完整 JMM。
 5. **异常层次进 `java/lang/*`（已完成，S1）**：`Throwable`/`Exception`/`RuntimeException` 与各运行时异常是 Bootstrap 里的真类，javac 的 try/catch 产物可在 csgv 上正常捕获；前置的 `package` 声明 + 名称解析也已完成。
-6. **`System` / `PrintStream` 类文件化（已完成，S2）**：`native` 修饰符 + csgv 的原生方法注册表落地后，`System.out`/`err` 变成真正的静态字段、打印变成真正的 `invokevirtual java/io/PrintStream.println(...)`，VM 里两处 `println` 特判已删除。`String` 对象化留给 S3。
+6. **`System` / `PrintStream` 类文件化（已完成，S2）**：`native` 修饰符 + csgv 的原生方法注册表落地后，`System.out`/`err` 变成真正的静态字段、打印变成真正的 `invokevirtual java/io/PrintStream.println(...)`，VM 里两处 `println` 特判已删除。
+7. **`String` 对象化第一阶段（已完成，S3）**：字符串常量与拼接结果不再是无类的 VM 内建 `OBJ_STRING`，而是带 `char[] value` 字段的 `java/lang/String` 实例；`length`/`equals`/`hashCode` 已接入 native 注册表。完整 String API 与构造器仍后置。
 
 #### L3 — 现代 Java / javac 深互通
 
@@ -154,7 +156,7 @@ flowchart TB
 | **M4** | Lambda：脱糖或 indy + `LambdaMetafactory` | **已完成**（`metafactory` 子集） |
 | **S1** | `package` 声明 + 名称解析；`java/lang/*` 异常层次进 Bootstrap | **已完成** |
 | **S2** | native 机制（`ACC_NATIVE` + 原生注册表）+ `System`/`PrintStream` 类文件化 | **已完成** |
-| **S3** | `String` 对象化 | 待定 |
+| **S3a** | `String` 对象化第一阶段：`char[] value` + `length`/`equals`/`hashCode` | **已完成**；其余 API 待后续切片 |
 | **M5** | 选修：generics 擦除 / record / GC 或验证器 | 待定 |
 
 **硬原则**

@@ -1944,11 +1944,21 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                     return -1;
                 }
                 strcpy(elem, "V");
-            } else if (strcmp(base, "String") == 0) {
+            } else if (strcmp(base, "String") == 0 ||
+                       strcmp(base, "java/lang/String") == 0) {
                 strcpy(elem, "java/lang/String");
                 is_ref = 1;
-            } else if (strcmp(base, "Object") == 0) {
+            } else if (strcmp(base, "Object") == 0 ||
+                       strcmp(base, "java/lang/Object") == 0) {
                 strcpy(elem, "java/lang/Object");
+                is_ref = 1;
+            } else if (strchr(base, '/')) {
+                /* 名称解析阶段已按 classpath 归一过的二进制类名；数组维已在上面剥离。 */
+                if (strlen(base) >= sizeof(elem)) {
+                    fail_at(S, e->line, e->col, "class literal name too long");
+                    return -1;
+                }
+                strcpy(elem, base);
                 is_ref = 1;
             } else if (ast_find_class(S->program, base) ||
                        (S->cls && S->cls->name && strcmp(S->cls->name, base) == 0)) {
@@ -3483,6 +3493,30 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 if (rt.kind != AST_TY_OBJECT ||
                     !method_lookup(S, rt.cls, e->u.call.name, e->u.call.args,
                                    e->u.call.arg_count, &mr)) {
+                    /* String 是 Bootstrap 中的真实外部类；本编译单元没有它的 AST，
+                       按 classpath 上的 String.class 描述符生成 invokevirtual。 */
+                    if (rt.kind == AST_TY_STRING) {
+                        char *ext_desc = NULL;
+                        AstTypeRef ext_ret = ast_ty_builtin(AST_TY_VOID);
+                        int ext_arity = -1;
+                        if (resolve_external_method(S, "java/lang/String",
+                                                    e->u.call.name,
+                                                    e->u.call.arg_count, &ext_desc,
+                                                    &ext_ret, &ext_arity) == 0 &&
+                            ext_arity == e->u.call.arg_count) {
+                            e->u.call.decl_owner = dup_text("java/lang/String");
+                            if (!e->u.call.decl_owner) {
+                                free(ext_desc);
+                                fail_at(S, e->line, e->col, "out of memory");
+                                return ast_ty_builtin(AST_TY_VOID);
+                            }
+                            e->u.call.desc = ext_desc;
+                            e->u.call.invoke_kind = AST_CALL_VIRTUAL;
+                            e->ty = ext_ret;
+                            return ext_ret;
+                        }
+                        free(ext_desc);
+                    }
                     fail_at(S, e->line, e->col, "unknown method call");
                     return ast_ty_builtin(AST_TY_VOID);
                 }

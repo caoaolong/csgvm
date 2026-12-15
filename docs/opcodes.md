@@ -272,7 +272,7 @@ csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finall
 |------|------|
 | 类文件形态 | `access_flags |= ACC_NATIVE (0x0100)`，无 `Code`；csgc 因此不为它算 `max_stack`，StackMap 预扫也跳过 |
 | 分派时机 | 四条 `invoke*` 解析出目标后先看 `ACC_NATIVE`：命中 → 原生实现；否则才判 abstract / 缺 Code 报错 |
-| 调用约定 | 接收者与实参留在**调用者的操作数栈**上（与普通调用一致），原生实现按描述符自己弹；S2 的 native 方法全是 `void`，不压返回值 |
+| 调用约定 | 接收者与实参留在**调用者的操作数栈**上（与普通调用一致），原生实现按描述符自己弹；`void` 方法不压返回值，有返回值的方法（如 `String.length()I`）由实现把一个结果值压回调用者栈 |
 | 查不到 | `csgv: unsupported native method <类>.<名><描述符>` 并终止——不静默当成空方法 |
 | 静态 native | 接口已留 `has_receiver=0` 路径（S2 表里没有条目） |
 
@@ -284,7 +284,17 @@ csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finall
 - **排版**：`Z`→`true`/`false`；`C`→单字符；`B`/`S`/`I`→`%d`；`J`→十进制（`PRId64`）；`F`/`D`→`%.9g`；引用类型先看对象种类——`String`/`Class`/`MethodType`/`MethodHandle` 打 `text`，实例打**类名**（不调 `toString`），`null` 打 `null`。
 - 方法名以 `println` 开头则补换行；每次输出后 `fflush`，保证与 stderr 交错时的顺序。
 
-两个引导类的形态（源码 [`rt/java/lang/System.java`](../rt/java/lang/System.java)、[`rt/java/io/PrintStream.java`](../rt/java/io/PrintStream.java)）：
+`java/lang/String` 是第二组注册 native：
+
+| 描述符 | 语义 |
+|--------|------|
+| `length()I` | 返回 `value` 数组长度（UTF-16 code units） |
+| `equals(Ljava/lang/Object;)Z` | 同句柄快速为真；非 String/`null` 为假；否则逐 code unit 比较 `value` |
+| `hashCode()I` | JDK 公式 `h = 31h + c`，按 Java `int` 回绕 |
+
+String 运行时对象是普通 `OBJ_INSTANCE`：`inst_class` 为 `java/lang/String`，`value` 字段指向 `OBJ_CHAR_ARRAY`；VM 另保留一份 UTF-8 文本缓存供打印、拼接 recipe 和异常排版使用。`ldc` 与 String `ConstantValue` 按文本全局驻留去重，`makeConcat*` 结果是新的非驻留实例。
+
+两个引导类的形态（源码 [`rt/java/lang/System.java`](../rt/java/lang/System.java)、[`rt/java/io/PrintStream.java`](../rt/java/io/PrintStream.java)、[`rt/java/lang/String.java`](../rt/java/lang/String.java)）：
 
 ```java
 package java.io;
@@ -486,7 +496,7 @@ L0/L1 已定稿差异（ConstantValue / finally×return·break 永久简化 / �
 1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw、`synchronized`（单线程可重入）与 `java/lang` 下的异常层次（`Throwable` → `Exception` → `RuntimeException` 及各子类，含 `String` 消息构造器）；`finally` 为复制块 + `catch_type=0`，无 `jsr`；带 `finally` 时禁止 `return`/`break` 穿过（**永久简化**，见 README）。无 checked throws 检查、无 JNI 异常约定、无多线程 monitor。
 2. **接口与转型。** `checkcast`/`instanceof` 覆盖本单元类、`Object`/`String` 与教学子集数组（引用数组支持组件子类型协变）；覆写只按「同名 + 同参数类型」，不检查返回类型兼容。默认方法冲突只报第一对。
 3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一至三维数组。
-4. **类加载为教学双亲委派（L2a）。** Bootstrap → Application：`java/*` 只由 Bootstrap 定义（引导根目录里的任意类均可加载；`java/lang/Object` 仍由 VM 合成、不落磁盘，其余 `java/lang/*` 与 `java/io/PrintStream` 来自 `CSG_BOOTSTRAP` 根下的真实 class 文件，源码见 `rt/`）；App 从不从 `-cp` 加载引导名。生命周期拆成 Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；符号解析仍懒（首次用时）。无完整校验器、无真实 JDK/`rt.jar`；`String` 仍是 VM 内建对象（S3 之前）。
+4. **类加载为教学双亲委派（L2a）。** Bootstrap → Application：`java/*` 只由 Bootstrap 定义（引导根目录里的任意类均可加载；`java/lang/Object` 仍由 VM 合成、不落磁盘，其余 `java/lang/*`（含 `String`）与 `java/io/PrintStream` 来自 `CSG_BOOTSTRAP` 根下的真实 class 文件，源码见 `rt/`）；App 从不从 `-cp` 加载引导名。生命周期拆成 Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；符号解析仍懒（首次用时）。无完整校验器、无真实 JDK/`rt.jar`；`String` 第一阶段已是带 `char[] value` 的真实实例，但只实现少量 native 方法，完整 JDK String API 仍缺失。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
 6. **ConstantValue：csgc 不写，csgv 在 Prepare 读取并应用。** csgc 的 `static final` 仍走 `<clinit>` + `putstatic`。javac 产物的 `ConstantValue`（`I/J/F/D/String`）在准备阶段写入静态槽，故无 putstatic 的 `getstatic` 也可读到。`ldc` Class 支持引用类型与数组；基本类型 / `void` 的 `.class` 与 javac 一样走 `Wrapper.TYPE`（csgv 特判），不用 `ldc "I"`。MethodType / MethodHandle 可 `ldc` 压栈并 `println`，不实现 `invoke*`。
 7. **原生方法用注册表代替 JNI（S2）。** `ACC_NATIVE` 方法由 csgv 内建的 `(owner, name, desc)` 表实现，不加载外部库、不认 `RegisterNatives`；表外的方法报 `csgv: unsupported native method ...` 后终止。目标类、方法名、描述符必须逐字匹配——换一个描述符（例如多一个重载）就等于没有实现。
