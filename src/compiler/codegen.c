@@ -117,6 +117,8 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
         case EX_LOGIC:
         case EX_CMP:
             return TY_BOOL;
+        case EX_COND:
+            return e->u.cond.type;
         case EX_STRING:
             return TY_STRING;
         case EX_CLASS_LIT:
@@ -370,6 +372,8 @@ static int rough_result_slots(const IrExpr *e) {
             return rough_result_slots(e->u.operand);
         case EX_BIN:
             return rough_result_slots(e->u.bin.lhs);
+        case EX_COND:
+            return ir_type_slots(e->u.cond.type);
         case EX_CAST:
             if (e->u.typeop.type_name &&
                 (strcmp(e->u.typeop.type_name, "long") == 0 ||
@@ -433,6 +437,15 @@ int cg_expr_stack(const IrExpr *e) {
             if (seq < 0) seq = 0;
             if (seq > 255) seq = 255;
             return left > seq ? left : seq;
+        }
+        case EX_COND: {
+            int cd = cg_expr_stack(e->u.cond.cond);
+            int td = cg_expr_stack(e->u.cond.then_expr);
+            int ed = cg_expr_stack(e->u.cond.else_expr);
+            int branch = td > ed ? td : ed;
+            int out = rough_result_slots(e);
+            int max = cd > branch ? cd : branch;
+            return max > out ? max : out;
         }
         case EX_CALL: {
             int max = e->u.call.receiver ? cg_expr_stack(e->u.call.receiver) : 0;
@@ -1202,6 +1215,16 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
         case EX_LOGIC:
             emit_bool_value(e, code, env, method);
             break;
+        case EX_COND: {
+            emit_bool_value(e->u.cond.cond, code, env, method);
+            size_t else_at = emit_cond(code, 0x99); /* ifeq -> else */
+            emit_expr(e->u.cond.then_expr, code, env, method);
+            size_t end_at = emit_cond(code, 0xa7);  /* goto end */
+            patch(code, else_at, code->len);
+            emit_expr(e->u.cond.else_expr, code, env, method);
+            patch(code, end_at, code->len);
+            break;
+        }
         case EX_BIN: {
             IrType lt = cg_expr_type(e->u.bin.lhs, env->program, method);
             int is_long = (lt == TY_LONG);

@@ -821,6 +821,21 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->u.logic.rhs = rhs;
             return n;
         }
+        case AST_EX_COND: {
+            IrExpr *cond = lower_expr(L, e->u.cond.cond);
+            if (!cond) return NULL;
+            IrExpr *then_expr = lower_expr(L, e->u.cond.then_expr);
+            if (!then_expr) return NULL;
+            IrExpr *else_expr = lower_expr(L, e->u.cond.else_expr);
+            if (!else_expr) return NULL;
+            IrExpr *n = new_ir(EX_COND);
+            if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            n->u.cond.cond = cond;
+            n->u.cond.then_expr = then_expr;
+            n->u.cond.else_expr = else_expr;
+            n->u.cond.type = map_type(e->ty);
+            return n;
+        }
         case AST_EX_CALL: {
             IrExpr *n = new_ir(EX_CALL);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }

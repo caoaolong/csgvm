@@ -263,6 +263,17 @@ static int int_const_value(const AstExpr *e, int32_t *out) {
             }
             return 0;
         }
+        case AST_EX_COND: {
+            const AstExpr *ce = e->u.cond.cond;
+            int32_t c;
+            if (ce && ce->kind == AST_EX_BOOL) {
+                c = ce->u.int_value;
+            } else if (!int_const_value(ce, &c)) {
+                return 0;
+            }
+            return int_const_value(c ? e->u.cond.then_expr
+                                     : e->u.cond.else_expr, out);
+        }
         default:
             return 0;
     }
@@ -2483,6 +2494,10 @@ static int resolve_expr(Sema *S, AstExpr *e) {
         case AST_EX_LOGIC:
             if (resolve_expr(S, e->u.logic.lhs) != 0) return -1;
             return resolve_expr(S, e->u.logic.rhs);
+        case AST_EX_COND:
+            if (resolve_expr(S, e->u.cond.cond) != 0) return -1;
+            if (resolve_expr(S, e->u.cond.then_expr) != 0) return -1;
+            return resolve_expr(S, e->u.cond.else_expr);
         case AST_EX_CALL:
             if (e->u.call.receiver) {
                 int unit = try_unit_static_call(S, e);
@@ -3769,6 +3784,62 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             if (S->failed) return ast_ty_builtin(AST_TY_VOID);
             e->ty = ast_ty_builtin(AST_TY_BOOL);
             return e->ty;
+        }
+        case AST_EX_COND: {
+            AstTypeRef ct = type_of(S, e->u.cond.cond);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            AstTypeRef tt = type_of(S, e->u.cond.then_expr);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            AstTypeRef et = type_of(S, e->u.cond.else_expr);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+
+            if (ct.kind != AST_TY_BOOL) {
+                fail_at(S, e->u.cond.cond->line, e->u.cond.cond->col,
+                        "conditional expression condition must be boolean");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+
+            AstTypeRef result;
+            int tn = numeric_category(tt);
+            int en = numeric_category(et);
+            if (tn >= 0 && en >= 0) {
+                if (tt.kind == et.kind) {
+                    result = tt;
+                } else {
+                    int mc = tn > en ? tn : en;
+                    AstType rk = AST_TY_INT;
+                    if (mc == 3) rk = AST_TY_DOUBLE;
+                    else if (mc == 2) rk = AST_TY_FLOAT;
+                    else if (mc == 1) rk = AST_TY_LONG;
+                    result = ast_ty_builtin(rk);
+                }
+                if (adapt_numeric_ex(S, &e->u.cond.then_expr, result, 0) != 0 ||
+                    adapt_numeric_ex(S, &e->u.cond.else_expr, result, 0) != 0) {
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+            } else if (tt.kind == AST_TY_BOOL && et.kind == AST_TY_BOOL) {
+                result = ast_ty_builtin(AST_TY_BOOL);
+            } else {
+                int tt_null = tt.kind == AST_TY_OBJECT && !tt.cls;
+                int et_null = et.kind == AST_TY_OBJECT && !et.cls;
+                if (!tt_null && ty_assignable(S, tt, et)) {
+                    result = tt;
+                } else if (!et_null && ty_assignable(S, et, tt)) {
+                    result = et;
+                } else if (tt_null && is_ref_type(et)) {
+                    result = et;
+                } else if (et_null && is_ref_type(tt)) {
+                    result = tt;
+                } else if (is_ref_type(tt) && is_ref_type(et)) {
+                    result = ast_ty_object("java/lang/Object");
+                } else {
+                    fail_at(S, e->line, e->col,
+                            "conditional expression branch types are incompatible");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+            }
+            e->ty = result;
+            return result;
         }
         case AST_EX_CALL: {
             e->u.call.varargs_pack_from = -1; /* 默认不打包；命中 varargs 后再改 */

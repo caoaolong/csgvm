@@ -18,6 +18,7 @@ typedef enum {
     EX_BOOL,
     EX_NOT,
     EX_LOGIC,
+    EX_COND,          /* u.cond：条件与两个分支，结果类型为 cond.type */
     EX_NEW_ARRAY,     /* u.new_array：elem_type + size */
     EX_ARRAY_LOAD,    /* u.at：array[index] */
     EX_ARRAY_LENGTH,  /* u.operand：array，结果为 int */
@@ -191,6 +192,12 @@ struct IrExpr {
             int is_ref;       /* 1=引用比较 / 判空，0=数值比较 */
         } cmp;
         struct { IrLogicOp op; IrExpr *lhs, *rhs; } logic;
+        struct {
+            IrExpr *cond;
+            IrExpr *then_expr;
+            IrExpr *else_expr;
+            IrType type;
+        } cond;
         IrExpr *operand;
         struct {
             char *owner;      /* 限定类名，NULL 表示本类 */

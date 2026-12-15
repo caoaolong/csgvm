@@ -170,6 +170,11 @@ static void walk_expr(Names *n, AstExpr *e) {
             walk_expr(n, e->u.logic.lhs);
             walk_expr(n, e->u.logic.rhs);
             break;
+        case AST_EX_COND:
+            walk_expr(n, e->u.cond.cond);
+            walk_expr(n, e->u.cond.then_expr);
+            walk_expr(n, e->u.cond.else_expr);
+            break;
         case AST_EX_NEG:
         case AST_EX_BITNOT:
         case AST_EX_NOT:

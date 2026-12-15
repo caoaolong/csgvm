@@ -1278,8 +1278,36 @@ static AstExpr *parse_logic_or(Parser *ps) {
     return e;
 }
 
+static AstExpr *parse_conditional(Parser *ps) {
+    AstExpr *cond = parse_logic_or(ps);
+    if (!cond || !cur_is(ps, "?")) return cond;
+
+    const Token *q = cur_tok(ps);
+    ps->pos++; /* '?' */
+    AstExpr *then_expr = parse_expr(ps);
+    if (!then_expr) return NULL;
+    if (!accept(ps, ":")) {
+        fail(ps, "expected ':' in conditional expression");
+        return NULL;
+    }
+    AstExpr *else_expr = parse_conditional(ps);
+    if (!else_expr) return NULL;
+
+    AstExpr *e = new_node(AST_EX_COND);
+    if (!e) {
+        fail(ps, "out of memory");
+        return NULL;
+    }
+    e->line = q->line;
+    e->col = q->col;
+    e->u.cond.cond = cond;
+    e->u.cond.then_expr = then_expr;
+    e->u.cond.else_expr = else_expr;
+    return e;
+}
+
 static AstExpr *parse_expr(Parser *ps) {
-    return parse_logic_or(ps);
+    return parse_conditional(ps);
 }
 
 /* System.out/err.print/println(...)：csgc 的语法糖，产出的字节码是标准的
