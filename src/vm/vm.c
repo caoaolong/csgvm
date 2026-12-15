@@ -1273,6 +1273,12 @@ static int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc) {
     return -1;
 }
 
+/* 方法调用/字段访问等字节码在 null 接收者上抛出的 JVM 异常。 */
+static int throw_null_pointer(Vm *vm, uint32_t at) {
+    return throw_exception_at(
+        vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at);
+}
+
 /* 单线程可重入：仅维护持有计数，无等待队列 */
 static int monitor_enter_ref(Vm *vm, Value v, uint32_t at) {
     if (v.kind == VAL_NULL) {
@@ -3653,6 +3659,10 @@ static int exec_loop(Vm *vm, int min_frames) {
                 /* 2) 运行期选择：从接收者的实际类出发找最具体的实现
                       （JVMS 5.4.6 的方法选择，等价于 vtable 查表） */
                 Value recv = f->stack[f->sp - 1 - argc];
+                if (recv.kind == VAL_NULL) {
+                    if (throw_null_pointer(vm, at) != 0) return -1;
+                    break;
+                }
                 Obj *inst = instance_of(vm, &recv, "invokevirtual");
                 if (!inst || !inst->inst_class) return -1;
                 if (!class_is_subtype(vm, inst->inst_class, named)) {
@@ -3735,6 +3745,12 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 int argc = desc_arg_slots(desc);
+                if (f->sp < argc + 1) return -1;
+                Value special_recv = f->stack[f->sp - 1 - argc];
+                if (special_recv.kind == VAL_NULL) {
+                    if (throw_null_pointer(vm, at) != 0) return -1;
+                    break;
+                }
                 if (callee->access_flags & ACC_NATIVE) {
                     if (native_invoke(vm, f, decl, callee, argc, 1) != 0) return -1;
                     break;
@@ -3839,6 +3855,10 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 /* 2) 运行期选择：接收者的实际类（含接口默认方法） */
                 Value recv = f->stack[f->sp - 1 - argc];
+                if (recv.kind == VAL_NULL) {
+                    if (throw_null_pointer(vm, at) != 0) return -1;
+                    break;
+                }
                 Obj *inst = instance_of(vm, &recv, "invokeinterface");
                 if (!inst || !inst->inst_class) return -1;
                 if (!class_is_subtype(vm, inst->inst_class, iface)) {

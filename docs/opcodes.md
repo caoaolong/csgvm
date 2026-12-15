@@ -216,13 +216,15 @@ csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finall
 
 | Opcode | 助记符 | 说明 |
 |--------|--------|------|
-| `0xb6` | invokevirtual | **两步走**：先在常量池点名的类（含父链）里解析（JVMS 5.4.3.3），再**按接收者实际类重新查表选实现**（JVMS 5.4.6），等价 vtable 查表；选中 `ACC_NATIVE` 的方法时交给原生注册表（见下「原生方法」），没有任何按方法名特判的分支 |
-| `0xb7` | invokespecial | **静态绑定**：不按接收者类型分派。`Object.<init>` 只丢弃接收者；`<init>` 只在点名的类里找（构造器不继承，JLS 8.8）；`super.m()` / private 方法沿点名类的父链解析；`I.super.m()` 的常量池项是 `InterfaceMethodref`，解析起点就是点名的接口 |
-| `0xb8` | invokestatic | 建帧，`locals[0]` 为首个参数；调用前保证目标类已初始化。接口静态方法（Java 8+）同样走这条，引用是 `InterfaceMethodref` |
-| `0xb9` | invokeinterface | 操作数 4 字节：`index` + `count` + `0`。解析从点名的接口出发（含父接口），选择从**接收者实际类**出发，找不到类实现时按**极大特化**挑接口默认方法（`iface_pick_default`）；选到 abstract 报错 |
+| `0xb6` | invokevirtual | **两步走**：先在常量池点名的类（含父链）里解析（JVMS 5.4.3.3），再**按接收者实际类重新查表选实现**（JVMS 5.4.6），等价 vtable 查表；选中 `ACC_NATIVE` 的方法时交给原生注册表（见下「原生方法」），没有任何按方法名特判的分支。接收者为 `null` 时在进入实现前抛 `NullPointerException` |
+| `0xb7` | invokespecial | **静态绑定**：不按接收者类型分派。`Object.<init>` 只丢弃接收者；`<init>` 只在点名的类里找（构造器不继承，JLS 8.8）；`super.m()` / private 方法沿点名类的父链解析；`I.super.m()` 的常量池项是 `InterfaceMethodref`，解析起点就是点名的接口。接收者为 `null` 时抛 `NullPointerException` |
+| `0xb8` | invokestatic | 建帧，`locals[0]` 为首个参数；调用前保证目标类已初始化。接口静态方法（Java 8+）同样走这条，引用是 `InterfaceMethodref`；无接收者，因此不做空指针检查 |
+| `0xb9` | invokeinterface | 操作数 4 字节：`index` + `count` + `0`。解析从点名的接口出发（含父接口），选择从**接收者实际类**出发，找不到类实现时按**极大特化**挑接口默认方法（`iface_pick_default`）；选到 abstract 报错。接收者为 `null` 时抛 `NullPointerException` |
 | `0xba` | invokedynamic | 首次执行时链接（读 `BootstrapMethods` → 引导方法句柄 → 建调用点并缓存），目前支持 `StringConcatFactory.makeConcatWithConstants` / `makeConcat` |
 
 参数按描述符 `(...)` 倒序弹栈填入 `locals`。`invokevirtual` 命中 static 方法时报错，与 JVM 的校验行为一致。
+
+实例调用的 `NullPointerException` 在方法/类解析完成、参数槽位计算后、进入 Java 或 native 实现前抛出；异常分发会丢弃当前调用帧操作数栈并把控制转到匹配的异常 handler，因此调用点无需逐个弹出参数。`invokestatic` 不依赖对象接收者，不适用该检查。
 
 入口方法（`main`）的数组参数按「空数组」初始化而不是 null——与 `java` 一致：`args` 恒非 null，只是长度为 0，因此 `args.length` 合法。
 

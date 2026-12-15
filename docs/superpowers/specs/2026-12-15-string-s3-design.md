@@ -129,7 +129,7 @@ S2 的 native 函数只覆盖 `void` 打印方法；`String` 方法需要返回�
   h = 31h + c
   \]
 
-接收者为 `null` 时，由 `invokevirtual` 既有空指针路径在进入 native 前抛出 `NullPointerException`。
+接收者为 `null` 时，由 invoke 指令的空指针路径在进入 native 前抛出 `NullPointerException`。S3a 首次提交时该路径仍是 VM 致命错误；随后的 invoke NPE 小补丁已将 `invokevirtual`/`invokespecial`/`invokeinterface` 统一接入 Java 异常分发。
 
 ### 3.6 编译器侧
 
@@ -176,7 +176,7 @@ S2 的 native 函数只覆盖 `void` 打印方法；`String` 方法需要返回�
    - `equals()` 的相同内容、不同内容、`null`、非 String 参数；
    - `hashCode()` 对 ASCII 字符串的确定值；
    - 同类字面量 `==` 驻留身份。
-2. 视实现情况增加 `.runerr`：`null.length()` 仍抛 `NullPointerException`。
+2. 已增加 `npe_invoke.runerr` 与 `npe_invoke_catch.out`：未捕获时错误为 `java/lang/NullPointerException`，捕获用例覆盖 `invokevirtual` 与 `invokeinterface`；另加双轨 smoke `InvokeNpe`。
 3. `tests/smoke/StringMethods.java`（及期望输出）：
    - javac → csgv 轨：验证 javac 生成的 `length/equals/hashCode` 分派；
    - csgc → `java -Xverify:all` 轨：验证 csgc 生成的标准字节码可被真实 JVM 校验运行。
@@ -210,4 +210,4 @@ S2 的 native 函数只覆盖 `void` 打印方法；`String` 方法需要返回�
 1. `names.c` 在 classpath 发现 `String.class` 后会把 `String.class` 归一为 `java/lang/String`；sema 类字面量检查因此增加二进制 FQN 分支（`java/lang/String`、`java/lang/Object` 与任意含 `/` 的已归一名称）。
 2. csgc 实例调用原本只在本编译单元 AST 中查方法；String 是 Bootstrap 二进制类，因此在 `AST_EX_CALL` 接收者为 `AST_TY_STRING` 时，通过既有 `resolve_external_method()` 读 `String.class` 描述符并生成 `invokevirtual`。外部方法参数类型仍沿用既有“按个数 + 描述符”的简化检查，未在本阶段重构完整重载决议。
 
-未覆盖：`null.length()` 仍走 csgv 既有空接收者致命错误路径（不是 Java 异常对象）；blank final、标量 `char`、完整 String API 与构造器均不在本阶段。
+未覆盖：blank final、标量 `char`、完整 String API 与构造器均不在本阶段。`null.length()` 的 Java `NullPointerException` 异常化已在 S3a 后的独立 invoke NPE 补丁中完成。
