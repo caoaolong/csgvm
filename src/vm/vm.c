@@ -3638,7 +3638,18 @@ static int exec_loop(Vm *vm, int min_frames) {
                 const MethodInfo *callee = NULL;
                 LoadedClass *decl = NULL;
                 if (select_impl(vm, inst->inst_class, name, desc, &decl, &callee) != 1 ||
-                    !callee || (callee->access_flags & ACC_ABSTRACT) || !callee->code) {
+                    !callee) {
+                    fprintf(stderr, "csgv: abstract method %s.%s\n", owner, name);
+                    return -1;
+                }
+                /* 类的 native 实现经接口引用调用（I i = new C(); i.m()）：
+                   接口方法本身不能是 native（JLS 9.4），但实现类的方法可以是，
+                   选中后与 invokevirtual 走同一个原生分派。 */
+                if (callee->access_flags & ACC_NATIVE) {
+                    if (native_invoke(vm, f, decl, callee, argc, 1) != 0) return -1;
+                    break;
+                }
+                if ((callee->access_flags & ACC_ABSTRACT) || !callee->code) {
                     fprintf(stderr, "csgv: abstract method %s.%s\n", owner, name);
                     return -1;
                 }

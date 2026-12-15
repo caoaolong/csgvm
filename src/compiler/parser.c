@@ -1194,6 +1194,22 @@ static int at_println(Parser *ps) {
     return tok_is(ps, ps->pos + 5, "(");
 }
 
+/* pos 处是否是局部变量声明的类型开头（基本类型 / 已知引用类型）。
+   与 parse_stmt 里的声明判定同一套规则，供可选的 final 前缀预读。 */
+static int local_type_ahead(Parser *ps, int pos) {
+    if (tok_is(ps, pos, "int") || tok_is(ps, pos, "long") ||
+        tok_is(ps, pos, "float") || tok_is(ps, pos, "double") ||
+        tok_is(ps, pos, "boolean") || tok_is(ps, pos, "String") ||
+        tok_is(ps, pos, "Object") || tok_is(ps, pos, "byte") ||
+        tok_is(ps, pos, "char") || tok_is(ps, pos, "short"))
+        return 1;
+    if (pos + 1 < ps->n && ps->t[pos].kind == TK_IDENT &&
+        (ps->t[pos + 1].kind == TK_IDENT ||
+         (tok_is(ps, pos + 1, "[") && ast_find_class(ps->p, ps->t[pos].text))))
+        return 1;
+    return 0;
+}
+
 static void parse_stmt(Parser *ps, AstStmt *out) {
     memset(out, 0, sizeof(*out));
     const Token *t = cur_tok(ps);
@@ -1456,17 +1472,13 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         return;
     }
 
-    /* 局部声明：基本类型 / String / Object / 本单元类，以及它们的 [] / [][] */
-    if (cur_is(ps, "int") || cur_is(ps, "long") || cur_is(ps, "float") ||
-        cur_is(ps, "double") ||
-        cur_is(ps, "boolean") ||
-        cur_is(ps, "String") ||
-        cur_is(ps, "Object") ||
-        cur_is(ps, "byte") || cur_is(ps, "char") || cur_is(ps, "short") ||
-        (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
-         (ps->t[ps->pos + 1].kind == TK_IDENT ||
-          (tok_is(ps, ps->pos + 1, "[") &&
-           ast_find_class(ps->p, ps->t[ps->pos].text))))) {
+    /* 局部声明：可选 final，基本类型 / String / Object / 本单元类，以及数组 */
+    int local_is_final = 0;
+    if (cur_is(ps, "final") && local_type_ahead(ps, ps->pos + 1)) {
+        ps->pos++;
+        local_is_final = 1;
+    }
+    if (local_type_ahead(ps, ps->pos)) {
         AstTypeRef type;
         if (!parse_type(ps, &type)) {
             fail(ps, "expected variable type");
@@ -1487,6 +1499,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         accept(ps, ";");
         out->kind = AST_ST_DECL;
         out->type = type;
+        out->is_final = local_is_final;
         out->name = dup_text(name);
         if (!out->name) { fail(ps, "out of memory"); return; }
         out->expr = e;
@@ -2689,6 +2702,7 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
         f->type = ty;
         /* JLS 9.3：接口字段隐式 public static final */
         f->is_static = cl->is_interface ? 1 : is_static;
+        f->is_final = cl->is_interface ? 1 : is_final;
         f->access = access;
         f->init = NULL;
         if (accept(ps, "=")) {

@@ -358,6 +358,7 @@ struct AstStmt {
     int col;
     int print_err;        /* AST_ST_PRINT：0=System.out，1=System.err */
     int print_no_newline; /* AST_ST_PRINT：1=print（不换行），0=println */
+    int is_final;         /* AST_ST_DECL：final 局部变量 */
     AstTypeRef type;      /* DECL / ASSIGN / ARRAY_STORE 的声明或目标元素类型 */
     char *name;           /* DECL / ASSIGN / ARRAY_STORE 的目标名字 */
     char *field_owner;    /* 字段写入的目标类（sema 解析出的声明类） */
@@ -421,6 +422,7 @@ typedef struct {
     int col;
     AstTypeRef type;
     int is_static;        /* 1=static 字段，0=实例字段 */
+    int is_final;         /* 1=final 字段（class 文件写 ACC_FINAL，sema 查一次赋值） */
     int access;           /* AstAccess */
     AstExpr *init;        /* 可选初始化表达式 */
 } AstField;

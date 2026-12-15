@@ -31,7 +31,7 @@
 | **`System` / `PrintStream`** | `java.lang.System`（`out`/`err` 静态字段）与 `java.io.PrintStream`（`fd` + `print`/`println` 的 native 方法）都是 Bootstrap 里的真类文件；`System.out` 因此是普通 `getstatic`，打印是普通 `invokevirtual` | JDK 里的同类是 `final` 类 + `FilterOutputStream` 继承链 + `Charset` 编码 | smoke `NativePrint`（stdout/stderr 两轨同源） |
 | **打印排版** | `print`/`println` 直接按描述符排版：`Z`→`true`/`false`、`C`→单字符、`B/S/I`→十进制、`J`→十进制、`F`/`D`→`%.9g`、`null`→`null`、实例→类名、`String`→内容；无 `printf`/`format`、无 `System.in` | `PrintStream` 走 `String.valueOf` + `Charset` + 本地化 | smoke `NativePrint` |
 | **`char` 标量** | csgc 只在数组元素上支持 `char`，没有 `char` 局部/字段/参数，因此 `PrintStream` 不声明 `print(char)`/`println(char)`（javac 产物的 `(C)V` 调用 csgv 仍能执行） | 完整基本类型 | `chararr`；smoke `NativePrint` |
-| **`final` 修饰符** | 字段上的 `final` 被**接受但忽略**：不写 `ACC_FINAL`，也不禁止再次赋值；局部变量声明不接受 `final`（语法错）。rt 里的 `static final PrintStream out` 因此产物是普通静态字段 | JLS 4.12.4 / 8.3.1.2 的 final 语义 | 暂无用例（见 S2 计划「遗留」） |
+| **`final` 语义** | 字段与局部 `final` 已支持：class 写 `ACC_FINAL`；final 局部声明后不可再赋值；`static final` 只能声明处初始化，实例 `final` 只能在声明处或**本类**构造器里赋值一次（方法内赋值、构造器二次赋值、已有初始化表达式再赋、子类写父类 final 均编译报错）。**未做**：final 形参、final 方法/类的 `ACC_FINAL`、blank final「每个构造器必赋值」的确定赋值分析（漏赋时保持零默认值） | JLS 4.12.4 / 8.3.1.2 / 8.8 | `final_basic`、`final_local_assign`、`final_field_assign`、`final_field_twice`、`final_field_init_ctor` |
 
 **数组协变（L1 已支持）：** `Object[]`、本单元 `T[]`/`T[][]`/`T[][][]`、`String[]`→`Object[]` 等；`instanceof`/`checkcast`/`aastore` 按组件子类型检查。四维与任意 JDK 类数组仍不做。
 

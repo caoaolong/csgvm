@@ -1169,7 +1169,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     for (int i = 0; i < p->field_count; i++) {
         uint16_t facc = access_bits(p->fields[i].access);
         if (p->fields[i].is_static) facc |= ACC_STATIC;
-        /* JLS 9.3：接口字段是 public static final */
+        if (p->fields[i].is_final) facc |= ACC_FINAL;
+        /* JLS 9.3：接口字段是 public static final（parser 已置 final，这里兜底） */
         if (p->is_interface) facc |= ACC_FINAL;
         buf_u2(out, facc);
         buf_u2(out, fname[i]);

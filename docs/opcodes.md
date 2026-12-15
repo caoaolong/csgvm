@@ -208,6 +208,8 @@ csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finall
 
 字段槽位公式：`slot = instance_base(声明类) + 该类内部序号`，`instance_base` 是整条父类链的实例字段总数——等价 HotSpot 的字段布局，父类在前，子类追加。解析从**常量池点名的类**开始（不是接收者的实际类），这是 `super.x` 与字段遮蔽能得到正确结果的前提：`A.x` 与 `B.x` 是两个不同的槽，指令里写的 owner 决定用哪个。静态字段按「声明类」的 `statics` 数组访问，`getstatic`/`putstatic` 触发的初始化也是声明类（JVMS 5.5），不是引用它的类。
 
+字段访问标志按 AST 写出：`ACC_STATIC`、`ACC_FINAL`（接口字段按 JLS 9.3 隐式 `public static final`）。final 的「只能赋值一次」是 **csgc 编译期**检查（局部、`static final` 声明处初始化、实例 final 在本类构造器内一次），csgv 运行期不重复拦截——与 HotSpot 一样，字节码校验器/编译器才是 final 写保护的执行者。
+
 实例对象带 `inst_class` 指针指向 `LoadedClass`，字段槽是 `ClValue` 数组；没有对象头、mark word 与哈希码。
 
 ### 方法调用

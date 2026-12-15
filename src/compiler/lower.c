@@ -1700,6 +1700,7 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
             out->fields[i].type = map_type(ast->fields[i].type);
             out->fields[i].desc = dup_desc(ast->fields[i].type);
             out->fields[i].is_static = ast->fields[i].is_static;
+            out->fields[i].is_final = ast->fields[i].is_final;
             out->fields[i].access = ast->fields[i].access;
             if (!out->fields[i].name) {
                 out->field_count = i;

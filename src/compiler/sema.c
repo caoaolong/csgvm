@@ -12,6 +12,7 @@ typedef struct {
     char **names;
     AstTypeRef *types;
     int *uids;              /* 局部声明唯一编号，用于 effectively final */
+    int *finals;            /* 1=final 局部变量（声明后不可再赋值） */
     int count;
     int cap;
 } SemaLocals;
@@ -77,6 +78,11 @@ typedef struct {
     EfinalCap *efinal_caps;
     int efinal_count;
     int efinal_cap;
+    /* final 字段在当前方法内已赋值过的声明指针（每方法重置），
+       用来拦构造器/<clinit> 里的二次赋值。 */
+    const AstField **final_written;
+    int final_written_count;
+    int final_written_cap;
 } Sema;
 
 static void fail_at(Sema *S, int line, int col, const char *msg) {
@@ -752,11 +758,15 @@ static int locals_add(Sema *S, const char *name, AstTypeRef type, int line, int 
         int *uids = realloc(l->uids, (size_t)cap * sizeof(*uids));
         if (!uids) { fail_at(S, line, col, "out of memory"); return -1; }
         l->uids = uids;
+        int *finals = realloc(l->finals, (size_t)cap * sizeof(*finals));
+        if (!finals) { fail_at(S, line, col, "out of memory"); return -1; }
+        l->finals = finals;
         l->cap = cap;
     }
     l->names[l->count] = (char *)name; /* 借用 AST 中的名字，不负责释放 */
     l->types[l->count] = type;
     l->uids[l->count] = S->next_local_uid++;
+    l->finals[l->count] = 0;
     l->count++;
     return l->count - 1;
 }
@@ -776,9 +786,11 @@ static void locals_free(Sema *S) {
     free(S->locals.names);
     free(S->locals.types);
     free(S->locals.uids);
+    free(S->locals.finals);
     free(S->marks);
     free(S->mutated_uids);
     free(S->efinal_caps);
+    free((void *)S->final_written);
     memset(&S->locals, 0, sizeof(S->locals));
     S->marks = NULL;
     S->mark_count = 0;
@@ -789,6 +801,9 @@ static void locals_free(Sema *S) {
     S->efinal_caps = NULL;
     S->efinal_count = 0;
     S->efinal_cap = 0;
+    S->final_written = NULL;
+    S->final_written_count = 0;
+    S->final_written_cap = 0;
     S->next_local_uid = 0;
     for (int i = 0; i < S->scratch_count; i++) free(S->scratch[i]);
     free(S->scratch);
@@ -825,6 +840,56 @@ static int field_lookup_walk(const Sema *S, int ci, const char *name,
 static int field_lookup(const Sema *S, const char *cls_name, const char *name,
                         FieldRef *out) {
     return field_lookup_walk(S, class_index(S, cls_name), name, out, 0);
+}
+
+/* final 字段写检查（JLS 8.3.1.2 / 8.8 / 12.4.2 / 12.5）：
+   - static final 只能在 <clinit>（本实现即声明处初始化）里赋值；
+   - 实例 final 只能在「声明该字段的类」自己的构造器里赋值（子类不能写
+     父类的 final，super 构造器已经赋过）；
+   - 声明处已有初始化表达式、或本方法已赋过一次，都算二次赋值。
+   本工程没有用户可写的 <clinit>/实例初始化块；blank final「每个构造器
+   必须赋值」的确定赋值分析未做，未赋值时保持默认零值（见 README 差异）。 */
+static int check_final_field_write(Sema *S, int line, int col, const FieldRef *fr) {
+    const AstField *f = fr->field;
+    if (!f || !f->is_final) return 0;
+
+    const char *mname = S->method ? S->method->name : NULL;
+    int in_ctor = S->method && S->method->is_ctor;
+    int in_clinit = mname && strcmp(mname, "<clinit>") == 0;
+
+    if (f->is_static) {
+        if (!in_clinit) {
+            fail_at(S, line, col, "cannot assign a value to final variable");
+            return -1;
+        }
+    } else if (!in_ctor || fr->owner != S->cls) {
+        fail_at(S, line, col, "cannot assign a value to final variable");
+        return -1;
+    }
+
+    if (f->init) {
+        fail_at(S, line, col, "variable might already have been assigned");
+        return -1;
+    }
+    for (int i = 0; i < S->final_written_count; i++) {
+        if (S->final_written[i] == f) {
+            fail_at(S, line, col, "variable might already have been assigned");
+            return -1;
+        }
+    }
+    if (S->final_written_count >= S->final_written_cap) {
+        int cap = S->final_written_cap ? S->final_written_cap * 2 : 8;
+        const AstField **tmp =
+            realloc(S->final_written, (size_t)cap * sizeof(*tmp));
+        if (!tmp) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        S->final_written = tmp;
+        S->final_written_cap = cap;
+    }
+    S->final_written[S->final_written_count++] = f;
+    return 0;
 }
 
 static int is_poly_expr(const AstExpr *e) {
@@ -3766,6 +3831,10 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 return -1;
             }
             if (locals_add(S, s->name, s->type, s->line, s->col) < 0) return -1;
+            {
+                int didx = locals_find(&S->locals, s->name);
+                if (didx >= 0) S->locals.finals[didx] = s->is_final ? 1 : 0;
+            }
             return 0;
         }
         case AST_ST_ASSIGN: {
@@ -3773,6 +3842,11 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 int idx = locals_find(&S->locals, s->name);
                 if (idx < 0) {
                     fail_at(S, s->line, s->col, "assignment to undeclared variable");
+                    return -1;
+                }
+                if (S->locals.finals[idx]) {
+                    fail_at(S, s->line, s->col,
+                            "cannot assign a value to final variable");
                     return -1;
                 }
                 s->type = S->locals.types[idx];
@@ -3790,6 +3864,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                     fail_at(S, s->line, s->col, "assignment to undeclared variable");
                     return -1;
                 }
+                if (check_final_field_write(S, s->line, s->col, &fr) != 0) return -1;
                 s->type = fr.field->type;
             }
             AstTypeRef got = type_of_expected(S, s->expr, s->type);
@@ -3810,6 +3885,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                     return -1;
                 }
                 s->type = sfr.field->type;
+                if (check_final_field_write(S, s->line, s->col, &sfr) != 0) return -1;
                 AstTypeRef got = type_of(S, s->expr);
                 if (S->failed) return -1;
                 if (!ty_assignable(S, s->type, got)) {
@@ -3831,6 +3907,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             }
             s->type = fr.field->type;
             s->field_owner = dup_text(fr.owner->name);
+            if (check_final_field_write(S, s->line, s->col, &fr) != 0) return -1;
             AstTypeRef got = type_of(S, s->expr);
             if (S->failed) return -1;
             if (!ty_assignable(S, s->type, got)) {
@@ -4136,6 +4213,7 @@ static int typecheck_block(Sema *S, AstBlock *b, int push_scope) {
 
 static int typecheck_method(Sema *S, AstMethod *m) {
     S->method = m;
+    S->final_written_count = 0;
     if (init_method_params(S, m) != 0) return -1;
     return typecheck_block(S, &m->body, 1);
 }

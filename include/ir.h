@@ -359,6 +359,7 @@ typedef struct {
     char *name;
     IrType type;
     int is_static;
+    int is_final;     /* ACC_FINAL */
     int access;       /* AstAccess */
     char *desc;       /* 字段描述符 */
 } IrField;
