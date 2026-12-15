@@ -364,6 +364,9 @@ struct AstStmt {
     char *name;           /* DECL / ASSIGN / ARRAY_STORE 的目标名字 */
     char *field_owner;    /* 字段写入的目标类（sema 解析出的声明类） */
     int name_is_field;    /* ASSIGN：0=局部，1=静态字段，2=实例字段（sema 填写） */
+    int is_compound;      /* ASSIGN/FIELD_STORE/ARRAY_STORE：1=op= 复合赋值 */
+    AstBinOp compound_op; /* is_compound 时的二元运算 */
+    AstTypeRef compound_type; /* 数值提升后的运算结果类型（sema 填写） */
     AstExpr *expr;        /* 右值 / 条件 / return / print / call */
     AstExpr *index;       /* ARRAY_STORE 下标 */
     AstExpr *index2;      /* ARRAY_STORE：a[i][j]=v 的第二维；NULL 表示一维 */

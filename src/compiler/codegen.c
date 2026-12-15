@@ -536,6 +536,8 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
         const IrStmt *s = &stmts[i];
         int depth = cg_expr_stack(s->expr);
         if (s->kind == ST_PRINT && depth < 255) depth++;
+        /* 复合赋值需要暂存目标地址/旧值并叠加右值，给一个保守上界。 */
+        if (s->compound_type != TY_VOID && depth < 250) depth += 4;
         if (s->kind == ST_ARRAY_STORE) {
             int base = cg_expr_stack(s->array);
             int with_index = base + cg_expr_stack(s->index);
@@ -735,6 +737,69 @@ static void emit_store(Buffer *code, int slot, IrType type) {
     } else {
         type_error("local slot out of range");
     }
+}
+
+static int ir_is_int_stack(IrType t) {
+    return t == TY_INT || t == TY_BYTE || t == TY_SHORT || t == TY_CHAR ||
+           t == TY_BOOL;
+}
+
+/* 复合赋值旧值/结果类型转换。B/S/C 在操作数栈上都是 int。 */
+static void emit_numeric_conversion(Buffer *code, IrType from, IrType to) {
+    if (from == to || (ir_is_int_stack(from) && ir_is_int_stack(to) &&
+                       to != TY_BYTE && to != TY_SHORT && to != TY_CHAR)) {
+        return;
+    }
+
+    if (to == TY_BYTE || to == TY_SHORT || to == TY_CHAR) {
+        if (from == TY_LONG) buf_u1(code, 0x88);       /* l2i */
+        else if (from == TY_FLOAT) buf_u1(code, 0x8b); /* f2i */
+        else if (from == TY_DOUBLE) buf_u1(code, 0x8e);/* d2i */
+        if (to == TY_BYTE) buf_u1(code, 0x91);
+        else if (to == TY_CHAR) buf_u1(code, 0x92);
+        else buf_u1(code, 0x93);
+        return;
+    }
+
+    if (ir_is_int_stack(from)) {
+        if (to == TY_LONG) buf_u1(code, 0x85);
+        else if (to == TY_FLOAT) buf_u1(code, 0x86);
+        else if (to == TY_DOUBLE) buf_u1(code, 0x87);
+    } else if (from == TY_LONG) {
+        if (to == TY_FLOAT) buf_u1(code, 0x89);
+        else if (to == TY_DOUBLE) buf_u1(code, 0x8a);
+        else if (to == TY_INT) buf_u1(code, 0x88);
+    } else if (from == TY_FLOAT) {
+        if (to == TY_LONG) buf_u1(code, 0x8c);
+        else if (to == TY_DOUBLE) buf_u1(code, 0x8d);
+        else if (to == TY_INT) buf_u1(code, 0x8b);
+    } else if (from == TY_DOUBLE) {
+        if (to == TY_LONG) buf_u1(code, 0x8f);
+        else if (to == TY_FLOAT) buf_u1(code, 0x90);
+        else if (to == TY_INT) buf_u1(code, 0x8e);
+    }
+}
+
+static void emit_compound_alu(Buffer *code, int ast_op, IrType type) {
+    int wide = type == TY_LONG;
+    int fp = type == TY_FLOAT;
+    int dp = type == TY_DOUBLE;
+    uint8_t base = 0;
+    switch (ast_op) {
+        case OP_ADD: base = wide ? 0x61 : fp ? 0x62 : dp ? 0x63 : 0x60; break;
+        case OP_SUB: base = wide ? 0x65 : fp ? 0x66 : dp ? 0x67 : 0x64; break;
+        case OP_MUL: base = wide ? 0x69 : fp ? 0x6a : dp ? 0x6b : 0x68; break;
+        case OP_DIV: base = wide ? 0x6d : fp ? 0x6e : dp ? 0x6f : 0x6c; break;
+        case OP_REM: base = wide ? 0x71 : fp ? 0x72 : dp ? 0x73 : 0x70; break;
+        case OP_AND: base = wide ? 0x7f : 0x7e; break;
+        case OP_OR:  base = wide ? 0x81 : 0x80; break;
+        case OP_XOR: base = wide ? 0x83 : 0x82; break;
+        case OP_SHL: base = wide ? 0x79 : 0x78; break;
+        case OP_SHR: base = wide ? 0x7b : 0x7a; break;
+        case OP_USHR:base = wide ? 0x7d : 0x7c; break;
+        default: type_error("unsupported compound operator"); return;
+    }
+    buf_u1(code, base);
 }
 
 /* long 比较：lcmp 后用 ifge/ifle/...；映射到与 if_icmp* 同语义的 if* */
@@ -1684,12 +1749,35 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
         case ST_DECL:
         case ST_ASSIGN: {
             /* 赋值类型已由 sema 核定 */
-            emit_expr(s->expr, code, env, method);
+            if (s->kind == ST_ASSIGN && s->compound_type != TY_VOID) {
+                emit_load(code, s->slot, s->type);
+                emit_numeric_conversion(code, s->type, s->compound_type);
+                emit_expr(s->expr, code, env, method);
+                emit_compound_alu(code, s->compound_op, s->compound_type);
+                emit_numeric_conversion(code, s->compound_type, s->type);
+            } else {
+                emit_expr(s->expr, code, env, method);
+            }
             emit_store(code, s->slot, s->type);
             break;
         }
         case ST_STATIC_STORE: {
-            emit_expr(s->expr, code, env, method);
+            if (s->compound_type != TY_VOID) {
+                if (env->getstatic_field && s->field_name) {
+                    env->getstatic_field(env->opaque, code,
+                                         s->field_owner ? s->field_owner
+                                                        : env->program->class_name,
+                                         s->field_name,
+                                         s->field_desc ? s->field_desc
+                                                       : field_desc(env->program, s->type));
+                }
+                emit_numeric_conversion(code, s->type, s->compound_type);
+                emit_expr(s->expr, code, env, method);
+                emit_compound_alu(code, s->compound_op, s->compound_type);
+                emit_numeric_conversion(code, s->compound_type, s->type);
+            } else {
+                emit_expr(s->expr, code, env, method);
+            }
             if (env->putstatic_field && s->field_name) {
                 env->putstatic_field(env->opaque, code,
                                      s->field_owner ? s->field_owner
@@ -1702,7 +1790,23 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
         }
         case ST_FIELD_STORE: {
             emit_expr(s->object, code, env, method);
-            emit_expr(s->expr, code, env, method);
+            if (s->compound_type != TY_VOID) {
+                buf_u1(code, 0x59); /* dup：保留 putfield 所需对象引用 */
+                if (env->getfield && s->field_name) {
+                    env->getfield(env->opaque, code,
+                                  s->field_owner ? s->field_owner
+                                                 : env->program->class_name,
+                                  s->field_name,
+                                  s->field_desc ? s->field_desc
+                                                : field_desc(env->program, s->type));
+                }
+                emit_numeric_conversion(code, s->type, s->compound_type);
+                emit_expr(s->expr, code, env, method);
+                emit_compound_alu(code, s->compound_op, s->compound_type);
+                emit_numeric_conversion(code, s->compound_type, s->type);
+            } else {
+                emit_expr(s->expr, code, env, method);
+            }
             if (env->putfield && s->field_name) {
                 env->putfield(env->opaque, code,
                               s->field_owner ? s->field_owner
@@ -1784,7 +1888,26 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                     store_arr = ir_element_type(store_arr);
                 }
             }
-            emit_expr(s->expr, code, env, method);
+            if (s->compound_type != TY_VOID) {
+                /* 地址栈为 arrayref/index（多维时是最内层数组与末维下标），
+                   dup2 复制一份给 xaload，原地址留给 xastore。 */
+                buf_u1(code, 0x5c); /* dup2 */
+                uint8_t load_op = 0x32; /* aaload */
+                if (store_arr == TY_INT_ARRAY) load_op = 0x2e;
+                else if (store_arr == TY_LONG_ARRAY) load_op = 0x2f;
+                else if (store_arr == TY_FLOAT_ARRAY) load_op = 0x30;
+                else if (store_arr == TY_DOUBLE_ARRAY) load_op = 0x31;
+                else if (store_arr == TY_BYTE_ARRAY) load_op = 0x33;
+                else if (store_arr == TY_CHAR_ARRAY) load_op = 0x34;
+                else if (store_arr == TY_SHORT_ARRAY) load_op = 0x35;
+                buf_u1(code, load_op);
+                emit_numeric_conversion(code, s->type, s->compound_type);
+                emit_expr(s->expr, code, env, method);
+                emit_compound_alu(code, s->compound_op, s->compound_type);
+                emit_numeric_conversion(code, s->compound_type, s->type);
+            } else {
+                emit_expr(s->expr, code, env, method);
+            }
             uint8_t op = 0x53; /* aastore */
             if (store_arr == TY_INT_ARRAY) op = 0x4f;
             else if (store_arr == TY_LONG_ARRAY) op = 0x50; /* lastore */

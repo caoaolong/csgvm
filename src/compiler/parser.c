@@ -64,6 +64,38 @@ static int accept(Parser *ps, const char *s) {
     return 1;
 }
 
+/* 词法把多字符符号拆成单 token；这里识别 +=、<<=、>>>= 等复合赋值。
+   成功时返回 '=' 所在下标，并填写二元操作；失败返回 0。 */
+static int compound_op_at(const Parser *ps, int p, AstBinOp *op, int *eq_pos) {
+    if (!ps || !op || !eq_pos || p < 0 || p >= ps->n) return 0;
+    struct Pair { const char *sym; AstBinOp op; };
+    static const struct Pair one_char[] = {
+        {"+", AST_OP_ADD}, {"-", AST_OP_SUB}, {"*", AST_OP_MUL},
+        {"/", AST_OP_DIV}, {"%", AST_OP_REM}, {"&", AST_OP_AND},
+        {"|", AST_OP_OR},  {"^", AST_OP_XOR}
+    };
+    for (size_t i = 0; i < sizeof(one_char) / sizeof(one_char[0]); i++) {
+        if (tok_is(ps, p, one_char[i].sym) && tok_is(ps, p + 1, "=")) {
+            *op = one_char[i].op;
+            *eq_pos = p + 1;
+            return 1;
+        }
+    }
+    if (tok_is(ps, p, "<") && tok_is(ps, p + 1, "<") &&
+        tok_is(ps, p + 2, "=")) {
+        *op = AST_OP_SHL; *eq_pos = p + 2; return 1;
+    }
+    if (tok_is(ps, p, ">") && tok_is(ps, p + 1, ">") &&
+        tok_is(ps, p + 2, "=")) {
+        *op = AST_OP_SHR; *eq_pos = p + 2; return 1;
+    }
+    if (tok_is(ps, p, ">") && tok_is(ps, p + 1, ">") &&
+        tok_is(ps, p + 2, ">") && tok_is(ps, p + 3, "=")) {
+        *op = AST_OP_USHR; *eq_pos = p + 3; return 1;
+    }
+    return 0;
+}
+
 /* 数组类型 → JVM 二进制名（描述符）；非数组返回 NULL */
 static const char *array_ty_binary_name(AstType kind) {
     switch (kind) {
@@ -1572,16 +1604,23 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         return;
     }
 
-    /* obj.field = v */
+    /* obj.field = v / obj.field op= v */
+    AstBinOp field_cop = AST_OP_ADD;
+    int field_eq = -1;
+    int field_compound =
+        ps->pos + 3 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+        tok_is(ps, ps->pos + 1, ".") &&
+        ps->t[ps->pos + 2].kind == TK_IDENT &&
+        compound_op_at(ps, ps->pos + 3, &field_cop, &field_eq);
     if (ps->pos + 3 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
         tok_is(ps, ps->pos + 1, ".") &&
         ps->t[ps->pos + 2].kind == TK_IDENT &&
-        tok_is(ps, ps->pos + 3, "=")) {
+        (tok_is(ps, ps->pos + 3, "=") || field_compound)) {
         const char *obj_name = ps->t[ps->pos].text;
         const char *fname = ps->t[ps->pos + 2].text;
         int line = ps->t[ps->pos].line;
         int col = ps->t[ps->pos].col;
-        ps->pos += 4;
+        ps->pos = field_compound ? field_eq + 1 : ps->pos + 4;
         AstExpr *value = parse_expr(ps);
         if (ps->failed) return;
         accept(ps, ";");
@@ -1603,6 +1642,8 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         out->name = dup_text(fname);
         if (!out->name) { fail(ps, "out of memory"); return; }
         out->expr = value;
+        out->is_compound = field_compound;
+        out->compound_op = field_cop;
         return;
     }
 
@@ -1626,7 +1667,17 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
                 if (!accept(ps, "]")) { fail(ps, "expected ']'"); return; }
             }
         }
-        if (!accept(ps, "=")) { fail(ps, "expected '=' in array assignment"); return; }
+        AstBinOp arr_cop = AST_OP_ADD;
+        int arr_eq = -1;
+        int arr_compound = compound_op_at(ps, ps->pos, &arr_cop, &arr_eq);
+        if (accept(ps, "=")) {
+            arr_compound = 0;
+        } else if (arr_compound) {
+            ps->pos = arr_eq + 1;
+        } else {
+            fail(ps, "expected '=' in array assignment");
+            return;
+        }
         AstExpr *value = parse_expr(ps);
         if (ps->failed) return;
         accept(ps, ";");
@@ -1638,13 +1689,20 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         out->index2 = index2;
         out->index3 = index3;
         out->expr = value;
+        out->is_compound = arr_compound;
+        out->compound_op = arr_cop;
         return;
     }
 
+    AstBinOp local_cop = AST_OP_ADD;
+    int local_eq = -1;
+    int local_compound =
+        ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+        compound_op_at(ps, ps->pos + 1, &local_cop, &local_eq);
     if (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
-        tok_is(ps, ps->pos + 1, "=")) {
+        (tok_is(ps, ps->pos + 1, "=") || local_compound)) {
         const char *name = ps->t[ps->pos].text;
-        ps->pos += 2;
+        ps->pos = local_compound ? local_eq + 1 : ps->pos + 2;
         AstExpr *e = parse_expr(ps);
         if (ps->failed) return;
         accept(ps, ";");
@@ -1652,6 +1710,8 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         out->name = dup_text(name);
         if (!out->name) { fail(ps, "out of memory"); return; }
         out->expr = e;
+        out->is_compound = local_compound;
+        out->compound_op = local_cop;
         return;
     }
 

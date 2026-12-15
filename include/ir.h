@@ -292,6 +292,8 @@ struct IrStmt {
     int print_err;    /* ST_PRINT：0=System.out，1=System.err */
     int print_no_newline; /* ST_PRINT：1=print（不换行），0=println */
     IrType type;      /* 声明/赋值的目标类型 */
+    IrType compound_type; /* 复合赋值提升后的运算类型；TY_VOID 表示非复合 */
+    int compound_op;  /* 复合赋值 opcode 语义（AstBinOp 值）；-1=普通赋值 */
     int line;
     int col;
     char *field_name; /* ST_STATIC_STORE / ST_FIELD_STORE：字段名 */

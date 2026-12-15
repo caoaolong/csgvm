@@ -181,19 +181,107 @@ static char *dup_text(const char *s) {
     return p;
 }
 
-/* 在表达式外层合成数值适配 cast：跨分类宽化，或写入窄整数目标时截断。 */
-static int adapt_numeric_expr(Sema *S, AstExpr **ep, AstTypeRef dst) {
-    AstExpr *e = ep ? *ep : NULL;
-    if (!e) return 0;
-    int sc = numeric_category(e->ty);
-    int dc = numeric_category(dst);
-    int narrow_int = sc == 0 && dc == 0 && e->ty.kind != dst.kind &&
-                     (dst.kind == AST_TY_BYTE || dst.kind == AST_TY_SHORT ||
-                      dst.kind == AST_TY_CHAR);
-    if (sc < 0 || dc < 0 || (!narrow_int && dc <= sc)) return 0;
+static int is_narrow_int_target(AstTypeRef t) {
+    return t.kind == AST_TY_BYTE || t.kind == AST_TY_SHORT ||
+           t.kind == AST_TY_CHAR;
+}
 
+static int narrow_int_between(AstTypeRef src, AstTypeRef dst) {
+    return is_narrow_int_target(dst) &&
+           numeric_category(src) == 0 && src.kind != dst.kind;
+}
+
+static int numeric_needs_narrow(AstExpr *e, AstTypeRef dst) {
+    if (!e) return 0;
+    return narrow_int_between(e->ty, dst);
+}
+
+/* 只折叠赋值转换需要的 int 常量表达式；非常量、long/float/double 均返回 0。
+   运算按 Java int 的 32 位回绕语义求值，避免 UB。 */
+static int int_const_value(const AstExpr *e, int32_t *out) {
+    if (!e || !out) return 0;
+    switch (e->kind) {
+        case AST_EX_INT:
+            *out = e->u.int_value;
+            return 1;
+        case AST_EX_CHAR:
+            *out = e->u.int_value;
+            return 1;
+        case AST_EX_CAST: {
+            AstType kind;
+            if (!e->u.typeop.type_name ||
+                !primitive_type_from_name(e->u.typeop.type_name, &kind) ||
+                (kind != AST_TY_BYTE && kind != AST_TY_SHORT &&
+                 kind != AST_TY_CHAR && kind != AST_TY_INT)) {
+                return 0;
+            }
+            int32_t v;
+            if (!int_const_value(e->u.typeop.operand, &v)) return 0;
+            if (kind == AST_TY_BYTE) v = (int32_t)(int8_t)v;
+            else if (kind == AST_TY_SHORT) v = (int32_t)(int16_t)v;
+            else if (kind == AST_TY_CHAR) v &= 0xffff;
+            *out = v;
+            return 1;
+        }
+        case AST_EX_NEG: {
+            int32_t v;
+            if (!int_const_value(e->u.operand, &v)) return 0;
+            *out = (int32_t)(0u - (uint32_t)v);
+            return 1;
+        }
+        case AST_EX_BITNOT: {
+            int32_t v;
+            if (!int_const_value(e->u.operand, &v)) return 0;
+            *out = ~v;
+            return 1;
+        }
+        case AST_EX_BIN: {
+            int32_t a, b;
+            if (!int_const_value(e->u.bin.lhs, &a) ||
+                !int_const_value(e->u.bin.rhs, &b)) {
+                return 0;
+            }
+            uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
+            switch (e->u.bin.op) {
+                case AST_OP_ADD: *out = (int32_t)(ua + ub); return 1;
+                case AST_OP_SUB: *out = (int32_t)(ua - ub); return 1;
+                case AST_OP_MUL: *out = (int32_t)(ua * ub); return 1;
+                case AST_OP_DIV:
+                    if (b == 0) return 0;
+                    *out = (a == INT32_MIN && b == -1) ? a : (a / b);
+                    return 1;
+                case AST_OP_REM:
+                    if (b == 0) return 0;
+                    *out = (a == INT32_MIN && b == -1) ? 0 : (a % b);
+                    return 1;
+                case AST_OP_AND: *out = (int32_t)(ua & ub); return 1;
+                case AST_OP_OR:  *out = (int32_t)(ua | ub); return 1;
+                case AST_OP_XOR: *out = (int32_t)(ua ^ ub); return 1;
+                case AST_OP_SHL: *out = (int32_t)(ua << (ub & 31u)); return 1;
+                case AST_OP_SHR: *out = a >> (b & 31); return 1;
+                case AST_OP_USHR: *out = (int32_t)(ua >> (ub & 31u)); return 1;
+            }
+            return 0;
+        }
+        default:
+            return 0;
+    }
+}
+
+static int constant_fits_narrow(AstExpr *e, AstTypeRef dst) {
+    if (!e || !is_integral_type(e->ty)) return 0;
+    int32_t v;
+    if (!int_const_value(e, &v)) return 0;
+    if (dst.kind == AST_TY_BYTE) return v >= -128 && v <= 127;
+    if (dst.kind == AST_TY_SHORT) return v >= -32768 && v <= 32767;
+    if (dst.kind == AST_TY_CHAR) return v >= 0 && v <= 65535;
+    return 0;
+}
+
+static int synthesize_primitive_cast(Sema *S, AstExpr **ep, AstTypeRef dst) {
+    AstExpr *e = ep ? *ep : NULL;
     const char *name = primitive_type_name(dst);
-    if (!name) return 0;
+    if (!e || !name) return 0;
     AstExpr *cast = ast_alloc_expr();
     char *owned = dup_text(name);
     if (!cast || !owned) {
@@ -209,6 +297,94 @@ static int adapt_numeric_expr(Sema *S, AstExpr **ep, AstTypeRef dst) {
     cast->u.typeop.operand = e;
     cast->u.typeop.type_name = owned;
     *ep = cast;
+    return 0;
+}
+
+/* 数值适配：跨分类宽化，或在允许时合成窄化 cast。 */
+static int adapt_numeric_ex(Sema *S, AstExpr **ep, AstTypeRef dst,
+                            int allow_narrow) {
+    AstExpr *e = ep ? *ep : NULL;
+    if (!e) return 0;
+    int sc = numeric_category(e->ty);
+    int dc = numeric_category(dst);
+    int narrow_int = numeric_needs_narrow(e, dst);
+    if (sc < 0 || dc < 0) return 0;
+    if (narrow_int) {
+        if (!allow_narrow) return 0;
+        return synthesize_primitive_cast(S, ep, dst);
+    }
+    if (dc <= sc) return 0;
+    return synthesize_primitive_cast(S, ep, dst);
+}
+
+static int adapt_numeric_expr(Sema *S, AstExpr **ep, AstTypeRef dst) {
+    /* 方法实参/二元提升等既有路径仍由调用点决定是否允许窄化；
+       当前保留教学编译器此前的窄化适配行为。 */
+    return adapt_numeric_ex(S, ep, dst, 1);
+}
+
+static int invocation_numeric_allowed(AstTypeRef dst, AstTypeRef src);
+
+/* JLS 5.3 调用上下文：只合成宽化转换；窄化必须由源码显式 cast。 */
+static int adapt_invocation_expr(Sema *S, AstExpr **ep, AstTypeRef dst) {
+    AstExpr *e = ep ? *ep : NULL;
+    if (!e) return 0;
+    if (numeric_category(dst) >= 0 && numeric_category(e->ty) >= 0 &&
+        !invocation_numeric_allowed(dst, e->ty)) {
+        fail_at(S, e->line, e->col,
+                "possible lossy conversion; required explicit cast");
+        return -1;
+    }
+    return adapt_numeric_ex(S, ep, dst, 0);
+}
+
+/* JLS 5.2 赋值上下文：窄化只接受可表示的 int 常量；复合赋值由 JLS 自动 cast。 */
+static int adapt_assignment_expr(Sema *S, AstExpr **ep, AstTypeRef dst,
+                                 int compound_assignment) {
+    AstExpr *e = ep ? *ep : NULL;
+    if (!e) return 0;
+    if (numeric_needs_narrow(e, dst)) {
+        if (!compound_assignment && !constant_fits_narrow(e, dst)) {
+            const char *tn = primitive_type_name(dst);
+            fail_at(S, e->line, e->col,
+                    tn ? "possible lossy conversion; required explicit cast"
+                       : "assignment type mismatch");
+            return -1;
+        }
+        return synthesize_primitive_cast(S, ep, dst);
+    }
+    return adapt_numeric_ex(S, ep, dst, 0);
+}
+
+/* 复合赋值 op= 的运算类型：普通运算符按二元数值提升；移位运算符分别提升。
+   目标旧值由 codegen 按目标类型读出，因此这里只适配右值。 */
+static int prepare_compound_rhs(Sema *S, AstTypeRef dst, AstExpr **rhs,
+                                AstBinOp op, int line, int col,
+                                AstTypeRef *result_type) {
+    AstExpr *e = rhs ? *rhs : NULL;
+    if (!e) return 0;
+    int dc = numeric_category(dst);
+    int rc = numeric_category(e->ty);
+    int shift = op == AST_OP_SHL || op == AST_OP_SHR || op == AST_OP_USHR;
+    if (dc < 0 || rc < 0 ||
+        (shift && (!is_integral_type(dst) || !is_integral_type(e->ty)))) {
+        fail_at(S, line, col, "compound assignment requires numeric operands");
+        return -1;
+    }
+
+    AstType kind;
+    if (shift) {
+        kind = dst.kind == AST_TY_LONG ? AST_TY_LONG : AST_TY_INT;
+    } else {
+        int maxc = dc > rc ? dc : rc;
+        if (maxc == 3) kind = AST_TY_DOUBLE;
+        else if (maxc == 2) kind = AST_TY_FLOAT;
+        else if (maxc == 1) kind = AST_TY_LONG;
+        else kind = AST_TY_INT;
+    }
+    AstTypeRef promoted = ast_ty_builtin(kind);
+    if (adapt_numeric_ex(S, rhs, promoted, 0) != 0) return -1;
+    if (result_type) *result_type = promoted;
     return 0;
 }
 
@@ -526,6 +702,42 @@ static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
         return ty_assignable(S, ref_array3_elem(dst), ref_array3_elem(src));
     }
     return 0;
+}
+
+/* JLS 5.3 调用上下文的基本类型宽化矩阵；调用上下文不做窄化转换。
+   byte/short/char 虽然在 JVM 上共用 int 槽位，但 byte→char、short→char
+   并不是合法的宽化转换。 */
+static int invocation_numeric_allowed(AstTypeRef dst, AstTypeRef src) {
+    if (numeric_category(dst) < 0 || numeric_category(src) < 0) return 0;
+    if (dst.kind == src.kind) return 1;
+    switch (src.kind) {
+        case AST_TY_BYTE:
+            return dst.kind == AST_TY_SHORT || dst.kind == AST_TY_INT ||
+                   dst.kind == AST_TY_LONG || dst.kind == AST_TY_FLOAT ||
+                   dst.kind == AST_TY_DOUBLE;
+        case AST_TY_SHORT:
+            return dst.kind == AST_TY_INT || dst.kind == AST_TY_LONG ||
+                   dst.kind == AST_TY_FLOAT || dst.kind == AST_TY_DOUBLE;
+        case AST_TY_CHAR:
+            return dst.kind == AST_TY_INT || dst.kind == AST_TY_LONG ||
+                   dst.kind == AST_TY_FLOAT || dst.kind == AST_TY_DOUBLE;
+        case AST_TY_INT:
+            return dst.kind == AST_TY_LONG || dst.kind == AST_TY_FLOAT ||
+                   dst.kind == AST_TY_DOUBLE;
+        case AST_TY_LONG:
+            return dst.kind == AST_TY_FLOAT || dst.kind == AST_TY_DOUBLE;
+        case AST_TY_FLOAT:
+            return dst.kind == AST_TY_DOUBLE;
+        default:
+            return 0;
+    }
+}
+
+static int invocation_arg_compatible(const Sema *S, AstTypeRef dst, AstTypeRef src) {
+    if (numeric_category(dst) >= 0 && numeric_category(src) >= 0) {
+        return invocation_numeric_allowed(dst, src);
+    }
+    return ty_assignable(S, dst, src);
 }
 
 /* 数组二进制名（[I / [LFoo; / [[Ljava/lang/String; / [[[I 等）→ AstTypeRef */
@@ -998,7 +1210,7 @@ static int params_applicable(const Sema *S, const AstMethod *m, AstExpr **args,
         /* 尚未确定目标类型的 lambda / 方法引用：先按「可适用」处理，
            选定方法后由 check_args_against 用形参类型补全 */
         if (is_poly_expr(args[i]) && args[i]->ty.kind == AST_TY_VOID) continue;
-        if (!ty_assignable(S, m->params[i].type, args[i]->ty)) return 0;
+        if (!invocation_arg_compatible(S, m->params[i].type, args[i]->ty)) return 0;
     }
     return 1;
 }
@@ -1012,11 +1224,11 @@ static int params_applicable_varargs_pack(const Sema *S, const AstMethod *m,
     for (int i = 0; i < fixed; i++) {
         if (!args[i]) return 0;
         if (is_poly_expr(args[i]) && args[i]->ty.kind == AST_TY_VOID) continue;
-        if (!ty_assignable(S, m->params[i].type, args[i]->ty)) return 0;
+        if (!invocation_arg_compatible(S, m->params[i].type, args[i]->ty)) return 0;
     }
     AstTypeRef arr = m->params[fixed].type;
     if (argc == m->param_count && args[fixed] &&
-        ty_assignable(S, arr, args[fixed]->ty)) {
+        invocation_arg_compatible(S, arr, args[fixed]->ty)) {
         return 0; /* 应由精确匹配吃掉 */
     }
     AstTypeRef elem = ast_ty_element(arr);
@@ -1024,7 +1236,7 @@ static int params_applicable_varargs_pack(const Sema *S, const AstMethod *m,
     for (int i = fixed; i < argc; i++) {
         if (!args[i]) return 0;
         if (is_poly_expr(args[i]) && args[i]->ty.kind == AST_TY_VOID) continue;
-        if (!ty_assignable(S, elem, args[i]->ty)) return 0;
+        if (!invocation_arg_compatible(S, elem, args[i]->ty)) return 0;
     }
     return 1;
 }
@@ -2732,10 +2944,35 @@ static int check_args_against(Sema *S, AstExpr **args, int arg_count,
             }
         }
     }
+    if (callee) {
+        int va = callee->is_varargs && callee->param_count >= 1;
+        int fixed = va ? callee->param_count - 1 : callee->param_count;
+        AstTypeRef va_elem = va
+            ? ast_ty_element(callee->params[callee->param_count - 1].type)
+            : ast_ty_builtin(AST_TY_VOID);
+        for (int i = 0; i < arg_count; i++) {
+            if (!args[i] || is_poly_expr(args[i])) continue;
+            AstTypeRef want;
+            if (i < fixed) {
+                want = callee->params[i].type;
+            } else if (va && va_elem.kind != AST_TY_VOID) {
+                want = va_elem;
+            } else {
+                break;
+            }
+            if (numeric_category(want) >= 0 &&
+                numeric_category(args[i]->ty) >= 0 &&
+                !invocation_numeric_allowed(want, args[i]->ty)) {
+                fail_at(S, args[i]->line, args[i]->col,
+                        "possible lossy conversion; required explicit cast");
+                return -1;
+            }
+        }
+    }
     if (params_applicable(S, callee, args, arg_count)) {
         for (int i = 0; i < arg_count; i++) {
             if (!is_poly_expr(args[i]) &&
-                adapt_numeric_expr(S, &args[i], callee->params[i].type) != 0) {
+                adapt_invocation_expr(S, &args[i], callee->params[i].type) != 0) {
                 return -1;
             }
         }
@@ -2746,13 +2983,13 @@ static int check_args_against(Sema *S, AstExpr **args, int arg_count,
         AstTypeRef elem = ast_ty_element(callee->params[fixed].type);
         for (int i = 0; i < fixed && i < arg_count; i++) {
             if (!is_poly_expr(args[i]) &&
-                adapt_numeric_expr(S, &args[i], callee->params[i].type) != 0) {
+                adapt_invocation_expr(S, &args[i], callee->params[i].type) != 0) {
                 return -1;
             }
         }
         for (int i = fixed; i < arg_count; i++) {
             if (!is_poly_expr(args[i]) &&
-                adapt_numeric_expr(S, &args[i], elem) != 0) {
+                adapt_invocation_expr(S, &args[i], elem) != 0) {
                 return -1;
             }
         }
@@ -3951,7 +4188,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "return type mismatch");
                 return -1;
             }
-            if (adapt_numeric_expr(S, &s->expr, want) != 0) return -1;
+            if (adapt_assignment_expr(S, &s->expr, want, 0) != 0) return -1;
             return 0;
         }
         case AST_ST_EXPR:
@@ -3968,7 +4205,13 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "assignment type mismatch");
                 return -1;
             }
-            if (adapt_numeric_expr(S, &s->expr, s->type) != 0) return -1;
+            if (s->is_compound) {
+                if (prepare_compound_rhs(S, s->type, &s->expr,
+                                         s->compound_op, s->line, s->col,
+                                         &s->compound_type) != 0) return -1;
+            } else if (adapt_assignment_expr(S, &s->expr, s->type, 0) != 0) {
+                return -1;
+            }
             if (locals_add(S, s->name, s->type, s->line, s->col) < 0) return -1;
             {
                 int didx = locals_find(&S->locals, s->name);
@@ -4012,7 +4255,13 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "assignment type mismatch");
                 return -1;
             }
-            if (adapt_numeric_expr(S, &s->expr, s->type) != 0) return -1;
+            if (s->is_compound) {
+                if (prepare_compound_rhs(S, s->type, &s->expr,
+                                         s->compound_op, s->line, s->col,
+                                         &s->compound_type) != 0) return -1;
+            } else if (adapt_assignment_expr(S, &s->expr, s->type, 0) != 0) {
+                return -1;
+            }
             return 0;
         }
         case AST_ST_FIELD_STORE: {
@@ -4032,7 +4281,13 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                     fail_at(S, s->line, s->col, "assignment type mismatch");
                     return -1;
                 }
-                if (adapt_numeric_expr(S, &s->expr, s->type) != 0) return -1;
+                if (s->is_compound) {
+                if (prepare_compound_rhs(S, s->type, &s->expr,
+                                         s->compound_op, s->line, s->col,
+                                         &s->compound_type) != 0) return -1;
+            } else if (adapt_assignment_expr(S, &s->expr, s->type, 0) != 0) {
+                return -1;
+            }
                 return 0;
             }
             AstTypeRef ot = type_of(S, s->object);
@@ -4055,7 +4310,13 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "assignment type mismatch");
                 return -1;
             }
-            if (adapt_numeric_expr(S, &s->expr, s->type) != 0) return -1;
+            if (s->is_compound) {
+                if (prepare_compound_rhs(S, s->type, &s->expr,
+                                         s->compound_op, s->line, s->col,
+                                         &s->compound_type) != 0) return -1;
+            } else if (adapt_assignment_expr(S, &s->expr, s->type, 0) != 0) {
+                return -1;
+            }
             return 0;
         }
         case AST_ST_ARRAY_STORE: {
@@ -4112,7 +4373,13 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "array element type mismatch");
                 return -1;
             }
-            if (adapt_numeric_expr(S, &s->expr, s->type) != 0) return -1;
+            if (s->is_compound) {
+                if (prepare_compound_rhs(S, s->type, &s->expr,
+                                         s->compound_op, s->line, s->col,
+                                         &s->compound_type) != 0) return -1;
+            } else if (adapt_assignment_expr(S, &s->expr, s->type, 0) != 0) {
+                return -1;
+            }
             return 0;
         }
         case AST_ST_CTOR_CALL: {
@@ -4381,7 +4648,7 @@ static int pass_typecheck(Sema *S, AstClass *cl) {
             fail_at(S, f->line, f->col, "field initializer type mismatch");
             return -1;
         }
-        if (adapt_numeric_expr(S, &f->init, f->type) != 0) return -1;
+        if (adapt_assignment_expr(S, &f->init, f->type, 0) != 0) return -1;
     }
     for (int i = 0; i < cl->method_count; i++) {
         if (typecheck_method(S, &cl->methods[i]) != 0) return -1;

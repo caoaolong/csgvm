@@ -30,7 +30,7 @@ csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.lengt
 | `0x57` | pop | 弹出栈顶一项 |
 | `0x58` | pop2 | 连弹两项；类别 2 值占两槽时等价弹出一个 long/double |
 | `0x59` | dup | 复制栈顶一项（用于 `new` 后保留引用） |
-| `0x5a`–`0x5f` | dup_x1 / dup_x2 / dup2 / dup2_x1 / dup2_x2 / swap | 按槽复制；csgc 对 long/double 主要走 load/store，较少产出 `dup2*` |
+| `0x5a`–`0x5f` | dup_x1 / dup_x2 / dup2 / dup2_x1 / dup2_x2 / swap | 按槽复制；数组复合赋值用 `dup2` 同时复制数组引用与下标，普通 long/double 运算主要走 load/store |
 
 `long`/`double` 在操作数栈与局部变量表中占两槽：值槽 + `TOP`。`float` 为类别 1（单槽）。StackMapTable 序列化时，一个 `long`/`double` 验证类型只写一个逻辑条目；第二槽 `TOP` 只用于 VM/抽象解释器的物理槽模型，不能作为独立验证类型写出。
 
@@ -159,9 +159,11 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0x8e`–`0x90` | d2i / d2l / d2f | 浮点窄化/转换；d2f 可能损失精度 |
 | `0x91`–`0x93` | i2b / i2c / i2s | int 截断为有符号 byte、无符号 char、有符号 short |
 
-`byte`/`short`/`char` 在 JVM 操作数栈和局部变量表中都是 int 类别（描述符分别为 `B`/`S`/`C`），字段、方法签名、数组类名和 `newarray` 仍保留精确类型。csgc 在赋值、返回、字段/数组写入、方法实参、二元算术和数值比较处合成所需转换；字符串拼接描述符也接受 `B/S/C`，其中 `B/S` 按整数排版，`C` 输出字符。
+`byte`/`short`/`char` 在 JVM 操作数栈和局部变量表中都是 int 类别（描述符分别为 `B`/`S`/`C`），字段、方法签名、数组类名和 `newarray` 仍保留精确类型。二元算术和数值比较按数值提升合成 `i2l/i2f/...`；字符串拼接描述符也接受 `B/S/C`，其中 `B/S` 按整数排版，`C` 输出字符。
 
-教学简化：csgc 对非常量 `int → byte/short/char` 赋值也会插入 `i2b/i2s/i2c` 并允许截断；标准 javac/JLS 只允许编译期常量在可表示时做隐式窄化赋值，其余情况要求显式 cast。显式 `(byte)`/`(short)`/`(char)` cast 不受此限制。
+赋值上下文按 javac/JLS 5.2 的教学子集处理：`int` 常量表达式只有落在目标 `byte`/`short`/`char` 范围内时才允许隐式窄化；非常量或超范围值必须显式 `(byte)`/`(short)`/`(char)` cast，cast 运行时按 JVM 指令截断。当前常量折叠覆盖整数字面量、`char` 字面量、窄化 cast、一元负/按位取反和常见 int 算术/位/移位表达式；暂不折叠 `final` 常量名，也不处理 `long/float/double` 常量窄化。
+
+复合赋值 `+=`、`-=`、`*=`、`/=`、`%=`、`&=`、`|=`、`^=`、`<<=`、`>>=`、`>>>=` 先按二元数值提升或移位提升计算，再由编译器自动补回目标类型转换。局部变量、静态字段、实例字段和数组元素均生成“读旧值 → 提升 → 计算 → 结果转换 → 写回”序列；数组路径用 `dup2` 保留数组引用和下标，再使用对应的 `xaload`/`xastore`。因此 `byte s; s += 1;` 不需要源码显式 cast，而普通 `s = s + 1;` 仍需按赋值规则处理。
 
 | `0x78` | ishl | 左移；移位量取低 5 位 |
 | `0x7a` | ishr | 算术右移；移位量取低 5 位 |
@@ -237,6 +239,10 @@ csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finall
 | `0xba` | invokedynamic | 首次执行时链接（读 `BootstrapMethods` → 引导方法句柄 → 建调用点并缓存），目前支持 `StringConcatFactory.makeConcatWithConstants` / `makeConcat` |
 
 参数按描述符 `(...)` 倒序弹栈填入 `locals`。`invokevirtual` 命中 static 方法时报错，与 JVM 的校验行为一致。
+
+调用上下文按 JLS 5.3 的基本类型宽化矩阵检查：例如 `byte/short/char → int/long/float/double`、`int → long/float/double`、`float → double` 可自动适配；`int → byte/short/char`、`long → int`、`double → float` 以及 `short ↔ char` 等窄化或非宽化转换必须在源码中显式 cast。与赋值上下文不同，可表示的 `int` 常量作为方法实参时也不允许隐式窄化。该规则同时用于固定实参、构造器实参和 varargs 打包元素。
+
+`T...` 形参在类文件描述符中就是 `T[]`；可变参数调用在固定实参后生成数组长度、`newarray`/`anewarray`、`dup`、下标和对应 `xastore`。已覆盖 `B/S/C/I/J/F/D` 与引用类型、零个可变实参、直接传入数组以及数组 `for-each` 读取；重载选择仍是教学简化模型，尚未完整实现 JLS 的 strict/loose/varargs 分阶段解析与装箱重载。
 
 实例调用的 `NullPointerException` 在方法/类解析完成、参数槽位计算后、进入 Java 或 native 实现前抛出；异常分发会丢弃当前调用帧操作数栈并把控制转到匹配的异常 handler，因此调用点无需逐个弹出参数。`invokestatic` 不依赖对象接收者，不适用该检查。
 
@@ -502,6 +508,7 @@ csgc 对 lambda 表达式生成同类 `private static` 合成方法（捕获值 
 | 范围 | 说明 |
 |------|------|
 | 四维及以上数组 | `new T[…][…][…][…]` 与 `T[][][][]` 未做 |
+| 三元表达式混合数值类型 | `cond ? a : b` 的独立 AST、结果类型提升与分支降级未完整支持，建议另开切片 |
 | `0xc4` | wide：超过 255 的局部变量槽 |
 | `0xc8`、`0xc9` | goto_w / jsr_w：超长跳转 |
 | `0xa8`、`0xa9` | jsr / ret：已废弃的子程序跳转 |

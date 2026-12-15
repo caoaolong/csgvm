@@ -506,7 +506,8 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
         case 0x47: case 0x48: case 0x49: case 0x4a: /* dstore_0..3 */
         case 0x4b: case 0x4c: case 0x4d: case 0x4e:
         case 0x4f: case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56:
-        case 0x57: case 0x58: case 0x59:
+        case 0x57: case 0x58: case 0x59: case 0x5a: case 0x5b: case 0x5c:
+        case 0x5d: case 0x5e: case 0x5f:
         case 0x60: case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67:
         case 0x68: case 0x69: case 0x6a: case 0x6b: case 0x6c: case 0x6d: case 0x6e: case 0x6f:
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77:
@@ -873,6 +874,13 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
         case 0x59: /* dup */
             if (fr->sp < 1) return -1;
             return push(fr, fr->stack[fr->sp - 1]);
+        case 0x5c: { /* dup2：两个类别 1，或一个 long/double 的值槽+TOP */
+            if (fr->sp < 2) return -1;
+            VType a = fr->stack[fr->sp - 2];
+            VType b = fr->stack[fr->sp - 1];
+            if (push(fr, a) != 0) return -1;
+            return push(fr, b);
+        }
         case 0x60: case 0x64: case 0x68: case 0x6c: case 0x70:
         case 0x78: case 0x7a: case 0x7c: case 0x7e: case 0x80: case 0x82:
             if (pop_expect(fr, VT_INT) != 0) return -1;

@@ -30,7 +30,7 @@
 | **native 方法** | 接受 `native` 修饰符：csgc 置 `ACC_NATIVE`、不写 Code；csgv 用内部注册表按 `(类, 方法名, 描述符)` 查实现，查不到即报错。**无 JNI**：没有 `System.loadLibrary`、没有 `RegisterNatives`，也不链外部库 | JNI 与 `java.lang.reflect` 的 `native` 全套 | smoke `native`（两轨形态一致） |
 | **`System` / `PrintStream`** | `java.lang.System`（`out`/`err` 静态字段）与 `java.io.PrintStream`（`fd` + `print`/`println` 的 native 方法）都是 Bootstrap 里的真类文件；`System.out` 因此是普通 `getstatic`，打印是普通 `invokevirtual` | JDK 里的同类是 `final` 类 + `FilterOutputStream` 继承链 + `Charset` 编码 | smoke `NativePrint`（stdout/stderr 两轨同源） |
 | **打印排版** | `print`/`println` 直接按描述符排版：`Z`→`true`/`false`、`C`→单字符、`B/S/I`→十进制、`J`→十进制、`F`/`D` 常见有限值对齐 Java（整数值带 `.0`，`NaN`/`Infinity` 同名），其余暂用 `%.9g`、`null`→`null`、实例→类名、`String`→内容；无 `printf`/`format`、无 `System.in` | `PrintStream` 走 `String.valueOf` + `Charset` + 本地化；完整浮点最短表示仍未实现 | smoke `NativePrint`、`NumericConvert` |
-| **窄整数与数值转换** | 支持标量 `byte`/`short`/`char`（描述符 `B/S/C`）、数值宽化（`i2l/i2f/i2d`、`l2f/l2d`、`f2d` 等）与显式窄化/截断 cast（含 `i2b/i2s/i2c`）；赋值、返回、字段/数组写入、实参、二元运算和比较会合成所需转换。`byte[]`/`short[]`/`char[]` 元素保留精确语义类型，但字节码仍按 JVM 用 int 槽和 `baload/saload/caload` 等指令。教学简化：非常量 `int → byte/short/char` 赋值也允许并在运行时截断，比 JLS 严格赋值转换更宽松 | JLS 5.1/5.2/5.6 的完整转换、常量窄化限制与复合赋值规则 | `numeric_convert`、`array_byte`、`array_short`、`array_char`；smoke `NumericConvert` |
+| **窄整数、转换与复合赋值** | 支持标量 `byte`/`short`/`char`（描述符 `B/S/C`）、数值宽化（`i2l/i2f/i2d`、`l2f/l2d`、`f2d` 等）与显式窄化/截断 cast（含 `i2b/i2s/i2c`）。普通赋值/返回/字段/数组写入按 javac 口径：仅可表示的编译期 `int` 常量允许隐式窄化，其余要求显式 cast；`+=`、`-=`、`*=`、`/=`、`%=`、位运算和移位复合赋值自动补结果窄化。方法/构造器/varargs 实参只做调用宽化，不做隐式窄化。`byte[]`/`short[]`/`char[]` 保留精确元素类型，字节码使用 int 槽和 `baload/saload/caload` 等指令 | 完整常量变量折叠、JLS 重载分阶段解析、装箱/拆箱与全部复合运算符边界；三元混合数值提升另开切片 | `narrow_const`、`narrow_nonconst_bad`、`invoke_narrow_bad`、`compound_assign`、`varargs_primitive`；smoke `CompoundAssign`、`VarargsPrimitive`、`NumericConvert` |
 | **`char` 链** | `char` 字面量、局部变量、参数、返回值、字段、`char` 拼接与 `PrintStream.print(char)/println(char)` 已打通；`String.charAt(int)` 返回 `C`，越界抛 `StringIndexOutOfBoundsException` | 完整字符编码与 `Character` API | `char_basic`、`array_char`；smoke `CharAt`、`NumericConvert` |
 | **`final` 语义** | 字段与局部 `final` 已支持：class 写 `ACC_FINAL`；final 局部声明后不可再赋值；`static final` 只能声明处初始化，实例 `final` 只能在声明处或**本类**构造器里赋值一次（方法内赋值、构造器二次赋值、已有初始化表达式再赋、子类写父类 final 均编译报错）。**未做**：final 形参、final 方法/类的 `ACC_FINAL`、blank final「每个构造器必赋值」的确定赋值分析（漏赋时保持零默认值） | JLS 4.12.4 / 8.3.1.2 / 8.8 | `final_basic`、`final_local_assign`、`final_field_assign`、`final_field_twice`、`final_field_init_ctor` |
 | **`String` 对象化（S3 第一阶段）** | `java/lang/String` 是 Bootstrap 真类，内部为 `private final char[] value`；`ldc`/String `ConstantValue`/拼接结果都是真实 `String` 实例，驻留字面量按文本去重；`length`/`equals`/`hashCode`/`charAt` 走 native 注册表；`charAt` 越界抛 `StringIndexOutOfBoundsException`。csgc 对 String 实例方法按 `String.class` 描述符生成普通 `invokevirtual`。**未做**：`new String(...)` 构造器、`substring`/`indexOf`/`valueOf`/`intern`、`StringBuilder` 与完整字符编码 API | JDK 完整 `String` API；JDK 9+ 紧凑 `byte[] + coder` 表示 | `string_methods`、`char_basic`；smoke `StringMethods`、`CharAt`（javac→csgv、csgc→java 两轨） |
@@ -53,7 +53,7 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 ### 现状
 
-已有：类/继承/接口/虚分派、`long`/`float`/`double`、一至三维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩、**`package` 声明 + JLS 简化版名称解析**、**`java/lang/*` 异常层次进 Bootstrap**、**lambda 与方法引用**（`LambdaMetafactory` + 运行时合成代理类）、**native 机制与 `System`/`PrintStream` 类文件化**（原生注册表代替 JNI）、**`String` 第一阶段对象化**（`char[] value` + `length`/`equals`/`hashCode`/`charAt`）、**标量 `char` 编译链**、**`byte/short/char` 数值宽化与显式窄化转换**、**实例方法空接收者 NPE 异常化**。
+已有：类/继承/接口/虚分派、`long`/`float`/`double`、一至三维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩、**`package` 声明 + JLS 简化版名称解析**、**`java/lang/*` 异常层次进 Bootstrap**、**lambda 与方法引用**（`LambdaMetafactory` + 运行时合成代理类）、**native 机制与 `System`/`PrintStream` 类文件化**（原生注册表代替 JNI）、**`String` 第一阶段对象化**（`char[] value` + `length`/`equals`/`hashCode`/`charAt`）、**标量 `char` 编译链**、**`byte/short/char` 数值宽化、常量窄化赋值、复合赋值与调用实参边界**、**基本类型 varargs**、**实例方法空接收者 NPE 异常化**。
 
 长期可不做满：产品级 GC、JIT、模块系统、完整反射/Unsafe、全量 `java.*`、完整字节码验证器、`jsr`/`ret` 遗产路径。
 
@@ -131,6 +131,7 @@ flowchart TB
 8. **调用空指针语义补丁（已完成）**：`invokevirtual`/`invokespecial`/`invokeinterface` 的 `null` 接收者统一抛出 Bootstrap `NullPointerException`，可被同帧或上层异常表捕获；不再以 VM 致命空引用错误结束。
 9. **S3b 第一刀（已完成）**：补齐标量 `char` 字面量、`C` 描述符、局部/参数/返回/字段链路与 `PrintStream.println(char)`，并实现 `String.charAt(int)` 及 `StringIndexOutOfBoundsException`。
 10. **数值转换与 char 收尾（已完成）**：补齐标量 `byte/short`、混合数值提升、宽化与显式窄化 cast、`char` 拼接和 `B/S/C` 数组元素精确类型；同时修正 StackMapTable 中 `long/double` 验证类型条目的压缩编码。
+11. **转换语义收口（已完成）**：普通赋值改为仅允许可表示的编译期常量隐式窄化；支持 `op=` 复合赋值并自动补结果转换；方法/构造器/varargs 实参按调用上下文只做宽化，补齐基本类型 varargs 与数组复合赋值的 StackMap 覆盖。三元表达式混合数值类型仍建议独立切片。
 
 #### L3 — 现代 Java / javac 深互通
 
@@ -163,7 +164,8 @@ flowchart TB
 | **S2** | native 机制（`ACC_NATIVE` + 原生注册表）+ `System`/`PrintStream` 类文件化 | **已完成** |
 | **S3a** | `String` 对象化第一阶段：`char[] value` + `length`/`equals`/`hashCode` | **已完成** |
 | **S3b-char** | 标量 `char` 编译链 + `String.charAt` | **已完成**；其余 String API 待后续切片 |
-| **S3c-convert** | `byte/short/char` 收尾、数值宽化/窄化 cast、混合提升与 StackMap 修正 | **已完成**；非常量窄化赋值仍为教学宽松口径 |
+| **S3c-convert** | `byte/short/char` 收尾、数值宽化/窄化 cast、混合提升与 StackMap 修正 | **已完成** |
+| **S3d-convert-semantics** | 常量窄化赋值、复合赋值、调用/varargs 适配边界、基本类型 varargs 回归 | **已完成**；三元混合数值提升待后续切片 |
 | **M5** | 选修：generics 擦除 / record / GC 或验证器 | 待定 |
 
 **硬原则**

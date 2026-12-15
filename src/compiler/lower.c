@@ -1114,6 +1114,8 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
     out->slot = -1;
     out->line = s->line;
     out->col = s->col;
+    out->compound_op = s->is_compound ? (int)s->compound_op : -1;
+    out->compound_type = s->is_compound ? map_type(s->compound_type) : TY_VOID;
 
     switch (s->kind) {
         case AST_ST_PRINT: {
