@@ -377,6 +377,7 @@ static cJSON *stmt_to_json(const AstStmt *s) {
                 if (s->cases[i].is_default) {
                     cJSON_AddBoolToObject(c, "default", 1);
                 } else {
+                    add_expr(c, "label", s->cases[i].label);
                     cJSON_AddNumberToObject(c, "value", s->cases[i].value);
                 }
                 cJSON_AddItemToObject(c, "body", block_to_json(&s->cases[i].body));

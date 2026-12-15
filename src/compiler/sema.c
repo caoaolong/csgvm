@@ -7,15 +7,32 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 
 typedef struct {
     char **names;
     AstTypeRef *types;
     int *uids;              /* 局部声明唯一编号，用于 effectively final */
     int *finals;            /* 1=final 局部变量（声明后不可再赋值） */
+    int *const_kind;        /* ConstKind；0=非常量 */
+    int32_t *const_values;
+    int64_t *const_long_values;
     int count;
     int cap;
 } SemaLocals;
+
+typedef enum {
+    CONST_NONE = 0,
+    CONST_INT,
+    CONST_LONG,
+    CONST_BOOL
+} ConstKind;
+
+typedef struct {
+    ConstKind kind;
+    int32_t i;
+    int64_t l;
+} ConstValue;
 
 /* resolve 期记下的捕获点：方法结束时对照 mutated_uids 做 effectively final 检查 */
 typedef struct {
@@ -83,7 +100,22 @@ typedef struct {
     const AstField **final_written;
     int final_written_count;
     int final_written_cap;
+    /* static final 常量字段的按需求值缓存；status: 1=求值中,2=常量,3=非常量 */
+    const AstField **const_fields;
+    unsigned char *const_field_status;
+    unsigned char *const_field_kind;
+    int32_t *const_field_values;
+    int64_t *const_field_long_values;
+    int const_field_count;
+    int const_field_cap;
 } Sema;
+
+static int locals_find(const SemaLocals *l, const char *name);
+static int field_lookup(const Sema *S, const char *cls_name, const char *name,
+                        FieldRef *out);
+static int sema_const_value(Sema *S, const AstExpr *e, ConstValue *out);
+static int static_field_const_value(Sema *S, const char *owner,
+                                    const char *name, ConstValue *out);
 
 static void fail_at(Sema *S, int line, int col, const char *msg) {
     if (S->failed) return;
@@ -196,93 +228,252 @@ static int numeric_needs_narrow(AstExpr *e, AstTypeRef dst) {
     return narrow_int_between(e->ty, dst);
 }
 
-/* 只折叠赋值转换需要的 int 常量表达式；非常量、long/float/double 均返回 0。
-   运算按 Java int 的 32 位回绕语义求值，避免 UB。 */
-static int int_const_value(const AstExpr *e, int32_t *out) {
+static int const_to_long(const ConstValue *v, int64_t *out) {
+    if (v->kind == CONST_LONG) { *out = v->l; return 1; }
+    if (v->kind == CONST_INT) { *out = (int64_t)v->i; return 1; }
+    return 0;
+}
+
+static int const_op_long(const ConstValue *a, const ConstValue *b,
+                         AstBinOp op, ConstValue *out) {
+    int64_t x, y;
+    if (!const_to_long(a, &x) || !const_to_long(b, &y)) return 0;
+    int64_t r;
+    switch (op) {
+        case AST_OP_ADD: r = x + y; break;
+        case AST_OP_SUB: r = x - y; break;
+        case AST_OP_MUL: r = x * y; break;
+        case AST_OP_DIV:
+            if (y == 0) return 0;
+            r = (x == INT64_MIN && y == -1) ? x : (x / y);
+            break;
+        case AST_OP_REM:
+            if (y == 0) return 0;
+            r = (x == INT64_MIN && y == -1) ? 0 : (x % y);
+            break;
+        case AST_OP_AND: r = x & y; break;
+        case AST_OP_OR:  r = x | y; break;
+        case AST_OP_XOR: r = x ^ y; break;
+        case AST_OP_SHL: r = x << (y & 63); break;
+        case AST_OP_SHR: r = x >> (y & 63); break;
+        case AST_OP_USHR: r = (int64_t)((uint64_t)x >> (y & 63)); break;
+        default: return 0;
+    }
+    out->kind = CONST_LONG;
+    out->i = 0;
+    out->l = r;
+    return 1;
+}
+
+static int const_op_int(const ConstValue *a, const ConstValue *b,
+                        AstBinOp op, ConstValue *out) {
+    if (a->kind != CONST_INT || b->kind != CONST_INT) return 0;
+    int32_t x = a->i, y = b->i;
+    uint32_t ux = (uint32_t)x, uy = (uint32_t)y;
+    int32_t r;
+    switch (op) {
+        case AST_OP_ADD: r = (int32_t)(ux + uy); break;
+        case AST_OP_SUB: r = (int32_t)(ux - uy); break;
+        case AST_OP_MUL: r = (int32_t)(ux * uy); break;
+        case AST_OP_DIV:
+            if (y == 0) return 0;
+            r = (x == INT32_MIN && y == -1) ? x : (x / y);
+            break;
+        case AST_OP_REM:
+            if (y == 0) return 0;
+            r = (x == INT32_MIN && y == -1) ? 0 : (x % y);
+            break;
+        case AST_OP_AND: r = (int32_t)(ux & uy); break;
+        case AST_OP_OR:  r = (int32_t)(ux | uy); break;
+        case AST_OP_XOR: r = (int32_t)(ux ^ uy); break;
+        case AST_OP_SHL: r = (int32_t)(ux << (uy & 31u)); break;
+        case AST_OP_SHR: r = x >> (y & 31); break;
+        case AST_OP_USHR: r = (int32_t)(ux >> (uy & 31u)); break;
+        default: return 0;
+    }
+    out->kind = CONST_INT;
+    out->i = r;
+    out->l = 0;
+    return 1;
+}
+
+/* 只求值赋值转换/switch 标签/三元条件需要的编译期常量表达式；
+   非常量、浮点、String、方法调用等返回 0。 */
+static int sema_const_value(Sema *S, const AstExpr *e, ConstValue *out) {
     if (!e || !out) return 0;
+    memset(out, 0, sizeof(*out));
     switch (e->kind) {
         case AST_EX_INT:
-            *out = e->u.int_value;
-            return 1;
         case AST_EX_CHAR:
-            *out = e->u.int_value;
+            out->kind = CONST_INT;
+            out->i = e->u.int_value;
             return 1;
+        case AST_EX_LONG:
+            out->kind = CONST_LONG;
+            out->l = e->u.long_value;
+            return 1;
+        case AST_EX_BOOL:
+            out->kind = CONST_BOOL;
+            out->i = e->u.int_value;
+            return 1;
+        case AST_EX_NAME: {
+            int idx = locals_find(&S->locals, e->u.name.name);
+            if (idx >= 0) {
+                if (!S->locals.finals[idx] ||
+                    S->locals.const_kind[idx] == CONST_NONE) {
+                    return 0;
+                }
+                out->kind = (ConstKind)S->locals.const_kind[idx];
+                out->i = S->locals.const_values[idx];
+                out->l = S->locals.const_long_values[idx];
+                return 1;
+            }
+            return static_field_const_value(S, S->cls ? S->cls->name : NULL,
+                                            e->u.name.name, out);
+        }
+        case AST_EX_FIELD:
+            if (!e->u.field.is_static) return 0;
+            return static_field_const_value(S, e->u.field.decl_owner,
+                                            e->u.field.name, out);
         case AST_EX_CAST: {
             AstType kind;
+            ConstValue v;
             if (!e->u.typeop.type_name ||
                 !primitive_type_from_name(e->u.typeop.type_name, &kind) ||
-                (kind != AST_TY_BYTE && kind != AST_TY_SHORT &&
-                 kind != AST_TY_CHAR && kind != AST_TY_INT)) {
+                !sema_const_value(S, e->u.typeop.operand, &v)) {
                 return 0;
             }
-            int32_t v;
-            if (!int_const_value(e->u.typeop.operand, &v)) return 0;
-            if (kind == AST_TY_BYTE) v = (int32_t)(int8_t)v;
-            else if (kind == AST_TY_SHORT) v = (int32_t)(int16_t)v;
-            else if (kind == AST_TY_CHAR) v &= 0xffff;
-            *out = v;
+            if (kind == AST_TY_LONG) {
+                int64_t l;
+                if (!const_to_long(&v, &l)) return 0;
+                out->kind = CONST_LONG;
+                out->l = l;
+                return 1;
+            }
+            if (kind != AST_TY_BYTE && kind != AST_TY_SHORT &&
+                kind != AST_TY_CHAR && kind != AST_TY_INT) {
+                return 0;
+            }
+            if (v.kind != CONST_INT) return 0;
+            int32_t x = v.i;
+            if (kind == AST_TY_BYTE) x = (int32_t)(int8_t)x;
+            else if (kind == AST_TY_SHORT) x = (int32_t)(int16_t)x;
+            else if (kind == AST_TY_CHAR) x &= 0xffff;
+            out->kind = CONST_INT;
+            out->i = x;
             return 1;
         }
         case AST_EX_NEG: {
-            int32_t v;
-            if (!int_const_value(e->u.operand, &v)) return 0;
-            *out = (int32_t)(0u - (uint32_t)v);
+            ConstValue v;
+            if (!sema_const_value(S, e->u.operand, &v)) return 0;
+            if (v.kind == CONST_LONG) {
+                out->kind = CONST_LONG;
+                out->l = (int64_t)(-(uint64_t)v.l);
+                return 1;
+            }
+            if (v.kind != CONST_INT) return 0;
+            out->kind = CONST_INT;
+            out->i = (int32_t)(0u - (uint32_t)v.i);
             return 1;
         }
         case AST_EX_BITNOT: {
-            int32_t v;
-            if (!int_const_value(e->u.operand, &v)) return 0;
-            *out = ~v;
+            ConstValue v;
+            if (!sema_const_value(S, e->u.operand, &v)) return 0;
+            if (v.kind == CONST_LONG) {
+                out->kind = CONST_LONG;
+                out->l = ~v.l;
+                return 1;
+            }
+            if (v.kind != CONST_INT) return 0;
+            out->kind = CONST_INT;
+            out->i = ~v.i;
+            return 1;
+        }
+        case AST_EX_NOT: {
+            ConstValue v;
+            if (!sema_const_value(S, e->u.operand, &v) || v.kind != CONST_BOOL) {
+                return 0;
+            }
+            out->kind = CONST_BOOL;
+            out->i = !v.i;
+            return 1;
+        }
+        case AST_EX_LOGIC: {
+            ConstValue a, b;
+            if (!sema_const_value(S, e->u.logic.lhs, &a) ||
+                !sema_const_value(S, e->u.logic.rhs, &b) ||
+                a.kind != CONST_BOOL || b.kind != CONST_BOOL) {
+                return 0;
+            }
+            out->kind = CONST_BOOL;
+            out->i = e->u.logic.op == AST_LOGI_AND ? (a.i && b.i) : (a.i || b.i);
+            return 1;
+        }
+        case AST_EX_CMP: {
+            ConstValue a, b;
+            if (!sema_const_value(S, e->u.cmp.lhs, &a) ||
+                !sema_const_value(S, e->u.cmp.rhs, &b)) {
+                return 0;
+            }
+            int64_t x, y;
+            int cmp;
+            if (a.kind == CONST_BOOL && b.kind == CONST_BOOL) {
+                cmp = (a.i != 0) - (b.i != 0);
+            } else if (const_to_long(&a, &x) && const_to_long(&b, &y)) {
+                cmp = (x > y) - (x < y);
+            } else {
+                return 0;
+            }
+            int r;
+            switch (e->u.cmp.op) {
+                case AST_CMP_LT: r = cmp < 0; break;
+                case AST_CMP_LE: r = cmp <= 0; break;
+                case AST_CMP_GT: r = cmp > 0; break;
+                case AST_CMP_GE: r = cmp >= 0; break;
+                case AST_CMP_EQ: r = cmp == 0; break;
+                case AST_CMP_NE: r = cmp != 0; break;
+                default: return 0;
+            }
+            out->kind = CONST_BOOL;
+            out->i = r;
             return 1;
         }
         case AST_EX_BIN: {
-            int32_t a, b;
-            if (!int_const_value(e->u.bin.lhs, &a) ||
-                !int_const_value(e->u.bin.rhs, &b)) {
+            ConstValue a, b;
+            if (!sema_const_value(S, e->u.bin.lhs, &a) ||
+                !sema_const_value(S, e->u.bin.rhs, &b)) {
                 return 0;
             }
-            uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
-            switch (e->u.bin.op) {
-                case AST_OP_ADD: *out = (int32_t)(ua + ub); return 1;
-                case AST_OP_SUB: *out = (int32_t)(ua - ub); return 1;
-                case AST_OP_MUL: *out = (int32_t)(ua * ub); return 1;
-                case AST_OP_DIV:
-                    if (b == 0) return 0;
-                    *out = (a == INT32_MIN && b == -1) ? a : (a / b);
-                    return 1;
-                case AST_OP_REM:
-                    if (b == 0) return 0;
-                    *out = (a == INT32_MIN && b == -1) ? 0 : (a % b);
-                    return 1;
-                case AST_OP_AND: *out = (int32_t)(ua & ub); return 1;
-                case AST_OP_OR:  *out = (int32_t)(ua | ub); return 1;
-                case AST_OP_XOR: *out = (int32_t)(ua ^ ub); return 1;
-                case AST_OP_SHL: *out = (int32_t)(ua << (ub & 31u)); return 1;
-                case AST_OP_SHR: *out = a >> (b & 31); return 1;
-                case AST_OP_USHR: *out = (int32_t)(ua >> (ub & 31u)); return 1;
+            if (a.kind == CONST_LONG || b.kind == CONST_LONG) {
+                return const_op_long(&a, &b, e->u.bin.op, out);
             }
-            return 0;
+            return const_op_int(&a, &b, e->u.bin.op, out);
         }
         case AST_EX_COND: {
-            const AstExpr *ce = e->u.cond.cond;
-            int32_t c;
-            if (ce && ce->kind == AST_EX_BOOL) {
-                c = ce->u.int_value;
-            } else if (!int_const_value(ce, &c)) {
+            ConstValue c;
+            if (!sema_const_value(S, e->u.cond.cond, &c) ||
+                c.kind != CONST_BOOL) {
                 return 0;
             }
-            return int_const_value(c ? e->u.cond.then_expr
-                                     : e->u.cond.else_expr, out);
+            return sema_const_value(S, c.i ? e->u.cond.then_expr
+                                          : e->u.cond.else_expr, out);
         }
         default:
             return 0;
     }
 }
 
-static int constant_fits_narrow(AstExpr *e, AstTypeRef dst) {
+static int sema_int_const_value(Sema *S, const AstExpr *e, int32_t *out) {
+    ConstValue v;
+    if (!sema_const_value(S, e, &v) || v.kind != CONST_INT) return 0;
+    *out = v.i;
+    return 1;
+}
+
+static int constant_fits_narrow(Sema *S, AstExpr *e, AstTypeRef dst) {
     if (!e || !is_integral_type(e->ty)) return 0;
     int32_t v;
-    if (!int_const_value(e, &v)) return 0;
+    if (!sema_int_const_value(S, e, &v)) return 0;
     if (dst.kind == AST_TY_BYTE) return v >= -128 && v <= 127;
     if (dst.kind == AST_TY_SHORT) return v >= -32768 && v <= 32767;
     if (dst.kind == AST_TY_CHAR) return v >= 0 && v <= 65535;
@@ -355,7 +546,7 @@ static int adapt_assignment_expr(Sema *S, AstExpr **ep, AstTypeRef dst,
     AstExpr *e = ep ? *ep : NULL;
     if (!e) return 0;
     if (numeric_needs_narrow(e, dst)) {
-        if (!compound_assignment && !constant_fits_narrow(e, dst)) {
+        if (!compound_assignment && !constant_fits_narrow(S, e, dst)) {
             const char *tn = primitive_type_name(dst);
             fail_at(S, e->line, e->col,
                     tn ? "possible lossy conversion; required explicit cast"
@@ -1077,12 +1268,27 @@ static int locals_add(Sema *S, const char *name, AstTypeRef type, int line, int 
         int *finals = realloc(l->finals, (size_t)cap * sizeof(*finals));
         if (!finals) { fail_at(S, line, col, "out of memory"); return -1; }
         l->finals = finals;
+        int *const_kind = realloc(l->const_kind,
+                                  (size_t)cap * sizeof(*const_kind));
+        if (!const_kind) { fail_at(S, line, col, "out of memory"); return -1; }
+        l->const_kind = const_kind;
+        int32_t *const_values = realloc(l->const_values,
+                                        (size_t)cap * sizeof(*const_values));
+        if (!const_values) { fail_at(S, line, col, "out of memory"); return -1; }
+        l->const_values = const_values;
+        int64_t *const_long_values = realloc(l->const_long_values,
+                                             (size_t)cap * sizeof(*const_long_values));
+        if (!const_long_values) { fail_at(S, line, col, "out of memory"); return -1; }
+        l->const_long_values = const_long_values;
         l->cap = cap;
     }
     l->names[l->count] = (char *)name; /* 借用 AST 中的名字，不负责释放 */
     l->types[l->count] = type;
     l->uids[l->count] = S->next_local_uid++;
     l->finals[l->count] = 0;
+    l->const_kind[l->count] = CONST_NONE;
+    l->const_values[l->count] = 0;
+    l->const_long_values[l->count] = 0;
     l->count++;
     return l->count - 1;
 }
@@ -1103,6 +1309,14 @@ static void locals_free(Sema *S) {
     free(S->locals.types);
     free(S->locals.uids);
     free(S->locals.finals);
+    free(S->locals.const_kind);
+    free(S->locals.const_values);
+    free(S->locals.const_long_values);
+    free(S->const_fields);
+    free(S->const_field_status);
+    free(S->const_field_kind);
+    free(S->const_field_values);
+    free(S->const_field_long_values);
     free(S->marks);
     free(S->mutated_uids);
     free(S->efinal_caps);
@@ -1156,6 +1370,104 @@ static int field_lookup_walk(const Sema *S, int ci, const char *name,
 static int field_lookup(const Sema *S, const char *cls_name, const char *name,
                         FieldRef *out) {
     return field_lookup_walk(S, class_index(S, cls_name), name, out, 0);
+}
+
+/* JLS 常量变量的整数/long/boolean 子集：static final 字段，且声明初始化式
+   本身是编译期常量表达式。求值结果按 AstField 指针缓存，并拦截循环常量引用。 */
+static int static_field_const_value(Sema *S, const char *owner,
+                                    const char *name, ConstValue *out) {
+    FieldRef fr;
+    int idx = -1;
+    ConstValue cv;
+    int ok;
+    ConstKind stored;
+
+    if (!owner || !name || !out) return 0;
+    if (!field_lookup(S, owner, name, &fr)) return 0;
+    if (!fr.field->is_static || !fr.field->is_final || !fr.field->init) {
+        return 0;
+    }
+    if (fr.field->type.kind == AST_TY_LONG) stored = CONST_LONG;
+    else if (fr.field->type.kind == AST_TY_BOOL) stored = CONST_BOOL;
+    else if (is_integral_type(fr.field->type)) stored = CONST_INT;
+    else return 0;
+
+    for (int i = 0; i < S->const_field_count; i++) {
+        if (S->const_fields[i] == fr.field) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx >= 0) {
+        if (S->const_field_status[idx] == 2) {
+            out->kind = (ConstKind)S->const_field_kind[idx];
+            out->i = S->const_field_values[idx];
+            out->l = S->const_field_long_values[idx];
+            return 1;
+        }
+        return 0; /* 求值中（循环）或已判定为非常量 */
+    }
+
+    if (S->const_field_count >= S->const_field_cap) {
+        int cap = S->const_field_cap ? S->const_field_cap * 2 : 8;
+        const AstField **fields = realloc(S->const_fields,
+                                          (size_t)cap * sizeof(*fields));
+        unsigned char *status = realloc(S->const_field_status,
+                                        (size_t)cap * sizeof(*status));
+        unsigned char *kind = realloc(S->const_field_kind,
+                                       (size_t)cap * sizeof(*kind));
+        int32_t *values = realloc(S->const_field_values,
+                                  (size_t)cap * sizeof(*values));
+        int64_t *long_values = realloc(S->const_field_long_values,
+                                      (size_t)cap * sizeof(*long_values));
+        if (!fields || !status || !kind || !values || !long_values) {
+            free(fields);
+            free(status);
+            free(kind);
+            free(values);
+            free(long_values);
+            fail_at(S, fr.field->line, fr.field->col, "out of memory");
+            return 0;
+        }
+        S->const_fields = fields;
+        S->const_field_status = status;
+        S->const_field_kind = kind;
+        S->const_field_values = values;
+        S->const_field_long_values = long_values;
+        S->const_field_cap = cap;
+    }
+
+    idx = S->const_field_count++;
+    S->const_fields[idx] = fr.field;
+    S->const_field_status[idx] = 1;
+    S->const_field_kind[idx] = CONST_NONE;
+    S->const_field_values[idx] = 0;
+    S->const_field_long_values[idx] = 0;
+
+    /* 字段初始化式中的简单名按声明类解析，而不是触发查询的子类。 */
+    const AstClass *saved_cls = S->cls;
+    S->cls = fr.owner;
+    ok = sema_const_value(S, fr.field->init, &cv);
+    S->cls = saved_cls;
+
+    if (ok) {
+        if (stored == CONST_LONG) {
+            int64_t l;
+            ok = const_to_long(&cv, &l);
+            if (ok) { cv.kind = CONST_LONG; cv.l = l; }
+        } else if (cv.kind != stored) {
+            ok = 0;
+        }
+    }
+
+    S->const_field_status[idx] = (unsigned char)(ok ? 2 : 3);
+    if (ok) {
+        S->const_field_kind[idx] = (unsigned char)cv.kind;
+        S->const_field_values[idx] = cv.i;
+        S->const_field_long_values[idx] = cv.l;
+        *out = cv;
+    }
+    return ok;
 }
 
 /* final 字段写检查（JLS 8.3.1.2 / 8.8 / 12.4.2 / 12.5）：
@@ -2801,6 +3113,11 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             if (resolve_expr(S, s->expr) != 0) return -1;
             S->switch_depth++;
             for (int i = 0; i < s->case_count; i++) {
+                if (s->cases[i].label &&
+                    resolve_expr(S, s->cases[i].label) != 0) {
+                    S->switch_depth--;
+                    return -1;
+                }
                 if (resolve_block(S, &s->cases[i].body, 1) != 0) {
                     S->switch_depth--;
                     return -1;
@@ -4339,7 +4656,30 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             if (locals_add(S, s->name, s->type, s->line, s->col) < 0) return -1;
             {
                 int didx = locals_find(&S->locals, s->name);
-                if (didx >= 0) S->locals.finals[didx] = s->is_final ? 1 : 0;
+                if (didx >= 0) {
+                    ConstKind stored = CONST_NONE;
+                    if (is_integral_type(s->type)) stored = CONST_INT;
+                    else if (is_long_type(s->type)) stored = CONST_LONG;
+                    else if (s->type.kind == AST_TY_BOOL) stored = CONST_BOOL;
+
+                    S->locals.finals[didx] = s->is_final ? 1 : 0;
+                    if (s->is_final && s->expr && stored != CONST_NONE) {
+                        ConstValue cv;
+                        int ok = sema_const_value(S, s->expr, &cv);
+                        if (ok && stored == CONST_LONG) {
+                            int64_t l;
+                            ok = const_to_long(&cv, &l);
+                            if (ok) { cv.kind = CONST_LONG; cv.l = l; }
+                        } else if (ok && cv.kind != stored) {
+                            ok = 0;
+                        }
+                        if (ok) {
+                            S->locals.const_kind[didx] = cv.kind;
+                            S->locals.const_values[didx] = cv.i;
+                            S->locals.const_long_values[didx] = cv.l;
+                        }
+                    }
+                }
             }
             return 0;
         }
@@ -4599,6 +4939,19 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             if (!is_int_type(st)) {
                 fail_at(S, s->line, s->col, "switch selector must be int or boolean");
                 return -1;
+            }
+            for (int i = 0; i < s->case_count; i++) {
+                if (s->cases[i].is_default) continue;
+                AstExpr *label = s->cases[i].label;
+                type_of(S, label);
+                if (S->failed) return -1;
+                ConstValue cv;
+                if (!sema_const_value(S, label, &cv) || cv.kind != CONST_INT) {
+                    fail_at(S, label->line, label->col,
+                            "case label must be a constant int or char expression");
+                    return -1;
+                }
+                s->cases[i].value = cv.i;
             }
             for (int i = 0; i < s->case_count; i++) {
                 if (!s->cases[i].is_default) {

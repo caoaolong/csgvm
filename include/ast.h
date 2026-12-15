@@ -350,7 +350,8 @@ typedef struct {
 } AstCatch;
 
 typedef struct {
-    int32_t value;       /* case 常量；default 不用 */
+    AstExpr *label;      /* case 标签常量表达式；default 为 NULL */
+    int32_t value;       /* sema 求值后的 int case 标签；default 不用 */
     int is_default;      /* 1=default 臂 */
     AstBlock body;       /* 该标签后的语句，直到下一个 case/default/} */
     int line;

@@ -33,7 +33,6 @@ typedef struct {
 
 static void parse_stmt(Parser *ps, AstStmt *out);
 static AstBlock parse_block(Parser *ps);
-static int parse_case_const(Parser *ps, int32_t *out);
 static AstBlock parse_switch_body(Parser *ps);
 static void parse_switch(Parser *ps, AstStmt *out);
 static AstExpr *parse_expr(Parser *ps);
@@ -2069,23 +2068,6 @@ static void parse_for(Parser *ps, AstStmt *out) {
     out->for_body = body;
 }
 
-static int parse_case_const(Parser *ps, int32_t *out) {
-    int neg = 0;
-    if (cur_is(ps, "-")) {
-        neg = 1;
-        ps->pos++;
-    }
-    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_NUMBER) {
-        fail(ps, "expected integer constant in case label");
-        return -1;
-    }
-    long v = strtol(ps->t[ps->pos].text, NULL, 10);
-    ps->pos++;
-    if (neg) v = -v;
-    *out = (int32_t)v;
-    return 0;
-}
-
 /* switch 块内语句：直到下一个 case/default/} */
 static AstBlock parse_switch_body(Parser *ps) {
     AstBlock b;
@@ -2166,7 +2148,8 @@ static void parse_switch(Parser *ps, AstStmt *out) {
             continue;
         }
         ps->pos++; /* case */
-        if (parse_case_const(ps, &c->value) != 0) return;
+        c->label = parse_expr(ps);
+        if (ps->failed) return;
         expect(ps, ":");
         c->body = parse_switch_body(ps);
         out->case_count++;
