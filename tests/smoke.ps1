@@ -20,10 +20,9 @@ try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catc
 $Root     = Split-Path -Parent $PSScriptRoot
 $SmokeDir = Join-Path $Root 'tests\smoke'
 $WorkDir  = Join-Path $Root 'build\smoke'
-$RtSrc    = Join-Path $Root 'rt\java\lang'
+$RtRoot   = Join-Path $Root 'rt'
 $RtDir    = Join-Path $Root 'build\rt'
 $BootDir  = Join-Path $RtDir 'bootstrap'
-$RtPkgDir = Join-Path $BootDir 'java\lang'
 
 $script:Pass = 0
 $script:Fail = 0
@@ -99,6 +98,26 @@ function Write-Skip {
     Write-Output ('  skip {0,-28} {1}' -f $Name, $Reason)
 }
 
+# 存在 <name>.err 时一并比对 stderr：System.err 走真实的 java/io/PrintStream（S2）
+function Compare-Stderr {
+    param([string]$Tag, [string]$Name, [string]$Actual)
+    $errFile = Join-Path $SmokeDir "$Name.err"
+    if (-not (Test-Path -LiteralPath $errFile)) { return $true }
+    $want = Get-Normalized (Get-Content -LiteralPath $errFile -Raw -Encoding UTF8)
+    $got = Get-Normalized $Actual
+    if ($want -ne $got) {
+        Write-Fail $Tag 'stderr 与期望不一致' ("want=$want`ngot=$got")
+        return $false
+    }
+    return $true
+}
+
+function Get-PassNote {
+    param([string]$Name)
+    if (Test-Path -LiteralPath (Join-Path $SmokeDir "$Name.err")) { return 'stdout/stderr 匹配' }
+    return '输出匹配'
+}
+
 function Find-Cmd {
     param([string]$Name)
     $c = Get-Command $Name -ErrorAction SilentlyContinue
@@ -135,22 +154,36 @@ if (-not (Test-Path -LiteralPath $SmokeDir -PathType Container)) {
 $cases = @(Get-ChildItem -LiteralPath $SmokeDir -File -Filter '*.java' | Sort-Object Name)
 if ($cases.Count -eq 0) { throw "smoke 目录没有 .java" }
 
-# rt 异常层次：源码在 rt/java/lang（包声明 java.lang），产物进 Bootstrap 根
-# build/rt/bootstrap/java/lang，由引导类加载器定义。
-if (Test-Path -LiteralPath $RtSrc -PathType Container) {
-    New-Item -ItemType Directory -Path $RtPkgDir -Force | Out-Null
+# Bootstrap 类库：rt/java/**（异常层次 + java.io.PrintStream + java.lang.System），
+# 产物进 Bootstrap 根 build/rt/bootstrap/<包路径>，由引导类加载器定义。
+# rt/bootstrap/ 是文档性质（java/lang/Object 由 VM 合成），不参与编译。
+if (Test-Path -LiteralPath $RtRoot -PathType Container) {
+    New-Item -ItemType Directory -Path $BootDir -Force | Out-Null
     $env:CSG_BOOTSTRAP = $BootDir
-    $rtOrder = @(
-        'Throwable.java', 'Exception.java', 'RuntimeException.java',
-        'ArithmeticException.java', 'NullPointerException.java',
-        'ArrayIndexOutOfBoundsException.java', 'ClassCastException.java',
-        'ArrayStoreException.java', 'AssertionError.java')
-    foreach ($name in $rtOrder) {
-        $p = Join-Path $RtSrc $name
-        if (-not (Test-Path -LiteralPath $p)) { continue }
-        $r = Invoke-Native -Exe $csgc -ArgumentList @(
-            '-cp', $BootDir, $p, '-o', (Join-Path $RtPkgDir ([System.IO.Path]::GetFileNameWithoutExtension($name) + '.class')))
-        if ($r.ExitCode -ne 0) { throw "编译 rt/java/lang/$name 失败" }
+    $rtFirst = @(
+        'java\lang\Throwable.java', 'java\lang\Exception.java',
+        'java\lang\RuntimeException.java', 'java\lang\ArithmeticException.java',
+        'java\lang\NullPointerException.java',
+        'java\lang\ArrayIndexOutOfBoundsException.java',
+        'java\lang\ClassCastException.java', 'java\lang\ArrayStoreException.java',
+        'java\lang\AssertionError.java',
+        'java\io\PrintStream.java', 'java\lang\System.java')
+    $rtList = New-Object System.Collections.Generic.List[string]
+    foreach ($rel in $rtFirst) {
+        if (Test-Path -LiteralPath (Join-Path $RtRoot $rel)) { $rtList.Add($rel) }
+    }
+    foreach ($f in (Get-ChildItem -LiteralPath $RtRoot -Recurse -File -Filter *.java |
+                    Sort-Object FullName)) {
+        $rel = $f.FullName.Substring($RtRoot.Length).TrimStart('\')
+        if ($rel -like 'bootstrap*') { continue }
+        if (-not $rtList.Contains($rel)) { $rtList.Add($rel) }
+    }
+    foreach ($rel in $rtList) {
+        $src = Join-Path $RtRoot $rel
+        $dst = Join-Path $BootDir ($rel -replace '\.java$', '.class')
+        New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
+        $r = Invoke-Native -Exe $csgc -ArgumentList @('-cp', $BootDir, $src, '-o', $dst)
+        if ($r.ExitCode -ne 0) { throw "编译 rt/$rel 失败" }
     }
 }
 
@@ -203,7 +236,8 @@ else {
             Write-Fail "javac/$name" '输出与期望不一致'
             continue
         }
-        Write-Ok "javac/$name" '输出匹配'
+        if (-not (Compare-Stderr "javac/$name" $name $run.StdErr)) { continue }
+        Write-Ok "javac/$name" (Get-PassNote $name)
     }
 }
 
@@ -245,7 +279,8 @@ else {
             Write-Fail "java/$name" '输出与期望不一致'
             continue
         }
-        Write-Ok "java/$name" '校验+输出匹配'
+        if (-not (Compare-Stderr "java/$name" $name $run.StdErr)) { continue }
+        Write-Ok "java/$name" ('校验+' + (Get-PassNote $name))
     }
 }
 
@@ -294,6 +329,52 @@ if ($javac) {
         }
         else {
             Write-Ok 'javac/ConstantValue' '产物含 ConstantValue'
+        }
+    }
+}
+
+# ---------- native 契约（csgc 置 ACC_NATIVE，不写 Code） ----------
+Write-Output "`n— native 契约 —"
+$natSrc = Join-Path $Root 'tests\fixtures\NativeDecl.java'
+$natDir = Join-Path $WorkDir 'nativecheck'
+New-Item -ItemType Directory -Path $natDir -Force | Out-Null
+$natClass = Join-Path $natDir 'NativeDecl.class'
+$natCompile = Invoke-Native -Exe $csgc -ArgumentList @($natSrc, '-o', $natClass)
+if ($natCompile.ExitCode -ne 0) {
+    Write-Fail 'csgc/native' '编译 NativeDecl 失败' $natCompile.StdErr
+}
+else {
+    $dumpN = Invoke-Native -Exe $csgp -ArgumentList @($natClass, '-v')
+    if ($dumpN.ExitCode -ne 0) {
+        Write-Fail 'csgc/native' 'csgp -v 失败' $dumpN.StdErr
+    }
+    elseif ($dumpN.StdOut -notmatch 'static native int add\(int, int\)') {
+        Write-Fail 'csgc/native' 'native 静态方法应带 native 标记'
+    }
+    elseif ($dumpN.StdOut -notmatch 'native void ping\(\)') {
+        Write-Fail 'csgc/native' 'native 实例方法应带 native 标记'
+    }
+    else {
+        Write-Ok 'csgc/native' 'native 方法置 ACC_NATIVE 且无 Code'
+    }
+}
+
+if ($javac) {
+    $natJDir = Join-Path $WorkDir 'native_javac'
+    New-Item -ItemType Directory -Path $natJDir -Force | Out-Null
+    $njc = Invoke-Native -Exe $javac -ArgumentList @(
+        '-encoding', 'UTF-8', '-d', $natJDir, $natSrc)
+    if ($njc.ExitCode -ne 0) {
+        Write-Fail 'javac/native' 'javac 编译 NativeDecl 失败' ($njc.StdErr + $njc.StdOut)
+    }
+    else {
+        $dumpNJ = Invoke-Native -Exe $csgp -ArgumentList @(
+            (Join-Path $natJDir 'NativeDecl.class'), '-v')
+        if ($dumpNJ.StdOut -notmatch 'static native int add\(int, int\)') {
+            Write-Fail 'javac/native' 'javac 产物 native 方法形态应与 csgc 一致'
+        }
+        else {
+            Write-Ok 'javac/native' 'native 方法形态一致'
         }
     }
 }

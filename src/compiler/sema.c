@@ -2277,7 +2277,7 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
         case AST_ST_PRINT:
         case AST_ST_RETURN:
         case AST_ST_EXPR:
-            return resolve_expr(S, s->expr);
+            return s->expr ? resolve_expr(S, s->expr) : 0;
         case AST_ST_DECL:
             if (resolve_expr(S, s->expr) != 0) return -1;
             if (locals_add(S, s->name, s->type, s->line, s->col) < 0) return -1;
@@ -3714,6 +3714,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
     if (!s || S->failed) return S->failed ? -1 : 0;
     switch (s->kind) {
         case AST_ST_PRINT: {
+            if (!s->expr) return 0; /* print()/println() 无参形式 */
             AstTypeRef t = type_of(S, s->expr);
             if (S->failed) return -1;
             if (t.kind != AST_TY_INT && t.kind != AST_TY_LONG &&
@@ -4270,7 +4271,7 @@ static int stmt_always_returns(const AstStmt *s) {
 static int pass_returns(Sema *S, AstClass *cl) {
     for (int i = 0; i < cl->method_count; i++) {
         AstMethod *m = &cl->methods[i];
-        if (m->is_abstract) continue;   /* 抽象方法没有方法体 */
+        if (m->is_abstract || m->is_native) continue;   /* 抽象/native 方法没有方法体 */
         if (m->return_type.kind == AST_TY_VOID) continue;
         if (!block_always_returns(&m->body)) {
             fail_at(S, m->line, m->col, "missing return statement");

@@ -1113,10 +1113,12 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
 
     switch (s->kind) {
         case AST_ST_PRINT: {
-            IrExpr *e = lower_expr(L, s->expr);
-            if (!e) return -1;
+            IrExpr *e = s->expr ? lower_expr(L, s->expr) : NULL;
+            if (s->expr && !e) return -1;
             out->kind = ST_PRINT;
             out->expr = e;
+            out->print_err = s->print_err;
+            out->print_no_newline = s->print_no_newline;
             return 0;
         }
         case AST_ST_RETURN: {
@@ -1558,6 +1560,7 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
     m->return_type = map_type(am->return_type);
     m->is_static = am->is_static;
     m->is_abstract = am->is_abstract;
+    m->is_native = am->is_native;
     m->is_synchronized = am->is_synchronized;
     m->access = am->access;
     m->desc = build_method_desc(am);
@@ -1565,8 +1568,8 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
         fail_at(L, am->line, am->col, "out of memory");
         return -1;
     }
-    /* 抽象方法没有方法体：连 locals 都不用建，Code 属性也不会写出 */
-    if (am->is_abstract) return 0;
+    /* 抽象方法与 native 方法都没有方法体：连 locals 都不用建，Code 属性也不会写出 */
+    if (am->is_abstract || am->is_native) return 0;
 
     if (am->param_count > 0) {
         m->params = calloc((size_t)am->param_count, sizeof(IrParam));

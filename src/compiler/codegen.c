@@ -1632,10 +1632,14 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
     g_col = s->col;
     switch (s->kind) {
         case ST_PRINT: {
+            env->getstatic_out(env->opaque, code, s->print_err);
+            if (!s->expr) { /* print()/println()：只有接收者，没有值 */
+                env->invoke_println(env->opaque, code, TY_VOID, s->print_no_newline);
+                break;
+            }
             IrType type = cg_expr_type(s->expr, env->program, method);
-            env->getstatic_out(env->opaque, code);
             emit_expr(s->expr, code, env, method);
-            env->invoke_println(env->opaque, code, type);
+            env->invoke_println(env->opaque, code, type, s->print_no_newline);
             break;
         }
         case ST_RETURN:

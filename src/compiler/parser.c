@@ -38,6 +38,8 @@ static AstBlock parse_switch_body(Parser *ps);
 static void parse_switch(Parser *ps, AstStmt *out);
 static AstExpr *parse_expr(Parser *ps);
 static int parse_type(Parser *ps, AstTypeRef *out);
+static char *parse_qualified_name(Parser *ps);
+static int qualified_call_ahead(Parser *ps);
 static void parse_for(Parser *ps, AstStmt *out);
 
 /* instanceof / 强转右侧的类型名：本单元类 + String + Object */
@@ -482,17 +484,16 @@ static AstExpr *parse_primary(Parser *ps) {
     const Token *t = cur_tok(ps);
     if (cur_is(ps, "new")) {
         ps->pos++;
-        /* new Foo(args)：任意本编译单元里声明的类；new int|String[n]：数组 */
+        /* new Foo(args)：本编译单元里的类或点分全限定名；new int|String[n]：数组 */
         if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
-            tok_is(ps, ps->pos + 1, "(")) {
-            const char *cls_name = ps->t[ps->pos].text;
-            ps->pos++;
+            (tok_is(ps, ps->pos + 1, "(") || qualified_call_ahead(ps))) {
+            char *cls_name = parse_qualified_name(ps);
+            if (!cls_name) { fail(ps, "out of memory"); return NULL; }
             AstExpr *e = new_node(AST_EX_NEW_OBJECT);
-            if (!e) { fail(ps, "out of memory"); return NULL; }
+            if (!e) { free(cls_name); fail(ps, "out of memory"); return NULL; }
             mark_pos(e, t);
             e->ty = ast_ty_object(cls_name);
-            e->u.new_object.cls = dup_text(cls_name);
-            if (!e->u.new_object.cls) { fail(ps, "out of memory"); return NULL; }
+            e->u.new_object.cls = cls_name;
             if (parse_arg_list(ps, &e->u.new_object.args,
                                &e->u.new_object.arg_count) != 0) {
                 return NULL;
@@ -1183,10 +1184,14 @@ static AstExpr *parse_expr(Parser *ps) {
     return parse_logic_or(ps);
 }
 
+/* System.out/err.print/println(...)：csgc 的语法糖，产出的字节码是标准的
+   getstatic + invokevirtual（与 javac 一致），VM 侧没有特判。 */
 static int at_println(Parser *ps) {
-    return tok_is(ps, ps->pos, "System") && tok_is(ps, ps->pos + 1, ".") &&
-           tok_is(ps, ps->pos + 2, "out") && tok_is(ps, ps->pos + 3, ".") &&
-           tok_is(ps, ps->pos + 4, "println") && tok_is(ps, ps->pos + 5, "(");
+    if (!tok_is(ps, ps->pos, "System") || !tok_is(ps, ps->pos + 1, ".")) return 0;
+    if (!tok_is(ps, ps->pos + 2, "out") && !tok_is(ps, ps->pos + 2, "err")) return 0;
+    if (!tok_is(ps, ps->pos + 3, ".")) return 0;
+    if (!tok_is(ps, ps->pos + 4, "println") && !tok_is(ps, ps->pos + 4, "print")) return 0;
+    return tok_is(ps, ps->pos + 5, "(");
 }
 
 static void parse_stmt(Parser *ps, AstStmt *out) {
@@ -1205,12 +1210,17 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
     }
 
     if (at_println(ps)) {
+        int is_err = tok_is(ps, ps->pos + 2, "err");
+        int no_nl = tok_is(ps, ps->pos + 4, "print");
         ps->pos += 6;
-        AstExpr *e = parse_expr(ps);
+        AstExpr *e = NULL;
+        if (!tok_is(ps, ps->pos, ")")) e = parse_expr(ps);
         if (ps->failed) return;
         expect(ps, ")");
         accept(ps, ";");
         out->kind = AST_ST_PRINT;
+        out->print_err = is_err;
+        out->print_no_newline = no_nl;
         out->expr = e;
         return;
     }
@@ -1968,7 +1978,8 @@ static AstBlock parse_block(Parser *ps) {
    abstract 与 default 只对方法有意义（JLS 8.4.3 / 9.4）。 */
 static int parse_modifiers(Parser *ps, int *saw_static, int *access,
                            int *saw_abstract, int *saw_default,
-                           int *saw_final, int *saw_synchronized) {
+                           int *saw_final, int *saw_synchronized,
+                           int *saw_native) {
     int any = 0;
     if (saw_static) *saw_static = 0;
     if (access) *access = AST_ACCESS_PACKAGE;
@@ -1976,10 +1987,12 @@ static int parse_modifiers(Parser *ps, int *saw_static, int *access,
     if (saw_default) *saw_default = 0;
     if (saw_final) *saw_final = 0;
     if (saw_synchronized) *saw_synchronized = 0;
+    if (saw_native) *saw_native = 0;
     while (cur_is(ps, "public") || cur_is(ps, "private") ||
            cur_is(ps, "protected") || cur_is(ps, "static") ||
            cur_is(ps, "final") || cur_is(ps, "abstract") ||
-           cur_is(ps, "default") || cur_is(ps, "synchronized")) {
+           cur_is(ps, "default") || cur_is(ps, "synchronized") ||
+           cur_is(ps, "native")) {
         if (cur_is(ps, "static")) {
             if (saw_static) *saw_static = 1;
         } else if (cur_is(ps, "abstract")) {
@@ -1990,6 +2003,8 @@ static int parse_modifiers(Parser *ps, int *saw_static, int *access,
             if (saw_final) *saw_final = 1;
         } else if (cur_is(ps, "synchronized")) {
             if (saw_synchronized) *saw_synchronized = 1;
+        } else if (cur_is(ps, "native")) {
+            if (saw_native) *saw_native = 1;
         } else if (access) {
             if (cur_is(ps, "public")) *access = AST_ACCESS_PUBLIC;
             else if (cur_is(ps, "private")) *access = AST_ACCESS_PRIVATE;
@@ -2053,6 +2068,49 @@ static int parse_narrow_array_type(Parser *ps, AstTypeRef *out, AstType one, Ast
     return finish_array_dims(ps, out, one, two, three);
 }
 
+/* IDENT ('.' IDENT)* → 点分名（调用方 free）。只吃掉「点号后面紧跟标识符」
+   的部分，所以 `java.io.PrintStream out;` 里的变量名不会被吞掉。 */
+static char *parse_qualified_name(Parser *ps) {
+    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) return NULL;
+    size_t cap = strlen(ps->t[ps->pos].text) + 1;
+    char *buf = malloc(cap);
+    if (!buf) {
+        fail(ps, "out of memory");
+        return NULL;
+    }
+    strcpy(buf, ps->t[ps->pos].text);
+    ps->pos++;
+    while (tok_is(ps, ps->pos, ".") && ps->pos + 1 < ps->n &&
+           ps->t[ps->pos + 1].kind == TK_IDENT) {
+        const char *seg = ps->t[ps->pos + 1].text;
+        size_t need = strlen(buf) + strlen(seg) + 2;
+        char *nb = realloc(buf, need);
+        if (!nb) {
+            free(buf);
+            fail(ps, "out of memory");
+            return NULL;
+        }
+        buf = nb;
+        strcat(buf, ".");
+        strcat(buf, seg);
+        ps->pos += 2;
+    }
+    return buf;
+}
+
+/* 前面是不是「点分名 + '('」，即全限定名的对象创建 `new a.b.C(...)` */
+static int qualified_call_ahead(Parser *ps) {
+    int p = ps->pos;
+    if (p >= ps->n || ps->t[p].kind != TK_IDENT) return 0;
+    p++;
+    int dots = 0;
+    while (p + 1 < ps->n && tok_is(ps, p, ".") && ps->t[p + 1].kind == TK_IDENT) {
+        p += 2;
+        dots++;
+    }
+    return dots > 0 && tok_is(ps, p, "(");
+}
+
 static int parse_type(Parser *ps, AstTypeRef *out) {
     if (accept(ps, "int")) {
         if (accept(ps, "[")) {
@@ -2112,7 +2170,8 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
         *out = ast_ty_object("java/lang/Object");
         return 1;
     }
-    /* 引用类型：本编译单元里声明过的类（含前向引用） */
+    /* 引用类型：本编译单元里声明过的类（含前向引用），或点分全限定名
+       （`java.io.PrintStream`——rt 里没有 import，只能写全名） */
     if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
         const AstClass *cl = ast_find_class(ps->p, ps->t[ps->pos].text);
         if (cl) {
@@ -2122,6 +2181,17 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
                 return finish_ref_array_dims(ps, out, cname);
             }
             *out = ast_ty_object(cname);
+            return 1;
+        }
+        if (tok_is(ps, ps->pos + 1, ".")) {
+            char *q = parse_qualified_name(ps);
+            if (!q) return 0;
+            if (accept(ps, "[")) {
+                int ok = finish_ref_array_dims(ps, out, q);
+                free(q);
+                return ok;
+            }
+            *out = ast_ty_object(q);
             return 1;
         }
     }
@@ -2396,9 +2466,10 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
         int is_default = 0;
         int is_final = 0;
         int is_synchronized = 0;
+        int is_native = 0;
         int access = AST_ACCESS_PACKAGE;
         parse_modifiers(ps, &is_static, &access, &is_abstract, &is_default,
-                        &is_final, &is_synchronized);
+                        &is_final, &is_synchronized, &is_native);
 
         /* 接口成员隐式 public（JLS 9.3、9.4）：没写访问修饰符时补上 */
         if (cl->is_interface && access == AST_ACCESS_PACKAGE) {
@@ -2417,6 +2488,10 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             }
             if (is_static) {
                 fail_at(ps, id->line, id->col, "constructor cannot be static");
+                break;
+            }
+            if (is_native) {
+                fail_at(ps, id->line, id->col, "modifier native not allowed here");
                 break;
             }
             AstMethod *methods = realloc(cl->methods,
@@ -2515,9 +2590,20 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
                 break;
             }
 
+            if (is_abstract && is_native) {
+                fail_at(ps, m->line, m->col,
+                        "illegal combination of modifiers: abstract and native");
+                break;
+            }
+            if (is_native && cl->is_interface) {
+                fail_at(ps, m->line, m->col, "modifier native not allowed here");
+                break;
+            }
             /* 抽象方法与接口方法（JLS 8.4.3、9.4）：
                - 没有方法体（直接 ';'）→ abstract；类里写这种必须带 abstract 修饰符，
                  接口里则是默认情形；
+               - native 方法同样没有方法体，实现由 VM 的原生注册表提供（JLS 8.4.3.1
+                 要求 native 方法必须带方法体语义，只是实现不在 class 文件里）；
                - default 方法必须有方法体；
                - 接口里既不是 default 也不是 static 的方法只能是抽象方法。 */
             if (tok_is(ps, ps->pos, ";")) {
@@ -2525,6 +2611,11 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
                     fail_at(ps, m->line, m->col,
                             "missing method body, or declare abstract");
                     break;
+                }
+                if (is_native) {
+                    ps->pos++;
+                    m->is_native = 1;
+                    continue;
                 }
                 /* 接口私有方法必须有方法体（JLS 9.4）：它不能是抽象的 */
                 if (cl->is_interface && access == AST_ACCESS_PRIVATE) {
@@ -2546,6 +2637,10 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
                         cl->is_interface
                             ? "interface abstract methods cannot have body"
                             : "abstract methods cannot have a body");
+                break;
+            }
+            if (is_native) {
+                fail_at(ps, m->line, m->col, "native methods cannot have a body");
                 break;
             }
             /* 接口里只有 default / static / private 三类方法能带方法体

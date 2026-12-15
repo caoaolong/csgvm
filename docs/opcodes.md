@@ -200,7 +200,7 @@ csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finall
 
 | Opcode | 助记符 | 说明 |
 |--------|--------|------|
-| `0xb2` | getstatic | `System.out` 压 null 占位；用户静态字段先 `ensure_initialized`（触发 `<clinit>`）再按槽位读取 |
+| `0xb2` | getstatic | 普通静态字段读取：先 `ensure_initialized`（触发声明类的 `<clinit>`）再按槽位读。`System.out` / `System.err` 就是普通静态字段——取自 Bootstrap 类 `java/lang/System`，类型 `Ljava/io/PrintStream;`，读出来是 `PrintStream` 实例，不再压 null 占位 |
 | `0xb3` | putstatic | 仅用户类静态字段，写入前同样保证已初始化 |
 | `0xb4` | getfield | 从**常量池点名的类**起沿父类链查字段（JVMS 5.4.3.2），再按声明类算槽位；`super.x` 因此拿到父类那个被遮蔽的字段。null 接收者抛 `NullPointerException` |
 | `0xb5` | putfield | 同上，写入方向 |
@@ -214,7 +214,7 @@ csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finall
 
 | Opcode | 助记符 | 说明 |
 |--------|--------|------|
-| `0xb6` | invokevirtual | `println` 特判直接打印（int / boolean / String）；其余**两步走**：先在常量池点名的类（含父链）里解析（JVMS 5.4.3.3），再**按接收者实际类重新查表选实现**（JVMS 5.4.6），等价 vtable 查表 |
+| `0xb6` | invokevirtual | **两步走**：先在常量池点名的类（含父链）里解析（JVMS 5.4.3.3），再**按接收者实际类重新查表选实现**（JVMS 5.4.6），等价 vtable 查表；选中 `ACC_NATIVE` 的方法时交给原生注册表（见下「原生方法」），没有任何按方法名特判的分支 |
 | `0xb7` | invokespecial | **静态绑定**：不按接收者类型分派。`Object.<init>` 只丢弃接收者；`<init>` 只在点名的类里找（构造器不继承，JLS 8.8）；`super.m()` / private 方法沿点名类的父链解析；`I.super.m()` 的常量池项是 `InterfaceMethodref`，解析起点就是点名的接口 |
 | `0xb8` | invokestatic | 建帧，`locals[0]` 为首个参数；调用前保证目标类已初始化。接口静态方法（Java 8+）同样走这条，引用是 `InterfaceMethodref` |
 | `0xb9` | invokeinterface | 操作数 4 字节：`index` + `count` + `0`。解析从点名的接口出发（含父接口），选择从**接收者实际类**出发，找不到类实现时按**极大特化**挑接口默认方法（`iface_pick_default`）；选到 abstract 报错 |
@@ -261,6 +261,45 @@ csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finall
 - **接口的**私有实例方法：只能用 `invokeinterface`。`InterfaceMethodref` 形式的
   `invokespecial` 在 JVMS 6.5 里要求目标接口是当前类型的**直接父接口**，而私有方法
   不属于任何父接口，规则上就堵死了。csgc 与 javac 一致发 `invokeinterface`，产物逐字节同构。
+
+#### 原生方法（`ACC_NATIVE`，JVMS 2.6 / 4.6）
+
+`native` 方法在 class 文件里只有方法头、**没有 Code 属性**，实现由执行引擎提供。csgv 拿一张按 `(owner, name, desc)` 查的注册表当实现来源：
+
+| 环节 | 行为 |
+|------|------|
+| 类文件形态 | `access_flags |= ACC_NATIVE (0x0100)`，无 `Code`；csgc 因此不为它算 `max_stack`，StackMap 预扫也跳过 |
+| 分派时机 | 四条 `invoke*` 解析出目标后先看 `ACC_NATIVE`：命中 → 原生实现；否则才判 abstract / 缺 Code 报错 |
+| 调用约定 | 接收者与实参留在**调用者的操作数栈**上（与普通调用一致），原生实现按描述符自己弹；S2 的 native 方法全是 `void`，不压返回值 |
+| 查不到 | `csgv: unsupported native method <类>.<名><描述符>` 并终止——不静默当成空方法 |
+| 静态 native | 接口已留 `has_receiver=0` 路径（S2 表里没有条目） |
+
+**没有 JNI**：不加载外部库、不调 `System.loadLibrary`/`RegisterNatives`，注册表就是全部实现。
+
+当前表里只有 `java/io/PrintStream` 的 `print`/`println` 族（`()V`、`(Ljava/lang/String;)V`、`(I)V`、`(J)V`、`(F)V`、`(D)V`、`(Z)V`、`(C)V`、`(Ljava/lang/Object;)V`）。它们共用一份实现 `native_printstream`：
+
+- **流的选择**：从接收者实例里读 `fd` 字段，`2` → `stderr`，其余 → `stdout`。这正是 `System.out` 与 `System.err` 的唯一差别——两个字段各持一个 `PrintStream`（`new java.io.PrintStream(1)` / `(2)`，由 `System.<clinit>` 建立）。
+- **排版**：`Z`→`true`/`false`；`C`→单字符；`B`/`S`/`I`→`%d`；`J`→十进制（`PRId64`）；`F`/`D`→`%.9g`；引用类型先看对象种类——`String`/`Class`/`MethodType`/`MethodHandle` 打 `text`，实例打**类名**（不调 `toString`），`null` 打 `null`。
+- 方法名以 `println` 开头则补换行；每次输出后 `fflush`，保证与 stderr 交错时的顺序。
+
+两个引导类的形态（源码 [`rt/java/lang/System.java`](../rt/java/lang/System.java)、[`rt/java/io/PrintStream.java`](../rt/java/io/PrintStream.java)）：
+
+```java
+package java.io;
+public class PrintStream {
+    private int fd;                       // 1=stdout，2=stderr
+    public PrintStream(int target) { this.fd = target; }
+    public native void println();         // 另含 String/I/J/F/D/Z/Object 与 print 同族；无 char 版
+}
+
+package java.lang;
+public final class System {
+    public static final java.io.PrintStream out = new java.io.PrintStream(1);
+    public static final java.io.PrintStream err = new java.io.PrintStream(2);
+}
+```
+
+csgc 侧：新增 `native` 修饰符（`abstract`+`native`、接口里 `native`、带体 `native`、构造器上 `native` 都报错），以及**点分全限定名**（`java.io.PrintStream` 可作类型、可 `new`，因为 csgc 仍不支持 `import`）。`System.out.println(x)` 保留为语法糖（`AST_ST_PRINT`），但产出的字节码就是 `getstatic java/lang/System.out` + `invokevirtual java/io/PrintStream.println(<desc>)V`，与 javac 逐条一致；语法糖现在支持 `out`/`err` × `print`/`println` 四种组合与无参形式。
 
 #### 编译器侧：构造器链（JLS 8.8 / 12.5）
 
@@ -445,9 +484,11 @@ L0/L1 已定稿差异（ConstantValue / finally×return·break 永久简化 / �
 1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw、`synchronized`（单线程可重入）与 `java/lang` 下的异常层次（`Throwable` → `Exception` → `RuntimeException` 及各子类，含 `String` 消息构造器）；`finally` 为复制块 + `catch_type=0`，无 `jsr`；带 `finally` 时禁止 `return`/`break` 穿过（**永久简化**，见 README）。无 checked throws 检查、无 JNI 异常约定、无多线程 monitor。
 2. **接口与转型。** `checkcast`/`instanceof` 覆盖本单元类、`Object`/`String` 与教学子集数组（引用数组支持组件子类型协变）；覆写只按「同名 + 同参数类型」，不检查返回类型兼容。默认方法冲突只报第一对。
 3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一至三维数组。
-4. **类加载为教学双亲委派（L2a）。** Bootstrap → Application：`java/*` 只由 Bootstrap 定义（引导根目录里的任意类均可加载；`java/lang/Object` 仍由 VM 合成、不落磁盘，其余 `java/lang/*` 来自 `CSG_BOOTSTRAP` 根下的真实 class 文件，源码见 `rt/java/lang/`）；App 从不从 `-cp` 加载引导名。生命周期拆成 Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；符号解析仍懒（首次用时）。无完整校验器、无真实 JDK/`rt.jar`；`String` 与 `System.out`/`println` 仍是 VM 内建特判（待后续里程碑类文件化）。
+4. **类加载为教学双亲委派（L2a）。** Bootstrap → Application：`java/*` 只由 Bootstrap 定义（引导根目录里的任意类均可加载；`java/lang/Object` 仍由 VM 合成、不落磁盘，其余 `java/lang/*` 与 `java/io/PrintStream` 来自 `CSG_BOOTSTRAP` 根下的真实 class 文件，源码见 `rt/`）；App 从不从 `-cp` 加载引导名。生命周期拆成 Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；符号解析仍懒（首次用时）。无完整校验器、无真实 JDK/`rt.jar`；`String` 仍是 VM 内建对象（S3 之前）。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
 6. **ConstantValue：csgc 不写，csgv 在 Prepare 读取并应用。** csgc 的 `static final` 仍走 `<clinit>` + `putstatic`。javac 产物的 `ConstantValue`（`I/J/F/D/String`）在准备阶段写入静态槽，故无 putstatic 的 `getstatic` 也可读到。`ldc` Class 支持引用类型与数组；基本类型 / `void` 的 `.class` 与 javac 一样走 `Wrapper.TYPE`（csgv 特判），不用 `ldc "I"`。MethodType / MethodHandle 可 `ldc` 压栈并 `println`，不实现 `invoke*`。
+7. **原生方法用注册表代替 JNI（S2）。** `ACC_NATIVE` 方法由 csgv 内建的 `(owner, name, desc)` 表实现，不加载外部库、不认 `RegisterNatives`；表外的方法报 `csgv: unsupported native method ...` 后终止。目标类、方法名、描述符必须逐字匹配——换一个描述符（例如多一个重载）就等于没有实现。
+8. **打印排版是教学子集。** `PrintStream.print*` 直接按描述符排版（见上「原生方法」）：浮点走 `%.9g`（不是 `Double.toString` 的最短往返表示），实例打类名（不调 `toString`），无 `printf`/`format`、无 `Charset`、无 `System.in`、无自动 `flush` 策略（每次输出后直接 `fflush`）。
 
 ## 四、运行时限制
 

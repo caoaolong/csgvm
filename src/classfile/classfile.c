@@ -388,12 +388,7 @@ typedef struct {
     int *n;
     const char *class_name;
     uint16_t field_ref;
-    uint16_t println_int_ref;
-    uint16_t println_long_ref;
-    uint16_t println_float_ref;
-    uint16_t println_double_ref;
-    uint16_t println_string_ref;
-    uint16_t println_bool_ref;
+    uint16_t field_err_ref;
     /* BootstrapMethods：invokedynamic 的引导方法表 */
     struct BootEntry { uint16_t method_ref; uint16_t arg_count; uint16_t *args; } *boots;
     int boot_count;
@@ -495,32 +490,39 @@ static void push_class_cb(void *ctx, const char *binary_name, Buffer *code) {
 static void ensure_print_refs(CgCtx *c) {
     if (!c->field_ref) {
         c->field_ref = cp_fieldref(c->cp, c->n, "java/lang/System", "out", "Ljava/io/PrintStream;");
-        c->println_int_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(I)V");
-        c->println_long_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(J)V");
-        c->println_float_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(F)V");
-        c->println_double_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(D)V");
-        c->println_string_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println",
-                                             "(Ljava/lang/String;)V");
-        c->println_bool_ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", "println", "(Z)V");
     }
 }
 
-static void getstatic_out_cb(void *ctx, Buffer *code) {
+static void getstatic_out_cb(void *ctx, Buffer *code, int which) {
     CgCtx *c = ctx;
-    ensure_print_refs(c);
+    /* out / err 各自按需建 Fieldref，避免为没用到的流塞常量池条目 */
+    if (which) {
+        if (!c->field_err_ref) {
+            c->field_err_ref = cp_fieldref(c->cp, c->n, "java/lang/System", "err",
+                                           "Ljava/io/PrintStream;");
+        }
+    }
+    else {
+        ensure_print_refs(c);
+    }
     buf_u1(code, 0xb2);
-    buf_u2(code, c->field_ref);
+    buf_u2(code, which ? c->field_err_ref : c->field_ref);
 }
 
-static void invoke_println_cb(void *ctx, Buffer *code, IrType type) {
+/* print / println 的同族引用：名字随 no_newline 变，描述符随值类型变 */
+static void invoke_println_cb(void *ctx, Buffer *code, IrType type, int no_newline) {
     CgCtx *c = ctx;
     ensure_print_refs(c);
-    uint16_t ref = c->println_int_ref;
-    if (type == TY_LONG) ref = c->println_long_ref;
-    else if (type == TY_FLOAT) ref = c->println_float_ref;
-    else if (type == TY_DOUBLE) ref = c->println_double_ref;
-    else if (type == TY_STRING) ref = c->println_string_ref;
-    else if (type == TY_BOOL) ref = c->println_bool_ref;
+    const char *name = no_newline ? "print" : "println";
+    const char *desc = "()V";
+    if (type == TY_INT) desc = "(I)V";
+    else if (type == TY_LONG) desc = "(J)V";
+    else if (type == TY_FLOAT) desc = "(F)V";
+    else if (type == TY_DOUBLE) desc = "(D)V";
+    else if (type == TY_STRING) desc = "(Ljava/lang/String;)V";
+    else if (type == TY_OBJECT) desc = "(Ljava/lang/Object;)V";
+    else if (type == TY_BOOL) desc = "(Z)V";
+    uint16_t ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", name, desc);
     buf_u1(code, 0xb6);
     buf_u2(code, ref);
 }
@@ -900,12 +902,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     cctx.n = &n;
     cctx.class_name = p->class_name;
     cctx.field_ref = 0;
-    cctx.println_int_ref = 0;
-    cctx.println_long_ref = 0;
-    cctx.println_float_ref = 0;
-    cctx.println_double_ref = 0;
-    cctx.println_string_ref = 0;
-    cctx.println_bool_ref = 0;
+    cctx.field_err_ref = 0;
     cctx.boots = NULL;
     cctx.boot_count = 0;
     cctx.boot_cap = 0;
@@ -951,8 +948,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         mname[i] = cp_utf8(cp, &n, m->name);
         mdesc[i] = cp_utf8(cp, &n, desc);
 
-        /* 抽象方法没有 Code 属性：不生成字节码，也不建 StackMapTable */
-        if (m->is_abstract) {
+        /* 抽象方法 / native 方法都没有 Code 属性：不生成字节码，也不建 StackMapTable */
+        if (m->is_abstract || m->is_native) {
             mstack[i] = 0;
             mlocals[i] = 0;
             continue;
@@ -1020,7 +1017,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
 
     for (int i = 0; i < p->method_count; i++) {
         const IrMethod *m = &p->methods[i];
-        if (m->is_abstract) continue;   /* 没有 Code，也就没有 StackMapTable */
+        if (m->is_abstract || m->is_native) continue;   /* 没有 Code，也就没有 StackMapTable */
         IrType *entry = NULL;
         const char **entry_cls = NULL;
         int entry_count = 0;
@@ -1210,6 +1207,12 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         if (p->methods[i].is_abstract) {
             /* 抽象方法只写方法头，没有 Code 属性（JVMS 4.6） */
             acc |= ACC_ABSTRACT;
+            emit_method_no_code(out, acc, mname[i], mdesc[i]);
+            continue;
+        }
+        if (p->methods[i].is_native) {
+            /* native 方法同样只有方法头：实现不在 class 文件里（JVMS 4.6、2.6） */
+            acc |= ACC_NATIVE;
             emit_method_no_code(out, acc, mname[i], mdesc[i]);
             continue;
         }

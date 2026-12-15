@@ -178,31 +178,43 @@ if (-not (Test-Path -LiteralPath $CaseDir -PathType Container)) {
     throw "找不到用例目录：$CaseDir"
 }
 
-# java.lang 异常层次在 rt/java/lang（带 package 声明），由 csgc 编译到
-# build/rt/bootstrap/java/lang/，运行时只允许 Bootstrap 定义 java/* 名。
-$RtSrc = Join-Path $Root 'rt\java\lang'
+# Bootstrap 类库：rt/java/**（异常层次 + java.io.PrintStream + java.lang.System）
+# 由 csgc 编译到 build/rt/bootstrap/<包路径>/，运行时只允许 Bootstrap 定义 java/* 名。
+# rt/bootstrap/ 下的文件是文档性质（java/lang/Object 由 VM 合成），不参与编译。
+$RtRoot = Join-Path $Root 'rt'
 $RtDir = Join-Path $Root 'build\rt'
 $BootDir = Join-Path $RtDir 'bootstrap'
-$RtPkgDir = Join-Path $BootDir 'java\lang'
-if (Test-Path -LiteralPath $RtSrc -PathType Container) {
+if (Test-Path -LiteralPath $RtRoot -PathType Container) {
     if (Test-Path -LiteralPath $RtDir) { Remove-Item -LiteralPath $RtDir -Recurse -Force }
-    New-Item -ItemType Directory -Path $RtPkgDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $BootDir -Force | Out-Null
     $env:CSG_BOOTSTRAP = $BootDir
-    $rtOrder = @(
-        'Throwable.java', 'Exception.java', 'RuntimeException.java',
-        'ArithmeticException.java', 'NullPointerException.java',
-        'ArrayIndexOutOfBoundsException.java', 'ClassCastException.java',
-        'ArrayStoreException.java', 'AssertionError.java')
-    $rtFiles = New-Object System.Collections.Generic.List[object]
-    foreach ($name in $rtOrder) {
-        $p = Join-Path $RtSrc $name
-        if (Test-Path -LiteralPath $p) { $rtFiles.Add((Get-Item -LiteralPath $p)) }
+    # 依赖顺序：异常层次先（Exception 依赖 Throwable），然后 PrintStream 先于 System
+    $rtFirst = @(
+        'java\lang\Throwable.java', 'java\lang\Exception.java',
+        'java\lang\RuntimeException.java', 'java\lang\ArithmeticException.java',
+        'java\lang\NullPointerException.java',
+        'java\lang\ArrayIndexOutOfBoundsException.java',
+        'java\lang\ClassCastException.java', 'java\lang\ArrayStoreException.java',
+        'java\lang\AssertionError.java',
+        'java\io\PrintStream.java', 'java\lang\System.java')
+    $rtList = New-Object System.Collections.Generic.List[string]
+    foreach ($rel in $rtFirst) {
+        if (Test-Path -LiteralPath (Join-Path $RtRoot $rel)) { $rtList.Add($rel) }
     }
-    foreach ($rt in $rtFiles) {
+    foreach ($f in (Get-ChildItem -LiteralPath $RtRoot -Recurse -File -Filter *.java |
+                    Sort-Object FullName)) {
+        $rel = $f.FullName.Substring($RtRoot.Length).TrimStart('\')
+        if ($rel -like 'bootstrap*') { continue }
+        if (-not $rtList.Contains($rel)) { $rtList.Add($rel) }
+    }
+    foreach ($rel in $rtList) {
+        $src = Join-Path $RtRoot $rel
+        $dst = Join-Path $BootDir ($rel -replace '\.java$', '.class')
+        New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
         $rtCompile = Invoke-Native -Exe $csgc -ArgumentList @(
-            '-cp', $BootDir, $rt.FullName, '-o', (Join-Path $RtPkgDir "$($rt.BaseName).class"))
+            '-cp', $BootDir, $src, '-o', $dst)
         if ($rtCompile.ExitCode -ne 0) {
-            throw "编译 rt/java/lang/$($rt.Name) 失败"
+            throw "编译 rt/$rel 失败"
         }
     }
 }

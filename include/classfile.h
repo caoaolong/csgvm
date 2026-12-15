@@ -11,6 +11,7 @@
 #define ACC_FINAL     0x0010u
 #define ACC_SUPER         0x0020u /* 类：ACC_SUPER；方法同值位为 ACC_SYNCHRONIZED */
 #define ACC_SYNCHRONIZED  0x0020u
+#define ACC_NATIVE    0x0100u /* 方法：实现不在 class 文件里，由 VM 的原生注册表提供 */
 #define ACC_INTERFACE 0x0200u
 #define ACC_ABSTRACT  0x0400u
 

@@ -112,6 +112,18 @@ static char *resolve_desc(Names *n, const char *s) {
 static char *resolve_any(Names *n, const char *name) {
     if (!name || !name[0]) return NULL;
     if (name[0] == '[') return resolve_desc(n, name);
+    /* 点分全限定名（`java.io.PrintStream`）：直接归一成二进制名再探测。
+       rt 下的类没有 import，只能用全名引用彼此。 */
+    if (strchr(name, '.')) {
+        char buf[512];
+        size_t k = 0;
+        for (const char *q = name; *q && k + 1 < sizeof(buf); q++) {
+            buf[k++] = (*q == '.') ? '/' : *q;
+        }
+        buf[k] = 0;
+        if (file_exists(n->boot, buf) || file_exists(n->cp, buf)) return dup_text(buf);
+        return NULL;
+    }
     return resolve_simple(n, name);
 }
 

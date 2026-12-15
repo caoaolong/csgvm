@@ -356,6 +356,8 @@ struct AstStmt {
     AstStmtKind kind;
     int line;
     int col;
+    int print_err;        /* AST_ST_PRINT：0=System.out，1=System.err */
+    int print_no_newline; /* AST_ST_PRINT：1=print（不换行），0=println */
     AstTypeRef type;      /* DECL / ASSIGN / ARRAY_STORE 的声明或目标元素类型 */
     char *name;           /* DECL / ASSIGN / ARRAY_STORE 的目标名字 */
     char *field_owner;    /* 字段写入的目标类（sema 解析出的声明类） */
@@ -405,6 +407,7 @@ typedef struct {
     int is_static;        /* 1=static 方法，0=实例方法 */
     int is_ctor;          /* 1=构造器：名字存为 "<init>"、返回 void */
     int is_abstract;      /* 1=抽象方法：没有方法体（接口方法默认如此） */
+    int is_native;        /* 1=native 方法：没有方法体，实现由 VM 的原生注册表提供 */
     int is_default;       /* 1=接口 default 方法：有方法体，可被类继承 */
     int is_varargs;       /* 1=末参为 Type...（类型已是对应数组） */
     int is_synchronized;  /* 1=方法 ACC_SYNCHRONIZED */

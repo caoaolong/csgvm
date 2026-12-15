@@ -2235,6 +2235,172 @@ static int execute(Vm *vm) {
     return exec_loop(vm, 0);
 }
 
+/* ==================== 原生方法（ACC_NATIVE，JVMS 2.6 / 4.6） ====================
+
+   native 方法在 class 文件里只有方法头、没有 Code 属性：实现必须由执行引擎提供。
+   csgv 用一张按 (owner, name, desc) 查的注册表代替 JNI——没有 System.loadLibrary，
+   也不加载外部库；表里查不到的 native 方法直接报错（不要静默当成空方法）。
+
+   分派约定：调用点把接收者与实参留在调用者的操作数栈上（与普通调用一致），
+   原生实现自己按描述符把它们弹掉。S2 里的 native 方法全是 void，不压返回值。 */
+
+typedef int (*NativeFn)(Vm *vm, Frame *f, LoadedClass *decl,
+                        const MethodInfo *m, int argc);
+
+typedef struct {
+    const char *owner;
+    const char *name;
+    const char *desc;
+    NativeFn fn;
+} NativeEntry;
+
+/* PrintStream 的输出流：fd=2 走 stderr，其余（含取不到字段）走 stdout。
+   这是 System.out / System.err 的唯一区别——两个字段各持一个 PrintStream。 */
+static FILE *printstream_out(Vm *vm, Value recv) {
+    if (recv.kind != VAL_REF) return stdout;
+    Obj *o = heap_get(vm, recv.data);
+    if (!o || o->kind != OBJ_INSTANCE || !o->inst_class) return stdout;
+    LoadedClass *decl = NULL;
+    int fi = -1;
+    if (field_find_chain(vm, o->inst_class, "fd", &decl, &fi) != 0) return stdout;
+    int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
+    if (!o->slots || si < 0 || si >= o->slot_count) return stdout;
+    if (o->slots[si].kind != VAL_INT) return stdout;
+    return (int32_t)o->slots[si].data == 2 ? stderr : stdout;
+}
+
+/* 一个实参的文本形态。教学简化照旧：实例对象打印它的类名（不是 toString），
+   `null` 打 "null"，char 打单字符（不是数字）。 */
+static int native_put_value(Vm *vm, FILE *out, Value v, char type) {
+    switch (type) {
+        case 'Z': {
+            int32_t x;
+            if (value_as_int(&v, &x)) return -1;
+            fputs(x ? "true" : "false", out);
+            return 0;
+        }
+        case 'C': {
+            int32_t x;
+            if (value_as_int(&v, &x)) return -1;
+            fputc((char)x, out);
+            return 0;
+        }
+        case 'B':
+        case 'S':
+        case 'I': {
+            int32_t x;
+            if (value_as_int(&v, &x)) return -1;
+            fprintf(out, "%d", x);
+            return 0;
+        }
+        case 'L':
+        case '[': {
+            if (v.kind == VAL_NULL) {
+                fputs("null", out);
+                return 0;
+            }
+            Obj *o = heap_get(vm, v.data);
+            if (o && (o->kind == OBJ_CLASS || o->kind == OBJ_METHOD_TYPE ||
+                      o->kind == OBJ_METHOD_HANDLE || o->kind == OBJ_STRING)) {
+                fputs(o->text ? o->text : "", out);
+            } else if (o && o->kind == OBJ_INSTANCE && o->inst_class &&
+                       o->inst_class->name) {
+                fputs(o->inst_class->name, out);
+            } else {
+                fputs("object", out);
+            }
+            return 0;
+        }
+        default:
+            return -1;
+    }
+}
+
+/* java/io/PrintStream 的 print/println 族。描述符决定怎么取值与怎么排版，
+   方法名决定要不要补换行——与 JDK 的语义一致，只是排版细节沿用本工程的既有约定。 */
+static int native_printstream(Vm *vm, Frame *f, LoadedClass *decl,
+                              const MethodInfo *m, int argc) {
+    const char *name = cf_utf8(&decl->cf, m->name_index);
+    const char *desc = cf_utf8(&decl->cf, m->desc_index);
+    if (!name || !desc || desc[0] != '(') return -1;
+    int nl = strncmp(name, "println", 7) == 0;
+    int slots = desc_arg_slots(desc);
+    if (slots != argc) return -1;
+    if (f->sp < argc + 1) return -1;
+
+    char type = (argc > 0) ? desc[1] : 0;
+    Value recv = f->stack[f->sp - 1 - argc];
+    FILE *out = printstream_out(vm, recv);
+
+    if (argc > 0) {
+        if (type == 'J') {
+            int64_t lv;
+            if (pop_long(f, &lv) != 0) return -1;
+            fprintf(out, "%" PRId64, lv);
+        } else if (type == 'D') {
+            double dv;
+            if (pop_double(f, &dv) != 0) return -1;
+            fprintf(out, "%.9g", dv);
+        } else if (type == 'F') {
+            Value v = f->stack[--f->sp];
+            float fv;
+            if (value_as_float(&v, &fv)) return -1;
+            fprintf(out, "%.9g", (double)fv);
+        } else {
+            Value v = f->stack[--f->sp];
+            if (native_put_value(vm, out, v, type) != 0) return -1;
+        }
+    }
+    if (nl) fputc('\n', out);
+    f->sp--;   /* 接收者 */
+    fflush(out);
+    return 0;
+}
+
+static const NativeEntry NATIVES[] = {
+    {"java/io/PrintStream", "print", "()V", native_printstream},
+    {"java/io/PrintStream", "print", "(Ljava/lang/String;)V", native_printstream},
+    {"java/io/PrintStream", "print", "(I)V", native_printstream},
+    {"java/io/PrintStream", "print", "(J)V", native_printstream},
+    {"java/io/PrintStream", "print", "(F)V", native_printstream},
+    {"java/io/PrintStream", "print", "(D)V", native_printstream},
+    {"java/io/PrintStream", "print", "(Z)V", native_printstream},
+    {"java/io/PrintStream", "print", "(C)V", native_printstream},
+    {"java/io/PrintStream", "print", "(Ljava/lang/Object;)V", native_printstream},
+    {"java/io/PrintStream", "println", "()V", native_printstream},
+    {"java/io/PrintStream", "println", "(Ljava/lang/String;)V", native_printstream},
+    {"java/io/PrintStream", "println", "(I)V", native_printstream},
+    {"java/io/PrintStream", "println", "(J)V", native_printstream},
+    {"java/io/PrintStream", "println", "(F)V", native_printstream},
+    {"java/io/PrintStream", "println", "(D)V", native_printstream},
+    {"java/io/PrintStream", "println", "(Z)V", native_printstream},
+    {"java/io/PrintStream", "println", "(C)V", native_printstream},
+    {"java/io/PrintStream", "println", "(Ljava/lang/Object;)V", native_printstream},
+};
+
+/* 调用一个 native 方法：按 (owner, name, desc) 查表；表外的方法视为未实现。
+   has_receiver=0 表示静态 native（S2 没有，但接口先留好）。 */
+static int native_invoke(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m,
+                         int argc, int has_receiver) {
+    const char *name = cf_utf8(&decl->cf, m->name_index);
+    const char *desc = cf_utf8(&decl->cf, m->desc_index);
+    if (!name || !desc) return -1;
+    for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); i++) {
+        const NativeEntry *e = &NATIVES[i];
+        if (strcmp(e->owner, decl->name) != 0) continue;
+        if (strcmp(e->name, name) != 0 || strcmp(e->desc, desc) != 0) continue;
+        if (!has_receiver) {
+            fprintf(stderr, "csgv: native method %s.%s%s expects a receiver\n",
+                    decl->name, name, desc);
+            return -1;
+        }
+        return e->fn(vm, f, decl, m, argc);
+    }
+    fprintf(stderr, "csgv: unsupported native method %s.%s%s\n", decl->name, name,
+            desc);
+    return -1;
+}
+
 static int exec_loop(Vm *vm, int min_frames) {
     for (;;) {
         if (vm->frame_count <= min_frames) return 0;
@@ -3018,10 +3184,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: bad getstatic constant\n");
                     return -1;
                 }
-                if (strcmp(owner, "java/lang/System") == 0 && strcmp(name, "out") == 0) {
-                    f->stack[f->sp++] = v_null();
-                    break;
-                }
+                /* java/lang/System.out|err 走普通静态字段：值由 System.<clinit>
+                   创建的 PrintStream 实例提供（S2 起不再是特判压 null） */
                 /* 基本类型 / void 的 Class 字面量：javac 用 Wrapper.TYPE */
                 if (strcmp(name, "TYPE") == 0) {
                     const char *bin = NULL;
@@ -3257,63 +3421,6 @@ static int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: bad invokevirtual constant\n");
                     return -1;
                 }
-                if (strcmp(name, "println") == 0) {
-                    if (desc && strstr(desc, "(J)")) {
-                        int64_t lv;
-                        if (pop_long(f, &lv) != 0) return -1;
-                        if (f->sp < 1) return -1;
-                        f->sp--; /* PrintStream */
-                        printf("%" PRId64 "\n", lv);
-                    } else if (desc && strstr(desc, "(D)")) {
-                        double dv;
-                        if (pop_double(f, &dv) != 0) return -1;
-                        if (f->sp < 1) return -1;
-                        f->sp--; /* PrintStream */
-                        print_double(dv);
-                    } else if (desc && strstr(desc, "(F)")) {
-                        if (f->sp < 2) return -1;
-                        Value value = f->stack[--f->sp];
-                        f->sp--;
-                        float fv;
-                        if (value_as_float(&value, &fv)) return -1;
-                        print_float(fv);
-                    } else {
-                        if (f->sp < 2) return -1;
-                        Value value = f->stack[--f->sp];
-                        f->sp--;
-                        if (desc && strstr(desc, "Ljava/lang/String;")) {
-                            const char *text = value_as_string(vm, &value);
-                            if (!text) return -1;
-                            printf("%s\n", text);
-                        } else if (value.kind == VAL_REF || value.kind == VAL_NULL) {
-                            /* Object / Class / MethodType / MethodHandle 等引用 */
-                            if (value.kind == VAL_NULL) {
-                                printf("null\n");
-                            } else {
-                                Obj *o = heap_get(vm, value.data);
-                                if (o && (o->kind == OBJ_CLASS ||
-                                          o->kind == OBJ_METHOD_TYPE ||
-                                          o->kind == OBJ_METHOD_HANDLE ||
-                                          o->kind == OBJ_STRING)) {
-                                    printf("%s\n", o->text ? o->text : "");
-                                } else if (o && o->kind == OBJ_INSTANCE &&
-                                           o->inst_class && o->inst_class->name) {
-                                    printf("%s\n", o->inst_class->name);
-                                } else {
-                                    printf("object\n");
-                                }
-                            }
-                        } else {
-                            int32_t x;
-                            if (value_as_int(&value, &x)) return -1;
-                            if (desc && strstr(desc, "(Z)"))
-                                printf("%s\n", x ? "true" : "false");
-                            else
-                                printf("%d\n", x);
-                        }
-                    }
-                    break;
-                }
                 if (!desc || !owner || !vm->loader) return -1;
                 int argc = desc_arg_slots(desc);
                 if (f->sp < argc + 1) return -1;
@@ -3345,7 +3452,16 @@ static int exec_loop(Vm *vm, int min_frames) {
                 const MethodInfo *callee = NULL;
                 LoadedClass *decl = NULL;
                 if (select_impl(vm, inst->inst_class, name, desc, &decl, &callee) != 1 ||
-                    !callee || (callee->access_flags & ACC_ABSTRACT) || !callee->code) {
+                    !callee) {
+                    fprintf(stderr, "csgv: abstract method %s.%s\n", owner, name);
+                    return -1;
+                }
+                /* native 方法没有 Code：交给原生注册表（JVMS 2.6） */
+                if (callee->access_flags & ACC_NATIVE) {
+                    if (native_invoke(vm, f, decl, callee, argc, 1) != 0) return -1;
+                    break;
+                }
+                if ((callee->access_flags & ACC_ABSTRACT) || !callee->code) {
                     fprintf(stderr, "csgv: abstract method %s.%s\n", owner, name);
                     return -1;
                 }
@@ -3402,12 +3518,20 @@ static int exec_loop(Vm *vm, int min_frames) {
                     /* super.m() 与 private 方法：静态绑定到点名的类（含父链） */
                     decl = method_owner(vm, lc, name, desc, &callee);
                 }
-                if (!decl || !callee || !callee->code) {
+                if (!decl || !callee) {
+                    fprintf(stderr, "csgv: unknown special method %s.%s\n", owner, name);
+                    return -1;
+                }
+                int argc = desc_arg_slots(desc);
+                if (callee->access_flags & ACC_NATIVE) {
+                    if (native_invoke(vm, f, decl, callee, argc, 1) != 0) return -1;
+                    break;
+                }
+                if (!callee->code) {
                     fprintf(stderr, "csgv: unknown special method %s.%s\n", owner, name);
                     return -1;
                 }
                 if (ensure_initialized(vm, decl) != 0) return -1;
-                int argc = desc_arg_slots(desc);
                 if (vm->frame_count >= FRAME_CAP) {
                     fprintf(stderr, "csgv: call stack overflow\n");
                     return -1;
@@ -3437,13 +3561,23 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (ensure_initialized(vm, lc) != 0) return -1;
                 const MethodInfo *callee = NULL;
                 LoadedClass *decl = method_owner(vm, lc, name, desc, &callee);
-                if (!decl || !callee || !callee->code) {
+                if (!decl || !callee) {
                     fprintf(stderr, "csgv: unknown static method %s.%s\n",
                             owner, name);
                     return -1;
                 }
                 if (ensure_initialized(vm, decl) != 0) return -1;
                 int argc = desc_arg_slots(desc);
+                /* 静态 native（S2 没有使用，但路径先走通，错误信息才准确） */
+                if (callee->access_flags & ACC_NATIVE) {
+                    if (native_invoke(vm, f, decl, callee, argc, 0) != 0) return -1;
+                    break;
+                }
+                if (!callee->code) {
+                    fprintf(stderr, "csgv: unknown static method %s.%s\n",
+                            owner, name);
+                    return -1;
+                }
                 if (vm->frame_count >= FRAME_CAP) {
                     fprintf(stderr, "csgv: call stack overflow\n");
                     return -1;

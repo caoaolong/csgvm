@@ -289,6 +289,8 @@ typedef struct {
 struct IrStmt {
     IrStmtKind kind;
     int slot;
+    int print_err;    /* ST_PRINT：0=System.out，1=System.err */
+    int print_no_newline; /* ST_PRINT：1=print（不换行），0=println */
     IrType type;      /* 声明/赋值的目标类型 */
     int line;
     int col;
@@ -344,6 +346,7 @@ typedef struct {
     int param_count;
     int is_static;
     int is_abstract;  /* 1=抽象方法：没有 Code 属性 */
+    int is_native;    /* 1=native 方法：ACC_NATIVE，没有 Code 属性 */
     int is_synchronized; /* 1=ACC_SYNCHRONIZED；由 VM 在进出方法时加解锁 */
     int access;       /* AstAccess：写出 class 文件时的访问标志 */
     char *desc;       /* 方法描述符，Lower 按 AST 类型算好 */

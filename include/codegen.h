@@ -14,8 +14,10 @@ typedef struct {
     void (*push_string)(void *ctx, const char *text, Buffer *code);
     /* CONSTANT_Class + ldc / ldc_w（类字面量 T.class） */
     void (*push_class)(void *ctx, const char *binary_name, Buffer *code);
-    void (*getstatic_out)(void *ctx, Buffer *code);
-    void (*invoke_println)(void *ctx, Buffer *code, IrType type);
+    /* which=0 → java/lang/System.out，1 → java/lang/System.err */
+    void (*getstatic_out)(void *ctx, Buffer *code, int which);
+    /* no_newline=1 → print（不换行），0 → println */
+    void (*invoke_println)(void *ctx, Buffer *code, IrType type, int no_newline);
     /* owner_iface=1 时用 InterfaceMethodref（接口静态方法，Java 8+） */
     void (*invoke_static)(void *ctx, Buffer *code, const char *owner,
                           const char *name, const char *desc, int owner_iface);
