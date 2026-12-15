@@ -32,7 +32,7 @@ csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.lengt
 | `0x59` | dup | 复制栈顶一项（用于 `new` 后保留引用） |
 | `0x5a`–`0x5f` | dup_x1 / dup_x2 / dup2 / dup2_x1 / dup2_x2 / swap | 按槽复制；csgc 对 long/double 主要走 load/store，较少产出 `dup2*` |
 
-`long`/`double` 在操作数栈与局部变量表中占两槽：值槽 + `TOP`。`float` 为类别 1（单槽）。
+`long`/`double` 在操作数栈与局部变量表中占两槽：值槽 + `TOP`。`float` 为类别 1（单槽）。StackMapTable 序列化时，一个 `long`/`double` 验证类型只写一个逻辑条目；第二槽 `TOP` 只用于 VM/抽象解释器的物理槽模型，不能作为独立验证类型写出。
 
 ### 局部变量
 
@@ -114,7 +114,7 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0x94` | lcmp | 压入 -1/0/1，再接 `if*` |
 | `0xad` | lreturn | 返回 long |
 
-源语言：`long` 局部/参数/返回/字段与一维/二维 `long[]`/`long[][]`；字面量须带 `L`/`l`；与 `int` 混用须显式强转；可参与 String `+` 拼接。
+源语言：`long` 局部/参数/返回/字段与一维/二维 `long[]`/`long[][]`；字面量须带 `L`/`l`；与 `int` 混合运算时自动提升为 `long`，把 `long` 结果写入 `int` 仍需显式窄化 cast；可参与 String `+` 拼接。
 
 ### float 教学子集
 
@@ -130,7 +130,7 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0xae` | freturn | |
 | println | `(F)V` | |
 
-源语言：`float` 局部/参数/返回/字段与一维/二维 `float[]`/`float[][]`；字面量须带 `f`/`F`；与 `int`/`long`/`double` 混用须显式强转；可参与 String `+` 拼接。
+源语言：`float` 局部/参数/返回/字段与一维/二维 `float[]`/`float[][]`；字面量须带 `f`/`F`；混合运算按 `double > float > long > int` 自动提升，窄化到整数需显式 cast；可参与 String `+` 拼接。
 
 ### double 教学子集
 
@@ -147,7 +147,21 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0xaf` | dreturn | |
 | println | `(D)V` | |
 
-源语言：`double` 局部/参数/返回/字段与一维/二维 `double[]`/`double[][]`；裸小数与 `d`/`D` 后缀为 double；与 `int`/`long`/`float` 混用须显式强转；可参与 String `+` 拼接。
+源语言：`double` 局部/参数/返回/字段与一维/二维 `double[]`/`double[][]`；裸小数与 `d`/`D` 后缀为 double；混合运算按 `double > float > long > int` 自动提升，窄化到整数需显式 cast；可参与 String `+` 拼接。
+
+### 数值提升、窄化与 `byte/short/char`
+
+| Opcode | 助记符 | 说明 |
+|--------|--------|------|
+| `0x85`–`0x87` | i2l / i2f / i2d | int 宽化为 long/float/double |
+| `0x88`–`0x8a` | l2i / l2f / l2d | long 转换；到 int 为窄化，到浮点为宽化 |
+| `0x8b`–`0x8d` | f2i / f2l / f2d | 浮点到整数向零截断；f2d 为宽化 |
+| `0x8e`–`0x90` | d2i / d2l / d2f | 浮点窄化/转换；d2f 可能损失精度 |
+| `0x91`–`0x93` | i2b / i2c / i2s | int 截断为有符号 byte、无符号 char、有符号 short |
+
+`byte`/`short`/`char` 在 JVM 操作数栈和局部变量表中都是 int 类别（描述符分别为 `B`/`S`/`C`），字段、方法签名、数组类名和 `newarray` 仍保留精确类型。csgc 在赋值、返回、字段/数组写入、方法实参、二元算术和数值比较处合成所需转换；字符串拼接描述符也接受 `B/S/C`，其中 `B/S` 按整数排版，`C` 输出字符。
+
+教学简化：csgc 对非常量 `int → byte/short/char` 赋值也会插入 `i2b/i2s/i2c` 并允许截断；标准 javac/JLS 只允许编译期常量在可表示时做隐式窄化赋值，其余情况要求显式 cast。显式 `(byte)`/`(short)`/`(char)` cast 不受此限制。
 
 | `0x78` | ishl | 左移；移位量取低 5 位 |
 | `0x7a` | ishr | 算术右移；移位量取低 5 位 |
@@ -274,7 +288,7 @@ csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finall
 |------|------|
 | 类文件形态 | `access_flags |= ACC_NATIVE (0x0100)`，无 `Code`；csgc 因此不为它算 `max_stack`，StackMap 预扫也跳过 |
 | 分派时机 | 四条 `invoke*` 解析出目标后先看 `ACC_NATIVE`：命中 → 原生实现；否则才判 abstract / 缺 Code 报错 |
-| 调用约定 | 接收者与实参留在**调用者的操作数栈**上（与普通调用一致），原生实现按描述符自己弹；`void` 方法不压返回值，有返回值的方法（如 `String.length()I`）由实现把一个结果值压回调用者栈 |
+| 调用约定 | 接收者与实参留在**调用者的操作数栈**上（与普通调用一致），原生实现按描述符自己弹；`void` 方法不压返回值，有返回值的方法（如 `String.length()I`）由实现把一个结果值压回调用者栈。调用点 PC 会传入原生实现，供其抛出可捕获异常时定位异常表 |
 | 查不到 | `csgv: unsupported native method <类>.<名><描述符>` 并终止——不静默当成空方法 |
 | 静态 native | 接口已留 `has_receiver=0` 路径（S2 表里没有条目） |
 
@@ -293,6 +307,7 @@ csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finall
 | `length()I` | 返回 `value` 数组长度（UTF-16 code units） |
 | `equals(Ljava/lang/Object;)Z` | 同句柄快速为真；非 String/`null` 为假；否则逐 code unit 比较 `value` |
 | `hashCode()I` | JDK 公式 `h = 31h + c`，按 Java `int` 回绕 |
+| `charAt(I)C` | 下标越界（含负数）时在调用点抛出 `java/lang/StringIndexOutOfBoundsException`；成功时把 UTF-16 单元作为 int 压栈，方法描述符返回 `C` |
 
 String 运行时对象是普通 `OBJ_INSTANCE`：`inst_class` 为 `java/lang/String`，`value` 字段指向 `OBJ_CHAR_ARRAY`；VM 另保留一份 UTF-8 文本缓存供打印、拼接 recipe 和异常排版使用。`ldc` 与 String `ConstantValue` 按文本全局驻留去重，`makeConcat*` 结果是新的非驻留实例。
 
@@ -303,7 +318,7 @@ package java.io;
 public class PrintStream {
     private int fd;                       // 1=stdout，2=stderr
     public PrintStream(int target) { this.fd = target; }
-    public native void println();         // 另含 String/I/J/F/D/Z/Object 与 print 同族；无 char 版
+    public native void println();         // 另含 String/I/J/F/D/Z/C/Object 与 print 同族
 }
 
 package java.lang;
@@ -314,6 +329,8 @@ public final class System {
 ```
 
 csgc 侧：新增 `native` 修饰符（`abstract`+`native`、接口里 `native`、带体 `native`、构造器上 `native` 都报错），以及**点分全限定名**（`java.io.PrintStream` 可作类型、可 `new`，因为 csgc 仍不支持 `import`）。`System.out.println(x)` 保留为语法糖（`AST_ST_PRINT`），但产出的字节码就是 `getstatic java/lang/System.out` + `invokevirtual java/io/PrintStream.println(<desc>)V`，与 javac 逐条一致；语法糖现在支持 `out`/`err` × `print`/`println` 四种组合与无参形式。
+
+标量 `char` 使用 JVM 的 int 操作数栈和局部变量槽：源码类型/字段/方法描述符为 `C`，局部读写仍发 `iload`/`istore`，算术运算按 Java 二元数值提升得到 `int`。字符字面量在 parser 解码 UTF-8/转义后复用 `AST_EX_CHAR → EX_INT`；`println(char)` 选择 `(C)V`。`char[]` 的数组存取使用 `caload`/`castore`，AST/IR 元素类型保留为 `char`（`byte[]`/`short[]` 同理保留 `byte`/`short`），只是 JVM 栈上值仍为 int；因此拼接、打印和赋值适配能区分字符与整数，而数组字节码保持不变。
 
 #### 编译器侧：构造器链（JLS 8.8 / 12.5）
 
@@ -497,7 +514,7 @@ L0/L1 已定稿差异（ConstantValue / finally×return·break 永久简化 / �
 
 1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw、`synchronized`（单线程可重入）与 `java/lang` 下的异常层次（`Throwable` → `Exception` → `RuntimeException` 及各子类，含 `String` 消息构造器）；`finally` 为复制块 + `catch_type=0`，无 `jsr`；带 `finally` 时禁止 `return`/`break` 穿过（**永久简化**，见 README）。无 checked throws 检查、无 JNI 异常约定、无多线程 monitor。
 2. **接口与转型。** `checkcast`/`instanceof` 覆盖本单元类、`Object`/`String` 与教学子集数组（引用数组支持组件子类型协变）；覆写只按「同名 + 同参数类型」，不检查返回类型兼容。默认方法冲突只报第一对。
-3. **类别 2：long 与 double。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`long`/`double` 占两槽，`float` 单槽。已支持一至三维数组。
+3. **基本类型与类别 2。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`byte`/`short`/`char` 在运行时复用 int 值，`long`/`double` 占两槽，`float` 单槽。已支持一至三维数组及 `B/S/C` 数组元素描述符。
 4. **类加载为教学双亲委派（L2a）。** Bootstrap → Application：`java/*` 只由 Bootstrap 定义（引导根目录里的任意类均可加载；`java/lang/Object` 仍由 VM 合成、不落磁盘，其余 `java/lang/*`（含 `String`）与 `java/io/PrintStream` 来自 `CSG_BOOTSTRAP` 根下的真实 class 文件，源码见 `rt/`）；App 从不从 `-cp` 加载引导名。生命周期拆成 Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；符号解析仍懒（首次用时）。无完整校验器、无真实 JDK/`rt.jar`；`String` 第一阶段已是带 `char[] value` 的真实实例，但只实现少量 native 方法，完整 JDK String API 仍缺失。
 5. **没有 GC。** `HEAP_CAP` 固定，进程退出时统一释放，不做可达性分析。
 6. **ConstantValue：csgc 不写，csgv 在 Prepare 读取并应用。** csgc 的 `static final` 仍走 `<clinit>` + `putstatic`。javac 产物的 `ConstantValue`（`I/J/F/D/String`）在准备阶段写入静态槽，故无 putstatic 的 `getstatic` 也可读到。`ldc` Class 支持引用类型与数组；基本类型 / `void` 的 `.class` 与 javac 一样走 `Wrapper.TYPE`（csgv 特判），不用 `ldc "I"`。MethodType / MethodHandle 可 `ldc` 压栈并 `println`，不实现 `invoke*`。

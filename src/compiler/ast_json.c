@@ -88,6 +88,7 @@ static const char *expr_kind_name(AstExprKind k) {
         case AST_EX_CAST:         return "AST_EX_CAST";
         case AST_EX_NULL:         return "AST_EX_NULL";
         case AST_EX_CLASS_LIT:    return "AST_EX_CLASS_LIT";
+        case AST_EX_CHAR:         return "AST_EX_CHAR";
         default:                  return "UNKNOWN";
     }
 }
@@ -174,6 +175,7 @@ static cJSON *expr_to_json(const AstExpr *e) {
     cJSON_AddStringToObject(o, "type", type_name(e->ty));
     switch (e->kind) {
         case AST_EX_INT:
+        case AST_EX_CHAR:
             cJSON_AddNumberToObject(o, "value", (double)e->u.int_value);
             break;
         case AST_EX_LONG:

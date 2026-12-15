@@ -122,7 +122,7 @@ static inline int ir_type_slots(IrType type) {
     return (type == TY_LONG || type == TY_DOUBLE) ? 2 : 1;
 }
 
-/* 数组的元素类型；三维/二维外层元素是低一维数组；窄整数一维元素在栈上为 int */
+/* 数组的元素类型；三维/二维外层元素是低一维数组；一维元素保留窄整数 IR 类型。 */
 static inline IrType ir_element_type(IrType type) {
     if (type == TY_INT_ARRAY3) return TY_INT_ARRAY2;
     if (type == TY_BYTE_ARRAY3) return TY_BYTE_ARRAY2;
@@ -145,10 +145,10 @@ static inline IrType ir_element_type(IrType type) {
     if (type == TY_LONG_ARRAY) return TY_LONG;
     if (type == TY_FLOAT_ARRAY) return TY_FLOAT;
     if (type == TY_DOUBLE_ARRAY) return TY_DOUBLE;
-    if (type == TY_INT_ARRAY || type == TY_BYTE_ARRAY || type == TY_CHAR_ARRAY ||
-        type == TY_SHORT_ARRAY) {
-        return TY_INT;
-    }
+    if (type == TY_INT_ARRAY) return TY_INT;
+    if (type == TY_BYTE_ARRAY) return TY_BYTE;
+    if (type == TY_CHAR_ARRAY) return TY_CHAR;
+    if (type == TY_SHORT_ARRAY) return TY_SHORT;
     if (type == TY_STRING_ARRAY) return TY_STRING;
     if (type == TY_REF_ARRAY) return TY_OBJECT;
     return TY_VOID;

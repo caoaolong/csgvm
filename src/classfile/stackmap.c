@@ -514,6 +514,7 @@ static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
         case 0x7e: case 0x7f: case 0x80: case 0x81: case 0x82: case 0x83:
         case 0x85: case 0x86: case 0x87: case 0x88: case 0x89: case 0x8a:
         case 0x8b: case 0x8c: case 0x8d: case 0x8e: case 0x8f: case 0x90:
+        case 0x91: case 0x92: case 0x93:
         case 0x94: case 0x95: case 0x96: case 0x97: case 0x98:
         case 0xac: case 0xad: case 0xae: case 0xaf: case 0xb0: case 0xb1: case 0xbe: case 0xbf:
         case 0xc2: case 0xc3: /* monitorenter / monitorexit */
@@ -942,6 +943,11 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
         case 0x90: /* d2f */
             if (pop_double(fr) != 0) return -1;
             return push(fr, vt_float());
+        case 0x91: /* i2b */
+        case 0x92: /* i2c */
+        case 0x93: /* i2s */
+            if (pop_expect(fr, VT_INT) != 0) return -1;
+            return push(fr, vt_int());
         case 0x94: /* lcmp */
             if (pop_long(fr) != 0) return -1;
             if (pop_long(fr) != 0) return -1;
@@ -1316,7 +1322,14 @@ static int process_block(SmtCp *cp, const uint8_t *code, uint32_t code_len,
 
 static int locals_live_count(const Frame *fr) {
     int n = fr->max_locals;
-    while (n > 0 && fr->locals[n - 1].tag == VT_TOP) n--;
+    while (n > 0 && fr->locals[n - 1].tag == VT_TOP) {
+        /* long/double 的第二槽固定编码为 TOP，不能当作死槽裁掉。 */
+        if (n >= 2 && (fr->locals[n - 2].tag == VT_LONG ||
+                       fr->locals[n - 2].tag == VT_DOUBLE)) {
+            break;
+        }
+        n--;
+    }
     return n;
 }
 
@@ -1479,13 +1492,47 @@ int smt_build(const uint8_t *code, uint32_t code_len,
         }
         prev_pc = pcs[i];
 
-        int nlocals = locals_live_count(&t->frame);
+        int local_slots = locals_live_count(&t->frame);
+        int nlocals = 0;
+        for (int j = 0; j < local_slots; j++) {
+            nlocals++;
+            if ((t->frame.locals[j].tag == VT_LONG ||
+                 t->frame.locals[j].tag == VT_DOUBLE) &&
+                j + 1 < local_slots && t->frame.locals[j + 1].tag == VT_TOP) {
+                j++;
+            }
+        }
+
+        int nstack = 0;
+        for (int j = 0; j < t->frame.sp; j++) {
+            nstack++;
+            if ((t->frame.stack[j].tag == VT_LONG ||
+                 t->frame.stack[j].tag == VT_DOUBLE) &&
+                j + 1 < t->frame.sp && t->frame.stack[j + 1].tag == VT_TOP) {
+                j++;
+            }
+        }
+
         write_u1(&p, 255); /* full_frame */
         write_u2(&p, (uint16_t)offset_delta);
         write_u2(&p, (uint16_t)nlocals);
-        for (int j = 0; j < nlocals; j++) write_vt(&p, t->frame.locals[j]);
-        write_u2(&p, (uint16_t)t->frame.sp);
-        for (int j = 0; j < t->frame.sp; j++) write_vt(&p, t->frame.stack[j]);
+        for (int j = 0; j < local_slots; j++) {
+            write_vt(&p, t->frame.locals[j]);
+            if ((t->frame.locals[j].tag == VT_LONG ||
+                 t->frame.locals[j].tag == VT_DOUBLE) &&
+                j + 1 < local_slots && t->frame.locals[j + 1].tag == VT_TOP) {
+                j++;
+            }
+        }
+        write_u2(&p, (uint16_t)nstack);
+        for (int j = 0; j < t->frame.sp; j++) {
+            write_vt(&p, t->frame.stack[j]);
+            if ((t->frame.stack[j].tag == VT_LONG ||
+                 t->frame.stack[j].tag == VT_DOUBLE) &&
+                j + 1 < t->frame.sp && t->frame.stack[j + 1].tag == VT_TOP) {
+                j++;
+            }
+        }
     }
 
     *out_len = (uint32_t)(p - buf);

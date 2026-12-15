@@ -92,7 +92,16 @@ static void fail_at(Sema *S, int line, int col, const char *msg) {
 }
 
 static int is_int_type(AstTypeRef t) {
-    return t.kind == AST_TY_INT || t.kind == AST_TY_BOOL;
+    /* 窄整数和 char 在 JVM 操作数栈上也是 int；布尔沿用本编译器既有的窄整数模型。 */
+    return t.kind == AST_TY_INT || t.kind == AST_TY_BOOL ||
+           t.kind == AST_TY_BYTE || t.kind == AST_TY_SHORT ||
+           t.kind == AST_TY_CHAR;
+}
+
+/* 需要数值提升的整数运算操作数；不包含 boolean。 */
+static int is_integral_type(AstTypeRef t) {
+    return t.kind == AST_TY_INT || t.kind == AST_TY_BYTE ||
+           t.kind == AST_TY_SHORT || t.kind == AST_TY_CHAR;
 }
 
 static int is_long_type(AstTypeRef t) {
@@ -105,6 +114,53 @@ static int is_float_type(AstTypeRef t) {
 
 static int is_double_type(AstTypeRef t) {
     return t.kind == AST_TY_DOUBLE;
+}
+
+/* 数值类型的 JVM 分类等级；boolean 不参与数值宽化。 */
+static int numeric_category(AstTypeRef t) {
+    switch (t.kind) {
+        case AST_TY_BYTE:
+        case AST_TY_SHORT:
+        case AST_TY_CHAR:
+        case AST_TY_INT:
+            return 0;
+        case AST_TY_LONG:
+            return 1;
+        case AST_TY_FLOAT:
+            return 2;
+        case AST_TY_DOUBLE:
+            return 3;
+        default:
+            return -1;
+    }
+}
+
+static const char *primitive_type_name(AstTypeRef t) {
+    switch (t.kind) {
+        case AST_TY_BYTE: return "byte";
+        case AST_TY_SHORT: return "short";
+        case AST_TY_CHAR: return "char";
+        case AST_TY_INT: return "int";
+        case AST_TY_LONG: return "long";
+        case AST_TY_FLOAT: return "float";
+        case AST_TY_DOUBLE: return "double";
+        case AST_TY_BOOL: return "boolean";
+        default: return NULL;
+    }
+}
+
+static int primitive_type_from_name(const char *name, AstType *kind) {
+    if (!name || !kind) return 0;
+    if (strcmp(name, "byte") == 0) *kind = AST_TY_BYTE;
+    else if (strcmp(name, "short") == 0) *kind = AST_TY_SHORT;
+    else if (strcmp(name, "char") == 0) *kind = AST_TY_CHAR;
+    else if (strcmp(name, "int") == 0) *kind = AST_TY_INT;
+    else if (strcmp(name, "long") == 0) *kind = AST_TY_LONG;
+    else if (strcmp(name, "float") == 0) *kind = AST_TY_FLOAT;
+    else if (strcmp(name, "double") == 0) *kind = AST_TY_DOUBLE;
+    else if (strcmp(name, "boolean") == 0) *kind = AST_TY_BOOL;
+    else return 0;
+    return 1;
 }
 
 static int is_shift_op(AstBinOp op) {
@@ -123,6 +179,37 @@ static char *dup_text(const char *s) {
     char *p = malloc(n);
     if (p) memcpy(p, s, n);
     return p;
+}
+
+/* 在表达式外层合成数值适配 cast：跨分类宽化，或写入窄整数目标时截断。 */
+static int adapt_numeric_expr(Sema *S, AstExpr **ep, AstTypeRef dst) {
+    AstExpr *e = ep ? *ep : NULL;
+    if (!e) return 0;
+    int sc = numeric_category(e->ty);
+    int dc = numeric_category(dst);
+    int narrow_int = sc == 0 && dc == 0 && e->ty.kind != dst.kind &&
+                     (dst.kind == AST_TY_BYTE || dst.kind == AST_TY_SHORT ||
+                      dst.kind == AST_TY_CHAR);
+    if (sc < 0 || dc < 0 || (!narrow_int && dc <= sc)) return 0;
+
+    const char *name = primitive_type_name(dst);
+    if (!name) return 0;
+    AstExpr *cast = ast_alloc_expr();
+    char *owned = dup_text(name);
+    if (!cast || !owned) {
+        free(cast);
+        free(owned);
+        fail_at(S, e->line, e->col, "out of memory");
+        return -1;
+    }
+    cast->kind = AST_EX_CAST;
+    cast->line = e->line;
+    cast->col = e->col;
+    cast->ty = dst;
+    cast->u.typeop.operand = e;
+    cast->u.typeop.type_name = owned;
+    *ep = cast;
+    return 0;
 }
 
 static const char *sema_intern(Sema *S, const char *s) {
@@ -405,12 +492,15 @@ static int class_name_is_sub(const Sema *S, const char *src, const char *dst) {
     return binary_is_subtype_named(S, src, dst, 0);
 }
 
-/* 赋值兼容性（JLS 5.2 的简化版）：int/boolean 互通，引用类型按子类关系；引用数组协变 */
+/* 赋值兼容性（JLS 5.2 的简化版）：窄整数同栈分类互通，支持数值宽化；引用按子类关系。 */
 static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     if (is_int_type(dst) && is_int_type(src)) return 1;
     if (is_long_type(dst) && is_long_type(src)) return 1;
     if (is_float_type(dst) && is_float_type(src)) return 1;
     if (is_double_type(dst) && is_double_type(src)) return 1;
+    int dc = numeric_category(dst);
+    int sc = numeric_category(src);
+    if (dc >= 0 && sc >= 0 && dc >= sc) return 1;
     if (ty_same(dst, src)) return 1;
     /* null 字面量（bottom：OBJECT 且 cls==NULL）可赋给任意引用类型 */
     if (src.kind == AST_TY_OBJECT && !src.cls && is_ref_type(dst)) return 1;
@@ -557,7 +647,10 @@ static const char *ty_desc(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_LONG: return "J";
         case AST_TY_FLOAT: return "F";
         case AST_TY_DOUBLE: return "D";
+        case AST_TY_BYTE: return "B";
+        case AST_TY_SHORT: return "S";
         case AST_TY_BOOL: return "Z";
+        case AST_TY_CHAR: return "C";
         case AST_TY_VOID: return "V";
         case AST_TY_STRING: return "Ljava/lang/String;";
         case AST_TY_INT_ARRAY: return "[I";
@@ -1140,7 +1233,10 @@ static const char *ty_display(AstTypeRef t) {
         case AST_TY_LONG: return "long";
         case AST_TY_FLOAT: return "float";
         case AST_TY_DOUBLE: return "double";
+        case AST_TY_BYTE: return "byte";
+        case AST_TY_SHORT: return "short";
         case AST_TY_BOOL: return "boolean";
+        case AST_TY_CHAR: return "char";
         case AST_TY_STRING: return "String";
         case AST_TY_INT_ARRAY: return "int[]";
         case AST_TY_BYTE_ARRAY: return "byte[]";
@@ -1677,7 +1773,10 @@ static AstTypeRef ty_from_desc(Sema *S, const char *desc) {
     if (*p == 'J') return ast_ty_builtin(AST_TY_LONG);
     if (*p == 'F') return ast_ty_builtin(AST_TY_FLOAT);
     if (*p == 'D') return ast_ty_builtin(AST_TY_DOUBLE);
+    if (*p == 'B') return ast_ty_builtin(AST_TY_BYTE);
+    if (*p == 'S') return ast_ty_builtin(AST_TY_SHORT);
     if (*p == 'Z') return ast_ty_builtin(AST_TY_BOOL);
+    if (*p == 'C') return ast_ty_builtin(AST_TY_CHAR);
     if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'I')
         return ast_ty_builtin(AST_TY_INT_ARRAY3);
     if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'B')
@@ -1877,6 +1976,9 @@ static int resolve_expr(Sema *S, AstExpr *e) {
         case AST_EX_INT:
             e->ty = ast_ty_builtin(AST_TY_INT);
             return 0;
+        case AST_EX_CHAR:
+            e->ty = ast_ty_builtin(AST_TY_CHAR);
+            return 0;
         case AST_EX_LONG:
             e->ty = ast_ty_builtin(AST_TY_LONG);
             return 0;
@@ -2017,11 +2119,8 @@ static int resolve_expr(Sema *S, AstExpr *e) {
         case AST_EX_CAST: {
             if (resolve_expr(S, e->u.typeop.operand) != 0) return -1;
             /* 基本类型强转保留关键字；引用强转规范成二进制名 */
-            if (e->u.typeop.type_name &&
-                (strcmp(e->u.typeop.type_name, "int") == 0 ||
-                 strcmp(e->u.typeop.type_name, "long") == 0 ||
-                 strcmp(e->u.typeop.type_name, "float") == 0 ||
-                 strcmp(e->u.typeop.type_name, "double") == 0)) {
+            AstType ignored_kind;
+            if (primitive_type_from_name(e->u.typeop.type_name, &ignored_kind)) {
                 return 0;
             }
             char *bin = NULL;
@@ -2633,8 +2732,32 @@ static int check_args_against(Sema *S, AstExpr **args, int arg_count,
             }
         }
     }
-    if (params_applicable(S, callee, args, arg_count)) return 0;
-    if (params_applicable_varargs_pack(S, callee, args, arg_count)) return 0;
+    if (params_applicable(S, callee, args, arg_count)) {
+        for (int i = 0; i < arg_count; i++) {
+            if (!is_poly_expr(args[i]) &&
+                adapt_numeric_expr(S, &args[i], callee->params[i].type) != 0) {
+                return -1;
+            }
+        }
+        return 0;
+    }
+    if (params_applicable_varargs_pack(S, callee, args, arg_count)) {
+        int fixed = callee->param_count - 1;
+        AstTypeRef elem = ast_ty_element(callee->params[fixed].type);
+        for (int i = 0; i < fixed && i < arg_count; i++) {
+            if (!is_poly_expr(args[i]) &&
+                adapt_numeric_expr(S, &args[i], callee->params[i].type) != 0) {
+                return -1;
+            }
+        }
+        for (int i = fixed; i < arg_count; i++) {
+            if (!is_poly_expr(args[i]) &&
+                adapt_numeric_expr(S, &args[i], elem) != 0) {
+                return -1;
+            }
+        }
+        return 0;
+    }
     if (callee->is_varargs && callee->param_count >= 1 &&
         arg_count >= callee->param_count - 1) {
         fail_at(S, line, col, "argument type mismatch");
@@ -3105,6 +3228,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
         case AST_EX_INT:
             e->ty = ast_ty_builtin(AST_TY_INT);
             return e->ty;
+        case AST_EX_CHAR:
+            e->ty = ast_ty_builtin(AST_TY_CHAR);
+            return e->ty;
         case AST_EX_LONG:
             e->ty = ast_ty_builtin(AST_TY_LONG);
             return e->ty;
@@ -3262,7 +3388,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 e->ty = ast_ty_builtin(AST_TY_DOUBLE);
                 return e->ty;
             }
-            if (t.kind != AST_TY_INT) {
+            if (!is_integral_type(t)) {
                 fail_at(S, e->line, e->col,
                         "unary minus requires int, long, float, or double");
                 return ast_ty_builtin(AST_TY_VOID);
@@ -3273,7 +3399,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
         case AST_EX_BITNOT: {
             AstTypeRef t = type_of(S, e->u.operand);
             if (S->failed) return ast_ty_builtin(AST_TY_VOID);
-            if (t.kind != AST_TY_INT) {
+            if (!is_integral_type(t)) {
                 fail_at(S, e->line, e->col, "bitwise not requires int");
                 return ast_ty_builtin(AST_TY_VOID);
             }
@@ -3298,19 +3424,19 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 AstTypeRef other = (l.kind == AST_TY_STRING) ? r : l;
-                if (other.kind != AST_TY_STRING && other.kind != AST_TY_INT &&
-                    other.kind != AST_TY_LONG && other.kind != AST_TY_FLOAT &&
-                    other.kind != AST_TY_DOUBLE && other.kind != AST_TY_BOOL) {
+                if (other.kind != AST_TY_STRING &&
+                    numeric_category(other) < 0 &&
+                    other.kind != AST_TY_BOOL) {
                     fail_at(S, e->line, e->col,
-                            "string concatenation requires int, long, float, double, boolean, or String operand");
+                            "string concatenation requires a numeric, boolean, or String operand");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 e->ty = ast_ty_builtin(AST_TY_STRING);
                 return e->ty;
             }
-            /* 移位：左操作数 int/long，右操作数必须是 int */
+            /* 移位：左操作数 int/long，右操作数必须是整数；窄整数按 int 运算。 */
             if (is_shift_op(e->u.bin.op)) {
-                if (r.kind != AST_TY_INT) {
+                if (!is_integral_type(r)) {
                     fail_at(S, e->line, e->col, "shift count requires int");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
@@ -3318,43 +3444,42 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     e->ty = ast_ty_builtin(AST_TY_LONG);
                     return e->ty;
                 }
-                if (l.kind != AST_TY_INT) {
+                if (!is_integral_type(l)) {
                     fail_at(S, e->line, e->col, "shift requires int or long left operand");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 e->ty = ast_ty_builtin(AST_TY_INT);
                 return e->ty;
             }
-            if (l.kind == AST_TY_LONG && r.kind == AST_TY_LONG) {
-                e->ty = ast_ty_builtin(AST_TY_LONG);
-                return e->ty;
-            }
-            if (l.kind == AST_TY_FLOAT && r.kind == AST_TY_FLOAT) {
-                if (is_bit_op(e->u.bin.op)) {
-                    fail_at(S, e->line, e->col,
-                            "bitwise requires matching int or long operands");
-                    return ast_ty_builtin(AST_TY_VOID);
-                }
-                e->ty = ast_ty_builtin(AST_TY_FLOAT);
-                return e->ty;
-            }
-            if (l.kind == AST_TY_DOUBLE && r.kind == AST_TY_DOUBLE) {
-                if (is_bit_op(e->u.bin.op)) {
-                    fail_at(S, e->line, e->col,
-                            "bitwise requires matching int or long operands");
-                    return ast_ty_builtin(AST_TY_VOID);
-                }
-                e->ty = ast_ty_builtin(AST_TY_DOUBLE);
-                return e->ty;
-            }
-            if (l.kind != AST_TY_INT || r.kind != AST_TY_INT) {
+
+            int lc = numeric_category(l);
+            int rc = numeric_category(r);
+            if (lc < 0 || rc < 0) {
                 fail_at(S, e->line, e->col,
                         is_bit_op(e->u.bin.op)
                             ? "bitwise requires matching int or long operands"
-                            : "arithmetic requires matching int, long, float, or double operands");
+                            : "arithmetic requires numeric operands");
                 return ast_ty_builtin(AST_TY_VOID);
             }
-            e->ty = ast_ty_builtin(AST_TY_INT);
+            if (is_bit_op(e->u.bin.op) && (lc >= 2 || rc >= 2)) {
+                fail_at(S, e->line, e->col,
+                        "bitwise requires int or long operands");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+
+            AstType result_kind;
+            if (lc == 3 || rc == 3) result_kind = AST_TY_DOUBLE;
+            else if (!is_bit_op(e->u.bin.op) && (lc == 2 || rc == 2))
+                result_kind = AST_TY_FLOAT;
+            else if (lc == 1 || rc == 1) result_kind = AST_TY_LONG;
+            else result_kind = AST_TY_INT;
+
+            AstTypeRef result = ast_ty_builtin(result_kind);
+            if (adapt_numeric_expr(S, &e->u.bin.lhs, result) != 0 ||
+                adapt_numeric_expr(S, &e->u.bin.rhs, result) != 0) {
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            e->ty = result;
             return e->ty;
         }
         case AST_EX_CMP: {
@@ -3377,15 +3502,19 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
             }
-            if (is_long_type(l) && is_long_type(r)) {
-                e->ty = ast_ty_builtin(AST_TY_BOOL);
-                return e->ty;
-            }
-            if (is_float_type(l) && is_float_type(r)) {
-                e->ty = ast_ty_builtin(AST_TY_BOOL);
-                return e->ty;
-            }
-            if (is_double_type(l) && is_double_type(r)) {
+            int lc = numeric_category(l);
+            int rc = numeric_category(r);
+            if (lc >= 0 && rc >= 0) {
+                AstType kind;
+                if (lc == 3 || rc == 3) kind = AST_TY_DOUBLE;
+                else if (lc == 2 || rc == 2) kind = AST_TY_FLOAT;
+                else if (lc == 1 || rc == 1) kind = AST_TY_LONG;
+                else kind = AST_TY_INT;
+                AstTypeRef promoted = ast_ty_builtin(kind);
+                if (adapt_numeric_expr(S, &e->u.cmp.lhs, promoted) != 0 ||
+                    adapt_numeric_expr(S, &e->u.cmp.rhs, promoted) != 0) {
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
                 e->ty = ast_ty_builtin(AST_TY_BOOL);
                 return e->ty;
             }
@@ -3742,46 +3871,19 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
         }
         case AST_EX_CAST: {
             const char *tn = e->u.typeop.type_name;
-            int prim = tn && (strcmp(tn, "long") == 0 || strcmp(tn, "int") == 0 ||
-                              strcmp(tn, "float") == 0 ||
-                              strcmp(tn, "double") == 0);
-            AstTypeRef ot = prim ? type_of(S, e->u.typeop.operand)
-                                 : ast_ty_builtin(AST_TY_VOID);
-            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
-            if (tn && strcmp(tn, "long") == 0) {
-                if (ot.kind != AST_TY_INT && ot.kind != AST_TY_LONG &&
-                    ot.kind != AST_TY_FLOAT && ot.kind != AST_TY_DOUBLE) {
-                    fail_at(S, e->line, e->col, "cannot cast to long");
+            AstType target_kind;
+            if (primitive_type_from_name(tn, &target_kind)) {
+                AstTypeRef ot = type_of(S, e->u.typeop.operand);
+                if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+                int tc = numeric_category(ast_ty_builtin(target_kind));
+                int oc = numeric_category(ot);
+                int legacy_bool_to_int =
+                    target_kind == AST_TY_INT && ot.kind == AST_TY_BOOL;
+                if (tc < 0 || (oc < 0 && !legacy_bool_to_int)) {
+                    fail_at(S, e->line, e->col, "inconvertible types in primitive cast");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
-                e->ty = ast_ty_builtin(AST_TY_LONG);
-                return e->ty;
-            }
-            if (tn && strcmp(tn, "int") == 0) {
-                if (ot.kind != AST_TY_LONG && ot.kind != AST_TY_INT &&
-                    ot.kind != AST_TY_FLOAT && ot.kind != AST_TY_DOUBLE) {
-                    fail_at(S, e->line, e->col, "cannot cast to int");
-                    return ast_ty_builtin(AST_TY_VOID);
-                }
-                e->ty = ast_ty_builtin(AST_TY_INT);
-                return e->ty;
-            }
-            if (tn && strcmp(tn, "float") == 0) {
-                if (ot.kind != AST_TY_INT && ot.kind != AST_TY_LONG &&
-                    ot.kind != AST_TY_FLOAT && ot.kind != AST_TY_DOUBLE) {
-                    fail_at(S, e->line, e->col, "cannot cast to float");
-                    return ast_ty_builtin(AST_TY_VOID);
-                }
-                e->ty = ast_ty_builtin(AST_TY_FLOAT);
-                return e->ty;
-            }
-            if (tn && strcmp(tn, "double") == 0) {
-                if (ot.kind != AST_TY_INT && ot.kind != AST_TY_LONG &&
-                    ot.kind != AST_TY_FLOAT && ot.kind != AST_TY_DOUBLE) {
-                    fail_at(S, e->line, e->col, "cannot cast to double");
-                    return ast_ty_builtin(AST_TY_VOID);
-                }
-                e->ty = ast_ty_builtin(AST_TY_DOUBLE);
+                e->ty = ast_ty_builtin(target_kind);
                 return e->ty;
             }
             AstTypeRef target = ast_ty_from_binary(S, tn);
@@ -3818,10 +3920,11 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             if (S->failed) return -1;
             if (t.kind != AST_TY_INT && t.kind != AST_TY_LONG &&
                 t.kind != AST_TY_FLOAT && t.kind != AST_TY_DOUBLE &&
-                t.kind != AST_TY_BOOL &&
+                t.kind != AST_TY_BYTE && t.kind != AST_TY_SHORT &&
+                t.kind != AST_TY_BOOL && t.kind != AST_TY_CHAR &&
                 t.kind != AST_TY_STRING && t.kind != AST_TY_OBJECT) {
                 fail_at(S, s->line, s->col,
-                        "println requires int, long, float, double, boolean or String");
+                        "println requires a numeric, boolean, char, String or object value");
                 return -1;
             }
             return 0;
@@ -3848,6 +3951,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "return type mismatch");
                 return -1;
             }
+            if (adapt_numeric_expr(S, &s->expr, want) != 0) return -1;
             return 0;
         }
         case AST_ST_EXPR:
@@ -3864,6 +3968,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "assignment type mismatch");
                 return -1;
             }
+            if (adapt_numeric_expr(S, &s->expr, s->type) != 0) return -1;
             if (locals_add(S, s->name, s->type, s->line, s->col) < 0) return -1;
             {
                 int didx = locals_find(&S->locals, s->name);
@@ -3907,6 +4012,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "assignment type mismatch");
                 return -1;
             }
+            if (adapt_numeric_expr(S, &s->expr, s->type) != 0) return -1;
             return 0;
         }
         case AST_ST_FIELD_STORE: {
@@ -3926,6 +4032,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                     fail_at(S, s->line, s->col, "assignment type mismatch");
                     return -1;
                 }
+                if (adapt_numeric_expr(S, &s->expr, s->type) != 0) return -1;
                 return 0;
             }
             AstTypeRef ot = type_of(S, s->object);
@@ -3948,6 +4055,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "assignment type mismatch");
                 return -1;
             }
+            if (adapt_numeric_expr(S, &s->expr, s->type) != 0) return -1;
             return 0;
         }
         case AST_ST_ARRAY_STORE: {
@@ -4004,6 +4112,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "array element type mismatch");
                 return -1;
             }
+            if (adapt_numeric_expr(S, &s->expr, s->type) != 0) return -1;
             return 0;
         }
         case AST_ST_CTOR_CALL: {
@@ -4272,6 +4381,7 @@ static int pass_typecheck(Sema *S, AstClass *cl) {
             fail_at(S, f->line, f->col, "field initializer type mismatch");
             return -1;
         }
+        if (adapt_numeric_expr(S, &f->init, f->type) != 0) return -1;
     }
     for (int i = 0; i < cl->method_count; i++) {
         if (typecheck_method(S, &cl->methods[i]) != 0) return -1;

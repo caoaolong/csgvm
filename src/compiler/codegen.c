@@ -195,7 +195,10 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     if (*p == 'J') return TY_LONG;
                     if (*p == 'F') return TY_FLOAT;
                     if (*p == 'D') return TY_DOUBLE;
+                    if (*p == 'B') return TY_BYTE;
+                    if (*p == 'S') return TY_SHORT;
                     if (*p == 'Z') return TY_BOOL;
+                    if (*p == 'C') return TY_CHAR;
                     if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'I')
                         return TY_INT_ARRAY3;
                     if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'B')
@@ -267,6 +270,18 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                 return TY_INT;
             }
             if (e->u.typeop.type_name &&
+                strcmp(e->u.typeop.type_name, "byte") == 0) {
+                return TY_BYTE;
+            }
+            if (e->u.typeop.type_name &&
+                strcmp(e->u.typeop.type_name, "short") == 0) {
+                return TY_SHORT;
+            }
+            if (e->u.typeop.type_name &&
+                strcmp(e->u.typeop.type_name, "char") == 0) {
+                return TY_CHAR;
+            }
+            if (e->u.typeop.type_name &&
                 strcmp(e->u.typeop.type_name, "java/lang/String") == 0) {
                 return TY_STRING;
             }
@@ -282,7 +297,10 @@ static const char *field_desc(const IrProgram *program, IrType type) {
         case TY_LONG: return "J";
         case TY_FLOAT: return "F";
         case TY_DOUBLE: return "D";
+        case TY_BYTE: return "B";
+        case TY_SHORT: return "S";
         case TY_BOOL: return "Z";
+        case TY_CHAR: return "C";
         case TY_STRING: return "Ljava/lang/String;";
         case TY_INT_ARRAY: return "[I";
         case TY_LONG_ARRAY: return "[J";
@@ -949,7 +967,10 @@ static const char *concat_arg_desc(IrType t) {
         case TY_LONG: return "J";
         case TY_FLOAT: return "F";
         case TY_DOUBLE: return "D";
+        case TY_BYTE: return "B";
+        case TY_SHORT: return "S";
         case TY_BOOL: return "Z";
+        case TY_CHAR: return "C";
         case TY_STRING: return "Ljava/lang/String;";
         default: return NULL;
     }
@@ -1351,28 +1372,33 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
         case EX_CAST: {
             IrType ot = cg_expr_type(e->u.typeop.operand, env->program, method);
             emit_expr(e->u.typeop.operand, code, env, method);
-            if (e->u.typeop.type_name && strcmp(e->u.typeop.type_name, "long") == 0) {
+            const char *tn = e->u.typeop.type_name;
+            if (tn && strcmp(tn, "long") == 0) {
                 if (ot == TY_FLOAT) buf_u1(code, 0x8c); /* f2l */
                 else if (ot == TY_DOUBLE) buf_u1(code, 0x8f); /* d2l */
                 else if (ot != TY_LONG) buf_u1(code, 0x85); /* i2l */
                 break;
             }
-            if (e->u.typeop.type_name && strcmp(e->u.typeop.type_name, "float") == 0) {
+            if (tn && strcmp(tn, "float") == 0) {
                 if (ot == TY_LONG) buf_u1(code, 0x89); /* l2f */
                 else if (ot == TY_DOUBLE) buf_u1(code, 0x90); /* d2f */
-                else if (ot == TY_INT) buf_u1(code, 0x86); /* i2f */
+                else if (ot != TY_FLOAT) buf_u1(code, 0x86); /* i2f */
                 break;
             }
-            if (e->u.typeop.type_name && strcmp(e->u.typeop.type_name, "double") == 0) {
+            if (tn && strcmp(tn, "double") == 0) {
                 if (ot == TY_LONG) buf_u1(code, 0x8a); /* l2d */
                 else if (ot == TY_FLOAT) buf_u1(code, 0x8d); /* f2d */
-                else if (ot == TY_INT) buf_u1(code, 0x87); /* i2d */
+                else if (ot != TY_DOUBLE) buf_u1(code, 0x87); /* i2d */
                 break;
             }
-            if (e->u.typeop.type_name && strcmp(e->u.typeop.type_name, "int") == 0) {
+            if (tn && (strcmp(tn, "int") == 0 || strcmp(tn, "byte") == 0 ||
+                       strcmp(tn, "short") == 0 || strcmp(tn, "char") == 0)) {
                 if (ot == TY_LONG) buf_u1(code, 0x88); /* l2i */
                 else if (ot == TY_FLOAT) buf_u1(code, 0x8b); /* f2i */
                 else if (ot == TY_DOUBLE) buf_u1(code, 0x8e); /* d2i */
+                if (strcmp(tn, "byte") == 0) buf_u1(code, 0x91); /* i2b */
+                else if (strcmp(tn, "char") == 0) buf_u1(code, 0x92); /* i2c */
+                else if (strcmp(tn, "short") == 0) buf_u1(code, 0x93); /* i2s */
                 break;
             }
             if (env->checkcast && e->u.typeop.type_name) {

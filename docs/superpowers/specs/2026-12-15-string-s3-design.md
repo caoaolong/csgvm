@@ -13,7 +13,7 @@
 - 字符串拼接走 `invokedynamic` 的 `makeConcatWithConstants` / `makeConcat` 内建链接，最终 `heap_new_string()` 分配的仍是 `OBJ_STRING`。
 - `PrintStream` 排版、`append_value()`、`value_as_string()`、`checkcast/instanceof`、`String[]` 元素存取和数组打印都直接特判 `OBJ_STRING`。
 - `rt/java/lang/` 下没有 `String.java`。因此 `s.length()`、`s.equals(...)`、`s.hashCode()` 无法按普通虚方法解析；`invokevirtual` 的 `instance_of()` 还会明确拒绝非 `OBJ_INSTANCE`。
-- VM 已有 `OBJ_CHAR_ARRAY` 与 `C` 数组存取；csgc 能编译 `char[]` 字段类型（描述符 `[C`），但标量 `char` 的完整源码/描述符链尚未补齐（`lower.c` 的 `desc_of()` 只有 `[C`，没有标量 `C`）。本阶段 API 不返回标量 `char`，因此不被该缺口阻塞。
+- VM 已有 `OBJ_CHAR_ARRAY` 与 `C` 数组存取；S3a 时标量 `char` 的完整源码/描述符链尚未补齐。S3b 第一刀已补齐标量 `C`、字符字面量、`PrintStream.println(char)` 与 `String.charAt()`；`char[]` 读取表达式仍沿用窄整数简化类型。
 
 ## 2. 目标
 
@@ -157,7 +157,7 @@ S2 的 native 函数只覆盖 `void` 打印方法；`String` 方法需要返回�
 
 本阶段明确不做：
 
-- 标量 `char` 源码/字面量/算术链补全，以及 `charAt`、`toCharArray`。
+- ~~标量 `char` 源码/字面量/算术链补全，以及 `charAt`~~（S3b 第一刀已完成；`toCharArray` 仍未做）。
 - `substring`、`indexOf`、`startsWith`、`replace`、`split`、`trim`、`format`。
 - `StringBuilder` / `StringBuffer` 真实类化；`makeConcatWithConstants` 仍由 VM 内建实现生成 `String`。
 - `String.valueOf` 全部重载、`String.join`、`getBytes`、构造器族（`new String(...)`）。
@@ -210,4 +210,4 @@ S2 的 native 函数只覆盖 `void` 打印方法；`String` 方法需要返回�
 1. `names.c` 在 classpath 发现 `String.class` 后会把 `String.class` 归一为 `java/lang/String`；sema 类字面量检查因此增加二进制 FQN 分支（`java/lang/String`、`java/lang/Object` 与任意含 `/` 的已归一名称）。
 2. csgc 实例调用原本只在本编译单元 AST 中查方法；String 是 Bootstrap 二进制类，因此在 `AST_EX_CALL` 接收者为 `AST_TY_STRING` 时，通过既有 `resolve_external_method()` 读 `String.class` 描述符并生成 `invokevirtual`。外部方法参数类型仍沿用既有“按个数 + 描述符”的简化检查，未在本阶段重构完整重载决议。
 
-未覆盖：blank final、标量 `char`、完整 String API 与构造器均不在本阶段。`null.length()` 的 Java `NullPointerException` 异常化已在 S3a 后的独立 invoke NPE 补丁中完成。
+未覆盖：blank final、完整 String API 与构造器均不在 S3a 阶段。标量 `char` 与 `charAt` 已由后续 S3b 第一刀完成；`null.length()` 的 Java `NullPointerException` 异常化已在 S3a 后的独立 invoke NPE 补丁中完成。

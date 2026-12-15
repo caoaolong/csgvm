@@ -515,13 +515,14 @@ static void invoke_println_cb(void *ctx, Buffer *code, IrType type, int no_newli
     ensure_print_refs(c);
     const char *name = no_newline ? "print" : "println";
     const char *desc = "()V";
-    if (type == TY_INT) desc = "(I)V";
+    if (type == TY_INT || type == TY_BYTE || type == TY_SHORT) desc = "(I)V";
     else if (type == TY_LONG) desc = "(J)V";
     else if (type == TY_FLOAT) desc = "(F)V";
     else if (type == TY_DOUBLE) desc = "(D)V";
     else if (type == TY_STRING) desc = "(Ljava/lang/String;)V";
     else if (type == TY_OBJECT) desc = "(Ljava/lang/Object;)V";
     else if (type == TY_BOOL) desc = "(Z)V";
+    else if (type == TY_CHAR) desc = "(C)V";
     uint16_t ref = cp_methodref(c->cp, c->n, "java/io/PrintStream", name, desc);
     buf_u1(code, 0xb6);
     buf_u2(code, ref);

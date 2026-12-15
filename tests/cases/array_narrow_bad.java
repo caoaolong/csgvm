@@ -1,6 +1,7 @@
 class ArrayNarrowBad {
     public static void main(String[] args) {
-        byte x = 1;
-        System.out.println(x);
+        long wide = 1L;
+        byte narrow = wide;
+        System.out.println(narrow);
     }
 }

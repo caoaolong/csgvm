@@ -238,17 +238,17 @@ static int find_tok(const Token *t, int n, const char *s, int from) {
     return -1;
 }
 
-static char *decode_string(const char *tok) {
+static char *decode_quoted(const char *tok, char quote) {
     const char *p = tok;
     if (!p) return NULL;
-    if (*p == '"') p++;
+    if (*p == quote) p++;
     /* 转义只会变短，\uXXXX 最多展开成 3 字节的 UTF-8，留 4 字节余量足够 */
     size_t cap = strlen(p) + 5;
     char *out = malloc(cap);
     if (!out) return NULL;
     size_t k = 0;
     while (*p && k + 1 < cap) {
-        if (*p == '"') break;
+        if (*p == quote) break;
         if (*p == '\\' && p[1]) {
             p++;
             if (*p == 'u') {
@@ -297,6 +297,58 @@ static char *decode_string(const char *tok) {
     }
     out[k] = 0;
     return out;
+}
+
+static char *decode_string(const char *tok) {
+    return decode_quoted(tok, '"');
+}
+
+/* 解码字符字面量。Java char 是一个 UTF-16 代码单元；教学编译器暂不允许
+   补充平面字符（需要两个 char），普通 BMP 字符和转义均可。 */
+static int decode_char_literal(const char *tok, uint16_t *out) {
+    if (!tok || tok[0] != '\'') return -1;
+    char *s = decode_quoted(tok, '\'');
+    if (!s) return -1;
+
+    unsigned int cp = 0;
+    size_t len = strlen(s);
+    size_t used = 0;
+    unsigned char b = (unsigned char)s[0];
+    if (len == 0) {
+        free(s);
+        return -1;
+    }
+    if (b < 0x80) {
+        cp = b;
+        used = 1;
+    } else if ((b & 0xE0) == 0xC0 && len >= 2) {
+        cp = b & 0x1F;
+        used = 2;
+    } else if ((b & 0xF0) == 0xE0 && len >= 3) {
+        cp = b & 0x0F;
+        used = 3;
+    } else if ((b & 0xF8) == 0xF0 && len >= 4) {
+        cp = b & 0x07;
+        used = 4;
+    } else {
+        free(s);
+        return -1;
+    }
+    for (size_t i = 1; i < used; i++) {
+        unsigned char cb = (unsigned char)s[i];
+        if ((cb & 0xC0) != 0x80) {
+            free(s);
+            return -1;
+        }
+        cp = (cp << 6) | (cb & 0x3F);
+    }
+    if (used != len || cp > 0xFFFF) {
+        free(s);
+        return -1;
+    }
+    free(s);
+    *out = (uint16_t)cp;
+    return 0;
 }
 
 static void mark_pos(AstExpr *e, const Token *t) {
@@ -580,6 +632,19 @@ static AstExpr *parse_primary(Parser *ps) {
         AstExpr *e = new_node(AST_EX_NULL);
         if (!e) { fail(ps, "out of memory"); return NULL; }
         mark_pos(e, cur_tok(ps));
+        ps->pos++;
+        return e;
+    }
+    if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_LITERAL &&
+        ps->t[ps->pos].text[0] == '\'') {
+        AstExpr *e = new_node(AST_EX_CHAR);
+        uint16_t char_value = 0;
+        if (!e || decode_char_literal(ps->t[ps->pos].text, &char_value) != 0) {
+            fail(ps, "invalid char literal");
+            return NULL;
+        }
+        mark_pos(e, &ps->t[ps->pos]);
+        e->u.int_value = char_value;
         ps->pos++;
         return e;
     }
@@ -950,7 +1015,8 @@ static AstExpr *parse_unary(Parser *ps) {
     if (accept(ps, "+")) return parse_unary(ps);
     if (accept(ps, "(")) {
         /* 基本类型标量强转：(int) / (long) / (float) / (double) */
-        if ((cur_is(ps, "int") || cur_is(ps, "long") || cur_is(ps, "float") ||
+        if ((cur_is(ps, "byte") || cur_is(ps, "short") || cur_is(ps, "char") ||
+             cur_is(ps, "int") || cur_is(ps, "long") || cur_is(ps, "float") ||
              cur_is(ps, "double")) &&
             tok_is(ps, ps->pos + 1, ")")) {
             const char *tname = ps->t[ps->pos].text;
@@ -2072,15 +2138,6 @@ static int finish_ref_array_dims(Parser *ps, AstTypeRef *out, const char *comp) 
     return 1;
 }
 
-static int parse_narrow_array_type(Parser *ps, AstTypeRef *out, AstType one, AstType two,
-                                   AstType three) {
-    if (!accept(ps, "[")) {
-        fail(ps, "byte/char/short only supported as array type");
-        return 0;
-    }
-    return finish_array_dims(ps, out, one, two, three);
-}
-
 /* IDENT ('.' IDENT)* → 点分名（调用方 free）。只吃掉「点号后面紧跟标识符」
    的部分，所以 `java.io.PrintStream out;` 里的变量名不会被吞掉。 */
 static char *parse_qualified_name(Parser *ps) {
@@ -2157,15 +2214,30 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
         *out = ast_ty_builtin(AST_TY_DOUBLE);
         return 1;
     }
-    if (accept(ps, "byte"))
-        return parse_narrow_array_type(ps, out, AST_TY_BYTE_ARRAY, AST_TY_BYTE_ARRAY2,
-                                       AST_TY_BYTE_ARRAY3);
-    if (accept(ps, "char"))
-        return parse_narrow_array_type(ps, out, AST_TY_CHAR_ARRAY, AST_TY_CHAR_ARRAY2,
-                                       AST_TY_CHAR_ARRAY3);
-    if (accept(ps, "short"))
-        return parse_narrow_array_type(ps, out, AST_TY_SHORT_ARRAY, AST_TY_SHORT_ARRAY2,
-                                       AST_TY_SHORT_ARRAY3);
+    if (accept(ps, "byte")) {
+        if (accept(ps, "[")) {
+            return finish_array_dims(ps, out, AST_TY_BYTE_ARRAY, AST_TY_BYTE_ARRAY2,
+                                     AST_TY_BYTE_ARRAY3);
+        }
+        *out = ast_ty_builtin(AST_TY_BYTE);
+        return 1;
+    }
+    if (accept(ps, "char")) {
+        if (accept(ps, "[")) {
+            return finish_array_dims(ps, out, AST_TY_CHAR_ARRAY, AST_TY_CHAR_ARRAY2,
+                                     AST_TY_CHAR_ARRAY3);
+        }
+        *out = ast_ty_builtin(AST_TY_CHAR);
+        return 1;
+    }
+    if (accept(ps, "short")) {
+        if (accept(ps, "[")) {
+            return finish_array_dims(ps, out, AST_TY_SHORT_ARRAY, AST_TY_SHORT_ARRAY2,
+                                     AST_TY_SHORT_ARRAY3);
+        }
+        *out = ast_ty_builtin(AST_TY_SHORT);
+        return 1;
+    }
     if (accept(ps, "boolean")) { *out = ast_ty_builtin(AST_TY_BOOL); return 1; }
     if (accept(ps, "void")) { *out = ast_ty_builtin(AST_TY_VOID); return 1; }
     if (accept(ps, "String")) {

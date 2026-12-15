@@ -120,7 +120,7 @@ static inline int ast_ty_is_array(AstTypeRef t) {
            t.kind == AST_TY_DOUBLE_ARRAY3 || t.kind == AST_TY_REF_ARRAY3;
 }
 
-/* 数组的元素类型；高维外层剥一层；窄整数一维元素视为 int；非数组返回 VOID */
+/* 数组的元素类型；高维外层剥一层；一维元素保留 byte/short/char 源码类型。 */
 static inline AstTypeRef ast_ty_element(AstTypeRef t) {
     if (t.kind == AST_TY_INT_ARRAY3) return ast_ty_builtin(AST_TY_INT_ARRAY2);
     if (t.kind == AST_TY_BYTE_ARRAY3) return ast_ty_builtin(AST_TY_BYTE_ARRAY2);
@@ -143,10 +143,10 @@ static inline AstTypeRef ast_ty_element(AstTypeRef t) {
     if (t.kind == AST_TY_LONG_ARRAY) return ast_ty_builtin(AST_TY_LONG);
     if (t.kind == AST_TY_FLOAT_ARRAY) return ast_ty_builtin(AST_TY_FLOAT);
     if (t.kind == AST_TY_DOUBLE_ARRAY) return ast_ty_builtin(AST_TY_DOUBLE);
-    if (t.kind == AST_TY_INT_ARRAY || t.kind == AST_TY_BYTE_ARRAY ||
-        t.kind == AST_TY_CHAR_ARRAY || t.kind == AST_TY_SHORT_ARRAY) {
-        return ast_ty_builtin(AST_TY_INT);
-    }
+    if (t.kind == AST_TY_INT_ARRAY) return ast_ty_builtin(AST_TY_INT);
+    if (t.kind == AST_TY_BYTE_ARRAY) return ast_ty_builtin(AST_TY_BYTE);
+    if (t.kind == AST_TY_CHAR_ARRAY) return ast_ty_builtin(AST_TY_CHAR);
+    if (t.kind == AST_TY_SHORT_ARRAY) return ast_ty_builtin(AST_TY_SHORT);
     if (t.kind == AST_TY_STRING_ARRAY) return ast_ty_builtin(AST_TY_STRING);
     if (t.kind == AST_TY_REF_ARRAY) {
         if (t.cls && strcmp(t.cls, "java/lang/String") == 0)
@@ -211,7 +211,8 @@ typedef enum {
     AST_EX_INSTANCEOF,     /* operand instanceof TypeName */
     AST_EX_CAST,           /* (TypeName) operand */
     AST_EX_NULL,           /* null 字面量 */
-    AST_EX_CLASS_LIT       /* T.class / int.class：载荷 u.class_lit.binary_name */
+    AST_EX_CLASS_LIT,      /* T.class / int.class：载荷 u.class_lit.binary_name */
+    AST_EX_CHAR            /* char 字面量：复用 int_value，值为 UTF-16 单元 */
 } AstExprKind;
 
 typedef struct AstExpr AstExpr;

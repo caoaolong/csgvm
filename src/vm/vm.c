@@ -199,15 +199,29 @@ static int value_as_float(const Value *v, float *out) {
     return 0;
 }
 
+/* 教学运行时的浮点排版：常见有限值与 Java String.valueOf 对齐。
+   完整的最短十进制/科学计数法选择尚未实现；非整数仍沿用 %.9g。 */
+static void format_finite_float(char *buf, size_t n, double x) {
+    if (isnan(x)) {
+        snprintf(buf, n, "NaN");
+    } else if (isinf(x)) {
+        snprintf(buf, n, "%sInfinity", x < 0 ? "-" : "");
+    } else if (x == trunc(x) && fabs(x) < 1.0e7) {
+        snprintf(buf, n, "%.1f", x);
+    } else {
+        snprintf(buf, n, "%.9g", x);
+    }
+}
+
 static void print_float(float x) {
     char buf[64];
-    snprintf(buf, sizeof(buf), "%.9g", (double)x);
+    format_finite_float(buf, sizeof(buf), (double)x);
     printf("%s\n", buf);
 }
 
 static void print_double(double x) {
     char buf[64];
-    snprintf(buf, sizeof(buf), "%.9g", x);
+    format_finite_float(buf, sizeof(buf), x);
     printf("%s\n", buf);
 }
 
@@ -466,6 +480,12 @@ static int parse_indy_desc(const char *desc, char *kinds, int cap) {
         } else if (*p == 'Z') {
             kinds[n++] = 'Z';
             p++;
+        } else if (*p == 'B' || *p == 'S') {
+            kinds[n++] = 'I';
+            p++;
+        } else if (*p == 'C') {
+            kinds[n++] = 'C';
+            p++;
         } else if (*p == 'L') {
             const char *end = strchr(p, ';');
             if (!end) return -1;
@@ -486,9 +506,31 @@ static int parse_indy_desc(const char *desc, char *kinds, int cap) {
     return n;
 }
 
-/* String.valueOf 的语义：数值十进制、boolean 小写字面量、null 是 "null" */
+/* String.valueOf 的语义：数值十进制、boolean 小写字面量、char 按 UTF-8 编码、null 是 "null" */
 static int append_value(Vm *vm, Buffer *out, const Value *v, char kind) {
     char tmp[64];
+    if (kind == 'C') {
+        int32_t x;
+        if (value_as_int(v, &x) != 0) return -1;
+        uint32_t cp = (uint32_t)x & 0xFFFFu;
+        uint8_t utf8[3];
+        int n;
+        if (cp < 0x80) {
+            utf8[0] = (uint8_t)cp;
+            n = 1;
+        } else if (cp < 0x800) {
+            utf8[0] = (uint8_t)(0xC0u | (cp >> 6));
+            utf8[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
+            n = 2;
+        } else {
+            utf8[0] = (uint8_t)(0xE0u | (cp >> 12));
+            utf8[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+            utf8[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
+            n = 3;
+        }
+        buf_bytes(out, utf8, (size_t)n);
+        return 0;
+    }
     if (kind == 'I' || kind == 'Z') {
         int32_t x;
         if (value_as_int(v, &x) != 0) return -1;
@@ -510,14 +552,14 @@ static int append_value(Vm *vm, Buffer *out, const Value *v, char kind) {
     if (kind == 'F') {
         float x;
         if (value_as_float(v, &x) != 0) return -1;
-        int n = snprintf(tmp, sizeof(tmp), "%.9g", (double)x);
-        buf_bytes(out, (const uint8_t *)tmp, (size_t)n);
+        format_finite_float(tmp, sizeof(tmp), (double)x);
+        buf_bytes(out, (const uint8_t *)tmp, strlen(tmp));
         return 0;
     }
     if (kind == 'D') {
         if (!v || v->kind != VAL_DOUBLE) return -1;
-        int n = snprintf(tmp, sizeof(tmp), "%.9g", v->ddata);
-        buf_bytes(out, (const uint8_t *)tmp, (size_t)n);
+        format_finite_float(tmp, sizeof(tmp), v->ddata);
+        buf_bytes(out, (const uint8_t *)tmp, strlen(tmp));
         return 0;
     }
     const char *s = value_as_string(vm, v);
@@ -2374,7 +2416,7 @@ static int execute(Vm *vm) {
    原生实现自己按描述符把它们弹掉。S2 里的 native 方法全是 void，不压返回值。 */
 
 typedef int (*NativeFn)(Vm *vm, Frame *f, LoadedClass *decl,
-                        const MethodInfo *m, int argc);
+                        const MethodInfo *m, int argc, uint32_t call_pc);
 
 typedef struct {
     const char *owner;
@@ -2448,7 +2490,8 @@ static int native_put_value(Vm *vm, FILE *out, Value v, char type) {
 /* java/io/PrintStream 的 print/println 族。描述符决定怎么取值与怎么排版，
    方法名决定要不要补换行——与 JDK 的语义一致，只是排版细节沿用本工程的既有约定。 */
 static int native_printstream(Vm *vm, Frame *f, LoadedClass *decl,
-                              const MethodInfo *m, int argc) {
+                              const MethodInfo *m, int argc, uint32_t call_pc) {
+    (void)call_pc;
     const char *name = cf_utf8(&decl->cf, m->name_index);
     const char *desc = cf_utf8(&decl->cf, m->desc_index);
     if (!name || !desc || desc[0] != '(') return -1;
@@ -2469,12 +2512,16 @@ static int native_printstream(Vm *vm, Frame *f, LoadedClass *decl,
         } else if (type == 'D') {
             double dv;
             if (pop_double(f, &dv) != 0) return -1;
-            fprintf(out, "%.9g", dv);
+            char num[64];
+            format_finite_float(num, sizeof(num), dv);
+            fputs(num, out);
         } else if (type == 'F') {
             Value v = f->stack[--f->sp];
             float fv;
             if (value_as_float(&v, &fv)) return -1;
-            fprintf(out, "%.9g", (double)fv);
+            char num[64];
+            format_finite_float(num, sizeof(num), (double)fv);
+            fputs(num, out);
         } else {
             Value v = f->stack[--f->sp];
             if (native_put_value(vm, out, v, type) != 0) return -1;
@@ -2503,9 +2550,10 @@ static Obj *string_value_array(Vm *vm, Obj *so) {
 }
 
 static int native_string_length(Vm *vm, Frame *f, LoadedClass *decl,
-                                const MethodInfo *m, int argc) {
+                                const MethodInfo *m, int argc, uint32_t call_pc) {
     (void)decl;
     (void)m;
+    (void)call_pc;
     if (argc != 0 || f->sp < 1) return -1;
     Value recv = f->stack[--f->sp];
     Obj *so = heap_get(vm, recv.data);
@@ -2517,9 +2565,10 @@ static int native_string_length(Vm *vm, Frame *f, LoadedClass *decl,
 }
 
 static int native_string_hash_code(Vm *vm, Frame *f, LoadedClass *decl,
-                                  const MethodInfo *m, int argc) {
+                                  const MethodInfo *m, int argc, uint32_t call_pc) {
     (void)decl;
     (void)m;
+    (void)call_pc;
     if (argc != 0 || f->sp < 1) return -1;
     Value recv = f->stack[--f->sp];
     Obj *so = heap_get(vm, recv.data);
@@ -2538,9 +2587,10 @@ static int native_string_hash_code(Vm *vm, Frame *f, LoadedClass *decl,
 }
 
 static int native_string_equals(Vm *vm, Frame *f, LoadedClass *decl,
-                               const MethodInfo *m, int argc) {
+                               const MethodInfo *m, int argc, uint32_t call_pc) {
     (void)decl;
     (void)m;
+    (void)call_pc;
     if (argc != 1 || f->sp < 2) return -1;
 
     Value arg = f->stack[--f->sp];
@@ -2572,10 +2622,38 @@ static int native_string_equals(Vm *vm, Frame *f, LoadedClass *decl,
     return 0;
 }
 
+static int native_string_char_at(Vm *vm, Frame *f, LoadedClass *decl,
+                                 const MethodInfo *m, int argc, uint32_t call_pc) {
+    (void)decl;
+    (void)m;
+    if (argc != 1 || f->sp < 2) return -1;
+
+    Value index_value = f->stack[--f->sp];
+    Value recv = f->stack[--f->sp];
+    int32_t index = 0;
+    if (value_as_int(&index_value, &index) != 0) return -1;
+
+    Obj *self = heap_get(vm, recv.data);
+    Obj *value = string_value_array(vm, self);
+    if (!value || !value->ints) return -1;
+    if (index < 0 || index >= value->length) {
+        return throw_exception_at(
+            vm,
+            vm_alloc_exception(vm, "java/lang/StringIndexOutOfBoundsException"),
+            call_pc);
+    }
+
+    if (f->sp >= f->stack_cap) return -1;
+    /* char 在 JVM 栈上以 int 存在；char[] 已保证每个单元在 0..65535。 */
+    f->stack[f->sp++] = v_int(value->ints[index] & 0xFFFF);
+    return 0;
+}
+
 static const NativeEntry NATIVES[] = {
     {"java/lang/String", "length", "()I", native_string_length},
     {"java/lang/String", "equals", "(Ljava/lang/Object;)Z", native_string_equals},
     {"java/lang/String", "hashCode", "()I", native_string_hash_code},
+    {"java/lang/String", "charAt", "(I)C", native_string_char_at},
     {"java/io/PrintStream", "print", "()V", native_printstream},
     {"java/io/PrintStream", "print", "(Ljava/lang/String;)V", native_printstream},
     {"java/io/PrintStream", "print", "(I)V", native_printstream},
@@ -2599,7 +2677,7 @@ static const NativeEntry NATIVES[] = {
 /* 调用一个 native 方法：按 (owner, name, desc) 查表；表外的方法视为未实现。
    has_receiver=0 表示静态 native（S2 没有，但接口先留好）。 */
 static int native_invoke(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m,
-                         int argc, int has_receiver) {
+                         int argc, int has_receiver, uint32_t call_pc) {
     const char *name = cf_utf8(&decl->cf, m->name_index);
     const char *desc = cf_utf8(&decl->cf, m->desc_index);
     if (!name || !desc) return -1;
@@ -2612,7 +2690,7 @@ static int native_invoke(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *
                     decl->name, name, desc);
             return -1;
         }
-        return e->fn(vm, f, decl, m, argc);
+        return e->fn(vm, f, decl, m, argc, call_pc);
     }
     fprintf(stderr, "csgv: unsupported native method %s.%s%s\n", decl->name, name,
             desc);
@@ -3248,6 +3326,24 @@ static int exec_loop(Vm *vm, int min_frames) {
                 f->stack[f->sp++] = v_float((float)x);
                 break;
             }
+            case 0x91: { /* i2b */
+                int32_t x;
+                if (f->sp < 1 || value_as_int(&f->stack[--f->sp], &x) != 0) return -1;
+                f->stack[f->sp++] = v_int((int32_t)(int8_t)x);
+                break;
+            }
+            case 0x92: { /* i2c */
+                int32_t x;
+                if (f->sp < 1 || value_as_int(&f->stack[--f->sp], &x) != 0) return -1;
+                f->stack[f->sp++] = v_int(x & 0xFFFF);
+                break;
+            }
+            case 0x93: { /* i2s */
+                int32_t x;
+                if (f->sp < 1 || value_as_int(&f->stack[--f->sp], &x) != 0) return -1;
+                f->stack[f->sp++] = v_int((int32_t)(int16_t)x);
+                break;
+            }
             case 0x94: { /* lcmp */
                 int64_t b, a;
                 if (pop_long(f, &b) != 0 || pop_long(f, &a) != 0) return -1;
@@ -3680,7 +3776,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 /* native 方法没有 Code：交给原生注册表（JVMS 2.6） */
                 if (callee->access_flags & ACC_NATIVE) {
-                    if (native_invoke(vm, f, decl, callee, argc, 1) != 0) return -1;
+                    if (native_invoke(vm, f, decl, callee, argc, 1, at) != 0) return -1;
                     break;
                 }
                 if ((callee->access_flags & ACC_ABSTRACT) || !callee->code) {
@@ -3752,7 +3848,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     break;
                 }
                 if (callee->access_flags & ACC_NATIVE) {
-                    if (native_invoke(vm, f, decl, callee, argc, 1) != 0) return -1;
+                    if (native_invoke(vm, f, decl, callee, argc, 1, at) != 0) return -1;
                     break;
                 }
                 if (!callee->code) {
@@ -3798,7 +3894,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int argc = desc_arg_slots(desc);
                 /* 静态 native（S2 没有使用，但路径先走通，错误信息才准确） */
                 if (callee->access_flags & ACC_NATIVE) {
-                    if (native_invoke(vm, f, decl, callee, argc, 0) != 0) return -1;
+                    if (native_invoke(vm, f, decl, callee, argc, 0, at) != 0) return -1;
                     break;
                 }
                 if (!callee->code) {
@@ -3878,7 +3974,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                    接口方法本身不能是 native（JLS 9.4），但实现类的方法可以是，
                    选中后与 invokevirtual 走同一个原生分派。 */
                 if (callee->access_flags & ACC_NATIVE) {
-                    if (native_invoke(vm, f, decl, callee, argc, 1) != 0) return -1;
+                    if (native_invoke(vm, f, decl, callee, argc, 1, at) != 0) return -1;
                     break;
                 }
                 if ((callee->access_flags & ACC_ABSTRACT) || !callee->code) {

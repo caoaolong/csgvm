@@ -157,7 +157,10 @@ static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_LONG: return "J";
         case AST_TY_FLOAT: return "F";
         case AST_TY_DOUBLE: return "D";
+        case AST_TY_BYTE: return "B";
+        case AST_TY_SHORT: return "S";
         case AST_TY_BOOL: return "Z";
+        case AST_TY_CHAR: return "C";
         case AST_TY_VOID: return "V";
         case AST_TY_STRING: return "Ljava/lang/String;";
         case AST_TY_INT_ARRAY: return "[I";
@@ -538,7 +541,8 @@ static int collect_lambda_captures(Lower *L, const AstExpr *lam, IrExpr ***out,
 static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
     if (!e || L->failed) return NULL;
     switch (e->kind) {
-        case AST_EX_INT: {
+        case AST_EX_INT:
+        case AST_EX_CHAR: {
             IrExpr *n = new_ir(EX_INT);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
             n->u.int_value = e->u.int_value;

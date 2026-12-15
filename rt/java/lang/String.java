@@ -12,4 +12,5 @@ public final class String {
     public native int length();
     public native boolean equals(Object other);
     public native int hashCode();
+    public native char charAt(int index);
 }
