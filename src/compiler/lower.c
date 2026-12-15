@@ -836,6 +836,21 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->u.cond.type = map_type(e->ty);
             return n;
         }
+        case AST_EX_INCDEC: {
+            IrExpr *target = lower_expr(L, e->u.incdec.operand);
+            if (!target) return NULL;
+            IrType vt = map_type(e->ty);
+            IrType ut = (vt == TY_LONG || vt == TY_FLOAT || vt == TY_DOUBLE)
+                        ? vt : TY_INT;
+            IrExpr *n = new_ir(EX_INCDEC);
+            if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            n->u.incdec.target = target;
+            n->u.incdec.var_type = vt;
+            n->u.incdec.update_type = ut;
+            n->u.incdec.delta = e->u.incdec.delta;
+            n->u.incdec.prefix = e->u.incdec.prefix;
+            return n;
+        }
         case AST_EX_CALL: {
             IrExpr *n = new_ir(EX_CALL);
             if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }

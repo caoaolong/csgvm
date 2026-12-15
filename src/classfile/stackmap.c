@@ -881,6 +881,56 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (push(fr, a) != 0) return -1;
             return push(fr, b);
         }
+        case 0x5a: { /* dup_x1：..., v2, v1 -> v1, v2, v1（均为类别 1） */
+            if (fr->sp < 2 || fr->sp + 1 > MAX_STACK) return -1;
+            VType v1 = fr->stack[fr->sp - 1];
+            VType v2 = fr->stack[fr->sp - 2];
+            fr->stack[fr->sp - 2] = v1;
+            fr->stack[fr->sp - 1] = v2;
+            fr->stack[fr->sp] = v1;
+            fr->sp++;
+            return 0;
+        }
+        case 0x5b: { /* dup_x2：下方为两个类别 1，栈顶为一个类别 1 */
+            if (fr->sp < 3 || fr->sp + 1 > MAX_STACK) return -1;
+            VType a = fr->stack[fr->sp - 3];
+            VType i = fr->stack[fr->sp - 2];
+            VType v = fr->stack[fr->sp - 1];
+            fr->stack[fr->sp - 3] = v;
+            fr->stack[fr->sp - 2] = a;
+            fr->stack[fr->sp - 1] = i;
+            fr->stack[fr->sp] = v;
+            fr->sp++;
+            return 0;
+        }
+        case 0x5d: { /* dup2_x1：下方类别 1，栈顶为类别 2 */
+            if (fr->sp < 3 || fr->sp + 2 > MAX_STACK) return -1;
+            VType below = fr->stack[fr->sp - 3];
+            VType low = fr->stack[fr->sp - 2];
+            VType top = fr->stack[fr->sp - 1];
+            fr->stack[fr->sp - 3] = low;
+            fr->stack[fr->sp - 2] = top;
+            fr->stack[fr->sp - 1] = below;
+            fr->stack[fr->sp] = low;
+            fr->stack[fr->sp + 1] = top;
+            fr->sp += 2;
+            return 0;
+        }
+        case 0x5e: { /* dup2_x2：下方两个类别 1，栈顶为类别 2 */
+            if (fr->sp < 4 || fr->sp + 2 > MAX_STACK) return -1;
+            VType a = fr->stack[fr->sp - 4];
+            VType i = fr->stack[fr->sp - 3];
+            VType low = fr->stack[fr->sp - 2];
+            VType top = fr->stack[fr->sp - 1];
+            fr->stack[fr->sp - 4] = low;
+            fr->stack[fr->sp - 3] = top;
+            fr->stack[fr->sp - 2] = a;
+            fr->stack[fr->sp - 1] = i;
+            fr->stack[fr->sp] = low;
+            fr->stack[fr->sp + 1] = top;
+            fr->sp += 2;
+            return 0;
+        }
         case 0x60: case 0x64: case 0x68: case 0x6c: case 0x70:
         case 0x78: case 0x7a: case 0x7c: case 0x7e: case 0x80: case 0x82:
             if (pop_expect(fr, VT_INT) != 0) return -1;

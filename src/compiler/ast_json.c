@@ -78,6 +78,7 @@ static const char *expr_kind_name(AstExprKind k) {
         case AST_EX_NOT:          return "AST_EX_NOT";
         case AST_EX_LOGIC:        return "AST_EX_LOGIC";
         case AST_EX_COND:         return "AST_EX_COND";
+        case AST_EX_INCDEC:       return "AST_EX_INCDEC";
         case AST_EX_NEW_ARRAY:    return "AST_EX_NEW_ARRAY";
         case AST_EX_ARRAY_LOAD:   return "AST_EX_ARRAY_LOAD";
         case AST_EX_ARRAY_LENGTH: return "AST_EX_ARRAY_LENGTH";
@@ -219,6 +220,11 @@ static cJSON *expr_to_json(const AstExpr *e) {
             add_expr(o, "cond", e->u.cond.cond);
             add_expr(o, "then_expr", e->u.cond.then_expr);
             add_expr(o, "else_expr", e->u.cond.else_expr);
+            break;
+        case AST_EX_INCDEC:
+            add_expr(o, "operand", e->u.incdec.operand);
+            cJSON_AddNumberToObject(o, "delta", e->u.incdec.delta);
+            cJSON_AddBoolToObject(o, "prefix", e->u.incdec.prefix);
             break;
         case AST_EX_NEG:
         case AST_EX_BITNOT:

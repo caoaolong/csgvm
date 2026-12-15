@@ -19,6 +19,7 @@ typedef enum {
     EX_NOT,
     EX_LOGIC,
     EX_COND,          /* u.cond：条件与两个分支，结果类型为 cond.type */
+    EX_INCDEC,        /* u.incdec：左值读改写与前缀/后缀结果 */
     EX_NEW_ARRAY,     /* u.new_array：elem_type + size */
     EX_ARRAY_LOAD,    /* u.at：array[index] */
     EX_ARRAY_LENGTH,  /* u.operand：array，结果为 int */
@@ -198,6 +199,13 @@ struct IrExpr {
             IrExpr *else_expr;
             IrType type;
         } cond;
+        struct {
+            IrExpr *target;   /* EX_LOCAL/STATIC/FIELD/ARRAY_LOAD */
+            IrType var_type;
+            IrType update_type;
+            int delta;        /* +1 / -1 */
+            int prefix;
+        } incdec;
         IrExpr *operand;
         struct {
             char *owner;      /* 限定类名，NULL 表示本类 */

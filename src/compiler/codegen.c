@@ -119,6 +119,8 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
             return TY_BOOL;
         case EX_COND:
             return e->u.cond.type;
+        case EX_INCDEC:
+            return e->u.incdec.var_type;
         case EX_STRING:
             return TY_STRING;
         case EX_CLASS_LIT:
@@ -374,6 +376,8 @@ static int rough_result_slots(const IrExpr *e) {
             return rough_result_slots(e->u.bin.lhs);
         case EX_COND:
             return ir_type_slots(e->u.cond.type);
+        case EX_INCDEC:
+            return ir_type_slots(e->u.incdec.var_type);
         case EX_CAST:
             if (e->u.typeop.type_name &&
                 (strcmp(e->u.typeop.type_name, "long") == 0 ||
@@ -446,6 +450,14 @@ int cg_expr_stack(const IrExpr *e) {
             int out = rough_result_slots(e);
             int max = cd > branch ? cd : branch;
             return max > out ? max : out;
+        }
+        case EX_INCDEC: {
+            int base = cg_expr_stack(e->u.incdec.target);
+            int slots = rough_result_slots(e);
+            /* 数组前缀会保留两份 arrayref+index，并临时放旧值/增量。 */
+            int need = base + slots + 4;
+            if (need > 255) need = 255;
+            return need > slots ? need : slots;
         }
         case EX_CALL: {
             int max = e->u.call.receiver ? cg_expr_stack(e->u.call.receiver) : 0;
@@ -856,6 +868,154 @@ static uint8_t dcmp_opcode(IrCmpOp op) {
 
 static void emit_expr(const IrExpr *e, Buffer *code, const CgEnv *env, const IrMethod *method);
 
+static int cg_type_wide(IrType t) {
+    return t == TY_LONG || t == TY_FLOAT || t == TY_DOUBLE;
+}
+
+static void emit_incdec_delta(Buffer *code, const CgEnv *env, IrType type, int delta) {
+    if (type == TY_LONG) env->push_long(env->opaque, delta, code);
+    else if (type == TY_FLOAT) env->push_float(env->opaque, (float)delta, code);
+    else if (type == TY_DOUBLE) env->push_double(env->opaque, (double)delta, code);
+    else env->push_int(env->opaque, delta, code);
+}
+
+/* 栈顶为旧值；计算后栈顶为按变量类型截断/转换回存的新值。 */
+static void emit_incdec_calc(Buffer *code, const CgEnv *env,
+                             IrType var_type, IrType update_type, int delta) {
+    emit_numeric_conversion(code, var_type, update_type);
+    emit_incdec_delta(code, env, update_type, delta);
+    emit_compound_alu(code, OP_ADD, update_type);
+    emit_numeric_conversion(code, update_type, var_type);
+}
+
+static uint8_t array_load_op(IrType t) {
+    switch (t) {
+        case TY_LONG: return 0x2f;
+        case TY_FLOAT: return 0x30;
+        case TY_DOUBLE: return 0x31;
+        case TY_BYTE: return 0x33;
+        case TY_CHAR: return 0x34;
+        case TY_SHORT: return 0x35;
+        default: return 0x2e;
+    }
+}
+
+static uint8_t array_store_op(IrType t) {
+    switch (t) {
+        case TY_LONG: return 0x50;
+        case TY_FLOAT: return 0x51;
+        case TY_DOUBLE: return 0x52;
+        case TY_BYTE: return 0x54;
+        case TY_CHAR: return 0x55;
+        case TY_SHORT: return 0x56;
+        default: return 0x4f;
+    }
+}
+
+static void emit_incdec_expr(const IrExpr *e, Buffer *code,
+                             const CgEnv *env, const IrMethod *method) {
+    const IrExpr *target = e->u.incdec.target;
+    IrType vt = e->u.incdec.var_type;
+    IrType ut = e->u.incdec.update_type;
+    int delta = e->u.incdec.delta;
+    int prefix = e->u.incdec.prefix;
+    int wide = cg_type_wide(vt);
+    uint8_t dup_value = wide ? 0x5c : 0x59;
+
+    if (target->kind == EX_LOCAL) {
+        int slot = target->u.slot;
+        if (!prefix) {
+            emit_expr(target, code, env, method);
+            buf_u1(code, dup_value);
+            emit_incdec_calc(code, env, vt, ut, delta);
+            emit_store(code, slot, vt);
+        } else {
+            emit_expr(target, code, env, method);
+            emit_incdec_calc(code, env, vt, ut, delta);
+            buf_u1(code, dup_value);
+            emit_store(code, slot, vt);
+        }
+        return;
+    }
+
+    if (target->kind == EX_STATIC) {
+        const char *owner = target->u.field.owner;
+        const char *name = target->u.field.name;
+        const char *desc = target->u.field.desc;
+        if (!prefix) {
+            env->getstatic_field(env->opaque, code, owner, name, desc);
+            buf_u1(code, dup_value);
+            emit_incdec_calc(code, env, vt, ut, delta);
+            env->putstatic_field(env->opaque, code, owner, name, desc);
+        } else {
+            env->getstatic_field(env->opaque, code, owner, name, desc);
+            emit_incdec_calc(code, env, vt, ut, delta);
+            buf_u1(code, dup_value);
+            env->putstatic_field(env->opaque, code, owner, name, desc);
+        }
+        return;
+    }
+
+    if (target->kind == EX_FIELD) {
+        const IrExpr *obj = target->u.field.object;
+        const char *owner = target->u.field.owner;
+        const char *name = target->u.field.name;
+        const char *desc = target->u.field.desc;
+        if (!prefix) {
+            emit_expr(obj, code, env, method);
+            buf_u1(code, 0x59); /* dup objectref */
+            env->getfield(env->opaque, code, owner, name, desc);
+            /* O,V -> V,O,V：计算栈顶副本后，putfield 仍以 O,N 为操作数，
+               最下方保留后缀表达式的旧值 V。 */
+            buf_u1(code, wide ? 0x5d : 0x5a);
+            emit_incdec_calc(code, env, vt, ut, delta);
+            env->putfield(env->opaque, code, owner, name, desc);
+        } else {
+            /* 复制两份 objectref：一份给 putfield，一份在写后重新读新值，
+               避免引入 dup_x1/dup2_x1 的额外栈映射分支。 */
+            emit_expr(obj, code, env, method);
+            buf_u1(code, 0x59);
+            buf_u1(code, 0x59);
+            env->getfield(env->opaque, code, owner, name, desc);
+            emit_incdec_calc(code, env, vt, ut, delta);
+            env->putfield(env->opaque, code, owner, name, desc);
+            env->getfield(env->opaque, code, owner, name, desc);
+        }
+        return;
+    }
+
+    if (target->kind == EX_ARRAY_LOAD) {
+        const IrExpr *array = target->u.at.array;
+        const IrExpr *index = target->u.at.index;
+        uint8_t load_op = array_load_op(vt);
+        uint8_t store_op = array_store_op(vt);
+        if (!prefix) {
+            emit_expr(array, code, env, method);
+            emit_expr(index, code, env, method);
+            buf_u1(code, 0x5c); /* dup2：复制 arrayref + index */
+            buf_u1(code, load_op);
+            /* A,I,V -> V,A,I,V：计算栈顶副本后，xastore 消费 A,I,N，
+               最下方保留后缀表达式的旧值 V。 */
+            buf_u1(code, wide ? 0x5e : 0x5b);
+            emit_incdec_calc(code, env, vt, ut, delta);
+            buf_u1(code, store_op);
+        } else {
+            /* 两份地址分别用于 xastore 和写后 xaload。 */
+            emit_expr(array, code, env, method);
+            emit_expr(index, code, env, method);
+            buf_u1(code, 0x5c);
+            buf_u1(code, 0x5c);
+            buf_u1(code, load_op);
+            emit_incdec_calc(code, env, vt, ut, delta);
+            buf_u1(code, store_op);
+            buf_u1(code, load_op);
+        }
+        return;
+    }
+
+    type_error("unsupported increment target");
+}
+
 static size_t emit_cond(Buffer *code, uint8_t op) {
     buf_u1(code, op);
     buf_u2(code, 0);
@@ -1225,6 +1385,9 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             patch(code, end_at, code->len);
             break;
         }
+        case EX_INCDEC:
+            emit_incdec_expr(e, code, env, method);
+            break;
         case EX_BIN: {
             IrType lt = cg_expr_type(e->u.bin.lhs, env->program, method);
             int is_long = (lt == TY_LONG);

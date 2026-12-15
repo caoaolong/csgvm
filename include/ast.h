@@ -202,6 +202,7 @@ typedef enum {
     AST_EX_NOT,
     AST_EX_LOGIC,
     AST_EX_COND,         /* cond ? then_expr : else_expr */
+    AST_EX_INCDEC,       /* ++/--；prefix 区分前缀与后缀 */
     AST_EX_NEW_ARRAY,
     AST_EX_ARRAY_LOAD,
     AST_EX_ARRAY_LENGTH,
@@ -242,6 +243,7 @@ struct AstExpr {
         } cmp;
         struct { AstLogicOp op; AstExpr *lhs, *rhs; } logic;
         struct { AstExpr *cond, *then_expr, *else_expr; } cond;
+        struct { AstExpr *operand; int delta; int prefix; } incdec;
         AstExpr *operand;
         struct {
             char *owner;      /* 限定类名（静态调用），NULL 表示本类或接收者调用 */

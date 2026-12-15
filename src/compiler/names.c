@@ -175,6 +175,9 @@ static void walk_expr(Names *n, AstExpr *e) {
             walk_expr(n, e->u.cond.then_expr);
             walk_expr(n, e->u.cond.else_expr);
             break;
+        case AST_EX_INCDEC:
+            walk_expr(n, e->u.incdec.operand);
+            break;
         case AST_EX_NEG:
         case AST_EX_BITNOT:
         case AST_EX_NOT:

@@ -77,6 +77,7 @@ static const char *expr_kind_name(IrExprKind k) {
         case EX_NOT:          return "EX_NOT";
         case EX_LOGIC:        return "EX_LOGIC";
         case EX_COND:         return "EX_COND";
+        case EX_INCDEC:       return "EX_INCDEC";
         case EX_NEW_ARRAY:    return "EX_NEW_ARRAY";
         case EX_ARRAY_LOAD:   return "EX_ARRAY_LOAD";
         case EX_ARRAY_LENGTH: return "EX_ARRAY_LENGTH";
@@ -215,6 +216,13 @@ static cJSON *expr_to_json(const IrExpr *e) {
             add_expr(o, "cond", e->u.cond.cond);
             add_expr(o, "then_expr", e->u.cond.then_expr);
             add_expr(o, "else_expr", e->u.cond.else_expr);
+            break;
+        case EX_INCDEC:
+            cJSON_AddStringToObject(o, "var_type", type_name(e->u.incdec.var_type));
+            cJSON_AddStringToObject(o, "update_type", type_name(e->u.incdec.update_type));
+            cJSON_AddNumberToObject(o, "delta", e->u.incdec.delta);
+            cJSON_AddBoolToObject(o, "prefix", e->u.incdec.prefix);
+            add_expr(o, "target", e->u.incdec.target);
             break;
         case EX_NEG:
         case EX_BITNOT:

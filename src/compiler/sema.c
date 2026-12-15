@@ -2498,6 +2498,8 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             if (resolve_expr(S, e->u.cond.cond) != 0) return -1;
             if (resolve_expr(S, e->u.cond.then_expr) != 0) return -1;
             return resolve_expr(S, e->u.cond.else_expr);
+        case AST_EX_INCDEC:
+            return resolve_expr(S, e->u.incdec.operand);
         case AST_EX_CALL:
             if (e->u.call.receiver) {
                 int unit = try_unit_static_call(S, e);
@@ -3840,6 +3842,57 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             }
             e->ty = result;
             return result;
+        }
+        case AST_EX_INCDEC: {
+            AstExpr *target = e->u.incdec.operand;
+            AstTypeRef vt = type_of(S, target);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (numeric_category(vt) < 0 || vt.kind == AST_TY_BOOL) {
+                fail_at(S, e->line, e->col,
+                        "increment/decrement operand must be numeric");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+
+            if (target->kind == AST_EX_NAME) {
+                int idx = locals_find(&S->locals, target->u.name.name);
+                if (idx >= 0) {
+                    if (S->locals.finals[idx]) {
+                        fail_at(S, e->line, e->col,
+                                "cannot assign a value to final variable");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                } else {
+                    FieldRef fr;
+                    if (!field_lookup(S, S->cls->name, target->u.name.name, &fr)) {
+                        fail_at(S, e->line, e->col, "unknown variable");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    if (check_final_field_write(S, e->line, e->col, &fr) != 0) {
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                }
+            } else if (target->kind == AST_EX_FIELD) {
+                FieldRef fr;
+                const char *owner = target->u.field.decl_owner
+                    ? target->u.field.decl_owner
+                    : (target->u.field.object &&
+                       target->u.field.object->ty.kind == AST_TY_OBJECT
+                        ? target->u.field.object->ty.cls : S->cls->name);
+                if (!field_lookup(S, owner, target->u.field.name, &fr)) {
+                    fail_at(S, e->line, e->col, "unknown field");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                if (check_final_field_write(S, e->line, e->col, &fr) != 0) {
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+            } else if (target->kind != AST_EX_ARRAY_LOAD) {
+                fail_at(S, e->line, e->col,
+                        "increment/decrement operand must be a variable");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+
+            e->ty = vt;
+            return vt;
         }
         case AST_EX_CALL: {
             e->u.call.varargs_pack_from = -1; /* 默认不打包；命中 varargs 后再改 */

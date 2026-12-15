@@ -30,7 +30,7 @@ csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.lengt
 | `0x57` | pop | 弹出栈顶一项 |
 | `0x58` | pop2 | 连弹两项；类别 2 值占两槽时等价弹出一个 long/double |
 | `0x59` | dup | 复制栈顶一项（用于 `new` 后保留引用） |
-| `0x5a`–`0x5f` | dup_x1 / dup_x2 / dup2 / dup2_x1 / dup2_x2 / swap | 按槽复制；数组复合赋值用 `dup2` 同时复制数组引用与下标，普通 long/double 运算主要走 load/store |
+| `0x5a`–`0x5f` | dup_x1 / dup_x2 / dup2 / dup2_x1 / dup2_x2 / swap | 按槽复制；数组复合赋值用 `dup2` 同时复制数组引用与下标；后缀字段/数组自增用 `dup_x1/dup_x2`（宽值用 `dup2_x1/dup2_x2`）把旧值保留在栈底，StackMap 抽象解释器按物理槽模拟这些指令 |
 
 `long`/`double` 在操作数栈与局部变量表中占两槽：值槽 + `TOP`。`float` 为类别 1（单槽）。StackMapTable 序列化时，一个 `long`/`double` 验证类型只写一个逻辑条目；第二槽 `TOP` 只用于 VM/抽象解释器的物理槽模型，不能作为独立验证类型写出。
 
@@ -58,7 +58,7 @@ csgv 已经能执行 javac 编译的循环、分支、返回引用、`args.lengt
 | `0x43`–`0x46` | fstore_0 … fstore_3 | float 快表 |
 | `0x47`–`0x4a` | dstore_0 … dstore_3 | double 快表 |
 | `0x4b`–`0x4e` | astore_0 … astore_3 | 同上 |
-| `0x84` | iinc | `u1` 槽位 + `int8` 增量；javac 用它实现 `i++` / `i--` |
+| `0x84` | iinc | `u1` 槽位 + `int8` 增量；csgv 可执行 javac 产物中的局部自增；csgc 当前统一生成 load/常量/ALU/转换/store 序列，以便复用字段、数组和 `B/S/C` 截断路径 |
 
 VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` / `TOP`）表示槽位；`long`/`double` 的第二槽为 `TOP`。
 

@@ -96,6 +96,38 @@ static int compound_op_at(const Parser *ps, int p, AstBinOp *op, int *eq_pos) {
     return 0;
 }
 
+/* 词法器不保留空白；只有同一行且列相邻的两个 +/- 才组成 ++/--，
+   避免把 i + +j 误识别成自增。 */
+static int incdec_pair_at(const Parser *ps, int p, char op) {
+    const char sym[2] = {op, '\0'};
+    if (p < 0 || p + 1 >= ps->n) return 0;
+    const Token *a = &ps->t[p];
+    const Token *b = &ps->t[p + 1];
+    return a->text && strcmp(a->text, sym) == 0 &&
+           b->text && strcmp(b->text, sym) == 0 &&
+           a->line == b->line && b->col == a->col + 1;
+}
+
+/* 语句层只提前接管“自增/自减本身就是表达式语句”的情况。
+   x = i++、a[i] = i++ 等仍走既有赋值语句，避免误吞 RHS 中的 INC。 */
+static int incdec_stmt_ahead(const Parser *ps) {
+    int depth = 0;
+    for (int p = ps->pos; p < ps->n; p++) {
+        const char *s = ps->t[p].text;
+        if (depth == 0 && (!s || strcmp(s, ";") == 0 || strcmp(s, ")") == 0)) break;
+        if (!s) continue;
+        if (strcmp(s, "(") == 0 || strcmp(s, "[") == 0) {
+            depth++;
+        } else if (strcmp(s, ")") == 0 || strcmp(s, "]") == 0) {
+            if (depth > 0) depth--;
+        } else if (depth == 0 && strcmp(s, "=") == 0) {
+            return 0;
+        }
+        if (incdec_pair_at(ps, p, '+') || incdec_pair_at(ps, p, '-')) return 1;
+    }
+    return 0;
+}
+
 /* 数组类型 → JVM 二进制名（描述符）；非数组返回 NULL */
 static const char *array_ty_binary_name(AstType kind) {
     switch (kind) {
@@ -834,6 +866,20 @@ static AstExpr *parse_primary(Parser *ps) {
 static AstExpr *parse_postfix(Parser *ps) {
     AstExpr *e = parse_primary(ps);
     while (!ps->failed && e) {
+        if (incdec_pair_at(ps, ps->pos, '+') ||
+            incdec_pair_at(ps, ps->pos, '-')) {
+            const Token *op_tok = cur_tok(ps);
+            int delta = ps->t[ps->pos].text[0] == '+' ? 1 : -1;
+            ps->pos += 2;
+            AstExpr *n = new_node(AST_EX_INCDEC);
+            if (!n) { fail(ps, "out of memory"); return NULL; }
+            mark_pos(n, op_tok);
+            n->u.incdec.operand = e;
+            n->u.incdec.delta = delta;
+            n->u.incdec.prefix = 0;
+            e = n;
+            break;
+        }
         if (cur_is(ps, ":") && tok_is(ps, ps->pos + 1, ":")) {
             /* Type::m / expr::m / Type::new（JLS 15.13） */
             ps->pos += 2;
@@ -1017,6 +1063,20 @@ static AstExpr *parse_unary(Parser *ps) {
     if (ps->failed) return NULL;
     if (lambda_ahead(ps)) return parse_lambda(ps);
     const Token *t = cur_tok(ps);
+    if (incdec_pair_at(ps, ps->pos, '+') ||
+        incdec_pair_at(ps, ps->pos, '-')) {
+        int delta = ps->t[ps->pos].text[0] == '+' ? 1 : -1;
+        ps->pos += 2;
+        AstExpr *operand = parse_unary(ps);
+        if (!operand) return NULL;
+        AstExpr *e = new_node(AST_EX_INCDEC);
+        if (!e) { fail(ps, "out of memory"); return NULL; }
+        mark_pos(e, t);
+        e->u.incdec.operand = operand;
+        e->u.incdec.delta = delta;
+        e->u.incdec.prefix = 1;
+        return e;
+    }
     if (accept(ps, "-")) {
         AstExpr *operand = parse_unary(ps);
         if (!operand) return NULL;
@@ -1590,6 +1650,15 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
          (tok_is(ps, ps->pos + 1, ".") &&
           ps->pos + 2 < ps->n && ps->t[ps->pos + 2].kind == TK_IDENT &&
           tok_is(ps, ps->pos + 3, "(")))) {
+        AstExpr *e = parse_expr(ps);
+        if (ps->failed) return;
+        accept(ps, ";");
+        out->kind = AST_ST_EXPR;
+        out->expr = e;
+        return;
+    }
+
+    if (incdec_stmt_ahead(ps)) {
         AstExpr *e = parse_expr(ps);
         if (ps->failed) return;
         accept(ps, ";");
