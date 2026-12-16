@@ -191,6 +191,8 @@ if (Test-Path -LiteralPath $RtRoot -PathType Container) {
     # 依赖顺序：异常层次先（Exception 依赖 Throwable），String 是常用描述符类型，
     # 然后 PrintStream 先于 System。
     $rtFirst = @(
+        'java\io\Serializable.java',
+        'java\lang\Number.java',
         'java\lang\Throwable.java', 'java\lang\Exception.java',
         'java\lang\RuntimeException.java', 'java\lang\ArithmeticException.java',
         'java\lang\NullPointerException.java',

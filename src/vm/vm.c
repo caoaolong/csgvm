@@ -823,6 +823,69 @@ static void emit_lambda_return_box(ClassFile *cf, Buffer *code,
     buf_u2(code, ref);
 }
 
+static char primitive_of_wrapper_return(const char *ret) {
+    static const struct { const char *name; char desc; } wrappers[] = {
+        { "java/lang/Boolean", 'Z' },
+        { "java/lang/Byte", 'B' },
+        { "java/lang/Character", 'C' },
+        { "java/lang/Short", 'S' },
+        { "java/lang/Integer", 'I' },
+        { "java/lang/Long", 'J' },
+        { "java/lang/Float", 'F' },
+        { "java/lang/Double", 'D' }
+    };
+    if (!ret || ret[0] != 'L') return 0;
+    size_t len = strlen(ret);
+    if (len < 3 || ret[len - 1] != ';') return 0;
+    for (size_t i = 0; i < sizeof(wrappers) / sizeof(wrappers[0]); i++) {
+        size_t n = strlen(wrappers[i].name);
+        if (len == n + 2 && strncmp(ret + 1, wrappers[i].name, n) == 0)
+            return wrappers[i].desc;
+    }
+    return 0;
+}
+
+/* 反向适配：实现句柄返回包装引用，而 SAM 返回原始类型时，生成
+   checkcast Wrapper + Wrapper.xxxValue()。 */
+static void emit_lambda_return_unbox(ClassFile *cf, Buffer *code,
+                                     const char *impl_desc,
+                                     const char *sam_desc) {
+    if (!cf || !code || !impl_desc || !sam_desc) return;
+    const char *impl_ret = strrchr(impl_desc, ')');
+    const char *sam_ret = strrchr(sam_desc, ')');
+    if (!impl_ret || !sam_ret) return;
+    impl_ret++;
+    sam_ret++;
+    if (*sam_ret == 'L' || *sam_ret == '[' || *sam_ret == 'V') return;
+
+    char prim = primitive_of_wrapper_return(impl_ret);
+    const char *wrapper = primitive_wrapper_internal(prim);
+    if (!wrapper) return;
+
+    uint16_t class_index = syn_cp_class(cf, wrapper);
+    buf_u1(code, 0xc0); /* checkcast */
+    buf_u2(code, class_index);
+
+    char method[32];
+    const char *value_name;
+    switch (prim) {
+        case 'Z': value_name = "booleanValue"; break;
+        case 'B': value_name = "byteValue"; break;
+        case 'C': value_name = "charValue"; break;
+        case 'S': value_name = "shortValue"; break;
+        case 'I': value_name = "intValue"; break;
+        case 'J': value_name = "longValue"; break;
+        case 'F': value_name = "floatValue"; break;
+        case 'D': value_name = "doubleValue"; break;
+        default: return;
+    }
+    int n = snprintf(method, sizeof(method), "()%c", prim);
+    if (n <= 0 || (size_t)n >= sizeof(method)) return;
+    uint16_t ref = syn_cp_ref(cf, 10, wrapper, value_name, method);
+    buf_u1(code, 0xb6); /* invokevirtual */
+    buf_u2(code, ref);
+}
+
 /* 生成 lambda 代理类：实现 iface，SAM 方法把捕获字段 + 参数转发给 impl。 */
 static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
                                        const char *sam_name, const char *sam_desc,
@@ -1009,6 +1072,7 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
     const char *ret = strchr(sam_desc, ')');
     ret = ret ? ret + 1 : "V";
     emit_lambda_return_box(&cf, &code, impl_desc, sam_desc);
+    emit_lambda_return_unbox(&cf, &code, impl_desc, sam_desc);
     if (*ret == 'V') buf_u1(&code, 0xb1);
     else if (*ret == 'J') buf_u1(&code, 0xad);
     else if (*ret == 'F') buf_u1(&code, 0xae);

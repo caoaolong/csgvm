@@ -1,0 +1,3 @@
+interface BoxIntSupplier {
+    int get();
+}
