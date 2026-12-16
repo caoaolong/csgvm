@@ -926,6 +926,12 @@ static int class_name_is_sub(const Sema *S, const char *src, const char *dst) {
     return binary_is_subtype_named(S, src, dst, 0);
 }
 
+/* 定义在泛型 Signature 解析辅助函数之后；返回 -1 表示没有参数化签名可判定，
+   0/1 分别表示明确不兼容/兼容。 */
+static int generic_parameterized_assignable(const Sema *S,
+                                            const char *dst_sig,
+                                            const char *src_sig);
+
 /* 赋值兼容性（JLS 5.2 的简化版）：窄整数同栈分类互通，支持数值宽化；引用按子类关系。 */
 static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     /* boolean 与 int 虽共享 JVM int 槽，但源码赋值/返回/字段写入不能隐式互通。
@@ -940,6 +946,11 @@ static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     int dc = numeric_category(dst);
     int sc = numeric_category(src);
     if (dc >= 0 && sc >= 0 && dc >= sc) return 1;
+    if (dst.kind == AST_TY_OBJECT && src.kind == AST_TY_OBJECT &&
+        dst.sig && src.sig) {
+        int generic = generic_parameterized_assignable(S, dst.sig, src.sig);
+        if (generic >= 0) return generic;
+    }
     if (ty_same(dst, src)) return 1;
     /* null 字面量（bottom：OBJECT 且 cls==NULL）可赋给任意引用类型 */
     if (src.kind == AST_TY_OBJECT && !src.cls && is_ref_type(dst)) return 1;
@@ -2808,6 +2819,7 @@ typedef struct {
     char name[64];
     AstTypeRef type;
     int resolved; /* 0=仅声明未推断，1=已绑定，2=多个实参类型冲突 */
+    char wildcard; /* 0=具体实参；'+' extends；'-' super；'*' 无界通配符 */
 } ExtTypeVar;
 
 typedef struct {
@@ -2938,6 +2950,165 @@ static int generic_sig_class_parts(const char *p, char *raw, size_t raw_cap,
     if (args_end && !*args_end) *args_end = NULL;
     if (next) *next = p + 1;
     return raw[0] != 0;
+}
+
+/* 跳过一个类型实参；JVM Signature 的多个实参之间没有逗号。 */
+static const char *generic_arg_skip(const char *p) {
+    if (!p) return p;
+    if (*p == '*') return p + 1;
+    if (*p == '+' || *p == '-') p++;
+    return generic_sig_skip_type(p);
+}
+
+/* 取一个类型签名的擦除 raw 名；未替换类型变量按其上界 Object 处理。 */
+static int generic_erased_raw(const char *p, char *raw, size_t cap) {
+    if (!p || !raw || cap == 0) return 0;
+    while (*p == '[') p++;
+    if (*p == 'L') {
+        return generic_sig_class_parts(p, raw, cap, NULL, NULL, NULL);
+    }
+    if (*p == 'T') {
+        snprintf(raw, cap, "java/lang/Object");
+        return 1;
+    }
+    if (*p) {
+        raw[0] = *p;
+        raw[1] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int generic_sig_ref_subtype(const Sema *S, const char *sub,
+                                   const char *super) {
+    if (!sub || !super) return 0;
+
+    while (*sub == '[' && *super == '[') {
+        sub++;
+        super++;
+    }
+    if (*sub != *super) return 0;
+
+    if (*sub == 'L') {
+        char sub_raw[256], super_raw[256];
+        const char *sub_args = NULL, *sub_end = NULL;
+        const char *super_args = NULL, *super_end = NULL;
+        if (!generic_sig_class_parts(sub, sub_raw, sizeof(sub_raw),
+                                     &sub_args, &sub_end, NULL) ||
+            !generic_sig_class_parts(super, super_raw, sizeof(super_raw),
+                                     &super_args, &super_end, NULL))
+            return 0;
+
+        if (sub_args && super_args) {
+            int parameterized =
+                generic_parameterized_assignable(S, super, sub);
+            if (parameterized >= 0) return parameterized;
+        }
+        return class_name_is_sub(S, sub_raw, super_raw);
+    }
+
+    if (*sub == 'T' || *super == 'T')
+        return class_name_is_sub(S, "java/lang/Object", "java/lang/Object");
+    return *sub == *super;
+}
+
+static int generic_type_exact(const char *a, const char *a_end,
+                              const char *b, const char *b_end) {
+    const char *a_next = generic_sig_skip_type(a);
+    const char *b_next = generic_sig_skip_type(b);
+    size_t an = (size_t)(a_next - a);
+    size_t bn = (size_t)(b_next - b);
+    if (a_next != a_end || b_next != b_end || an != bn) return 0;
+    return strncmp(a, b, an) == 0;
+}
+
+/* JLS 4.5.1 类型实参包含关系的教学切片：
+   - 具体不变位置要求完全相同的类型；
+   - ? extends B 接受 B 子类型/上界更窄的 extends 通配符；
+   - ? super B 接受 B 超类型/下界更宽的 super 通配符；
+   - 不建模通配符捕获后的完整类型变量推断。 */
+static int generic_arg_contains(const Sema *S,
+                                const char *dst, const char *dst_end,
+                                const char *src, const char *src_end) {
+    if (!dst || !src || dst >= dst_end || src >= src_end) return 0;
+
+    if (*dst == '*') return 1;
+
+    char dst_wild = 0;
+    const char *dst_bound = dst;
+    if (*dst == '+' || *dst == '-') {
+        dst_wild = *dst;
+        dst_bound++;
+    }
+
+    char src_wild = 0;
+    const char *src_bound = src;
+    if (*src == '*') {
+        src_wild = '*';
+    } else if (*src == '+' || *src == '-') {
+        src_wild = *src;
+        src_bound++;
+    }
+
+    if (!dst_wild) {
+        if (src_wild) return 0;
+        return generic_type_exact(dst, dst_end, src, src_end);
+    }
+
+    if (dst_wild == '+') {
+        if (src_wild == '*') {
+            char bound[256];
+            return generic_erased_raw(dst_bound, bound, sizeof(bound)) &&
+                   strcmp(bound, "java/lang/Object") == 0;
+        }
+        if (src_wild == '+')
+            return generic_sig_ref_subtype(S, src_bound, dst_bound);
+        if (src_wild == '-')
+            return 0; /* 仅当 dst 上界为 Object 且做捕获转换时可进一步放宽 */
+        return generic_sig_ref_subtype(S, src_bound, dst_bound);
+    }
+
+    /* dst 为 ? super B */
+    if (src_wild == '-')
+        return generic_sig_ref_subtype(S, dst_bound, src_bound);
+    if (src_wild)
+        return 0;
+    return generic_sig_ref_subtype(S, dst_bound, src_bound);
+}
+
+static int generic_parameterized_assignable(const Sema *S,
+                                            const char *dst_sig,
+                                            const char *src_sig) {
+    if (!dst_sig || !src_sig || *dst_sig != 'L' || *src_sig != 'L')
+        return -1;
+
+    char dst_raw[256], src_raw[256];
+    const char *dp = NULL, *dend = NULL, *sp = NULL, *send = NULL;
+    if (!generic_sig_class_parts(dst_sig, dst_raw, sizeof(dst_raw),
+                                 &dp, &dend, NULL) ||
+        !generic_sig_class_parts(src_sig, src_raw, sizeof(src_raw),
+                                 &sp, &send, NULL))
+        return -1;
+
+    /* raw 父类到参数化子类的实参映射仍由继承 DFS 负责；这里只判定同一泛型
+       raw 类型的外层实参，避免把 Box<String> 错当成 Box<Object>。 */
+    if (!dp || !dend || !sp || !send || strcmp(dst_raw, src_raw) != 0)
+        return -1;
+
+    while (dp < dend && sp < send) {
+        const char *dseg = generic_arg_skip(dp);
+        const char *sseg = generic_arg_skip(sp);
+        if (!dseg || dseg <= dp || dseg > dend ||
+            !sseg || sseg <= sp || sseg > send ||
+            !generic_arg_contains(S, dp, dseg, sp, sseg))
+            return 0;
+
+        dp = dseg;
+        sp = sseg;
+        if (dp < dend && *dp == ',') dp++;
+        if (sp < send && *sp == ',') sp++;
+    }
+    return dp == dend && sp == send;
 }
 
 /* 把替换后的 Signature 片段写入固定缓冲区。只保留类型结构，不建立完整
@@ -3123,15 +3294,30 @@ static void ext_generic_bind_actuals(Sema *S, const char *args,
     const char *p = args;
     int i = 0;
     while (p < args_end && i < formals.count) {
-        while (p < args_end && (*p == '+' || *p == '-' || *p == ' ')) p++;
+        while (p < args_end && *p == ' ') p++;
         if (p >= args_end) break;
+
+        char wildcard = 0;
+        if (*p == '+' || *p == '-') {
+            wildcard = *p++;
+        } else if (*p == '*') {
+            wildcard = '*';
+            p++;
+        }
 
         AstTypeRef actual;
         const char *np = NULL;
-        if (!generic_sig_parse_type(S, p, child_map, NULL, &actual, &np)) break;
+        if (wildcard == '*') {
+            actual = ast_ty_object(sema_intern(S, "java/lang/Object"));
+            np = p;
+        } else {
+            if (!generic_sig_parse_type(S, p, child_map, NULL, &actual, &np))
+                break;
+            p = np;
+        }
         ext_map_put(S, parent_map, formals.items[i].name, actual, 1);
+        parent_map->items[parent_map->count - 1].wildcard = wildcard;
         i++;
-        p = np;
         if (p < args_end && *p == ',') p++;
     }
 }
@@ -3260,9 +3446,12 @@ static int ext_generic_decl_map_with_sig(Sema *S, const char *view_owner,
     return ext_generic_map_walk(S, view_owner, decl_owner, &initial, 0, out);
 }
 
-static AstTypeRef ext_generic_field_type(Sema *S, const char *view_owner,
-                                         const char *view_sig,
-                                         const ExternalFieldHit *fh) {
+static AstTypeRef ext_generic_field_type_ex(Sema *S, const char *view_owner,
+                                            const char *view_sig,
+                                            const ExternalFieldHit *fh,
+                                            int for_write,
+                                            int *capture_write_denied) {
+    if (capture_write_denied) *capture_write_denied = 0;
     AstTypeRef erased = ty_from_field_desc(S, fh->desc);
     if (!fh->signature || !fh->decl_owner) return erased;
 
@@ -3273,9 +3462,28 @@ static AstTypeRef ext_generic_field_type(Sema *S, const char *view_owner,
 
     AstTypeRef refined;
     if (generic_sig_parse_type(S, fh->signature, &class_map, NULL,
-                               &refined, NULL))
+                               &refined, NULL)) {
+        /* Box<? extends T>/Box<?> 的字段是只读捕获：除 null 外不能写入。
+           ? super T 仍可按下界 T 写入，因此不在此拒绝。 */
+        if (for_write && capture_write_denied) {
+            char var_name[64];
+            if (generic_sig_var_name(fh->signature, var_name,
+                                     sizeof(var_name))) {
+                const ExtTypeVar *var =
+                    ext_map_find(&class_map, var_name);
+                if (var && (var->wildcard == '+' || var->wildcard == '*'))
+                    *capture_write_denied = 1;
+            }
+        }
         return refined;
+    }
     return erased;
+}
+
+static AstTypeRef ext_generic_field_type(Sema *S, const char *view_owner,
+                                         const char *view_sig,
+                                         const ExternalFieldHit *fh) {
+    return ext_generic_field_type_ex(S, view_owner, view_sig, fh, 0, NULL);
 }
 
 /* 泛型方法签名替换：先推断方法自有类型变量，再叠加声明类的类型实参。
@@ -7213,7 +7421,10 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                         fail_at(S, s->line, s->col, "unknown static field");
                         return -1;
                     }
-                    s->type = ext_generic_field_type(S, s->field_owner, NULL, &fh);
+                    int wildcard_write_denied = 0;
+                    s->type = ext_generic_field_type_ex(
+                        S, s->field_owner, NULL, &fh, 1,
+                        &wildcard_write_denied);
                     free(s->field_desc);
                     s->field_desc = dup_text(fh.desc);
                     if (fh.is_final) {
@@ -7225,6 +7436,12 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                     external_field_hit_free(&fh);
                     AstTypeRef got = type_of(S, s->expr);
                     if (S->failed) return -1;
+                    if (wildcard_write_denied &&
+                        s->expr->kind != AST_EX_NULL) {
+                        fail_at(S, s->line, s->col,
+                                "cannot assign to field of wildcard-parameterized type");
+                        return -1;
+                    }
                     if (!ty_assignable(S, s->type, got)) {
                         fail_at(S, s->line, s->col, "assignment type mismatch");
                         return -1;
@@ -7282,7 +7499,9 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                             "cannot assign a value to final variable");
                     return -1;
                 }
-                s->type = ext_generic_field_type(S, ot.cls, ot.sig, &fh);
+                int wildcard_write_denied = 0;
+                s->type = ext_generic_field_type_ex(
+                    S, ot.cls, ot.sig, &fh, 1, &wildcard_write_denied);
                 free(s->field_owner);
                 free(s->field_desc);
                 s->field_owner = dup_text(fh.decl_owner);
@@ -7294,6 +7513,12 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 }
                 AstTypeRef got = type_of(S, s->expr);
                 if (S->failed) return -1;
+                if (wildcard_write_denied &&
+                    s->expr->kind != AST_EX_NULL) {
+                    fail_at(S, s->line, s->col,
+                            "cannot assign to field of wildcard-parameterized type");
+                    return -1;
+                }
                 if (!ty_assignable(S, s->type, got)) {
                     fail_at(S, s->line, s->col, "assignment type mismatch");
                     return -1;

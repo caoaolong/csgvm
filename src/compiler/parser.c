@@ -1710,23 +1710,38 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         return;
     }
 
-    /* obj.field = v / obj.field op= v */
+    /* a.f = v / a.b.f = v / obj.field op= v。
+       支持嵌套字段接收者；最后一个点后的标识符是被写字段。 */
     AstBinOp field_cop = AST_OP_ADD;
-    int field_eq = -1;
-    int field_compound =
-        ps->pos + 3 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
-        tok_is(ps, ps->pos + 1, ".") &&
-        ps->t[ps->pos + 2].kind == TK_IDENT &&
-        compound_op_at(ps, ps->pos + 3, &field_cop, &field_eq);
-    if (ps->pos + 3 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
-        tok_is(ps, ps->pos + 1, ".") &&
-        ps->t[ps->pos + 2].kind == TK_IDENT &&
-        (tok_is(ps, ps->pos + 3, "=") || field_compound)) {
+    int field_compound = 0;
+    int field_rhs_pos = -1;
+    int field_final_token = -1;
+    int field_start_token = ps->pos;
+    if (ps->pos + 2 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+        tok_is(ps, ps->pos + 1, ".")) {
+        int scan = ps->pos + 1;
+        while (scan + 1 < ps->n && tok_is(ps, scan, ".") &&
+               ps->t[scan + 1].kind == TK_IDENT) {
+            field_final_token = scan + 1;
+            scan += 2;
+        }
+        if (field_final_token >= 0 && scan < ps->n) {
+            if (tok_is(ps, scan, "=")) {
+                field_rhs_pos = scan + 1;
+            } else {
+                int eq_pos = -1;
+                field_compound =
+                    compound_op_at(ps, scan, &field_cop, &eq_pos);
+                if (field_compound) field_rhs_pos = eq_pos + 1;
+            }
+        }
+    }
+    if (field_rhs_pos >= 0) {
         const char *obj_name = ps->t[ps->pos].text;
-        const char *fname = ps->t[ps->pos + 2].text;
+        const char *fname = ps->t[field_final_token].text;
         int line = ps->t[ps->pos].line;
         int col = ps->t[ps->pos].col;
-        ps->pos = field_compound ? field_eq + 1 : ps->pos + 4;
+        ps->pos = field_rhs_pos;
         AstExpr *value = parse_expr(ps);
         if (ps->failed) return;
         accept(ps, ";");
@@ -1741,6 +1756,20 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
             obj->u.name.name = dup_text(obj_name);
             obj->u.name.is_field = 0;
             if (!obj->u.name.name) { fail(ps, "out of memory"); return; }
+        }
+
+        /* 构造 a.b.c 中除最后字段 c 外的接收者链 a.b。 */
+        for (int field_token = field_start_token + 2;
+             field_token < field_final_token;
+             field_token += 2) {
+            AstExpr *link = new_node(AST_EX_FIELD);
+            if (!link) { fail(ps, "out of memory"); return; }
+            link->line = ps->t[field_token].line;
+            link->col = ps->t[field_token].col;
+            link->u.field.object = obj;
+            link->u.field.name = dup_text(ps->t[field_token].text);
+            if (!link->u.field.name) { fail(ps, "out of memory"); return; }
+            obj = link;
         }
 
         out->kind = AST_ST_FIELD_STORE;
