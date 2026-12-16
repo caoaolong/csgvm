@@ -216,6 +216,7 @@ flowchart TB
 | **S4x-explicit-box-cast** | 显式 cast 识别隐式 `java.lang` 包装名与 `boolean` 原始目标；精确包装可拆箱为同类型或宽化原始类型，原始值可精确装箱或装箱后向 `Number`/`Serializable`/`Object` 引用宽化；窄化拆箱和装箱前数值转换必须嵌套显式原始 cast；新增正例与父类型拆箱、布尔混用、窄化拆箱、宽化装箱负例 | **常用显式包装 cast 切片已完成**；完整 JLS casting conversion 与全部装箱组合上下文待后续 |
 | **S4y-wrapper-ternary-lub-cast** | 不同数值包装三元分支双侧拆箱并复用数值提升，结果可在外层赋值/返回上下文重新装箱；`Boolean` 与数值包装等跨体系引用分支取 `Serializable` 公共接口并补 `checkcast` 汇合帧，`Boolean` 条件自动拆箱；无父子/实现关系的 final 包装类型显式 cast 在编译期拒绝；新增 `Byte/Character` 提升、返回装箱、lub 向下还原及负例 | **常用双包装三元合并与兄弟 cast 检查已完成**；完整 JLS 交叉类型 lub、poly 条件推断和全部引用 cast 规则待后续 |
 | **S4z-poly-ternary-reference-lub** | 局部变量、赋值、返回和静态字段初始化目标可直接下传引用三元表达式；仅当两个分支均兼容目标且自然 lub 不是目标子类型时补目标 `checkcast`，否则回退既有数值提升/汇合路径。引用 lub 从固定 `Serializable` 扩展为公共类父链与本地/外部接口闭包，优先选择非 `Object` 公共父类，否则选择一个公共接口作为擦除代表；新增多接口目标选择、字段/返回传播、公共父类运行期用例和不兼容负例 | **常用赋值/返回/字段 poly 三元与单边界引用 lub 已完成**；方法实参重载级 poly、嵌套三元完整下传、多边界 intersection 类型保存、泛型接口实参替换和数组 lub 待后续 |
+| **S5a-invocation-poly-ternary** | 普通方法与 varargs 实参中的顶层三元先解析条件和两侧分支，但暂缓整体 lub 合并；本地/外部方法重载匹配按候选形参逐个检查分支，选定方法后再通过调用目标上下文完成拆箱、装箱、引用 `checkcast` 和 varargs 打包。构造器与 `this/super` 参数收集复用同一入口；新增多接口实现类按目标接口选择重载、数值分支和多 varargs 三元用例 | **常用方法调用上下文 poly 三元已完成**；完整 JLS 分阶段重载（strict/loose/varargs）、嵌套三元与方法/类型变量约束推断、`new C(cond)` 未初始化对象 StackMap 合并、泛型方法实参约束图待后续 |
 | **M5** | 选修：generics 擦除 / record / GC 或验证器 | 待定 |
 
 **硬原则**

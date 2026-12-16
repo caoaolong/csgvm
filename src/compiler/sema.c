@@ -2057,6 +2057,27 @@ static int is_poly_expr(const AstExpr *e) {
     return e && (e->kind == AST_EX_LAMBDA || e->kind == AST_EX_METHOD_REF);
 }
 
+/* 方法重载选择前，条件表达式先保留为 poly：其独立 lub 可能不是调用目标，
+   例如两个实现类共同实现目标接口，但自然公共父类是另一个类型。 */
+static int is_deferred_cond_arg(const AstExpr *e) {
+    return e && e->kind == AST_EX_COND && e->ty.kind == AST_TY_VOID;
+}
+
+static int cond_branches_applicable(const Sema *S, AstTypeRef dst,
+                                    const AstExpr *e) {
+    if (!e || e->kind != AST_EX_COND) return 0;
+    const AstExpr *branches[2] = {e->u.cond.then_expr, e->u.cond.else_expr};
+    for (int i = 0; i < 2; i++) {
+        if (!branches[i]) return 0;
+        AstTypeRef bt = branches[i]->ty;
+        /* 分支内仍是未给定目标的 lambda/方法引用时，沿用顶层 poly 的乐观策略，
+           选定外层方法后再做完整检查。 */
+        if (bt.kind == AST_TY_VOID) continue;
+        if (!invocation_arg_compatible(S, dst, bt)) return 0;
+    }
+    return 1;
+}
+
 /* 实参能否精确匹配形参表（个数相同；varargs 末参可为数组整体传入） */
 static int params_applicable(const Sema *S, const AstMethod *m, AstExpr **args,
                              int argc) {
@@ -2066,6 +2087,10 @@ static int params_applicable(const Sema *S, const AstMethod *m, AstExpr **args,
         /* 尚未确定目标类型的 lambda / 方法引用：先按「可适用」处理，
            选定方法后由 check_args_against 用形参类型补全 */
         if (is_poly_expr(args[i]) && args[i]->ty.kind == AST_TY_VOID) continue;
+        if (is_deferred_cond_arg(args[i])) {
+            if (!cond_branches_applicable(S, m->params[i].type, args[i])) return 0;
+            continue;
+        }
         if (!invocation_arg_compatible(S, m->params[i].type, args[i]->ty)) return 0;
     }
     return 1;
@@ -2080,6 +2105,10 @@ static int params_applicable_varargs_pack(const Sema *S, const AstMethod *m,
     for (int i = 0; i < fixed; i++) {
         if (!args[i]) return 0;
         if (is_poly_expr(args[i]) && args[i]->ty.kind == AST_TY_VOID) continue;
+        if (is_deferred_cond_arg(args[i])) {
+            if (!cond_branches_applicable(S, m->params[i].type, args[i])) return 0;
+            continue;
+        }
         if (!invocation_arg_compatible(S, m->params[i].type, args[i]->ty)) return 0;
     }
     AstTypeRef arr = m->params[fixed].type;
@@ -2092,6 +2121,10 @@ static int params_applicable_varargs_pack(const Sema *S, const AstMethod *m,
     for (int i = fixed; i < argc; i++) {
         if (!args[i]) return 0;
         if (is_poly_expr(args[i]) && args[i]->ty.kind == AST_TY_VOID) continue;
+        if (is_deferred_cond_arg(args[i])) {
+            if (!cond_branches_applicable(S, elem, args[i])) return 0;
+            continue;
+        }
         if (!invocation_arg_compatible(S, elem, args[i]->ty)) return 0;
     }
     return 1;
@@ -5955,6 +5988,33 @@ static int pass_resolve(Sema *S, AstClass *cl) {
 static AstTypeRef type_of(Sema *S, AstExpr *e);
 static AstTypeRef type_of_expected(Sema *S, AstExpr *e, AstTypeRef expected);
 
+/* 调用/构造器实参在重载查找前的类型收集。普通表达式得到独立类型；lambda、
+   方法引用和顶层条件表达式保留 VOID，等候选方法形参确定后做目标推断。 */
+static int prepare_call_arg_types(Sema *S, AstExpr **args, int arg_count) {
+    for (int i = 0; i < arg_count; i++) {
+        if (!args[i]) continue;
+        if (is_poly_expr(args[i])) {
+            args[i]->ty = ast_ty_builtin(AST_TY_VOID);
+            continue;
+        }
+        if (args[i]->kind == AST_EX_COND) {
+            AstExpr *cond = args[i];
+            type_of(S, cond->u.cond.cond);
+            if (S->failed) return -1;
+            type_of(S, cond->u.cond.then_expr);
+            if (S->failed) return -1;
+            type_of(S, cond->u.cond.else_expr);
+            if (S->failed) return -1;
+            /* 整个条件表达式的 lub 等候选形参确定后再合并。 */
+            cond->ty = ast_ty_builtin(AST_TY_VOID);
+            continue;
+        }
+        type_of(S, args[i]);
+        if (S->failed) return -1;
+    }
+    return 0;
+}
+
 /* 方法访问检查：错误信息里带 javac 那样的括号（'m()' has private access in A） */
 static int method_access_check(Sema *S, AstExpr *call, const char *decl_cls, int access) {
     char what[192];
@@ -5971,7 +6031,7 @@ static int check_args_against(Sema *S, AstExpr **args, int arg_count,
     /* 多态实参（lambda / 方法引用）此时才拿到目标类型 */
     if (callee && callee->param_count == arg_count) {
         for (int i = 0; i < arg_count; i++) {
-            if (is_poly_expr(args[i])) {
+            if (is_poly_expr(args[i]) || is_deferred_cond_arg(args[i])) {
                 type_of_expected(S, args[i], callee->params[i].type);
                 if (S->failed) return -1;
             }
@@ -5980,14 +6040,14 @@ static int check_args_against(Sema *S, AstExpr **args, int arg_count,
                arg_count >= callee->param_count - 1) {
         int fixed = callee->param_count - 1;
         for (int i = 0; i < fixed && i < arg_count; i++) {
-            if (is_poly_expr(args[i])) {
+            if (is_poly_expr(args[i]) || is_deferred_cond_arg(args[i])) {
                 type_of_expected(S, args[i], callee->params[i].type);
                 if (S->failed) return -1;
             }
         }
         AstTypeRef elem = ast_ty_element(callee->params[fixed].type);
         for (int i = fixed; i < arg_count; i++) {
-            if (is_poly_expr(args[i])) {
+            if (is_poly_expr(args[i]) || is_deferred_cond_arg(args[i])) {
                 type_of_expected(S, args[i], elem);
                 if (S->failed) return -1;
             }
@@ -7538,14 +7598,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
         case AST_EX_NEW_OBJECT: {
             e->u.new_object.varargs_pack_from = -1;
             e->u.new_object.varargs_elem = ast_ty_builtin(AST_TY_VOID);
-            for (int i = 0; i < e->u.new_object.arg_count; i++) {
-                if (is_poly_expr(e->u.new_object.args[i])) {
-                    e->u.new_object.args[i]->ty = ast_ty_builtin(AST_TY_VOID);
-                    continue;
-                }
-                type_of(S, e->u.new_object.args[i]);
-                if (S->failed) return ast_ty_builtin(AST_TY_VOID);
-            }
+            if (prepare_call_arg_types(S, e->u.new_object.args,
+                                       e->u.new_object.arg_count) != 0)
+                return ast_ty_builtin(AST_TY_VOID);
             const char *cls = e->u.new_object.cls;
             if (check_instantiable(S, cls, e->line, e->col) != 0) {
                 return ast_ty_builtin(AST_TY_VOID);
@@ -8076,15 +8131,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
         }
         case AST_EX_CALL: {
             e->u.call.varargs_pack_from = -1; /* 默认不打包；命中 varargs 后再改 */
-            for (int i = 0; i < e->u.call.arg_count; i++) {
-                /* lambda / 方法引用先留着，等选定形参后再按目标类型检查 */
-                if (is_poly_expr(e->u.call.args[i])) {
-                    e->u.call.args[i]->ty = ast_ty_builtin(AST_TY_VOID);
-                    continue;
-                }
-                type_of(S, e->u.call.args[i]);
-                if (S->failed) return ast_ty_builtin(AST_TY_VOID);
-            }
+            if (prepare_call_arg_types(S, e->u.call.args,
+                                       e->u.call.arg_count) != 0)
+                return ast_ty_builtin(AST_TY_VOID);
             free(e->u.call.desc);
             e->u.call.desc = NULL;
 
@@ -8997,10 +9046,8 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                             : "call to this must be first statement in constructor");
                 return -1;
             }
-            for (int i = 0; i < s->arg_count; i++) {
-                type_of(S, s->args[i]);
-                if (S->failed) return -1;
-            }
+            if (prepare_call_arg_types(S, s->args, s->arg_count) != 0)
+                return -1;
             free(s->ctor_owner);
             free(s->ctor_desc);
             s->ctor_owner = NULL;
