@@ -27,9 +27,16 @@ class ArgPolyMethod {
         ArgPolyA a = new ArgPolyA();
         ArgPolyB b = new ArgPolyB();
 
-        System.out.println(take(true ? a : b));
-        System.out.println(take(false ? a : b));
-        System.out.println(numeric(true ? 1 : 2L));
-        System.out.println(sum(true ? a : b, false ? a : b));
+        boolean first = args.length == 0;
+        boolean second = args.length != 0;
+
+        System.out.println(take(first ? a : b));
+        System.out.println(take(second ? a : b));
+        System.out.println(numeric(first ? 1 : 2L));
+        System.out.println(sum(first ? a : b, second ? a : b));
+        System.out.println(take(first ? (second ? a : b) : b));
+        System.out.println(take(second ? a : (first ? a : b)));
+        System.out.println(sum(first ? (second ? a : b) : b,
+                               second ? b : a));
     }
 }

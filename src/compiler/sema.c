@@ -2064,18 +2064,26 @@ static int is_deferred_cond_arg(const AstExpr *e) {
 }
 
 static int cond_branches_applicable(const Sema *S, AstTypeRef dst,
+                                    const AstExpr *e);
+
+static int prepared_cond_branch_applicable(const Sema *S, AstTypeRef dst,
+                                           const AstExpr *branch) {
+    if (!branch) return 0;
+    if (branch->kind == AST_EX_COND) {
+        if (is_deferred_cond_arg(branch))
+            return cond_branches_applicable(S, dst, branch);
+    }
+    /* 分支内仍是未给定目标的 lambda/方法引用/嵌套条件时，沿用 poly 的乐观策略，
+       选定外层方法后再做完整检查。 */
+    if (branch->ty.kind == AST_TY_VOID) return 1;
+    return invocation_arg_compatible(S, dst, branch->ty);
+}
+
+static int cond_branches_applicable(const Sema *S, AstTypeRef dst,
                                     const AstExpr *e) {
     if (!e || e->kind != AST_EX_COND) return 0;
-    const AstExpr *branches[2] = {e->u.cond.then_expr, e->u.cond.else_expr};
-    for (int i = 0; i < 2; i++) {
-        if (!branches[i]) return 0;
-        AstTypeRef bt = branches[i]->ty;
-        /* 分支内仍是未给定目标的 lambda/方法引用时，沿用顶层 poly 的乐观策略，
-           选定外层方法后再做完整检查。 */
-        if (bt.kind == AST_TY_VOID) continue;
-        if (!invocation_arg_compatible(S, dst, bt)) return 0;
-    }
-    return 1;
+    return prepared_cond_branch_applicable(S, dst, e->u.cond.then_expr) &&
+           prepared_cond_branch_applicable(S, dst, e->u.cond.else_expr);
 }
 
 /* 实参能否精确匹配形参表（个数相同；varargs 末参可为数组整体传入） */
@@ -5988,6 +5996,34 @@ static int pass_resolve(Sema *S, AstClass *cl) {
 static AstTypeRef type_of(Sema *S, AstExpr *e);
 static AstTypeRef type_of_expected(Sema *S, AstExpr *e, AstTypeRef expected);
 
+/* 条件实参在重载查找前只解析条件和非条件叶子；嵌套条件同样保留 VOID，
+   等外层候选形参确定后由 type_of_expected 递归下传目标类型。 */
+static int prepare_cond_arg_types(Sema *S, AstExpr *cond) {
+    if (!cond || cond->kind != AST_EX_COND) return -1;
+
+    type_of(S, cond->u.cond.cond);
+    if (S->failed) return -1;
+
+    AstExpr *branches[2] = {
+        cond->u.cond.then_expr,
+        cond->u.cond.else_expr,
+    };
+    for (int i = 0; i < 2; i++) {
+        AstExpr *branch = branches[i];
+        if (!branch) return -1;
+        if (branch->kind == AST_EX_COND) {
+            if (prepare_cond_arg_types(S, branch) != 0) return -1;
+        } else {
+            type_of(S, branch);
+            if (S->failed) return -1;
+        }
+    }
+
+    /* 整个条件表达式的 lub 等候选形参确定后再合并。 */
+    cond->ty = ast_ty_builtin(AST_TY_VOID);
+    return 0;
+}
+
 /* 调用/构造器实参在重载查找前的类型收集。普通表达式得到独立类型；lambda、
    方法引用和顶层条件表达式保留 VOID，等候选方法形参确定后做目标推断。 */
 static int prepare_call_arg_types(Sema *S, AstExpr **args, int arg_count) {
@@ -5998,15 +6034,7 @@ static int prepare_call_arg_types(Sema *S, AstExpr **args, int arg_count) {
             continue;
         }
         if (args[i]->kind == AST_EX_COND) {
-            AstExpr *cond = args[i];
-            type_of(S, cond->u.cond.cond);
-            if (S->failed) return -1;
-            type_of(S, cond->u.cond.then_expr);
-            if (S->failed) return -1;
-            type_of(S, cond->u.cond.else_expr);
-            if (S->failed) return -1;
-            /* 整个条件表达式的 lub 等候选形参确定后再合并。 */
-            cond->ty = ast_ty_builtin(AST_TY_VOID);
+            if (prepare_cond_arg_types(S, args[i]) != 0) return -1;
             continue;
         }
         type_of(S, args[i]);
@@ -7515,7 +7543,12 @@ static AstTypeRef type_of_poly_cond(Sema *S, AstExpr *e, AstTypeRef expected) {
     AstExpr **branches[2] = {&e->u.cond.then_expr, &e->u.cond.else_expr};
     AstTypeRef branch_types[2];
     for (int i = 0; i < 2; i++) {
-        branch_types[i] = type_of(S, *branches[i]);
+        /* 嵌套条件本身也是 poly 表达式：把同一个外层目标继续向下传播，
+           避免内层先按自然 lub 合并成另一个公共接口。 */
+        if ((*branches[i])->kind == AST_EX_COND)
+            branch_types[i] = type_of_expected(S, *branches[i], expected);
+        else
+            branch_types[i] = type_of(S, *branches[i]);
         if (S->failed) return ast_ty_builtin(AST_TY_VOID);
         /* 原始/包装混合数值三元继续走既有拆箱提升与外层装箱适配。 */
         if (branch_types[i].kind != AST_TY_OBJECT || !branch_types[i].cls ||
@@ -8005,7 +8038,6 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             et = e->u.cond.else_expr->ty;
 
             AstTypeRef result;
-            const char *wrapper_join_name = NULL;
             int tn = numeric_category(tt);
             int en = numeric_category(et);
             if (tn >= 0 && en >= 0) {
@@ -8037,10 +8069,8 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 } else if (et_null && is_ref_type(tt)) {
                     result = tt;
                 } else if (is_ref_type(tt) && is_ref_type(et)) {
-                    wrapper_join_name = reference_lub_name(S, tt, et);
-                    result = wrapper_join_name
-                        ? ast_ty_object(wrapper_join_name)
-                        : ast_ty_object("java/lang/Object");
+                    const char *lub_name = reference_lub_name(S, tt, et);
+                    result = ast_ty_object(lub_name ? lub_name : "java/lang/Object");
                 } else {
                     fail_at(S, e->line, e->col,
                             "conditional expression branch types are incompatible");
@@ -8057,20 +8087,25 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
 
-                if (wrapper_join_name) {
-                    AstExpr *then_branch = e->u.cond.then_expr;
-                    AstExpr *else_branch = e->u.cond.else_expr;
-                    if (then_branch->ty.kind == AST_TY_OBJECT &&
-                        then_branch->ty.cls &&
-                        !ty_same(then_branch->ty, result) &&
-                        synthesize_reference_cast(S, &e->u.cond.then_expr, result) != 0) {
-                        return ast_ty_builtin(AST_TY_VOID);
-                    }
-                    if (else_branch->ty.kind == AST_TY_OBJECT &&
-                        else_branch->ty.cls &&
-                        !ty_same(else_branch->ty, result) &&
-                        synthesize_reference_cast(S, &e->u.cond.else_expr, result) != 0) {
-                        return ast_ty_builtin(AST_TY_VOID);
+                /* StackMap 生成器不自行计算完整 JLS lub，且局部槽会按实际存入
+                   类型流敏感收窄：即使分支 AST 声明类型与 result 相同，局部槽帧
+                   也可能是更具体的 Integer，而方法调用帧是 Number。这里统一把
+                   非 null 引用分支 checkcast 到 result，保证汇合帧类型一致。 */
+                AstExpr **branch_ptrs[2] = {
+                    &e->u.cond.then_expr, &e->u.cond.else_expr
+                };
+                if (result.cls) {
+                    for (int i = 0; i < 2; i++) {
+                        AstExpr **bp = branch_ptrs[i];
+                        AstExpr *branch = *bp;
+                        int already_result_cast = branch &&
+                            branch->kind == AST_EX_CAST &&
+                            ty_same(branch->ty, result);
+                        if (already_result_cast) continue;
+                        if (branch->ty.kind == AST_TY_OBJECT && branch->ty.cls &&
+                            synthesize_reference_cast(S, bp, result) != 0) {
+                            return ast_ty_builtin(AST_TY_VOID);
+                        }
                     }
                 }
             }

@@ -15,6 +15,10 @@ class TernaryBoxConvert {
         return c ? 2L : x;
     }
 
+    static Number externalNumber() {
+        return 5L;
+    }
+
     public static void main(String[] args) {
         Integer ten = 10;
         Long twenty = 20L;
@@ -40,6 +44,8 @@ class TernaryBoxConvert {
         long widenedArgument = asLong(true ? 6 : ten);
         int returned = ternaryReturn(false, ten);
         long widenedReturned = widenedReturn(true, ten);
+        Number flowSensitiveMerge =
+            args.length == 0 ? numberValue : externalNumber();
 
         System.out.println(first);
         System.out.println(second);
@@ -55,5 +61,6 @@ class TernaryBoxConvert {
         System.out.println(widenedArgument);
         System.out.println(returned);
         System.out.println(widenedReturned);
+        System.out.println(flowSensitiveMerge.intValue());
     }
 }
