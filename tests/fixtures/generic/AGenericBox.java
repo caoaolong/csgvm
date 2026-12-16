@@ -23,6 +23,10 @@ public class AGenericBox<T> {
     public void consume(AGenericConsumer<T> consumer) {
     }
 
+    public void consumeNow(AGenericConsumer<T> consumer) {
+        consumer.accept(value);
+    }
+
     public void consumeSuper(AGenericConsumer<? super T> consumer) {
     }
 }

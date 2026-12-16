@@ -3118,10 +3118,11 @@ static int generic_parameterized_assignable(const Sema *S,
    Pair<T>、Consumer<T> 等不变类型实参后，? super 捕获也不能接受一个
    已按 String 构造的嵌套对象。方法签名自身写出的 ? extends/? super 使用
    点通配符交给 generic_arg_contains，不在此做捕获身份拒绝。 */
-static int generic_param_capture_denied(const char *p,
+static char generic_param_capture_info(const char *p,
                                        const ExtTypeMap *class_map,
                                        const ExtTypeMap *method_map,
-                                       int nested) {
+                                       int nested, int *arg_index) {
+    if (arg_index) *arg_index = -1;
     if (!p) return 0;
 
     while (*p == '[') {
@@ -3136,8 +3137,9 @@ static int generic_param_capture_denied(const char *p,
 
         const ExtTypeVar *var = class_map ? ext_map_find(class_map, name) : NULL;
         if (!var) return 0;
-        if (var->wildcard == '+' || var->wildcard == '*') return 1;
-        if (nested && var->wildcard == '-') return 1;
+        if (var->wildcard == '+' || var->wildcard == '*')
+            return var->wildcard == '*' ? '*' : '+';
+        if (nested && var->wildcard == '-') return '-';
         return 0;
     }
 
@@ -3150,27 +3152,37 @@ static int generic_param_capture_denied(const char *p,
             return 0;
 
         const char *q = args;
+        int index = 0;
         while (q < args_end) {
             if (*q == ',') {
                 q++;
                 continue;
             }
+
+            char child_cap = 0;
             if (*q == '*') {
                 q++;
-                continue;
-            }
-            if (*q == '+' || *q == '-') {
+            } else if (*q == '+' || *q == '-') {
                 /* 使用点通配符的边界由实参包含检查处理，避免把
                    Consumer<? super T> 与 Consumer<T> 混为一谈。 */
+                char use_wildcard = *q;
                 q++;
                 const char *after = generic_sig_skip_type(q);
                 if (!after || after <= q) break;
                 q = after;
+                (void)use_wildcard;
             } else {
-                if (generic_param_capture_denied(q, class_map, method_map, 1))
-                    return 1;
+                child_cap = generic_param_capture_info(
+                    q, class_map, method_map, 1, NULL);
                 q = generic_sig_skip_type(q);
             }
+
+            if (child_cap) {
+                /* 多态目标只展开最外层函数式接口；记录该接口的直接实参位置。 */
+                if (arg_index) *arg_index = index;
+                return child_cap;
+            }
+            index++;
             if (q < args_end && *q == ',') q++;
         }
     }
@@ -3700,9 +3712,14 @@ static void ext_generic_apply_method(Sema *S, const ExternalMethodHit *hit,
         AstTypeRef refined;
         if (generic_sig_parse_type(S, param_sig[i], &class_map, &method_map,
                                    &refined, NULL)) {
-            if (generic_param_capture_denied(param_sig[i], &class_map,
-                                            &method_map, 0))
+            int capture_arg = -1;
+            char capture = generic_param_capture_info(
+                param_sig[i], &class_map, &method_map, 0, &capture_arg);
+            if (capture) {
                 refined.wildcard_write_denied = 1;
+                refined.capture_variance = capture;
+                refined.capture_arg_index = capture_arg;
+            }
             m->params[i].type = refined;
         }
     }
@@ -5838,25 +5855,221 @@ static const AstMethod *sam_find(Sema *S, AstTypeRef iface, AstExpr *at) {
     return cands[0];
 }
 
+/* 外部泛型函数式接口的 SAM 解析结果。params 由 external_desc_to_ast_method
+   分配；hit 持有 Signature / 声明类等字符串。 */
+typedef struct {
+    ExternalMethodHit hit;
+    AstMethod method;
+    int loaded;
+} ExtSam;
+
+static void ext_sam_free(ExtSam *sam) {
+    if (!sam || !sam->loaded) return;
+    free(sam->method.name);
+    free(sam->method.params);
+    external_method_hit_free(&sam->hit);
+    memset(sam, 0, sizeof(*sam));
+}
+
+static int ext_sam_is_object_desc(const char *name, const char *desc) {
+    if (!name || !desc) return 0;
+    if (strcmp(name, "toString") == 0 && strcmp(desc, "()Ljava/lang/String;") == 0)
+        return 1;
+    if (strcmp(name, "hashCode") == 0 && strcmp(desc, "()I") == 0)
+        return 1;
+    if (strcmp(name, "equals") == 0 &&
+        strcmp(desc, "(Ljava/lang/Object;)Z") == 0)
+        return 1;
+    return 0;
+}
+
+/* 从 classpath 接口读取唯一抽象方法，并按 expected 的泛型实参/捕获变化细化。
+   字节码描述符始终保留外部类文件中的擦除形式。 */
+static int ext_sam_load(Sema *S, AstTypeRef expected, AstExpr *at,
+                        ExtSam *out) {
+    memset(out, 0, sizeof(*out));
+    if (expected.kind != AST_TY_OBJECT || !expected.cls) {
+        fail_at(S, at->line, at->col, "lambda target type must be an interface");
+        return -1;
+    }
+
+    ExtIfaceReq *reqs = NULL;
+    int count = 0, cap = 0;
+    if (ext_iface_collect_abstract(S, expected.cls, 0, expected.cls,
+                                   &reqs, &count, &cap) != 0) {
+        fail_at(S, at->line, at->col, "functional interface is too complex");
+        goto fail;
+    }
+
+    int chosen = -1;
+    int abstract_count = 0;
+    for (int i = 0; i < count; i++) {
+        if (ext_sam_is_object_desc(reqs[i].name, reqs[i].desc)) continue;
+        abstract_count++;
+        chosen = i;
+    }
+    if (abstract_count != 1 || chosen < 0) {
+        fail_at(S, at->line, at->col, "target type is not a functional interface");
+        goto fail;
+    }
+
+    ClassFile cf;
+    uint8_t *bytes = NULL;
+    if (ext_read_class(S, reqs[chosen].owner, &cf, &bytes) != 0) {
+        fail_at(S, at->line, at->col, "functional interface class is unavailable");
+        goto fail;
+    }
+
+    const MethodInfo *mi = NULL;
+    for (uint16_t i = 0; i < cf.methods_count; i++) {
+        const MethodInfo *candidate = &cf.methods[i];
+        const char *mn = cf_utf8(&cf, candidate->name_index);
+        const char *ds = cf_utf8(&cf, candidate->desc_index);
+        if (mn && ds && strcmp(mn, reqs[chosen].name) == 0 &&
+            strcmp(ds, reqs[chosen].desc) == 0) {
+            mi = candidate;
+            break;
+        }
+    }
+    if (!mi) {
+        cf_free(&cf);
+        free(bytes);
+        fail_at(S, at->line, at->col, "functional interface method is unavailable");
+        goto fail;
+    }
+
+    const char *sig = mi->signature_index
+                          ? cf_utf8(&cf, mi->signature_index)
+                          : NULL;
+    out->hit.desc = dup_text(reqs[chosen].desc);
+    out->hit.signature = sig ? dup_text(sig) : NULL;
+    out->hit.decl_owner = dup_text(reqs[chosen].owner);
+    out->hit.flags = mi->access_flags;
+    out->hit.access = ast_access_from_flags(mi->access_flags);
+    out->hit.is_static = (mi->access_flags & ACC_STATIC) != 0;
+    out->hit.is_varargs = (mi->access_flags & ACC_VARARGS) != 0;
+    out->hit.is_interface_owner = 1;
+    if (!out->hit.desc ||
+        (sig && !out->hit.signature) || !out->hit.decl_owner ||
+        external_desc_to_ast_method(S, reqs[chosen].desc, mi->access_flags,
+                                    &out->method) != 0) {
+        cf_free(&cf);
+        free(bytes);
+        fail_at(S, at->line, at->col, "out of memory");
+        goto fail;
+    }
+    out->method.name = dup_text(reqs[chosen].name);
+    out->method.erased_desc = sema_intern(S, reqs[chosen].desc);
+    if (!out->method.name || !out->method.erased_desc) {
+        cf_free(&cf);
+        free(bytes);
+        fail_at(S, at->line, at->col, "out of memory");
+        goto fail;
+    }
+    out->loaded = 1;
+    cf_free(&cf);
+    free(bytes);
+
+    ext_generic_apply_method(S, &out->hit, expected.cls, expected.sig,
+                             NULL, 0, &out->method);
+
+    /* Consumer<? super CAP> 或外层 Box<? super ...>.consume(Consumer<T>)
+       中的捕获形参，在 lambda 体内只能按上界 Object 使用；方法引用也必须
+       接受 Object 形参的实现。extends 捕获保留已替换出的上界类型。 */
+    if (out->hit.signature && out->method.param_count > 0) {
+        ExtTypeMap map;
+        ext_generic_decl_map_with_sig(S, expected.cls, expected.sig,
+                                      out->hit.decl_owner, &map);
+        const char *p = generic_sig_skip_formals(out->hit.signature);
+        if (*p == '(') p++;
+        for (int i = 0; i < out->method.param_count && p && *p != ')'; i++) {
+            const char *seg = p;
+            p = generic_sig_skip_type(p);
+            if (!p || p <= seg) break;
+
+            char var[64];
+            if (!generic_sig_var_name(seg, var, sizeof(var))) continue;
+            const ExtTypeVar *v = ext_map_find(&map, var);
+            char variance = 0;
+            if (v && (v->wildcard == '+' || v->wildcard == '-' ||
+                      v->wildcard == '*')) {
+                variance = v->wildcard;
+            } else if (expected.capture_variance &&
+                       expected.capture_arg_index >= 0 && v) {
+                int formal = (int)(v - map.items);
+                if (formal == expected.capture_arg_index)
+                    variance = expected.capture_variance;
+            }
+            if (!variance || i >= out->method.param_count) continue;
+
+            out->method.params[i].type.capture_variance = variance;
+            if (variance == '-' || variance == '*') {
+                AstTypeRef upper =
+                    ast_ty_object(sema_intern(S, "java/lang/Object"));
+                upper.capture_variance = variance;
+                out->method.params[i].type = upper;
+            }
+        }
+    }
+
+    for (int i = 0; i < count; i++)
+        ext_iface_req_free(&reqs[i]);
+    free(reqs);
+    return 0;
+
+fail:
+    for (int i = 0; i < count; i++)
+        ext_iface_req_free(&reqs[i]);
+    free(reqs);
+    ext_sam_free(out);
+    return -1;
+}
+
+static char *sam_descriptor_dup(Sema *S, const AstMethod *sam) {
+    if (sam && sam->erased_desc) return dup_text(sam->erased_desc);
+    return build_ast_descriptor(S, sam);
+}
+
 static AstTypeRef type_of_expected(Sema *S, AstExpr *e, AstTypeRef expected);
 
 static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
-    const AstMethod *sam = sam_find(S, expected, e);
-    if (!sam) return ast_ty_builtin(AST_TY_VOID);
+    ExtSam ext_sam;
+    memset(&ext_sam, 0, sizeof(ext_sam));
+    const AstMethod *sam = NULL;
+    int expected_ci = class_index(S, expected.cls);
+    if (expected_ci >= 0) {
+        sam = sam_find(S, expected, e);
+    } else if (ext_sam_load(S, expected, e, &ext_sam) == 0) {
+        sam = &ext_sam.method;
+    }
+    if (!sam) {
+        ext_sam_free(&ext_sam);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
     if (e->u.lambda.param_count != sam->param_count) {
         char msg[160];
         snprintf(msg, sizeof(msg),
                  "lambda has %d parameters, functional interface method needs %d",
                  e->u.lambda.param_count, sam->param_count);
         fail_at(S, e->line, e->col, msg);
+        ext_sam_free(&ext_sam);
         return ast_ty_builtin(AST_TY_VOID);
     }
     for (int i = 0; i < e->u.lambda.param_count; i++) {
         AstTypeRef want = sam->params[i].type;
         AstTypeRef got = e->u.lambda.param_types[i];
-        if (got.kind != AST_TY_VOID && !ty_same(want, got)) {
-            fail_at(S, e->line, e->col, "lambda parameter type mismatch");
-            return ast_ty_builtin(AST_TY_VOID);
+        if (got.kind != AST_TY_VOID) {
+            if (want.capture_variance) {
+                fail_at(S, e->line, e->col,
+                        "explicit lambda parameter type does not match captured type");
+                ext_sam_free(&ext_sam);
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            if (!ty_same(want, got)) {
+                fail_at(S, e->line, e->col, "lambda parameter type mismatch");
+                ext_sam_free(&ext_sam);
+                return ast_ty_builtin(AST_TY_VOID);
+            }
         }
         e->u.lambda.param_types[i] = want;
     }
@@ -5872,6 +6085,7 @@ static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
                 snprintf(msg, sizeof(msg), "cannot capture variable '%s'",
                          e->u.lambda.cap_names[i]);
                 fail_at(S, e->line, e->col, msg);
+                ext_sam_free(&ext_sam);
                 return ast_ty_builtin(AST_TY_VOID);
             }
             e->u.lambda.cap_types[i] = S->locals.types[idx];
@@ -5883,21 +6097,24 @@ static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
     free(e->u.lambda.sam_name);
     free(e->u.lambda.sam_desc);
     e->u.lambda.sam_name = dup_text(sam->name);
-    e->u.lambda.sam_desc = build_ast_descriptor(S, sam);
+    e->u.lambda.sam_desc = sam_descriptor_dup(S, sam);
     e->u.lambda.ret_type = sam->return_type;
     if (!e->u.lambda.sam_name || !e->u.lambda.sam_desc) {
         fail_at(S, e->line, e->col, "out of memory");
+        ext_sam_free(&ext_sam);
         return ast_ty_builtin(AST_TY_VOID);
     }
 
     if (scope_push(S, S->locals.count) != 0) {
         fail_at(S, e->line, e->col, "out of memory");
+        ext_sam_free(&ext_sam);
         return ast_ty_builtin(AST_TY_VOID);
     }
     for (int i = 0; i < sam->param_count; i++) {
         if (locals_add(S, e->u.lambda.param_names[i], sam->params[i].type,
                        e->line, e->col) < 0) {
             scope_pop(S);
+            ext_sam_free(&ext_sam);
             return ast_ty_builtin(AST_TY_VOID);
         }
     }
@@ -5917,7 +6134,26 @@ static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
     S->ret_override = saved_ret;
     S->has_ret_override = saved_has;
     scope_pop(S);
-    if (rc != 0) return ast_ty_builtin(AST_TY_VOID);
+    if (rc != 0) {
+        ext_sam_free(&ext_sam);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+
+    /* 语义检查使用捕获上界；合成方法的 JVM 描述符仍按外部接口擦除。 */
+    if (ext_sam.loaded && ext_sam.hit.desc) {
+        AstMethod erased;
+        if (external_desc_to_ast_method(S, ext_sam.hit.desc,
+                                        ext_sam.hit.flags, &erased) == 0) {
+            for (int i = 0; i < erased.param_count &&
+                                i < e->u.lambda.param_count; i++) {
+                e->u.lambda.param_types[i] = erased.params[i].type;
+            }
+            e->u.lambda.ret_type = erased.return_type;
+            free(erased.params);
+        }
+    }
+    ext_sam_free(&ext_sam);
+
     e->ty = expected;
     return e->ty;
 }
@@ -5950,15 +6186,15 @@ static const AstMethod *find_method_ref(Sema *S, const char *owner, const char *
             if (want_static) {
                 if (m->param_count != sam->param_count) ok = 0;
                 for (int k = 0; ok && k < m->param_count; k++) {
-                    if (!ty_assignable(S, sam->params[k].type, m->params[k].type))
+                    if (!ty_assignable(S, m->params[k].type, sam->params[k].type))
                         ok = 0;
                 }
             } else {
                 int off = bound ? 0 : 1;
                 if (m->param_count + off != sam->param_count) ok = 0;
                 for (int k = 0; ok && k < m->param_count; k++) {
-                    if (!ty_assignable(S, sam->params[k + off].type,
-                                       m->params[k].type)) ok = 0;
+                    if (!ty_assignable(S, m->params[k].type,
+                                       sam->params[k + off].type)) ok = 0;
                 }
             }
             if (ok) {
@@ -6196,7 +6432,7 @@ static AstTypeRef type_external_ctor_ref(Sema *S, AstExpr *e,
         return ast_ty_builtin(AST_TY_VOID);
     }
 
-    char *sam_desc = build_ast_descriptor(S, sam);
+    char *sam_desc = sam_descriptor_dup(S, sam);
     char *sam_name = dup_text(sam->name);
     char *impl_name = dup_text("<init>");
     if (!sam_desc || !sam_name || !impl_name) {
@@ -6305,7 +6541,7 @@ static AstTypeRef type_external_method_ref(Sema *S, AstExpr *e,
         return ast_ty_builtin(AST_TY_VOID);
     }
 
-    char *sam_desc = build_ast_descriptor(S, sam);
+    char *sam_desc = sam_descriptor_dup(S, sam);
     char *sam_name = dup_text(sam->name);
     char *impl_name = dup_text(hit.name);
     if (!sam_desc || !sam_name || !impl_name) {
@@ -6339,8 +6575,18 @@ static AstTypeRef type_external_method_ref(Sema *S, AstExpr *e,
 }
 
 static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
-    const AstMethod *sam = sam_find(S, expected, e);
-    if (!sam) return ast_ty_builtin(AST_TY_VOID);
+    ExtSam ext_sam;
+    memset(&ext_sam, 0, sizeof(ext_sam));
+    const AstMethod *sam = NULL;
+    if (class_index(S, expected.cls) >= 0) {
+        sam = sam_find(S, expected, e);
+    } else if (ext_sam_load(S, expected, e, &ext_sam) == 0) {
+        sam = &ext_sam.method;
+    }
+    if (!sam) {
+        ext_sam_free(&ext_sam);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
 
     char *owner_bin = NULL;
     AstTypeRef owner_ty = ast_ty_builtin(AST_TY_VOID);
@@ -6370,10 +6616,15 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
 
     int ci = class_index(S, owner_bin);
     if (ci < 0) {
+        AstTypeRef result;
         if (e->u.method_ref.is_ctor) {
-            return type_external_ctor_ref(S, e, sam, expected, owner_bin);
+            result = type_external_ctor_ref(S, e, sam, expected, owner_bin);
+        } else {
+            result = type_external_method_ref(S, e, sam, expected,
+                                              owner_bin, owner_ty);
         }
-        return type_external_method_ref(S, e, sam, expected, owner_bin, owner_ty);
+        ext_sam_free(&ext_sam);
+        return result;
     }
 
     const AstMethod *impl = NULL;
@@ -6386,7 +6637,7 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
             if (!m->is_ctor || m->param_count != sam->param_count) continue;
             int ok = 1;
             for (int k = 0; ok && k < m->param_count; k++) {
-                if (!ty_assignable(S, sam->params[k].type, m->params[k].type)) ok = 0;
+                if (!ty_assignable(S, m->params[k].type, sam->params[k].type)) ok = 0;
             }
             if (ok) { impl = m; decl = cl; break; }
         }
@@ -6463,7 +6714,7 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
     e->u.method_ref.iface = expected;
     e->u.method_ref.impl_owner_iface = (decl && decl->is_interface) ? 1 : 0;
     e->u.method_ref.sam_name = dup_text(sam->name);
-    e->u.method_ref.sam_desc = build_ast_descriptor(S, sam);
+    e->u.method_ref.sam_desc = sam_descriptor_dup(S, sam);
     e->u.method_ref.sam_ret = sam->return_type;
     e->u.method_ref.impl_owner = owner_bin;
     e->u.method_ref.impl_name = dup_text(e->u.method_ref.is_ctor ? "<init>"
@@ -6478,6 +6729,7 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
     if (e->u.method_ref.is_type) {
         /* 类型限定保持不变；绑定接收者已是表达式 */
     }
+    ext_sam_free(&ext_sam);
     e->ty = expected;
     return e->ty;
 }

@@ -82,6 +82,10 @@ typedef struct {
     /* 教学切片：该形参是否来自 extends/无界通配符捕获类型变量，
        此时除 null 外不能向该写入位置传值。 */
     int wildcard_write_denied;
+    /* 多态目标推断使用的捕获变化：'+' extends、'-' super、'*' 无界。
+       capture_arg_index 记录它位于外层泛型接口的第几个类型实参。 */
+    char capture_variance;
+    int capture_arg_index;
 } AstTypeRef;
 
 static inline AstTypeRef ast_ty_builtin(AstType kind) {
@@ -90,6 +94,8 @@ static inline AstTypeRef ast_ty_builtin(AstType kind) {
     t.cls = NULL;
     t.sig = NULL;
     t.wildcard_write_denied = 0;
+    t.capture_variance = 0;
+    t.capture_arg_index = -1;
     return t;
 }
 
@@ -99,6 +105,8 @@ static inline AstTypeRef ast_ty_object(const char *cls) {
     t.cls = cls;
     t.sig = NULL;
     t.wildcard_write_denied = 0;
+    t.capture_variance = 0;
+    t.capture_arg_index = -1;
     return t;
 }
 
@@ -111,6 +119,8 @@ static inline AstTypeRef ast_ty_ref_array(const char *comp_cls, int dims2) {
     t.cls = comp_cls;
     t.sig = NULL;
     t.wildcard_write_denied = 0;
+    t.capture_variance = 0;
+    t.capture_arg_index = -1;
     return t;
 }
 
@@ -440,6 +450,8 @@ typedef struct {
     int is_varargs;       /* 1=末参为 Type...（类型已是对应数组） */
     int is_synchronized;  /* 1=方法 ACC_SYNCHRONIZED */
     int access;           /* AstAccess */
+    /* 外部泛型方法的擦除描述符（sema 驻留字符串）；代码生成必须用它实现接口。 */
+    const char *erased_desc;
     AstBlock body;
 } AstMethod;
 
