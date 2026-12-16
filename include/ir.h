@@ -392,11 +392,20 @@ typedef struct {
 } IrField;
 
 typedef struct {
+    char *name;
+    char *super_name; /* NULL 表示 java/lang/Object */
+    char **ifaces;    /* 直接父接口（类的 implements / 接口的 extends） */
+    int iface_count;
+    int is_interface;
+} IrTypeDecl;
+
+typedef struct {
     char *class_name;
     char *super_name; /* NULL 表示 java/lang/Object */
     char **ifaces;    /* 直接父接口（类的 implements / 接口的 extends） */
     int iface_count;
     const char *src_name;
+    const char *classpath; /* 借用编译器命令行 classpath，不随 IR 释放 */
     int is_public;    /* 顶层类型访问级别：public 或包可见 */
     int is_interface; /* 1=接口：ACC_INTERFACE | ACC_ABSTRACT，方法默认抽象 */
     int is_abstract;  /* 1=抽象类：ACC_ABSTRACT */
@@ -404,6 +413,8 @@ typedef struct {
     int field_count;
     IrMethod *methods;
     int method_count;
+    IrTypeDecl *type_decls; /* 同一源文件内全部类型，供 StackMap 层次合并 */
+    int type_decl_count;
 } IrProgram;
 
 IrExpr *ir_alloc_expr();

@@ -1782,6 +1782,34 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
     return 0;
 }
 
+static int lower_type_decls(const AstProgram *prog, IrProgram *out) {
+    if (!prog || prog->class_count <= 0) return 0;
+
+    out->type_decls = calloc((size_t)prog->class_count, sizeof(*out->type_decls));
+    if (!out->type_decls) return -1;
+    out->type_decl_count = prog->class_count;
+
+    for (int i = 0; i < prog->class_count; i++) {
+        const AstClass *src = &prog->classes[i];
+        IrTypeDecl *dst = &out->type_decls[i];
+        dst->name = dup_text(src->name);
+        dst->super_name = src->super_name ? dup_text(src->super_name) : NULL;
+        dst->is_interface = src->is_interface;
+        if (!dst->name || (src->super_name && !dst->super_name)) return -1;
+
+        if (src->iface_count > 0) {
+            dst->ifaces = calloc((size_t)src->iface_count, sizeof(*dst->ifaces));
+            if (!dst->ifaces) return -1;
+            for (int j = 0; j < src->iface_count; j++) {
+                dst->ifaces[j] = dup_text(src->ifaces[j]);
+                if (!dst->ifaces[j]) return -1;
+                dst->iface_count++;
+            }
+        }
+    }
+    return 0;
+}
+
 int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
     memset(out, 0, sizeof(*out));
     if (!ast) return -1;
@@ -1810,6 +1838,8 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
             out->iface_count++;
         }
     }
+
+    if (lower_type_decls(prog, out) != 0) return -1;
 
     if (ast->field_count > 0) {
         out->fields = calloc((size_t)ast->field_count, sizeof(IrField));

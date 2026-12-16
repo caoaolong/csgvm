@@ -113,7 +113,13 @@ static int vt_equal(VType a, VType b) {
     return 1;
 }
 
-static int vt_merge(VType *dst, VType src) {
+static const char *object_class_name(SmtCp *cp, VType t) {
+    if (!cp || t.tag != VT_OBJECT || t.cp_index == 0) return NULL;
+    uint16_t name_index = cp->get_a(cp, t.cp_index);
+    return cp->get_utf8(cp, name_index);
+}
+
+static int vt_merge(SmtCp *cp, VType *dst, VType src) {
     if (vt_equal(*dst, src)) return 0;
     /* TOP 与任意类型合并为 TOP（作用域结束后槽位在汇合点常见） */
     if (dst->tag == VT_TOP || src.tag == VT_TOP) {
@@ -128,7 +134,27 @@ static int vt_merge(VType *dst, VType src) {
         return 1;
     }
     if (src.tag == VT_NULL && dst->tag == VT_OBJECT) return 0;
-    /* 不同引用类型 / int vs ref：汇合点放宽为 TOP（try/catch 汇合常见） */
+
+    if (dst->tag == VT_OBJECT && src.tag == VT_OBJECT) {
+        const char *left = object_class_name(cp, *dst);
+        const char *right = object_class_name(cp, src);
+        char common[512];
+        const char *common_name = "java/lang/Object";
+
+        if (left && right && cp->common_reference &&
+            cp->common_reference(cp, left, right, common, sizeof(common)) == 0 &&
+            common[0]) {
+            common_name = common;
+        }
+
+        uint16_t common_cp = cp->ensure_class(cp, common_name);
+        if (common_cp == 0) return -1;
+        if (dst->cp_index == common_cp) return 0;
+        *dst = vt_obj(common_cp);
+        return 1;
+    }
+
+    /* 不同未初始化对象、int vs ref 等不可合并槽位放宽为 TOP。 */
     *dst = vt_top();
     return 1;
 }
@@ -242,16 +268,16 @@ static int frame_equal(const Frame *a, const Frame *b) {
     return 1;
 }
 
-static int frame_merge(Frame *dst, const Frame *src) {
+static int frame_merge(SmtCp *cp, Frame *dst, const Frame *src) {
     if (dst->sp != src->sp || dst->max_locals != src->max_locals) return -1;
     int changed = 0;
     for (int i = 0; i < dst->max_locals; i++) {
-        int r = vt_merge(&dst->locals[i], src->locals[i]);
+        int r = vt_merge(cp, &dst->locals[i], src->locals[i]);
         if (r < 0) return -1;
         if (r) changed = 1;
     }
     for (int i = 0; i < dst->sp; i++) {
-        int r = vt_merge(&dst->stack[i], src->stack[i]);
+        int r = vt_merge(cp, &dst->stack[i], src->stack[i]);
         if (r < 0) return -1;
         if (r) changed = 1;
     }
@@ -647,7 +673,8 @@ static int collect_targets(const uint8_t *code, uint32_t code_len, uint8_t *is_t
     return 0;
 }
 
-static int install_target(TargetFrame *tf, int *tf_count, uint32_t pc, const Frame *fr,
+static int install_target(SmtCp *cp, TargetFrame *tf, int *tf_count, uint32_t pc,
+                          const Frame *fr,
                           int *work_pcs, int *work_n, int work_cap) {
     for (int i = 0; i < *tf_count; i++) {
         if (tf[i].pc == pc) {
@@ -660,7 +687,7 @@ static int install_target(TargetFrame *tf, int *tf_count, uint32_t pc, const Fra
             if (frame_equal(&tf[i].frame, fr)) return 0;
             /* 尝试 merge；本子集冲突则失败 */
             Frame merged = tf[i].frame;
-            int r = frame_merge(&merged, fr);
+            int r = frame_merge(cp, &merged, fr);
             if (r < 0) {
                 fprintf(stderr, "csgc: stack map conflict at pc %u\n", pc);
                 return -1;
@@ -1367,7 +1394,7 @@ static int merge_exc_handlers(SmtCp *cp, uint32_t pc, const Frame *fr_before,
         Frame hf = *fr_before;
         hf.sp = 0;
         if (push(&hf, vt_obj(thr)) != 0) return -1;
-        if (install_target(tf, tf_count, exc_ranges[i].handler_pc, &hf,
+        if (install_target(cp, tf, tf_count, exc_ranges[i].handler_pc, &hf,
                            work_pcs, work_n, work_cap) != 0)
             return -1;
     }
@@ -1389,7 +1416,7 @@ static int process_block(SmtCp *cp, const uint8_t *code, uint32_t code_len,
                     fprintf(stderr, "csgc: stack map conflict at pc 0\n");
                     return -1;
                 }
-            } else if (install_target(tf, tf_count, pc, &fr, work_pcs, work_n, work_cap) != 0) {
+            } else if (install_target(cp, tf, tf_count, pc, &fr, work_pcs, work_n, work_cap) != 0) {
                 return -1;
             }
             return 0;
@@ -1417,7 +1444,7 @@ static int process_block(SmtCp *cp, const uint8_t *code, uint32_t code_len,
                     return -1;
                 }
             } else if (br_to < code_len) {
-                if (install_target(tf, tf_count, br_to, &fr, work_pcs, work_n, work_cap) != 0)
+                if (install_target(cp, tf, tf_count, br_to, &fr, work_pcs, work_n, work_cap) != 0)
                     return -1;
             } else {
                 return -1;
@@ -1428,7 +1455,7 @@ static int process_block(SmtCp *cp, const uint8_t *code, uint32_t code_len,
         pc += (uint32_t)len;
 
         if (pc < code_len && is_target[pc]) {
-            if (install_target(tf, tf_count, pc, &fr, work_pcs, work_n, work_cap) != 0)
+            if (install_target(cp, tf, tf_count, pc, &fr, work_pcs, work_n, work_cap) != 0)
                 return -1;
             return 0;
         }

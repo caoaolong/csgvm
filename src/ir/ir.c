@@ -193,10 +193,22 @@ void ir_free(IrProgram *program) {
         for (int i = 0; i < program->method_count; i++) free_method(&program->methods[i]);
         free(program->methods);
     }
+    if (program->type_decls) {
+        for (int i = 0; i < program->type_decl_count; i++) {
+            free(program->type_decls[i].name);
+            free(program->type_decls[i].super_name);
+            for (int j = 0; j < program->type_decls[i].iface_count; j++)
+                free(program->type_decls[i].ifaces[j]);
+            free(program->type_decls[i].ifaces);
+        }
+        free(program->type_decls);
+    }
     free(program->class_name);
     free(program->super_name);
     for (int i = 0; i < program->iface_count; i++) free(program->ifaces[i]);
     free(program->ifaces);
+    program->type_decls = NULL;
+    program->type_decl_count = 0;
     program->class_name = NULL;
     program->super_name = NULL;
     program->methods = NULL;

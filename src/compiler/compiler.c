@@ -179,6 +179,7 @@ int compile_source_to_class(const char *src_path, const char *out_path,
             ir_free(&program);
             break;
         }
+        program.classpath = classpath;
 
         char path_buf[512];
         const char *path = path_buf;

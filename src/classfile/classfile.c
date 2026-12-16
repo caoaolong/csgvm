@@ -1,6 +1,7 @@
 #include "classfile.h"
 #include "codegen.h"
 #include "codegen.h"
+#include "loader.h"
 #include "stackmap.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -222,7 +223,173 @@ static void emit_method_no_code(Buffer *b, uint16_t access, uint16_t name,
 typedef struct {
     CpItem *cp;
     int *n;
+    const IrProgram *program;
+    ClassLoader *loader;
 } SmtCpUser;
+
+#define SMT_HIER_MAX_IFACES 64
+#define SMT_HIER_DEPTH_MAX 32
+
+typedef struct {
+    const char *super_name;
+    const char *iface_names[SMT_HIER_MAX_IFACES];
+    int iface_count;
+    int is_interface;
+    int found;
+} TypeHierarchy;
+
+static const IrTypeDecl *local_type_decl(const IrProgram *p, const char *name) {
+    if (!p || !name) return NULL;
+    for (int i = 0; i < p->type_decl_count; i++) {
+        if (p->type_decls[i].name && strcmp(p->type_decls[i].name, name) == 0)
+            return &p->type_decls[i];
+    }
+    return NULL;
+}
+
+static const char *class_cp_name(const ClassFile *cf, uint16_t class_index) {
+    if (!cf || class_index == 0 || class_index >= cf->cp_count) return NULL;
+    const CpEntry *e = &cf->cp[class_index];
+    if (e->tag != 7) return NULL;
+    return cf_utf8(cf, e->u.class_ref.name_index);
+}
+
+static int type_hierarchy_get(const IrProgram *p, ClassLoader *loader,
+                              const char *name, TypeHierarchy *h) {
+    memset(h, 0, sizeof(*h));
+    if (!name || name[0] == '[' || strcmp(name, "java/lang/Object") == 0) {
+        h->found = 1;
+        h->super_name = NULL;
+        return 0;
+    }
+
+    const IrTypeDecl *local = local_type_decl(p, name);
+    if (local) {
+        h->found = 1;
+        h->is_interface = local->is_interface;
+        h->super_name = local->super_name ? local->super_name : "java/lang/Object";
+        for (int i = 0; i < local->iface_count && i < SMT_HIER_MAX_IFACES; i++)
+            h->iface_names[h->iface_count++] = local->ifaces[i];
+        return 0;
+    }
+
+    if (!loader) return -1;
+    LoadedClass *lc = cl_load(loader, name);
+    if (!lc) return -1;
+
+    h->found = 1;
+    h->is_interface = (lc->cf.access_flags & ACC_INTERFACE) != 0;
+    h->super_name = class_cp_name(&lc->cf, lc->cf.super_class);
+    if (!h->super_name && strcmp(name, "java/lang/Object") != 0)
+        h->super_name = "java/lang/Object";
+    for (uint16_t i = 0; i < lc->cf.interfaces_count &&
+                        h->iface_count < SMT_HIER_MAX_IFACES; i++) {
+        const char *iname = class_cp_name(&lc->cf, lc->cf.interfaces[i]);
+        if (iname) h->iface_names[h->iface_count++] = iname;
+    }
+    return 0;
+}
+
+static int type_is_subtype(const IrProgram *p, ClassLoader *loader,
+                           const char *src, const char *dst, int depth) {
+    if (!src || !dst || depth > SMT_HIER_DEPTH_MAX) return 0;
+    if (strcmp(src, dst) == 0) return 1;
+    if (strcmp(dst, "java/lang/Object") == 0 && src[0] != '[') return 1;
+
+    TypeHierarchy h;
+    if (type_hierarchy_get(p, loader, src, &h) != 0 || !h.found) return 0;
+    if (h.super_name &&
+        type_is_subtype(p, loader, h.super_name, dst, depth + 1))
+        return 1;
+    for (int i = 0; i < h.iface_count; i++) {
+        if (type_is_subtype(p, loader, h.iface_names[i], dst, depth + 1))
+            return 1;
+    }
+    return 0;
+}
+
+static int type_collect_interfaces(const IrProgram *p, ClassLoader *loader,
+                                   const char *name,
+                                   const char **names, int *count, int cap,
+                                   int depth) {
+    if (!name || depth > SMT_HIER_DEPTH_MAX || *count >= cap) return 0;
+    if (name[0] == '[' || strcmp(name, "java/lang/Object") == 0) return 0;
+
+    for (int i = 0; i < *count; i++) {
+        if (strcmp(names[i], name) == 0) return 0;
+    }
+
+    TypeHierarchy h;
+    if (type_hierarchy_get(p, loader, name, &h) != 0) return 0;
+
+    if (h.is_interface && *count < cap) names[(*count)++] = name;
+    for (int i = 0; i < h.iface_count; i++)
+        type_collect_interfaces(p, loader, h.iface_names[i], names, count, cap,
+                                depth + 1);
+    if (h.super_name)
+        type_collect_interfaces(p, loader, h.super_name, names, count, cap,
+                                depth + 1);
+    return 0;
+}
+
+static int type_common_reference(const IrProgram *p, ClassLoader *loader,
+                                const char *left, const char *right,
+                                char *out, size_t out_cap) {
+    if (!left || !right || !out || out_cap == 0) return -1;
+
+    if (left[0] == '[' || right[0] == '[') {
+        snprintf(out, out_cap, "java/lang/Object");
+        return 0;
+    }
+    if (type_is_subtype(p, loader, left, right, 0)) {
+        snprintf(out, out_cap, "%s", right);
+        return 0;
+    }
+    if (type_is_subtype(p, loader, right, left, 0)) {
+        snprintf(out, out_cap, "%s", left);
+        return 0;
+    }
+
+    TypeHierarchy hl, hr;
+    int left_is_class =
+        type_hierarchy_get(p, loader, left, &hl) == 0 && hl.found &&
+        !hl.is_interface;
+    int right_is_class =
+        type_hierarchy_get(p, loader, right, &hr) == 0 && hr.found &&
+        !hr.is_interface;
+
+    if (left_is_class && right_is_class) {
+        const char *cur = left;
+        int depth = 0;
+        while (cur && depth++ <= SMT_HIER_DEPTH_MAX) {
+            if (strcmp(cur, "java/lang/Object") != 0 &&
+                type_is_subtype(p, loader, right, cur, 0)) {
+                snprintf(out, out_cap, "%s", cur);
+                return 0;
+            }
+            TypeHierarchy hc;
+            if (type_hierarchy_get(p, loader, cur, &hc) != 0 || !hc.super_name)
+                break;
+            cur = hc.super_name;
+        }
+    }
+
+    /* 两个类仅共享 Object 时，若它们实现同一接口，可把验证帧收窄到该接口；
+       这仍是两侧共同的引用超类型，JVM 验证器接受接口 Object_variable_info。 */
+    const char *interfaces[SMT_HIER_MAX_IFACES];
+    int count = 0;
+    type_collect_interfaces(p, loader, left, interfaces, &count,
+                            SMT_HIER_MAX_IFACES, 0);
+    for (int i = 0; i < count; i++) {
+        if (type_is_subtype(p, loader, right, interfaces[i], 0)) {
+            snprintf(out, out_cap, "%s", interfaces[i]);
+            return 0;
+        }
+    }
+
+    snprintf(out, out_cap, "java/lang/Object");
+    return 0;
+}
 
 static uint8_t smt_get_tag(SmtCp *cp, uint16_t index) {
     SmtCpUser *u = cp->userdata;
@@ -253,6 +420,14 @@ static uint16_t smt_ensure_class(SmtCp *cp, const char *binary_name) {
     SmtCpUser *u = cp->userdata;
     if (!u || !binary_name) return 0;
     return cp_class(u->cp, u->n, binary_name);
+}
+
+static int smt_common_reference(SmtCp *cp, const char *left, const char *right,
+                               char *out, size_t out_cap) {
+    SmtCpUser *u = cp->userdata;
+    if (!u) return -1;
+    return type_common_reference(u->program, u->loader, left, right,
+                                 out, out_cap);
 }
 
 static uint16_t cp_long(CpItem *cp, int *n, int64_t v) {
@@ -1006,9 +1181,13 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     }
 
     /* 字节码生成完毕后计算 StackMapTable（可能向常量池追加 Class） */
+    ClassLoader *type_loader = p->classpath && p->classpath[0]
+        ? cl_create(p->classpath) : cl_create(NULL);
     SmtCpUser smt_user;
     smt_user.cp = cp;
     smt_user.n = &n;
+    smt_user.program = p;
+    smt_user.loader = type_loader;
     SmtCp smt_cp;
     smt_cp.userdata = &smt_user;
     smt_cp.get_tag = smt_get_tag;
@@ -1016,6 +1195,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     smt_cp.get_b = smt_get_b;
     smt_cp.get_utf8 = smt_get_utf8;
     smt_cp.ensure_class = smt_ensure_class;
+    smt_cp.common_reference = smt_common_reference;
     smt_cp.this_class = p->class_name;
 
     for (int i = 0; i < p->method_count; i++) {
@@ -1042,6 +1222,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                 for (int j = 1; j < n; j++) free(cp[j].text);
                 free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
                 free(smts); free(smt_lens);
+                cl_free(type_loader);
                 return -1;
             }
             int at = 0;
@@ -1085,6 +1266,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             for (int j = 1; j < n; j++) free(cp[j].text);
             free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
             free(smts); free(smt_lens);
+            cl_free(type_loader);
             return -1;
         }
         free(entry);
@@ -1105,6 +1287,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             for (int i = 1; i < n; i++) free(cp[i].text);
             free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
             free(smts); free(smt_lens);
+            cl_free(type_loader);
             return -1;
         }
         for (int i = 0; i < p->field_count; i++) {
@@ -1259,6 +1442,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
     free(smts); free(smt_lens); free(method_exc); free(method_exc_n);
     for (int i = 1; i < n; i++) free(cp[i].text);
+    cl_free(type_loader);
     (void)code_attr;
     return 0;
 }

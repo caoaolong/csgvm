@@ -2,6 +2,7 @@
 #define STACKMAP_H
 
 #include "ir.h"
+#include <stddef.h>
 #include <stdint.h>
 
 /* 常量池只读视图 + 按需确保 Class 项（写出 Object 验证类型时需要） */
@@ -14,6 +15,10 @@ struct SmtCp {
     uint16_t (*get_b)(SmtCp *cp, uint16_t index);
     const char *(*get_utf8)(SmtCp *cp, uint16_t index);
     uint16_t (*ensure_class)(SmtCp *cp, const char *binary_name);
+    /* 计算两个已初始化引用验证类型的公共类/接口名；无法精确计算时可写 java/lang/Object。
+       返回 0 成功，-1 表示无层次信息，由合并器使用保守 Object。 */
+    int (*common_reference)(SmtCp *cp, const char *left, const char *right,
+                           char *out, size_t out_cap);
 };
 
 /* 异常表项：用于把受保护区间的局部变量状态合并进 handler 帧（synchronized/finally 需要）。
