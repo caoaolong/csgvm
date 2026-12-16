@@ -82,6 +82,10 @@ int cl_is_bootstrap_whitelist(const char *binary_name);
 int cl_find_class_file(const char *classpath, const char *binary_name,
                        char *path_buf, size_t path_cap);
 
+/* 在 classpath 上查找包目录（binary_name 形如 java/io）；目录存在返回 0。 */
+int cl_find_package_dir(const char *classpath, const char *binary_name,
+                        char *path_buf, size_t path_cap);
+
 /* 运行时合成类（lambda 代理）：ClassFile 所有权转移给 LoadedClass。 */
 LoadedClass *cl_define_synthetic(ClassLoader *cl, ClassFile *cf, const char *name);
 

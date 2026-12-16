@@ -455,9 +455,20 @@ typedef struct {
     int method_count;
 } AstClass;
 
+/* import 声明（JLS 7.5）：保留源码写法（点分名）。
+   is_wildcard=0：单类型导入 a.b.C；is_wildcard=1：按需导入 a.b.*。 */
+typedef struct {
+    char *name;          /* 点分名：a.b.C 或 a.b（不含末尾 .* ） */
+    int is_wildcard;
+    int line;
+    int col;
+} AstImport;
+
 typedef struct {
     const char *src_name;
     char *pkg;            /* 包名（二进制形式 a/b）；NULL 表示默认包 */
+    AstImport *imports;
+    int import_count;
     AstClass *classes;
     int class_count;
 } AstProgram;

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #ifdef _WIN32
 #define PATH_SEP '\\'
@@ -370,6 +371,31 @@ int cl_find_class_file(const char *classpath, const char *binary_name,
     free(tmp->classes);
     free_roots(tmp);
     free(tmp);
+    return found;
+}
+
+/* 在 classpath 上查找包目录（import a.b.* 的包存在性检查）。 */
+int cl_find_package_dir(const char *classpath, const char *binary_name,
+                        char *path_buf, size_t path_cap) {
+    if (!binary_name || !path_buf || path_cap == 0) return -1;
+    ClassLoader *tmp = cl_alloc_empty();
+    if (!tmp) return -1;
+    int found = -1;
+    if (parse_roots(tmp, classpath) == 0) {
+        for (int i = 0; i < tmp->root_count && found != 0; i++) {
+            size_t need = strlen(tmp->roots[i]) + 1 + strlen(binary_name) + 1;
+            if (need > path_cap) continue;
+            snprintf(path_buf, path_cap, "%s%c", tmp->roots[i], PATH_SEP);
+            size_t at = strlen(path_buf);
+            for (const char *q = binary_name; *q; q++) {
+                path_buf[at++] = (*q == '/') ? PATH_SEP : *q;
+            }
+            path_buf[at] = 0;
+            struct stat st;
+            if (stat(path_buf, &st) == 0 && S_ISDIR(st.st_mode)) found = 0;
+        }
+    }
+    cl_free(tmp);
     return found;
 }
 

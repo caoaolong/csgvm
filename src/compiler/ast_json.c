@@ -473,6 +473,17 @@ char *ast_to_json(const AstProgram *program) {
     cJSON *root = cJSON_CreateObject();
     if (!root) return NULL;
     cJSON_AddStringToObject(root, "src_name", safe(program->src_name));
+    if (program->pkg) cJSON_AddStringToObject(root, "pkg", program->pkg);
+    cJSON *imports = cJSON_CreateArray();
+    for (int i = 0; i < program->import_count && program->imports; i++) {
+        cJSON *io = cJSON_CreateObject();
+        cJSON_AddStringToObject(io, "name", safe(program->imports[i].name));
+        cJSON_AddBoolToObject(io, "is_wildcard", program->imports[i].is_wildcard ? 1 : 0);
+        cJSON_AddNumberToObject(io, "line", program->imports[i].line);
+        cJSON_AddNumberToObject(io, "col", program->imports[i].col);
+        push_item(imports, io);
+    }
+    cJSON_AddItemToObject(root, "imports", imports);
     cJSON_AddNumberToObject(root, "class_count", program->class_count);
     cJSON *classes = cJSON_CreateArray();
     for (int i = 0; i < program->class_count && program->classes; i++) {

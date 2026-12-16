@@ -37,7 +37,7 @@ vm->destroy(vm);
 | **Lambda 捕获** | 捕获值在创建时按值复制；捕获的局部须 **effectively final**（含方法引用接收者） | 与 JLS 15.27.2 对齐 | `lambda_efinal_bad` |
 | **函数式接口** | 只支持**本编译单元**声明的接口，取唯一的抽象方法；不支持 JDK 的 `Runnable`/`Comparator` 等引导类接口 | 任意 `@FunctionalInterface` 与泛型 SAM | 教学简化；见 `lambda_*` 用例 |
 | **Lambda 引导** | 只实现 `LambdaMetafactory.metafactory`；不实现 `altMetafactory`、桥方法、marker、序列化 | 完整 `altMetafactory` 语义 | 教学子集 |
-| **包与名称解析** | 支持 `package a.b;`；简单类名按「本单元声明 → 同包 → 隐式 `java.lang` → 默认包」解析。**不支持** `import`、嵌套类、跨包同名类 | 完整 JLS 6.5.5（含单类型导入、按需导入、嵌套类） | `pkg_basic` |
+| **包与名称解析** | 支持 `package a.b;` 与 `import`（单类型导入 `import a.b.C;`、按需导入 `import a.b.*;`）；简单类名按「本单元声明 → 单类型导入 → 同包 → 按需导入（含隐式 `java.lang`）→ 默认包」解析，import 找不到类/包、重复冲突、与单元声明冲突、多按需导入歧义均编译报错。**不支持** `import static`、嵌套类（含嵌套类导入） | 完整 JLS 6.5.5 / 7.5（含 `import static`、嵌套类） | `pkg_basic`、`import_single`、`import_ondemand`、`import_duplicate`、`import_unknown_class`、`import_unknown_pkg`、`import_conflict_unit`、`import_static_bad`、`import_syntax_bad`、`import_late_bad` |
 | **异常层次宿主** | `java.lang.*` 异常层次是真正的 Bootstrap 类（二进制名 `java/lang/X`，源码在 `rt/java/lang/`）；`AssertionError` 仍挂 `RuntimeException` | `java.lang` 由 JDK 提供 | `pkg_basic` / smoke `TryCatch` |
 | **native 方法** | 接受 `native` 修饰符：csgc 置 `ACC_NATIVE`、不写 Code；csgv 用内部注册表按 `(类, 方法名, 描述符)` 查实现，查不到即报错。**无 JNI**：没有 `System.loadLibrary`、没有 `RegisterNatives`，也不链外部库 | JNI 与 `java.lang.reflect` 的 `native` 全套 | smoke `native`（两轨形态一致） |
 | **`System` / `PrintStream`** | `java.lang.System`（`out`/`err` 静态字段）与 `java.io.PrintStream`（`fd` + `print`/`println` 的 native 方法）都是 Bootstrap 里的真类文件；`System.out` 因此是普通 `getstatic`，打印是普通 `invokevirtual` | JDK 里的同类是 `final` 类 + `FilterOutputStream` 继承链 + `Charset` 编码 | smoke `NativePrint`（stdout/stderr 两轨同源） |
@@ -186,6 +186,7 @@ flowchart TB
 | **S3f-incdec** | `++/--` 前缀后缀、字段/数组左值、类型截断、StackMap 与双轨回归 | **已完成** |
 | **S3g-const-var** | final 局部与 static final 整数/`long`/`boolean` 字段常量求值、窄化赋值、switch 常量标签和双轨回归 | **已完成**；`String`/浮点常量与 long/enum/String switch 待后续 |
 | **S3h-string-api** | `substring`、`indexOf`、`concat` 与对应异常语义 | **已完成**；构造器、`valueOf`、`intern`、正则与 `StringBuilder` 待后续 |
+| **S4a-import** | `import` 解析（单类型 + 按需导入）、导入表与名称解析、合法性诊断与回归 | **已完成**；`import static` 与嵌套类导入待后续 |
 | **M5** | 选修：generics 擦除 / record / GC 或验证器 | 待定 |
 
 **硬原则**

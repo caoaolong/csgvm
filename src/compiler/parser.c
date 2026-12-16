@@ -41,11 +41,21 @@ static char *parse_qualified_name(Parser *ps);
 static int qualified_call_ahead(Parser *ps);
 static void parse_for(Parser *ps, AstStmt *out);
 
-/* instanceof / 强转右侧的类型名：本单元类 + String + Object */
+/* instanceof / 强转右侧的类型名：本单元类、String/Object、单类型 import 的简单名 */
 static int parser_is_type_name(const Parser *ps, const char *name) {
     if (!name) return 0;
     if (strcmp(name, "String") == 0 || strcmp(name, "Object") == 0) return 1;
-    return ast_find_class(ps->p, name) != NULL;
+    if (ast_find_class(ps->p, name) != NULL) return 1;
+    for (int i = 0; i < ps->p->import_count; i++) {
+        const AstImport *im = &ps->p->imports[i];
+        if (!im->name) continue;
+        /* 按需导入的候选简单名在 parser 阶段无法枚举，先放行，由 names 阶段解析 */
+        if (im->is_wildcard) return 1;
+        const char *dot = strrchr(im->name, '.');
+        const char *simple = dot ? dot + 1 : im->name;
+        if (strcmp(simple, name) == 0) return 1;
+    }
+    return 0;
 }
 
 static int tok_is(const Parser *ps, int i, const char *s) {
@@ -2419,6 +2429,19 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
             *out = ast_ty_object(q);
             return 1;
         }
+        /* 单类型 import 引入的简单类名（点分全限定名与按需导入在 names 阶段解析） */
+        if (parser_is_type_name(ps, ps->t[ps->pos].text)) {
+            char *q = dup_text(ps->t[ps->pos].text);
+            if (!q) return 0;
+            ps->pos++;
+            if (accept(ps, "[")) {
+                int ok = finish_ref_array_dims(ps, out, q);
+                free(q);
+                return ok;
+            }
+            *out = ast_ty_object(q);
+            return 1;
+        }
     }
     return 0;
 }
@@ -2961,6 +2984,7 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
     ps.failed = 0;
 
     /* package 声明（JLS 7.3）：只能在编译单元最前面，形如 package a.b.c; */
+    int h = 0;   /* 头部（package / import）之后第一个 token 的下标 */
     if (n > 1 && t[0].kind == TK_IDENT && strcmp(t[0].text, "package") == 0) {
         int i = 1;
         char buf[256];
@@ -2993,13 +3017,95 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
             fail_at(&ps, t[0].line, t[0].col, "out of memory");
             return -1;
         }
+        h = i + 1;
+    }
+
+    /* import 声明（JLS 7.5）：位于 package 之后、类型声明之前。
+       单类型导入 `import a.b.C;` 与按需导入 `import a.b.*;`；
+       源码形态的点分名原样存入 AST，名称解析阶段再归一成二进制名。 */
+    while (h < n && t[h].kind == TK_IDENT && strcmp(t[h].text, "import") == 0) {
+        const Token *imp = &t[h];
+        ps.pos = h + 1;
+        if (cur_is(&ps, "static")) {
+            fail_at(&ps, imp->line, imp->col, "static import is not supported");
+            return -1;
+        }
+        char name[512];
+        size_t at = 0;
+        name[0] = 0;
+        int is_wildcard = 0;
+        for (;;) {
+            if (ps.pos >= ps.n || ps.t[ps.pos].kind != TK_IDENT) {
+                fail_at(&ps, imp->line, imp->col,
+                        "expected identifier in import declaration");
+                return -1;
+            }
+            const char *seg = ps.t[ps.pos].text;
+            size_t len = strlen(seg);
+            if (at + len + 2 >= sizeof(name)) {
+                fail_at(&ps, ps.t[ps.pos].line, ps.t[ps.pos].col,
+                        "import name too long");
+                return -1;
+            }
+            if (at > 0) name[at++] = '.';
+            memcpy(name + at, seg, len);
+            at += len;
+            name[at] = 0;
+            ps.pos++;
+            if (!accept(&ps, ".")) break;
+            if (accept(&ps, "*")) {
+                is_wildcard = 1;
+                break;
+            }
+        }
+        if (!accept(&ps, ";")) {
+            fail_at(&ps, imp->line, imp->col,
+                    "expected ';' after import declaration");
+            return -1;
+        }
+        AstImport *arr = realloc(p->imports,
+                                 (size_t)(p->import_count + 1) * sizeof(*arr));
+        if (!arr) {
+            fail_at(&ps, imp->line, imp->col, "out of memory");
+            return -1;
+        }
+        p->imports = arr;
+        AstImport *im = &p->imports[p->import_count];
+        memset(im, 0, sizeof(*im));
+        im->name = dup_text(name);
+        if (!im->name) {
+            fail_at(&ps, imp->line, imp->col, "out of memory");
+            return -1;
+        }
+        im->is_wildcard = is_wildcard;
+        im->line = imp->line;
+        im->col = imp->col;
+        p->import_count++;
+        h = ps.pos;
+    }
+
+    /* import 只能出现在类型声明之前：顶层再出现 import 就是语法错误 */
+    {
+        int depth = 0;
+        for (int k = h; k < n; k++) {
+            if (t[k].kind == TK_LITERAL || t[k].kind == TK_EOF) continue;
+            if (strcmp(t[k].text, "{") == 0) depth++;
+            else if (strcmp(t[k].text, "}") == 0) {
+                if (depth > 0) depth--;
+            } else if (depth == 0 && t[k].kind == TK_IDENT &&
+                       strcmp(t[k].text, "import") == 0) {
+                fail_at(&ps, t[k].line, t[k].col,
+                        "import declaration must appear before type declarations");
+                return -1;
+            }
+        }
     }
 
     /* 第 0 遍：先收集所有顶层类型声明（类与接口），使类型、extends 与
        implements 都支持前向引用（javac 的做法是先建符号表再解析成员） */
     int *braces = NULL;
     int brace_cap = 0;
-    for (int i = 0; i + 1 < n && !ps.failed; i++) {
+    for (int i = h; i + 1 < n && !ps.failed; i++) {
         if (t[i].kind == TK_LITERAL || t[i].kind == TK_EOF) continue;
         int is_iface = strcmp(t[i].text, "interface") == 0;
         int is_enum = strcmp(t[i].text, "enum") == 0;

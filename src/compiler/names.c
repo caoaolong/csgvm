@@ -1,8 +1,19 @@
 #include "names.h"
 #include "loader.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+typedef struct {
+    char *bin;               /* 二进制名：a/b/C */
+    const AstImport *decl;   /* 对应 import 声明（诊断定位） */
+} SingleImport;
+
+typedef struct {
+    char *bin;               /* 包二进制名：a/b */
+    const AstImport *decl;
+} OndemandImport;
 
 typedef struct {
     AstProgram *prog;
@@ -11,6 +22,11 @@ typedef struct {
     char boot[512];        /* 引导类根：CSG_BOOTSTRAP，回退 build/rt/bootstrap */
     char **decl;           /* 本单元声明的简单类名 */
     int decl_count;
+    SingleImport *singles;
+    int single_count;
+    OndemandImport *ondemands;
+    int ondemand_count;
+    int failed;
 } Names;
 
 static char *dup_text(const char *s) {
@@ -56,20 +72,202 @@ static char *with_pkg(const Names *n, const char *name) {
     return dup_text(buf);
 }
 
-/* 简单名 → 二进制名；命中返回新分配的字符串，未命中返回 NULL（保留原名）。 */
+static void names_error(const Names *n, int line, int col, const char *fmt, ...) {
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "%s:%d:%d: error: %s\n",
+            n->prog && n->prog->src_name ? n->prog->src_name : "<input>",
+            line, col, msg);
+}
+
+/* import 的简单名：取点分名的最后一段 */
+static const char *import_simple(const AstImport *im) {
+    const char *dot = im && im->name ? strrchr(im->name, '.') : NULL;
+    if (!im || !im->name) return "";
+    return dot ? dot + 1 : im->name;
+}
+
+/* 点分名 → 内部二进制名（a.b.C → a/b/C；a.b → a/b） */
+static char *dotted_to_binary(const char *s) {
+    size_t len = strlen(s);
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
+    for (size_t i = 0; i <= len; i++) out[i] = (s[i] == '.') ? '/' : s[i];
+    return out;
+}
+
+static void free_import_tables(Names *n) {
+    for (int i = 0; i < n->single_count; i++) free(n->singles[i].bin);
+    free(n->singles);
+    n->singles = NULL;
+    n->single_count = 0;
+    for (int i = 0; i < n->ondemand_count; i++) free(n->ondemands[i].bin);
+    free(n->ondemands);
+    n->ondemands = NULL;
+    n->ondemand_count = 0;
+}
+
+/* 校验 import 声明并建立单类型导入表 / 按需导入表（JLS 7.5）。 */
+static int build_import_tables(Names *n, const AstProgram *program) {
+    int count = program->import_count;
+    if (count <= 0) return 0;
+    n->singles = calloc((size_t)count, sizeof(*n->singles));
+    n->ondemands = calloc((size_t)count, sizeof(*n->ondemands));
+    if (!n->singles || !n->ondemands) {
+        names_error(n, 1, 1, "out of memory");
+        n->failed = 1;
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        const AstImport *im = &program->imports[i];
+        char *bin = dotted_to_binary(im->name ? im->name : "");
+        if (!bin) {
+            names_error(n, im->line, im->col, "out of memory");
+            n->failed = 1;
+            return -1;
+        }
+        if (im->is_wildcard) {
+            char dir[1024];
+            if (cl_find_package_dir(n->boot, bin, dir, sizeof(dir)) != 0 &&
+                cl_find_package_dir(n->cp, bin, dir, sizeof(dir)) != 0) {
+                names_error(n, im->line, im->col, "package %s does not exist",
+                            im->name ? im->name : "");
+                free(bin);
+                n->failed = 1;
+                return -1;
+            }
+            int dup = 0;
+            for (int k = 0; k < n->ondemand_count; k++) {
+                if (strcmp(n->ondemands[k].bin, bin) == 0) { dup = 1; break; }
+            }
+            if (dup) {
+                free(bin);
+                continue;
+            }
+            n->ondemands[n->ondemand_count].bin = bin;
+            n->ondemands[n->ondemand_count].decl = im;
+            n->ondemand_count++;
+            continue;
+        }
+        const char *simple = import_simple(im);
+        if (!simple[0] || strchr(im->name, '.') == NULL) {
+            /* 单类型导入必须是 CanonicalName 形式（至少包名 + 类名） */
+            names_error(n, im->line, im->col, "invalid single-type import %s",
+                        im->name ? im->name : "");
+            free(bin);
+            n->failed = 1;
+            return -1;
+        }
+        if (is_declared(n, simple)) {
+            names_error(n, im->line, im->col,
+                        "%s is already defined in this compilation unit", simple);
+            free(bin);
+            n->failed = 1;
+            return -1;
+        }
+        if (!file_exists(n->boot, bin) && !file_exists(n->cp, bin)) {
+            names_error(n, im->line, im->col, "cannot find class %s",
+                        im->name ? im->name : "");
+            free(bin);
+            n->failed = 1;
+            return -1;
+        }
+        int dup = -1;
+        for (int k = 0; k < n->single_count; k++) {
+            if (strcmp(import_simple(n->singles[k].decl), simple) == 0) {
+                dup = k;
+                break;
+            }
+        }
+        if (dup >= 0) {
+            if (strcmp(n->singles[dup].bin, bin) == 0) {
+                /* JLS 7.5.1：同一类型的重复单类型导入合法 */
+                free(bin);
+                continue;
+            }
+            names_error(n, im->line, im->col,
+                        "a type with the same simple name '%s' is already imported",
+                        simple);
+            free(bin);
+            n->failed = 1;
+            return -1;
+        }
+        n->singles[n->single_count].bin = bin;
+        n->singles[n->single_count].decl = im;
+        n->single_count++;
+    }
+    return 0;
+}
+
+/* 简单名 → 二进制名；命中返回新分配的字符串，未命中返回 NULL（保留原名）。
+   JLS 6.5.5.1 的教学子集顺序：
+   本单元声明 → 单类型导入 → 同包 → 按需导入（含隐式 java.lang）→ 默认包。 */
 static char *resolve_simple(Names *n, const char *name) {
+    if (n->failed) return NULL;
     if (!name || !name[0]) return NULL;
     if (has_slash(name)) return NULL;         /* 已是二进制名 */
     if (name[0] == '[') return NULL;           /* 数组描述符，另由 resolve_desc 处理 */
+
     if (is_declared(n, name)) return with_pkg(n, name);
+
+    /* 1) 单类型导入：直接给出二进制名 */
+    for (int i = 0; i < n->single_count; i++) {
+        if (strcmp(import_simple(n->singles[i].decl), name) == 0)
+            return dup_text(n->singles[i].bin);
+    }
+
+    /* 2) 同包（命名包中查找 classpath 上的 <pkg>/Name.class） */
     if (n->pkg && n->pkg[0]) {
         char buf[512];
         snprintf(buf, sizeof(buf), "%s/%s", n->pkg, name);
         if (file_exists(n->cp, buf)) return dup_text(buf);
     }
-    char jl[512];
-    snprintf(jl, sizeof(jl), "java/lang/%s", name);
-    if (file_exists(n->boot, jl) || file_exists(n->cp, jl)) return dup_text(jl);
+
+    /* 3) 按需导入 + 隐式 java.lang（两者同属 on-demand 导入，按 JLS 冲突即歧义） */
+    char *hit = NULL;
+    const AstImport *hit_decl = NULL;
+    for (int i = 0; i < n->ondemand_count; i++) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%s/%s", n->ondemands[i].bin, name);
+        if (!file_exists(n->boot, buf) && !file_exists(n->cp, buf)) continue;
+        if (!hit) {
+            hit = dup_text(buf);
+            hit_decl = n->ondemands[i].decl;
+        } else if (strcmp(hit, buf) != 0) {
+            names_error(n, hit_decl ? hit_decl->line : 1,
+                        hit_decl ? hit_decl->col : 1,
+                        "reference to %s is ambiguous", name);
+            free(hit);
+            n->failed = 1;
+            return NULL;
+        }
+    }
+    int explicit_java_lang = 0;
+    for (int i = 0; i < n->ondemand_count; i++) {
+        if (strcmp(n->ondemands[i].bin, "java/lang") == 0) explicit_java_lang = 1;
+    }
+    if (!explicit_java_lang) {
+        char jl[512];
+        snprintf(jl, sizeof(jl), "java/lang/%s", name);
+        if (file_exists(n->boot, jl) || file_exists(n->cp, jl)) {
+            if (!hit) {
+                hit = dup_text(jl);
+            } else if (strcmp(hit, jl) != 0) {
+                names_error(n, hit_decl ? hit_decl->line : 1,
+                            hit_decl ? hit_decl->col : 1,
+                            "reference to %s is ambiguous", name);
+                free(hit);
+                n->failed = 1;
+                return NULL;
+            }
+        }
+    }
+    if (hit) return hit;
+
+    /* 4) 默认包（兼容未命名的既有用例） */
     if (file_exists(n->cp, name)) return dup_text(name);
     return NULL;
 }
@@ -106,10 +304,10 @@ static char *resolve_desc(Names *n, const char *s) {
 }
 
 static char *resolve_any(Names *n, const char *name) {
+    if (n->failed) return NULL;
     if (!name || !name[0]) return NULL;
     if (name[0] == '[') return resolve_desc(n, name);
-    /* 点分全限定名（`java.io.PrintStream`）：直接归一成二进制名再探测。
-       rt 下的类没有 import，只能用全名引用彼此。 */
+    /* 点分全限定名（`java.io.PrintStream`）：直接归一成二进制名再探测。 */
     if (strchr(name, '.')) {
         char buf[512];
         size_t k = 0;
@@ -315,19 +513,27 @@ int resolve_unit_names(AstProgram *program, const char *classpath) {
         }
     }
 
+    if (build_import_tables(&n, program) != 0 || n.failed) {
+        for (int k = 0; k < n.decl_count; k++) free(n.decl[k]);
+        free(n.decl);
+        free_import_tables(&n);
+        return -1;
+    }
+
     /* 先解析所有引用，最后再改类声明的名字：AstTypeRef.cls 常直接借用
        AstClass.name（parser 里 ast_ty_object(cl->name)），引用没换完就改名字
        会让这些借用变成悬垂指针。 */
-    for (int i = 0; i < program->class_count; i++) {
+    for (int i = 0; i < program->class_count && !n.failed; i++) {
         walk_class(&n, &program->classes[i]);
     }
-    for (int i = 0; i < program->class_count; i++) {
+    for (int i = 0; i < program->class_count && !n.failed; i++) {
         AstClass *cl = &program->classes[i];
         if (cl->name && !has_slash(cl->name)) {
             char *bin = with_pkg(&n, cl->name);
             if (!bin) {
                 for (int k = 0; k < n.decl_count; k++) free(n.decl[k]);
                 free(n.decl);
+                free_import_tables(&n);
                 return -1;
             }
             replace_name(&n, &cl->name, bin);
@@ -335,5 +541,6 @@ int resolve_unit_names(AstProgram *program, const char *classpath) {
     }
     for (int i = 0; i < n.decl_count; i++) free(n.decl[i]);
     free(n.decl);
-    return 0;
+    free_import_tables(&n);
+    return n.failed ? -1 : 0;
 }
