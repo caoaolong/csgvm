@@ -369,14 +369,16 @@ Vault.java:4: error: reveal() has private access in Vault
 
 编译单元可以写 `package a.b;` 与 `import` 声明：`parser` 把 `package` 点分名归一成二进制前缀（`a/b`）存进 `AstProgram.pkg`，把每条 `import` 以源码点分名存进 `AstProgram.imports`（单类型 `a.b.C` 与按需 `a.b` 两种，带源码行列）。随后 `resolve_unit_names()`（`src/compiler/names.c`）在 `sema` 之前校验 import 并扫描一遍 AST，把源码里的**简单类名**改写成二进制名。解析顺序按 JLS 6.5.5 的教学子集：本编译单元声明 → 单类型导入 → 同包（`<pkg>/X` 能在 classpath 上找到）→ 按需导入（`a/b/X` 在 `CSG_BOOTSTRAP` 根或 classpath 上存在；隐式 `java.lang` 按同一条按需导入处理，多个按需导入命中不同类时报 `reference to X is ambiguous`）→ 默认包（兼容既有用例）；未命中的保留原名，由 `sema` 报「unknown class」。import 的合法性检查：单类型导入的类必须在 Bootstrap/classpath 上存在（`cannot find class ...`），按需导入的包目录必须存在（`package ... does not exist`），单类型导入与单元声明同名冲突（`X is already defined in this compilation unit`）、与另一单类型导入同名不同类冲突（`a type with the same simple name ... is already imported`），同一类型的重复单类型导入合法；`import static` 明确报 `static import is not supported`。同一单元内 `same_package` 按最后一个 `/` 之前的前缀比较，包可见与 protected 的「同包」分支因此有了真实语义。**不做** `import static` 与嵌套类；包名只影响二进制名与输出目录，不改变访问控制里的其它分支。写出 class 文件时按同一套值翻译成 `ACC_PUBLIC` / `ACC_PRIVATE` / `ACC_PROTECTED`（包可见则三个位都不置），`javap -p` 与 javac 的产物逐项一致；包内多类按 `ensure_parent_dirs()` 自动建目录。
 
-#### 编译器侧：classpath 外部类的成员方法（JLS 15.12 子集）
+#### 编译器侧：classpath 外部类的方法、构造器与字段（JLS 15.9 / 15.12 / 18 子集）
 
-当实例方法的接收者静态类型是 classpath / Bootstrap 上的外部类（二进制名不在本编译单元的 `AstProgram` 里，例如 `import java.io.PrintStream;` 后的 `PrintStream` 或用户先编译好的另一个类），`sema` 不再只特判 `String`，而是读取该类的 `.class` 文件按描述符解析：
+当成员所属类型是 classpath / Bootstrap 上的外部类（二进制名不在本编译单元的 `AstProgram` 里，例如 `import java.io.PrintStream;` 后的 `PrintStream` 或用户先编译好的另一个类），`sema` 读取该类的 `.class` 文件并按描述符解析：
 
-- **沿层次查找**：按 `LOOK_EXACT → LOOK_VARARGS → LOOK_ARITY → LOOK_ANY` 顺序，在本类、`super_class` 链、`interfaces` 图上做深度优先查找（JVMS 5.4.3.3 / 5.4.3.4）；每层按需 `cf_read`，跳过 `ACC_BRIDGE` 桥方法，并用深度上限防止损坏的类文件成环。
+- **方法沿层次查找**：按 `LOOK_EXACT → LOOK_VARARGS → LOOK_ARITY → LOOK_ANY` 顺序，在本类、`super_class` 链、`interfaces` 图上做深度优先查找（JVMS 5.4.3.3 / 5.4.3.4）；每层按需 `cf_read`，跳过 `ACC_BRIDGE` 桥方法，并用深度上限防止损坏的类文件成环。静态方法只匹配 `ACC_STATIC` 候选，实例调用命中静态方法时仍报 `static method called on instance`。
 - **重载与实参**：把方法描述符解析成 `AstTypeRef` 参数表（`ty_from_desc_at`，支持基本类型、引用类型与最多三维数组），复用本单元同款的 `params_applicable` / `check_args_against` / `adapt_invocation_expr`：按实参类型选精确重载、调用上下文只合成宽化转换、支持 `ACC_VARARGS` 打包；错误措辞与本地方法调用一致（`wrong number of arguments`、`argument type mismatch`、`static method called on instance`、`unknown method call`）。
-- **访问控制与分派**：把 class 文件的 `public/protected/private/包可见` 映射回 `AstAccess` 走 `access_check`；普通实例方法按接收者静态类型发 `invokevirtual`，接口类型发 `invokeinterface`（`owner_iface`）。`String` 的 `length()`/`substring()` 等也统一走这条路径，不再有 `rt` 特判。
-- **仍简化**：外部类的字段读写（如将 `System.out` 当值使用）、外部类构造器的重载与实参类型检查（目前只按参数个数匹配）、泛型签名/桥方法选择、接口默认方法的专门检查。
+- **访问控制与分派**：把 class 文件的 `public/protected/private/包可见` 映射回 `AstAccess` 走 `access_check`；普通实例方法按接收者静态类型发 `invokevirtual`，静态方法发 `invokestatic`，接口类型发 `invokeinterface`（`owner_iface`）。`String` 的 `length()`/`substring()` 等也统一走这条路径，不再有 `rt` 特判。
+- **构造器**：`new Ext(args)` 与外部父类的 `super(args)` 只在目标类自身查找 `<init>`（构造器不继承），复用同一套实参适用性、宽化和访问检查；`new` 还会依据类访问标志拒绝接口/抽象类实例化。命中描述符写入 `new_object.desc` 或 `ctor_desc`，codegen 发 `invokespecial .../<init>`。直接把数组传给 varargs 形参可由精确匹配处理；松散多实参的构造器 varargs 自动打包尚未生成数组包装。
+- **字段**：`obj.f`、`Type.STATIC_F`、`obj.f = v`、`Type.STATIC_F = v` 与 `+=` 等复合赋值会在当前类、super 链和父接口中查找 `FieldInfo`，把字段描述符转成 `AstTypeRef`，并把真正声明类写入 `field.decl_owner` / `field_owner`。codegen 因而发 `getfield`/`putfield` 或 `getstatic`/`putstatic`；同时检查字段可见性、静态/实例访问方式、外部 `final` 字段写保护和赋值类型。
+- **仍简化**：构造器松散 varargs 打包、泛型字段/方法签名与桥方法的完整选择、接口默认方法的专门检查、外部类字段的确定赋值与反射相关语义。
 
 #### 编译器侧：接口与抽象类（JLS 8.1.1 / 9.1）
 

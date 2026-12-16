@@ -38,7 +38,8 @@ vm->destroy(vm);
 | **函数式接口** | 只支持**本编译单元**声明的接口，取唯一的抽象方法；不支持 JDK 的 `Runnable`/`Comparator` 等引导类接口 | 任意 `@FunctionalInterface` 与泛型 SAM | 教学简化；见 `lambda_*` 用例 |
 | **Lambda 引导** | 只实现 `LambdaMetafactory.metafactory`；不实现 `altMetafactory`、桥方法、marker、序列化 | 完整 `altMetafactory` 语义 | 教学子集 |
 | **包与名称解析** | 支持 `package a.b;` 与 `import`（单类型导入 `import a.b.C;`、按需导入 `import a.b.*;`）；简单类名按「本单元声明 → 单类型导入 → 同包 → 按需导入（含隐式 `java.lang`）→ 默认包」解析，import 找不到类/包、重复冲突、与单元声明冲突、多按需导入歧义均编译报错。**不支持** `import static`、嵌套类（含嵌套类导入） | 完整 JLS 6.5.5 / 7.5（含 `import static`、嵌套类） | `pkg_basic`、`import_single`、`import_ondemand`、`import_duplicate`、`import_unknown_class`、`import_unknown_pkg`、`import_conflict_unit`、`import_static_bad`、`import_syntax_bad`、`import_late_bad` |
-| **外部类成员方法** | classpath / Bootstrap 上的外部类实例方法按 class 文件描述符解析：沿 super 链与父接口图按 JLS 查找顺序（精确适用 → varargs 打包 → 同参数个数 → 同名）选方法，复用参数宽化与重载适用性检查，校验 static 调用与访问控制；`String` 方法统一走这条路径 | 外部字段读写、外部类构造器参数类型检查、泛型签名与桥方法选择、外部接口默认方法仍简化 | `external_method`（`CallExt` / `ExtHelper`）、`external_method_bad`（`CallPrivate` / `CallStatic` / `CallBadArg` / `CallUnknown`） |
+| **外部类成员方法** | classpath / Bootstrap 上的外部类实例/静态方法按 class 文件描述符解析：沿 super 链与父接口图按 JLS 查找顺序（精确适用 → varargs 打包 → 同参数个数 → 同名）选方法，复用参数宽化与重载适用性检查，校验 static 调用与访问控制；普通方法发 `invokevirtual`/`invokestatic`，接口方法发 `invokeinterface`；`String` 方法统一走这条路径 | 泛型签名与桥方法选择、外部接口默认方法的专门检查仍简化 | `external_method`（`CallExt` / `ExtHelper`）、`external_method_bad`（`CallPrivate` / `CallStatic` / `CallBadArg` / `CallUnknown`） |
+| **外部构造器与字段** | `new Ext(args)`、`super(args)` 从外部类自身 `<init>` 描述符选构造器并检查实参、访问权限、抽象类/接口实例化；外部实例字段与静态字段支持读、写、复合赋值，沿 super/接口链查找声明类，生成 `getfield/putfield/getstatic/putstatic`，并检查字段访问权限、static 访问方式、`final` 写保护和赋值类型 | 构造器松散 varargs 自动打包、外部字段的泛型类型参数与 record 组件仍简化 | `external_member`（`CallMember` / `AMemberBox` / `AMemberBase`）、`external_member_bad`（构造器参数/个数/私有访问、字段私有/final/类型错误） |
 | **异常层次宿主** | `java.lang.*` 异常层次是真正的 Bootstrap 类（二进制名 `java/lang/X`，源码在 `rt/java/lang/`）；`AssertionError` 仍挂 `RuntimeException` | `java.lang` 由 JDK 提供 | `pkg_basic` / smoke `TryCatch` |
 | **native 方法** | 接受 `native` 修饰符：csgc 置 `ACC_NATIVE`、不写 Code；csgv 用内部注册表按 `(类, 方法名, 描述符)` 查实现，查不到即报错。**无 JNI**：没有 `System.loadLibrary`、没有 `RegisterNatives`，也不链外部库 | JNI 与 `java.lang.reflect` 的 `native` 全套 | smoke `native`（两轨形态一致） |
 | **`System` / `PrintStream`** | `java.lang.System`（`out`/`err` 静态字段）与 `java.io.PrintStream`（`fd` + `print`/`println` 的 native 方法）都是 Bootstrap 里的真类文件；`System.out` 因此是普通 `getstatic`，打印是普通 `invokevirtual` | JDK 里的同类是 `final` 类 + `FilterOutputStream` 继承链 + `Charset` 编码 | smoke `NativePrint`（stdout/stderr 两轨同源） |
@@ -188,7 +189,8 @@ flowchart TB
 | **S3g-const-var** | final 局部与 static final 整数/`long`/`boolean` 字段常量求值、窄化赋值、switch 常量标签和双轨回归 | **已完成**；`String`/浮点常量与 long/enum/String switch 待后续 |
 | **S3h-string-api** | `substring`、`indexOf`、`concat` 与对应异常语义 | **已完成**；构造器、`valueOf`、`intern`、正则与 `StringBuilder` 待后续 |
 | **S4a-import** | `import` 解析（单类型 + 按需导入）、导入表与名称解析、合法性诊断与回归 | **已完成**；`import static` 与嵌套类导入待后续 |
-| **S4b-ext-method** | 外部类（classpath / Bootstrap）实例成员方法调用解析：super/父接口链查找、按实参选重载、static/访问检查、varargs 打包，String 方法统一走该路径 | **已完成**；外部字段读写与外部构造器重载/参数检查仍简化 |
+| **S4b-ext-method** | 外部类实例/静态成员方法调用解析：super/父接口链查找、按实参选重载、static/访问检查、varargs 打包，String 方法统一走该路径 | **已完成**；泛型签名与接口默认方法专门检查待后续 |
+| **S4c-ext-ctor-field** | 外部构造器重载/实参/访问检查、外部实例与静态字段读写及复合赋值、继承字段查找 | **已完成**；构造器松散 varargs 打包与泛型字段签名待后续 |
 | **M5** | 选修：generics 擦除 / record / GC 或验证器 | 待定 |
 
 **硬原则**

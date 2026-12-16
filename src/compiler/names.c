@@ -453,7 +453,14 @@ static void walk_stmt(Names *n, AstStmt *s) {
     walk_expr(n, s->index);
     walk_expr(n, s->index2);
     walk_expr(n, s->index3);
-    walk_expr(n, s->object);
+    if (s->kind == AST_ST_FIELD_STORE && s->object &&
+        s->object->kind == AST_EX_NAME && s->object->u.name.name) {
+        /* Type.field = v：object 是类型限定名；实例接收者是变量时 resolve_any
+           找不到类型会原样保留。 */
+        resolve_slot(n, &s->object->u.name.name);
+    } else {
+        walk_expr(n, s->object);
+    }
     walk_args(n, s->args, s->arg_count);
     walk_block(n, &s->then_block);
     walk_block(n, &s->else_block);

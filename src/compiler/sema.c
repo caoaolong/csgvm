@@ -2358,68 +2358,13 @@ static AstTypeRef ty_from_desc_at(Sema *S, const char **pp) {
     }
 }
 
-static AstTypeRef ty_from_desc(Sema *S, const char *desc) {
-    const char *p = desc ? strchr(desc, ')') : NULL;
-    if (!p) return ast_ty_builtin(AST_TY_VOID);
-    p++;
+/* 解析字段描述符（如 I、Ljava/lang/String;、[I）。 */
+static AstTypeRef ty_from_field_desc(Sema *S, const char *desc) {
+    const char *p = desc;
     return ty_from_desc_at(S, &p);
 }
 
-/* 从 classpath 加载类文件并按名 + 参数个数查找方法；成功时 *out_desc 为 malloc 的描述符。
-   want_arity < 0 表示不限参数个数。同名重载按参数个数选——参数类型层面的重载决议
-   只在本编译单元内的类上完整实现，外部类见 README「已知语义差异」。 */
-static int resolve_external_method(Sema *S, const char *owner, const char *name,
-                                   int want_arity, char **out_desc,
-                                   AstTypeRef *out_ret, int *out_arity) {
-    char path[512];
-    if (cl_find_class_file(S->classpath, owner, path, sizeof(path)) != 0) {
-        return -1;
-    }
-    size_t len = 0;
-    uint8_t *bytes = read_file(path, &len);
-    if (!bytes) return -1;
-    ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
-    if (cf_read(bytes, len, &cf) != 0) {
-        free(bytes);
-        return -1;
-    }
-    const MethodInfo *m = NULL;
-    const char *desc = NULL;
-    for (int i = 0; i < (int)cf.methods_count; i++) {
-        const char *nm = cf_utf8(&cf, cf.methods[i].name_index);
-        if (!nm || strcmp(nm, name) != 0) continue;
-        const char *d = cf_utf8(&cf, cf.methods[i].desc_index);
-        if (!d) continue;
-        if (want_arity >= 0 && desc_arg_count(d) != want_arity) continue;
-        m = &cf.methods[i];
-        desc = d;
-        break;
-    }
-    if (!m) {
-        cf_free(&cf);
-        free(bytes);
-        return -1;
-    }
-    {
-        size_t n = strlen(desc);
-        char *copy = malloc(n + 1);
-        if (!copy) {
-            cf_free(&cf);
-            free(bytes);
-            return -1;
-        }
-        memcpy(copy, desc, n + 1);
-        *out_desc = copy;
-    }
-    *out_ret = ty_from_desc(S, desc);
-    *out_arity = desc_arg_count(desc);
-    cf_free(&cf);
-    free(bytes);
-    return 0;
-}
-
-/* ---------- 外部类（classpath / Bootstrap）的成员方法查找 ---------- */
+/* ---------- 外部类（classpath / Bootstrap）的成员查找 ---------- */
 
 static AstAccess ast_access_from_flags(uint16_t flags) {
     if (flags & ACC_PUBLIC) return AST_ACCESS_PUBLIC;
@@ -2484,6 +2429,7 @@ typedef struct {
     int is_static;
     int is_varargs;
     int is_interface_owner;  /* 声明类是接口（invokeinterface） */
+    uint16_t owner_flags;    /* 声明类自身的 ACC_INTERFACE / ACC_ABSTRACT 等 */
 } ExternalMethodHit;
 
 /* 沿外部类的 super 链与父接口图做一次按名查找（JVMS 5.4.3.3 / 5.4.3.4），
@@ -2491,7 +2437,8 @@ typedef struct {
    每层类文件按需读取，命中后复制所需字符串立即释放解码结果。 */
 static int external_lookup_walk(Sema *S, const char *cls_name, const char *method_name,
                                 AstExpr **args, int argc, int mode,
-                                ExternalMethodHit *out, int depth) {
+                                ExternalMethodHit *out, int depth,
+                                int inherit, int static_only) {
     if (depth > 32 || !cls_name || !cls_name[0]) return 0;
     char path[512];
     if (cl_find_class_file(S->classpath, cls_name, path, sizeof(path)) != 0) {
@@ -2512,6 +2459,7 @@ static int external_lookup_walk(Sema *S, const char *cls_name, const char *metho
         const char *nm = cf_utf8(&cf, mi->name_index);
         if (!nm || strcmp(nm, method_name) != 0) continue;
         if (mi->access_flags & ACC_BRIDGE) continue; /* 跳过泛型桥方法 */
+        if (static_only && !(mi->access_flags & ACC_STATIC)) continue;
         const char *d = cf_utf8(&cf, mi->desc_index);
         if (!d) continue;
         int match = 0;
@@ -2547,6 +2495,7 @@ static int external_lookup_walk(Sema *S, const char *cls_name, const char *metho
         out->is_static = (mi->access_flags & ACC_STATIC) ? 1 : 0;
         out->is_varargs = (mi->access_flags & ACC_VARARGS) ? 1 : 0;
         out->is_interface_owner = (cf.access_flags & ACC_INTERFACE) ? 1 : 0;
+        out->owner_flags = cf.access_flags;
         found = 1;
         break;
     }
@@ -2578,14 +2527,14 @@ static int external_lookup_walk(Sema *S, const char *cls_name, const char *metho
     free(bytes);
 
     int r = 0;
-    if (super_name[0] && strcmp(super_name, cls_name) != 0) {
+    if (inherit && super_name[0] && strcmp(super_name, cls_name) != 0) {
         r = external_lookup_walk(S, super_name, method_name, args, argc, mode,
-                                 out, depth + 1);
+                                 out, depth + 1, inherit, static_only);
     }
-    for (int k = 0; k < icount && r == 0; k++) {
+    for (int k = 0; inherit && k < icount && r == 0; k++) {
         if (inames[k][0] && strcmp(inames[k], cls_name) != 0) {
             r = external_lookup_walk(S, inames[k], method_name, args, argc, mode,
-                                     out, depth + 1);
+                                     out, depth + 1, inherit, static_only);
         }
     }
     free(inames);
@@ -2598,11 +2547,198 @@ static int resolve_external_instance_method(Sema *S, const char *owner,
     memset(out, 0, sizeof(*out));
     if (!owner || !name) return -1;
     for (int mode = LOOK_EXACT; mode <= LOOK_ANY; mode++) {
-        int r = external_lookup_walk(S, owner, name, args, argc, mode, out, 0);
+        int r = external_lookup_walk(S, owner, name, args, argc, mode, out, 0, 1, 0);
         if (r < 0) return -1;
         if (r > 0) return 0;
     }
     return -1;
+}
+
+static int resolve_external_static_method(Sema *S, const char *owner,
+                                          const char *name, AstExpr **args,
+                                          int argc, ExternalMethodHit *out) {
+    memset(out, 0, sizeof(*out));
+    if (!owner || !name) return -1;
+    for (int mode = LOOK_EXACT; mode <= LOOK_ANY; mode++) {
+        int r = external_lookup_walk(S, owner, name, args, argc, mode, out, 0, 1, 1);
+        if (r < 0) return -1;
+        if (r > 0) return 0;
+    }
+    return -1;
+}
+
+/* 构造器不继承：只查当前类自己的 <init>。松散 varargs 打包需要调用点生成数组，
+   当前 new / super 实参链还没有该元数据，因此这里不进入 LOOK_VARARGS 打包模式；
+   直接传数组给 varargs 形参仍可由 LOOK_EXACT 命中。 */
+static int resolve_external_ctor(Sema *S, const char *owner, AstExpr **args,
+                                 int argc, ExternalMethodHit *out) {
+    static const int modes[] = { LOOK_EXACT, LOOK_ARITY, LOOK_ANY };
+    memset(out, 0, sizeof(*out));
+    if (!owner) return -1;
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        int r = external_lookup_walk(S, owner, "<init>", args, argc, modes[i],
+                                     out, 0, 0, 0);
+        if (r < 0) return -1;
+        if (r > 0) return 0;
+    }
+    return -1;
+}
+
+typedef struct {
+    char *desc;
+    char *decl_owner;
+    uint16_t flags;
+    int access;
+    int is_static;
+    int is_final;
+} ExternalFieldHit;
+
+static int external_field_walk(Sema *S, const char *cls_name, const char *field_name,
+                               ExternalFieldHit *out, int depth) {
+    if (depth > 32 || !cls_name || !cls_name[0] || !field_name) return 0;
+    char path[512];
+    if (cl_find_class_file(S->classpath, cls_name, path, sizeof(path)) != 0) return 0;
+    size_t len = 0;
+    uint8_t *bytes = read_file(path, &len);
+    if (!bytes) return 0;
+    ClassFile cf;
+    memset(&cf, 0, sizeof(cf));
+    if (cf_read(bytes, len, &cf) != 0) {
+        free(bytes);
+        return 0;
+    }
+    int found = 0;
+    for (uint16_t i = 0; i < cf.fields_count; i++) {
+        const FieldInfo *fi = &cf.fields[i];
+        const char *nm = cf_utf8(&cf, fi->name_index);
+        if (!nm || strcmp(nm, field_name) != 0) continue;
+        const char *d = cf_utf8(&cf, fi->desc_index);
+        if (!d) continue;
+        out->desc = dup_text(d);
+        out->decl_owner = dup_text(cls_name);
+        if (!out->desc || !out->decl_owner) {
+            free(out->desc);
+            free(out->decl_owner);
+            out->desc = NULL;
+            out->decl_owner = NULL;
+            cf_free(&cf);
+            free(bytes);
+            return -1;
+        }
+        out->flags = fi->access_flags;
+        out->access = ast_access_from_flags(fi->access_flags);
+        out->is_static = (fi->access_flags & ACC_STATIC) ? 1 : 0;
+        out->is_final = (fi->access_flags & ACC_FINAL) ? 1 : 0;
+        found = 1;
+        break;
+    }
+    if (found) {
+        cf_free(&cf);
+        free(bytes);
+        return 1;
+    }
+
+    char super_name[256];
+    super_name[0] = 0;
+    const char *sn = cf_cp_class_name_at(&cf, cf.super_class);
+    if (sn && strlen(sn) < sizeof(super_name)) strcpy(super_name, sn);
+    int icount = cf.interfaces_count;
+    char (*inames)[256] = NULL;
+    if (icount > 0) {
+        inames = calloc((size_t)icount, sizeof(*inames));
+        if (!inames) {
+            cf_free(&cf);
+            free(bytes);
+            return -1;
+        }
+        for (int k = 0; k < icount; k++) {
+            const char *in = cf_cp_class_name_at(&cf, cf.interfaces[k]);
+            if (in && strlen(in) < sizeof(inames[k])) strcpy(inames[k], in);
+            else inames[k][0] = 0;
+        }
+    }
+    cf_free(&cf);
+    free(bytes);
+
+    int r = 0;
+    if (super_name[0] && strcmp(super_name, cls_name) != 0) {
+        r = external_field_walk(S, super_name, field_name, out, depth + 1);
+    }
+    for (int k = 0; k < icount && r == 0; k++) {
+        if (inames[k][0] && strcmp(inames[k], cls_name) != 0) {
+            r = external_field_walk(S, inames[k], field_name, out, depth + 1);
+        }
+    }
+    free(inames);
+    return r;
+}
+
+static int resolve_external_field(Sema *S, const char *owner, const char *name,
+                                  ExternalFieldHit *out) {
+    memset(out, 0, sizeof(*out));
+    if (!owner || !name) return -1;
+    int r = external_field_walk(S, owner, name, out, 0);
+    return r > 0 ? 0 : -1;
+}
+
+static void external_method_hit_free(ExternalMethodHit *hit) {
+    if (!hit) return;
+    free(hit->desc);
+    free(hit->decl_owner);
+    hit->desc = NULL;
+    hit->decl_owner = NULL;
+}
+
+static void external_field_hit_free(ExternalFieldHit *hit) {
+    if (!hit) return;
+    free(hit->desc);
+    free(hit->decl_owner);
+    hit->desc = NULL;
+    hit->decl_owner = NULL;
+}
+
+/* 校验外部构造器的访问权限与实参；成功时 *out_desc 接管 hit.desc。 */
+static int check_args_against(Sema *S, AstExpr **args, int arg_count,
+                              const AstMethod *callee, int line, int col);
+
+static int check_external_ctor_call(Sema *S, const char *owner, AstExpr **args,
+                                    int argc, int line, int col, int reject_abstract,
+                                    char **out_desc) {
+    ExternalMethodHit hit;
+    if (resolve_external_ctor(S, owner, args, argc, &hit) != 0) {
+        char msg[192];
+        snprintf(msg, sizeof(msg), "no suitable constructor in '%s'", owner ? owner : "?");
+        fail_at(S, line, col, msg);
+        return -1;
+    }
+    if (reject_abstract && (hit.owner_flags & (ACC_INTERFACE | ACC_ABSTRACT))) {
+        char msg[224];
+        snprintf(msg, sizeof(msg), "%s is abstract; cannot be instantiated", owner);
+        fail_at(S, line, col, msg);
+        external_method_hit_free(&hit);
+        return -1;
+    }
+    char ctor_what[256];
+    snprintf(ctor_what, sizeof(ctor_what), "%s()", owner ? owner : "?");
+    if (access_check(S, hit.access, hit.decl_owner, ctor_what, line, col) != 0) {
+        external_method_hit_free(&hit);
+        return -1;
+    }
+    AstMethod tmp;
+    if (external_desc_to_ast_method(S, hit.desc, hit.flags, &tmp) != 0) {
+        fail_at(S, line, col, "no suitable constructor");
+        external_method_hit_free(&hit);
+        return -1;
+    }
+    if (check_args_against(S, args, argc, &tmp, line, col) != 0) {
+        free(tmp.params);
+        external_method_hit_free(&hit);
+        return -1;
+    }
+    free(tmp.params);
+    free(hit.decl_owner);
+    *out_desc = hit.desc;
+    return 0;
 }
 
 static int init_method_params(Sema *S, const AstMethod *m) {
@@ -2652,19 +2788,14 @@ static int try_external_static_call(Sema *S, AstExpr *e) {
     AstExpr *recv = e->u.call.receiver;
     if (recv->kind != AST_EX_NAME || !recv->u.name.name) return 0;
     const char *owner = recv->u.name.name;
+    if (class_index(S, owner) >= 0) return 0;
     if (locals_find(&S->locals, owner) >= 0) return 0;
     {
         FieldRef fr;
         if (field_lookup(S, S->cls->name, owner, &fr)) return 0;
     }
-    char *desc = NULL;
-    AstTypeRef ret = ast_ty_builtin(AST_TY_VOID);
-    int arity = -1;
-    if (resolve_external_method(S, owner, e->u.call.name, e->u.call.arg_count,
-                                &desc, &ret, &arity) != 0) {
-        return 0;
-    }
-    free(desc);
+    char path[512];
+    if (cl_find_class_file(S->classpath, owner, path, sizeof(path)) != 0) return 0;
     e->u.call.owner = dup_text(owner);
     if (!e->u.call.owner) {
         fail_at(S, e->line, e->col, "out of memory");
@@ -2958,9 +3089,82 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                     return 0;
                 }
             }
+            if (obj && obj->kind == AST_EX_NAME && obj->u.name.name &&
+                locals_find(&S->locals, obj->u.name.name) < 0 &&
+                class_index(S, obj->u.name.name) < 0) {
+                FieldRef self_fr;
+                char path[512];
+                int self_field = field_lookup(S, S->cls->name, obj->u.name.name,
+                                              &self_fr);
+                if (!self_field &&
+                    cl_find_class_file(S->classpath, obj->u.name.name,
+                                       path, sizeof(path)) == 0) {
+                    ExternalFieldHit fh;
+                    if (resolve_external_field(S, obj->u.name.name,
+                                               e->u.field.name, &fh) == 0) {
+                        if (!fh.is_static) {
+                            external_field_hit_free(&fh);
+                            fail_at(S, e->line, e->col,
+                                    "instance field in static context");
+                            return -1;
+                        }
+                        if (access_check(S, fh.access, fh.decl_owner,
+                                         e->u.field.name, e->line, e->col) != 0) {
+                            external_field_hit_free(&fh);
+                            return -1;
+                        }
+                        e->u.field.is_static = 1;
+                        e->ty = ty_from_field_desc(S, fh.desc);
+                        free(e->u.field.decl_owner);
+                        e->u.field.decl_owner = dup_text(fh.decl_owner);
+                        external_field_hit_free(&fh);
+                        if (!e->u.field.decl_owner) {
+                            fail_at(S, e->line, e->col, "out of memory");
+                            return -1;
+                        }
+                        return 0;
+                    }
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "unknown static field '%s'",
+                             e->u.field.name ? e->u.field.name : "?");
+                    fail_at(S, e->line, e->col, msg);
+                    return -1;
+                }
+            }
             if (resolve_expr(S, e->u.field.object) != 0) return -1;
             AstTypeRef ot = e->u.field.object->ty;
             FieldRef fr;
+            if (ot.kind == AST_TY_OBJECT && ot.cls &&
+                class_index(S, ot.cls) < 0) {
+                ExternalFieldHit fh;
+                if (resolve_external_field(S, ot.cls, e->u.field.name, &fh) != 0) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "unknown instance field '%s'",
+                             e->u.field.name ? e->u.field.name : "?");
+                    fail_at(S, e->line, e->col, msg);
+                    return -1;
+                }
+                if (fh.is_static) {
+                    external_field_hit_free(&fh);
+                    fail_at(S, e->line, e->col,
+                            "static field accessed through instance");
+                    return -1;
+                }
+                if (access_check(S, fh.access, fh.decl_owner,
+                                 e->u.field.name, e->line, e->col) != 0) {
+                    external_field_hit_free(&fh);
+                    return -1;
+                }
+                e->ty = ty_from_field_desc(S, fh.desc);
+                free(e->u.field.decl_owner);
+                e->u.field.decl_owner = dup_text(fh.decl_owner);
+                external_field_hit_free(&fh);
+                if (!e->u.field.decl_owner) {
+                    fail_at(S, e->line, e->col, "out of memory");
+                    return -1;
+                }
+                return 0;
+            }
             if (ot.kind != AST_TY_OBJECT || !field_lookup(S, ot.cls, e->u.field.name, &fr)) {
                 char msg[160];
                 snprintf(msg, sizeof(msg), "unknown instance field '%s'",
@@ -3234,8 +3438,89 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
                     return resolve_expr(S, s->expr);
                 }
             }
+            if (obj && obj->kind == AST_EX_NAME && obj->u.name.name &&
+                locals_find(&S->locals, obj->u.name.name) < 0 &&
+                class_index(S, obj->u.name.name) < 0) {
+                FieldRef self_fr;
+                char path[512];
+                int self_field = field_lookup(S, S->cls->name, obj->u.name.name,
+                                              &self_fr);
+                if (!self_field &&
+                    cl_find_class_file(S->classpath, obj->u.name.name,
+                                       path, sizeof(path)) == 0) {
+                    ExternalFieldHit fh;
+                    if (resolve_external_field(S, obj->u.name.name,
+                                               s->name, &fh) == 0) {
+                        if (!fh.is_static) {
+                            external_field_hit_free(&fh);
+                            fail_at(S, s->line, s->col,
+                                    "instance field in static context");
+                            return -1;
+                        }
+                        if (access_check(S, fh.access, fh.decl_owner,
+                                         s->name, s->line, s->col) != 0) {
+                            external_field_hit_free(&fh);
+                            return -1;
+                        }
+                        if (fh.is_final) {
+                            external_field_hit_free(&fh);
+                            fail_at(S, s->line, s->col,
+                                    "cannot assign a value to final variable");
+                            return -1;
+                        }
+                        s->name_is_field = 1;
+                        s->type = ty_from_field_desc(S, fh.desc);
+                        free(s->field_owner);
+                        s->field_owner = dup_text(fh.decl_owner);
+                        external_field_hit_free(&fh);
+                        s->object = NULL;
+                        if (!s->field_owner) {
+                            fail_at(S, s->line, s->col, "out of memory");
+                            return -1;
+                        }
+                        return resolve_expr(S, s->expr);
+                    }
+                    fail_at(S, s->line, s->col, "unknown static field");
+                    return -1;
+                }
+            }
             if (resolve_expr(S, s->object) != 0) return -1;
             AstTypeRef ot = s->object->ty;
+            if (ot.kind == AST_TY_OBJECT && ot.cls &&
+                class_index(S, ot.cls) < 0) {
+                ExternalFieldHit fh;
+                if (resolve_external_field(S, ot.cls, s->name, &fh) != 0) {
+                    fail_at(S, s->line, s->col, "unknown instance field");
+                    return -1;
+                }
+                if (fh.is_static) {
+                    external_field_hit_free(&fh);
+                    fail_at(S, s->line, s->col,
+                            "static field accessed through instance");
+                    return -1;
+                }
+                if (access_check(S, fh.access, fh.decl_owner, s->name,
+                                 s->line, s->col) != 0) {
+                    external_field_hit_free(&fh);
+                    return -1;
+                }
+                if (fh.is_final) {
+                    external_field_hit_free(&fh);
+                    fail_at(S, s->line, s->col,
+                            "cannot assign a value to final variable");
+                    return -1;
+                }
+                s->name_is_field = 2;
+                s->type = ty_from_field_desc(S, fh.desc);
+                free(s->field_owner);
+                s->field_owner = dup_text(fh.decl_owner);
+                external_field_hit_free(&fh);
+                if (!s->field_owner) {
+                    fail_at(S, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                return resolve_expr(S, s->expr);
+            }
             FieldRef fr;
             if (ot.kind == AST_TY_OBJECT &&
                 field_lookup(S, ot.cls, s->name, &fr) &&
@@ -4022,24 +4307,11 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             e->u.new_object.desc = NULL;
             if (class_index(S, cls) < 0) {
                 char *desc = NULL;
-                AstTypeRef ret = ast_ty_builtin(AST_TY_VOID);
-                int arity = -1;
-                if (resolve_external_method(S, cls, "<init>", e->u.new_object.arg_count,
-                                            &desc, &ret, &arity) != 0 ||
-                    arity != e->u.new_object.arg_count) {
-                    free(desc);
-                    char msg[192];
-                    snprintf(msg, sizeof(msg), "no suitable constructor in '%s'",
-                             cls ? cls : "?");
-                    fail_at(S, e->line, e->col, msg);
+                if (check_external_ctor_call(S, cls,
+                                             e->u.new_object.args,
+                                             e->u.new_object.arg_count,
+                                             e->line, e->col, 1, &desc) != 0) {
                     return ast_ty_builtin(AST_TY_VOID);
-                }
-                for (int i = 0; i < e->u.new_object.arg_count; i++) {
-                    type_of(S, e->u.new_object.args[i]);
-                    if (S->failed) {
-                        free(desc);
-                        return ast_ty_builtin(AST_TY_VOID);
-                    }
                 }
                 e->u.new_object.desc = desc;
             } else {
@@ -4079,6 +4351,20 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
         case AST_EX_FIELD: {
             /* Type.NAME：resolve 期已解析成静态字段访问 */
             if (e->u.field.is_static) {
+                if (e->u.field.decl_owner &&
+                    class_index(S, e->u.field.decl_owner) < 0) {
+                    ExternalFieldHit fh;
+                    if (resolve_external_field(S, e->u.field.decl_owner,
+                                               e->u.field.name, &fh) != 0 ||
+                        !fh.is_static) {
+                        external_field_hit_free(&fh);
+                        fail_at(S, e->line, e->col, "unknown static field");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    e->ty = ty_from_field_desc(S, fh.desc);
+                    external_field_hit_free(&fh);
+                    return e->ty;
+                }
                 FieldRef sfr;
                 if (!field_lookup(S, e->u.field.decl_owner, e->u.field.name, &sfr) ||
                     !sfr.field->is_static) {
@@ -4090,6 +4376,28 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             }
             AstTypeRef ot = type_of(S, e->u.field.object);
             if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (ot.kind == AST_TY_OBJECT && ot.cls &&
+                class_index(S, ot.cls) < 0) {
+                ExternalFieldHit fh;
+                if (resolve_external_field(S, ot.cls, e->u.field.name, &fh) != 0) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "unknown instance field '%s'",
+                             e->u.field.name ? e->u.field.name : "?");
+                    fail_at(S, e->line, e->col, msg);
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                if (fh.is_static) {
+                    external_field_hit_free(&fh);
+                    fail_at(S, e->line, e->col,
+                            "static field accessed through instance");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                e->ty = ty_from_field_desc(S, fh.desc);
+                free(e->u.field.decl_owner);
+                e->u.field.decl_owner = dup_text(fh.decl_owner);
+                external_field_hit_free(&fh);
+                return e->ty;
+            }
             FieldRef fr;
             if (ot.kind != AST_TY_OBJECT || !field_lookup(S, ot.cls, e->u.field.name, &fr)) {
                 char msg[160];
@@ -4454,26 +4762,56 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     e->ty = mr.method->return_type;
                     return e->ty;
                 }
-                /* classpath 上的类（例如 System 之外的 JDK 静态方法） */
-                char *desc = NULL;
-                AstTypeRef ret = ast_ty_builtin(AST_TY_VOID);
-                int arity = -1;
-                if (resolve_external_method(S, e->u.call.owner, e->u.call.name,
-                                            e->u.call.arg_count, &desc, &ret, &arity) != 0) {
-                    char msg[160];
+                /* classpath 上的类（例如 JDK 静态方法或预编译辅助类） */
+                ExternalMethodHit hit;
+                if (resolve_external_static_method(S, e->u.call.owner,
+                                                   e->u.call.name,
+                                                   e->u.call.args,
+                                                   e->u.call.arg_count,
+                                                   &hit) != 0) {
+                    char msg[192];
                     snprintf(msg, sizeof(msg), "unknown method '%s.%s'",
                              e->u.call.owner, e->u.call.name);
                     fail_at(S, e->line, e->col, msg);
                     return ast_ty_builtin(AST_TY_VOID);
                 }
-                if (arity != e->u.call.arg_count) {
-                    free(desc);
-                    fail_at(S, e->line, e->col, "wrong number of arguments");
+                char what[192];
+                snprintf(what, sizeof(what), "%s()", e->u.call.name);
+                if (access_check(S, hit.access, hit.decl_owner, what,
+                                 e->line, e->col) != 0) {
+                    external_method_hit_free(&hit);
                     return ast_ty_builtin(AST_TY_VOID);
                 }
-                e->u.call.desc = desc;
+                AstMethod tmp;
+                if (external_desc_to_ast_method(S, hit.desc, hit.flags, &tmp) != 0) {
+                    external_method_hit_free(&hit);
+                    fail_at(S, e->line, e->col, "unknown method call");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                if (check_call_args(S, e, &tmp) != 0) {
+                    free(tmp.params);
+                    external_method_hit_free(&hit);
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                call_set_varargs_pack(S, e, &tmp);
+                e->ty = tmp.return_type;
+                free(tmp.params);
+                {
+                    char *owner_copy = dup_text(hit.decl_owner);
+                    char *desc_copy = hit.desc;
+                    free(hit.decl_owner);
+                    if (!owner_copy) {
+                        free(desc_copy);
+                        fail_at(S, e->line, e->col, "out of memory");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    free(e->u.call.decl_owner);
+                    e->u.call.decl_owner = owner_copy;
+                    free(e->u.call.desc);
+                    e->u.call.desc = desc_copy;
+                }
                 e->u.call.invoke_kind = AST_CALL_STATIC;
-                e->ty = ret;
+                e->u.call.owner_iface = hit.is_interface_owner;
                 return e->ty;
             }
 
@@ -4964,6 +5302,37 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
         case AST_ST_FIELD_STORE: {
             if (s->name_is_field == 1) {
                 /* 静态字段写入：resolve 期已解析出声明类 */
+                if (s->field_owner && class_index(S, s->field_owner) < 0) {
+                    ExternalFieldHit fh;
+                    if (resolve_external_field(S, s->field_owner, s->name, &fh) != 0 ||
+                        !fh.is_static) {
+                        external_field_hit_free(&fh);
+                        fail_at(S, s->line, s->col, "unknown static field");
+                        return -1;
+                    }
+                    s->type = ty_from_field_desc(S, fh.desc);
+                    if (fh.is_final) {
+                        external_field_hit_free(&fh);
+                        fail_at(S, s->line, s->col,
+                                "cannot assign a value to final variable");
+                        return -1;
+                    }
+                    external_field_hit_free(&fh);
+                    AstTypeRef got = type_of(S, s->expr);
+                    if (S->failed) return -1;
+                    if (!ty_assignable(S, s->type, got)) {
+                        fail_at(S, s->line, s->col, "assignment type mismatch");
+                        return -1;
+                    }
+                    if (s->is_compound) {
+                        if (prepare_compound_rhs(S, s->type, &s->expr,
+                                                 s->compound_op, s->line, s->col,
+                                                 &s->compound_type) != 0) return -1;
+                    } else if (adapt_assignment_expr(S, &s->expr, s->type, 0) != 0) {
+                        return -1;
+                    }
+                    return 0;
+                }
                 FieldRef sfr;
                 if (!field_lookup(S, s->field_owner, s->name, &sfr) ||
                     !sfr.field->is_static) {
@@ -4989,6 +5358,48 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             }
             AstTypeRef ot = type_of(S, s->object);
             if (S->failed) return -1;
+            if (ot.kind == AST_TY_OBJECT && ot.cls &&
+                class_index(S, ot.cls) < 0) {
+                ExternalFieldHit fh;
+                if (resolve_external_field(S, ot.cls, s->name, &fh) != 0) {
+                    fail_at(S, s->line, s->col, "unknown instance field");
+                    return -1;
+                }
+                if (fh.is_static) {
+                    external_field_hit_free(&fh);
+                    fail_at(S, s->line, s->col,
+                            "static field accessed through instance");
+                    return -1;
+                }
+                if (fh.is_final) {
+                    external_field_hit_free(&fh);
+                    fail_at(S, s->line, s->col,
+                            "cannot assign a value to final variable");
+                    return -1;
+                }
+                s->type = ty_from_field_desc(S, fh.desc);
+                free(s->field_owner);
+                s->field_owner = dup_text(fh.decl_owner);
+                external_field_hit_free(&fh);
+                if (!s->field_owner) {
+                    fail_at(S, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                AstTypeRef got = type_of(S, s->expr);
+                if (S->failed) return -1;
+                if (!ty_assignable(S, s->type, got)) {
+                    fail_at(S, s->line, s->col, "assignment type mismatch");
+                    return -1;
+                }
+                if (s->is_compound) {
+                    if (prepare_compound_rhs(S, s->type, &s->expr,
+                                             s->compound_op, s->line, s->col,
+                                             &s->compound_type) != 0) return -1;
+                } else if (adapt_assignment_expr(S, &s->expr, s->type, 0) != 0) {
+                    return -1;
+                }
+                return 0;
+            }
             FieldRef fr;
             if (ot.kind != AST_TY_OBJECT || !field_lookup(S, ot.cls, s->name, &fr)) {
                 fail_at(S, s->line, s->col, "unknown instance field");
@@ -5116,20 +5527,18 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 return 0;
             }
             if (class_index(S, target) < 0) {
-                /* classpath 上的父类：描述符来自真实类文件 */
+                /* classpath 上的父类：构造器描述符来自真实类文件 */
                 char *desc = NULL;
-                AstTypeRef ret = ast_ty_builtin(AST_TY_VOID);
-                int arity = -1;
-                if (resolve_external_method(S, target, "<init>", s->arg_count, &desc, &ret,
-                                            &arity) != 0 ||
-                    arity != s->arg_count) {
-                    free(desc);
-                    char msg[192];
-                    snprintf(msg, sizeof(msg), "no suitable constructor in '%s'", target);
-                    fail_at(S, s->line, s->col, msg);
+                if (check_external_ctor_call(S, target, s->args, s->arg_count,
+                                             s->line, s->col, 0, &desc) != 0) {
                     return -1;
                 }
                 s->ctor_owner = dup_text(target);
+                if (!s->ctor_owner) {
+                    free(desc);
+                    fail_at(S, s->line, s->col, "out of memory");
+                    return -1;
+                }
                 s->ctor_desc = desc;
                 return 0;
             }
