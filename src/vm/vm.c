@@ -733,6 +733,59 @@ static uint8_t desc_load_opcode(const char *p) {
     return 0x15;
 }
 
+/* 取下一个压栈值在实现方法句柄处期望的类型。实例方法句柄的接收者不在
+   impl_desc 形参表中，因此由 receiver_pending 单独补一个 owner 类型。 */
+static const char *lambda_next_target(int *receiver_pending,
+                                      const char *receiver_desc,
+                                      const char **params,
+                                      const char **target_end) {
+    if (*receiver_pending) {
+        *receiver_pending = 0;
+        *target_end = receiver_desc + strlen(receiver_desc);
+        return receiver_desc;
+    }
+    const char *start = *params;
+    if (!start || *start == ')' || !*start) {
+        *target_end = start;
+        return NULL;
+    }
+    *target_end = desc_type_end(start);
+    *params = *target_end;
+    return start;
+}
+
+/* 泛型擦除后 SAM 可能以 Object 传参，而实现句柄要求 String 等窄类型；
+   csgv 自己的 lambda 代理不像 JDK LambdaMetafactory 那样动态生成桥接方法，
+   因此在转发调用前显式插入 checkcast。 */
+static void emit_lambda_cast(ClassFile *cf, Buffer *code,
+                             const char *source, const char *target,
+                             size_t target_len) {
+    if (!cf || !code || !target || target_len == 0) return;
+    if (target[0] != 'L' && target[0] != '[') return;
+    if (source) {
+        size_t source_len = strlen(source);
+        if (source_len == target_len &&
+            strncmp(source, target, target_len) == 0) {
+            return;
+        }
+    }
+
+    char name[256];
+    const char *name_start = target;
+    size_t name_len = target_len;
+    if (target[0] == 'L') {
+        name_start = target + 1;
+        name_len = target_len > 2 ? target_len - 2 : 0;
+    }
+    if (name_len == 0 || name_len >= sizeof(name)) return;
+    memcpy(name, name_start, name_len);
+    name[name_len] = 0;
+
+    uint16_t class_index = syn_cp_class(cf, name);
+    buf_u1(code, 0xc0); /* checkcast */
+    buf_u2(code, class_index);
+}
+
 /* 生成 lambda 代理类：实现 iface，SAM 方法把捕获字段 + 参数转发给 impl。 */
 static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
                                        const char *sam_name, const char *sam_desc,
@@ -818,6 +871,16 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
     int stack = 0;
     int slot = 1;
 
+    int receiver_pending = (ref_kind == 5 || ref_kind == 7 || ref_kind == 9);
+    char receiver_desc[256];
+    const char *impl_params = strchr(impl_desc, '(');
+    impl_params = impl_params ? impl_params + 1 : impl_desc;
+    if (receiver_pending) {
+        snprintf(receiver_desc, sizeof(receiver_desc), "L%s;", impl_owner);
+    } else {
+        receiver_desc[0] = 0;
+    }
+
     if (ref_kind == 8) {
         uint16_t owner_i = syn_cp_class(&cf, impl_owner);
         buf_u1(&code, 0xbb); /* new */
@@ -837,15 +900,36 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
         buf_u1(&code, 0xb4); /* getfield */
         buf_u2(&code, fr);
         stack += desc_slot_width(dbuf);
+
+        const char *target_end = NULL;
+        const char *target = lambda_next_target(&receiver_pending,
+                                                receiver_desc, &impl_params,
+                                                &target_end);
+        emit_lambda_cast(&cf, &code, dbuf, target,
+                         target_end ? (size_t)(target_end - target) : 0);
     }
     {
         const char *q = sam_desc + 1;
         while (*q && *q != ')') {
+            const char *q_end = desc_type_end(q);
+            char sbuf[256];
+            size_t q_len = (size_t)(q_end - q);
+            if (q_len >= sizeof(sbuf)) q_len = sizeof(sbuf) - 1;
+            memcpy(sbuf, q, q_len);
+            sbuf[q_len] = 0;
+
             buf_u1(&code, desc_load_opcode(q));
             buf_u1(&code, (uint8_t)slot);
             stack += desc_is_wide(q) ? 2 : 1;
             slot += desc_is_wide(q) ? 2 : 1;
-            q = desc_type_end(q);
+
+            const char *target_end = NULL;
+            const char *target = lambda_next_target(&receiver_pending,
+                                                    receiver_desc, &impl_params,
+                                                    &target_end);
+            emit_lambda_cast(&cf, &code, sbuf, target,
+                             target_end ? (size_t)(target_end - target) : 0);
+            q = q_end;
         }
     }
 

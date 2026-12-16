@@ -236,7 +236,8 @@ struct IrExpr {
         struct {
             char *iface;       /* 目标函数式接口二进制名 */
             char *sam_name;    /* 抽象方法名（invokedynamic 的 name） */
-            char *sam_desc;    /* 抽象方法描述符（MethodType 常量） */
+            char *sam_desc;    /* 擦除 SAM 描述符 */
+            char *inst_desc;   /* 捕获实参特化后的 instantiatedMethodType */
             char *impl_owner;  /* 实现方法声明类 */
             char *impl_name;
             char *impl_desc;

@@ -56,6 +56,7 @@ static void free_expr(IrExpr *e) {
             free(e->u.lambda.iface);
             free(e->u.lambda.sam_name);
             free(e->u.lambda.sam_desc);
+            free(e->u.lambda.inst_desc);
             free(e->u.lambda.impl_owner);
             free(e->u.lambda.impl_name);
             free(e->u.lambda.impl_desc);

@@ -666,6 +666,8 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                                        ? dup_text(e->u.lambda.sam_name) : NULL;
             n->u.lambda.sam_desc = e->u.lambda.sam_desc
                                        ? dup_text(e->u.lambda.sam_desc) : NULL;
+            n->u.lambda.inst_desc = e->u.lambda.inst_desc
+                                        ? dup_text(e->u.lambda.inst_desc) : NULL;
             n->u.lambda.impl_owner = dup_text(L->program->class_name);
             n->u.lambda.impl_name = dup_text(m->name);
             n->u.lambda.impl_desc = dup_text(m->desc);
@@ -690,7 +692,8 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                 }
             }
             if (!n->u.lambda.iface || !n->u.lambda.sam_name ||
-                !n->u.lambda.sam_desc || !n->u.lambda.impl_owner ||
+                !n->u.lambda.sam_desc || !n->u.lambda.inst_desc ||
+                !n->u.lambda.impl_owner ||
                 !n->u.lambda.impl_name || !n->u.lambda.impl_desc) {
                 fail_at(L, e->line, e->col, "out of memory");
                 return NULL;
@@ -714,6 +717,8 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                                        ? dup_text(e->u.method_ref.sam_name) : NULL;
             n->u.lambda.sam_desc = e->u.method_ref.sam_desc
                                        ? dup_text(e->u.method_ref.sam_desc) : NULL;
+            n->u.lambda.inst_desc = e->u.method_ref.inst_desc
+                                        ? dup_text(e->u.method_ref.inst_desc) : NULL;
             n->u.lambda.impl_owner = e->u.method_ref.impl_owner
                                          ? dup_text(e->u.method_ref.impl_owner) : NULL;
             n->u.lambda.impl_name = e->u.method_ref.impl_name
@@ -744,7 +749,8 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                 }
             }
             if (!n->u.lambda.iface || !n->u.lambda.sam_name ||
-                !n->u.lambda.sam_desc || !n->u.lambda.impl_owner ||
+                !n->u.lambda.sam_desc || !n->u.lambda.inst_desc ||
+                !n->u.lambda.impl_owner ||
                 !n->u.lambda.impl_name || !n->u.lambda.impl_desc) {
                 fail_at(L, e->line, e->col, "out of memory");
                 return NULL;

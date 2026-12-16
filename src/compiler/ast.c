@@ -65,6 +65,7 @@ static void free_expr(AstExpr *e) {
             free(e->u.lambda.body_items);
             free(e->u.lambda.sam_name);
             free(e->u.lambda.sam_desc);
+            free(e->u.lambda.inst_desc);
             for (int i = 0; i < e->u.lambda.cap_count; i++) {
                 free(e->u.lambda.cap_names[i]);
             }
@@ -78,6 +79,7 @@ static void free_expr(AstExpr *e) {
             free(e->u.method_ref.name);
             free(e->u.method_ref.sam_name);
             free(e->u.method_ref.sam_desc);
+            free(e->u.method_ref.inst_desc);
             free(e->u.method_ref.impl_owner);
             free(e->u.method_ref.impl_name);
             free(e->u.method_ref.impl_desc);

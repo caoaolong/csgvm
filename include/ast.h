@@ -313,8 +313,9 @@ struct AstExpr {
             int body_count;
             AstTypeRef iface;     /* 目标函数式接口（sema 填写） */
             char *sam_name;       /* 唯一抽象方法名（sema 填写） */
-            char *sam_desc;       /* 唯一抽象方法描述符（sema 填写） */
-            AstTypeRef ret_type;  /* 唯一抽象方法返回类型（sema 填写） */
+            char *sam_desc;       /* 擦除后的 SAM 描述符（JVM 接口实现） */
+            char *inst_desc;      /* 捕获实参特化后的实例方法描述符 */
+            AstTypeRef ret_type;  /* 语义返回类型（lower 生成 lambda 方法） */
             char **cap_names;     /* 捕获的局部变量名；"this" 表示外围实例 */
             AstTypeRef *cap_types;
             int cap_count;
@@ -331,6 +332,7 @@ struct AstExpr {
             AstTypeRef iface;     /* 目标函数式接口 */
             char *sam_name;
             char *sam_desc;
+            char *inst_desc;
             AstTypeRef sam_ret;
             char *impl_owner;     /* 目标方法声明类（sema 填写） */
             char *impl_name;      /* 目标方法名（构造器为 <init>） */

@@ -1424,10 +1424,13 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             desc[at++] = ';';
             desc[at] = 0;
             if (env->invoke_dynamic_lambda) {
+                const char *inst_desc = e->u.lambda.inst_desc
+                                            ? e->u.lambda.inst_desc
+                                            : e->u.lambda.sam_desc;
                 env->invoke_dynamic_lambda(env->opaque, code, e->u.lambda.iface,
                                            e->u.lambda.sam_name,
-                                           e->u.lambda.sam_desc, desc,
-                                           e->u.lambda.impl_owner,
+                                           e->u.lambda.sam_desc, inst_desc,
+                                           desc, e->u.lambda.impl_owner,
                                            e->u.lambda.impl_name,
                                            e->u.lambda.impl_desc,
                                            e->u.lambda.ref_kind,

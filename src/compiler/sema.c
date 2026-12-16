@@ -6096,10 +6096,13 @@ static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
     e->u.lambda.impl_owner_iface = (S->cls && S->cls->is_interface) ? 1 : 0;
     free(e->u.lambda.sam_name);
     free(e->u.lambda.sam_desc);
+    free(e->u.lambda.inst_desc);
     e->u.lambda.sam_name = dup_text(sam->name);
     e->u.lambda.sam_desc = sam_descriptor_dup(S, sam);
+    e->u.lambda.inst_desc = build_ast_descriptor(S, sam);
     e->u.lambda.ret_type = sam->return_type;
-    if (!e->u.lambda.sam_name || !e->u.lambda.sam_desc) {
+    if (!e->u.lambda.sam_name || !e->u.lambda.sam_desc ||
+        !e->u.lambda.inst_desc) {
         fail_at(S, e->line, e->col, "out of memory");
         ext_sam_free(&ext_sam);
         return ast_ty_builtin(AST_TY_VOID);
@@ -6139,19 +6142,8 @@ static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
         return ast_ty_builtin(AST_TY_VOID);
     }
 
-    /* 语义检查使用捕获上界；合成方法的 JVM 描述符仍按外部接口擦除。 */
-    if (ext_sam.loaded && ext_sam.hit.desc) {
-        AstMethod erased;
-        if (external_desc_to_ast_method(S, ext_sam.hit.desc,
-                                        ext_sam.hit.flags, &erased) == 0) {
-            for (int i = 0; i < erased.param_count &&
-                                i < e->u.lambda.param_count; i++) {
-                e->u.lambda.param_types[i] = erased.params[i].type;
-            }
-            e->u.lambda.ret_type = erased.return_type;
-            free(erased.params);
-        }
-    }
+    /* lambda 实现方法保留捕获上界描述符；LambdaMetafactory 会以擦除 SAM
+       作为接口方法类型，并在运行时生成到特化实例类型的桥接适配。 */
     ext_sam_free(&ext_sam);
 
     e->ty = expected;
@@ -6433,11 +6425,13 @@ static AstTypeRef type_external_ctor_ref(Sema *S, AstExpr *e,
     }
 
     char *sam_desc = sam_descriptor_dup(S, sam);
+    char *inst_desc = build_ast_descriptor(S, sam);
     char *sam_name = dup_text(sam->name);
     char *impl_name = dup_text("<init>");
-    if (!sam_desc || !sam_name || !impl_name) {
+    if (!sam_desc || !inst_desc || !sam_name || !impl_name) {
         fail_at(S, e->line, e->col, "out of memory");
         free(sam_desc);
+        free(inst_desc);
         free(sam_name);
         free(impl_name);
         ext_method_ref_hit_free(&hit);
@@ -6450,6 +6444,7 @@ static AstTypeRef type_external_ctor_ref(Sema *S, AstExpr *e,
     e->u.method_ref.impl_owner_iface = 0;
     e->u.method_ref.sam_name = sam_name;
     e->u.method_ref.sam_desc = sam_desc;
+    e->u.method_ref.inst_desc = inst_desc;
     e->u.method_ref.sam_ret = sam->return_type;
     e->u.method_ref.impl_owner = hit.owner;
     e->u.method_ref.impl_name = impl_name;
@@ -6542,11 +6537,13 @@ static AstTypeRef type_external_method_ref(Sema *S, AstExpr *e,
     }
 
     char *sam_desc = sam_descriptor_dup(S, sam);
+    char *inst_desc = build_ast_descriptor(S, sam);
     char *sam_name = dup_text(sam->name);
     char *impl_name = dup_text(hit.name);
-    if (!sam_desc || !sam_name || !impl_name) {
+    if (!sam_desc || !inst_desc || !sam_name || !impl_name) {
         fail_at(S, e->line, e->col, "out of memory");
         free(sam_desc);
+        free(inst_desc);
         free(sam_name);
         free(impl_name);
         ext_method_ref_hit_free(&hit);
@@ -6559,6 +6556,7 @@ static AstTypeRef type_external_method_ref(Sema *S, AstExpr *e,
     e->u.method_ref.impl_owner_iface = hit.owner_is_interface ? 1 : 0;
     e->u.method_ref.sam_name = sam_name;
     e->u.method_ref.sam_desc = sam_desc;
+    e->u.method_ref.inst_desc = inst_desc;
     e->u.method_ref.sam_ret = sam->return_type;
     e->u.method_ref.impl_owner = hit.owner;
     e->u.method_ref.impl_name = impl_name;
@@ -6711,21 +6709,33 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
         free(owner_bin);
         return ast_ty_builtin(AST_TY_VOID);
     }
-    e->u.method_ref.iface = expected;
-    e->u.method_ref.impl_owner_iface = (decl && decl->is_interface) ? 1 : 0;
-    e->u.method_ref.sam_name = dup_text(sam->name);
-    e->u.method_ref.sam_desc = sam_descriptor_dup(S, sam);
-    e->u.method_ref.sam_ret = sam->return_type;
-    e->u.method_ref.impl_owner = owner_bin;
-    e->u.method_ref.impl_name = dup_text(e->u.method_ref.is_ctor ? "<init>"
-                                                               : impl->name);
-    e->u.method_ref.impl_desc = desc;
-    e->u.method_ref.ref_kind = ref_kind;
-    if (!e->u.method_ref.sam_name || !e->u.method_ref.sam_desc ||
-        !e->u.method_ref.impl_name) {
+    char *sam_name = dup_text(sam->name);
+    char *sam_desc = sam_descriptor_dup(S, sam);
+    char *inst_desc = build_ast_descriptor(S, sam);
+    char *impl_name = dup_text(e->u.method_ref.is_ctor ? "<init>"
+                                                       : impl->name);
+    if (!sam_name || !sam_desc || !inst_desc || !impl_name) {
         fail_at(S, e->line, e->col, "out of memory");
+        free(sam_name);
+        free(sam_desc);
+        free(inst_desc);
+        free(impl_name);
+        free(desc);
+        free(owner_bin);
+        ext_sam_free(&ext_sam);
         return ast_ty_builtin(AST_TY_VOID);
     }
+
+    e->u.method_ref.iface = expected;
+    e->u.method_ref.impl_owner_iface = (decl && decl->is_interface) ? 1 : 0;
+    e->u.method_ref.sam_name = sam_name;
+    e->u.method_ref.sam_desc = sam_desc;
+    e->u.method_ref.inst_desc = inst_desc;
+    e->u.method_ref.sam_ret = sam->return_type;
+    e->u.method_ref.impl_owner = owner_bin;
+    e->u.method_ref.impl_name = impl_name;
+    e->u.method_ref.impl_desc = desc;
+    e->u.method_ref.ref_kind = ref_kind;
     if (e->u.method_ref.is_type) {
         /* 类型限定保持不变；绑定接收者已是表达式 */
     }

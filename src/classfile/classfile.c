@@ -787,12 +787,14 @@ static void invoke_dynamic_concat_cb(void *ctx, Buffer *code, const char *desc,
 /* lambda / 方法引用 → invokedynamic + LambdaMetafactory.metafactory */
 static void invoke_dynamic_lambda_cb(void *ctx, Buffer *code, const char *iface,
                                      const char *sam_name, const char *sam_desc,
+                                     const char *inst_desc,
                                      const char *indy_desc, const char *impl_owner,
                                      const char *impl_name, const char *impl_desc,
                                      int ref_kind, int impl_owner_iface) {
     CgCtx *c = ctx;
-    if (!iface || !sam_name || !sam_desc || !indy_desc || !impl_owner ||
-        !impl_name || !impl_desc || ref_kind < 1 || ref_kind > 9) {
+    if (!iface || !sam_name || !sam_desc || !inst_desc || !indy_desc ||
+        !impl_owner || !impl_name || !impl_desc ||
+        ref_kind < 1 || ref_kind > 9) {
         fprintf(stderr, "csgc: invalid lambda call site\n");
         return;
     }
@@ -801,7 +803,7 @@ static void invoke_dynamic_lambda_cb(void *ctx, Buffer *code, const char *iface,
     uint16_t bsm_handle = cp_method_handle(c->cp, c->n, 6 /* REF_invokeStatic */,
                                            bsm_ref);
     uint16_t sam_type = cp_method_type(c->cp, c->n, sam_desc);
-    uint16_t inst_type = cp_method_type(c->cp, c->n, sam_desc);
+    uint16_t inst_type = cp_method_type(c->cp, c->n, inst_desc);
     uint16_t impl_ref = (ref_kind == 9 || impl_owner_iface)
                             ? cp_ifacemethodref(c->cp, c->n, impl_owner, impl_name,
                                                 impl_desc)
