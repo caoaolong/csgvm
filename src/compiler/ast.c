@@ -192,4 +192,11 @@ void ast_free(AstProgram *program) {
     free(program->classes);
     program->classes = NULL;
     program->class_count = 0;
+
+    for (int i = 0; i < program->sema_string_count; i++)
+        free(program->sema_strings[i]);
+    free(program->sema_strings);
+    program->sema_strings = NULL;
+    program->sema_string_count = 0;
+    program->sema_string_cap = 0;
 }

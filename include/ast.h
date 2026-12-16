@@ -72,16 +72,20 @@ typedef enum {
 /* 源码级类型：种类 + 类名。
    AST_TY_OBJECT / AST_TY_REF_ARRAY / AST_TY_REF_ARRAY2 需要类名（组件或引用类型），
    其余内建类型 cls 恒为 NULL。
-   cls 借用 AstProgram 持有的类名（类声明或类型表里的字符串），本结构不负责释放。 */
+   cls 借用 AstProgram 持有的类名或 sema 驻留字符串，本结构不负责释放。 */
 typedef struct {
     AstType kind;
     const char *cls;
+    /* 可选的 JVM Signature 类型串（可能含已替换的泛型实参）；
+       同样借用 sema 驻留字符串，不负责释放。 */
+    const char *sig;
 } AstTypeRef;
 
 static inline AstTypeRef ast_ty_builtin(AstType kind) {
     AstTypeRef t;
     t.kind = kind;
     t.cls = NULL;
+    t.sig = NULL;
     return t;
 }
 
@@ -89,6 +93,7 @@ static inline AstTypeRef ast_ty_object(const char *cls) {
     AstTypeRef t;
     t.kind = AST_TY_OBJECT;
     t.cls = cls;
+    t.sig = NULL;
     return t;
 }
 
@@ -99,6 +104,7 @@ static inline AstTypeRef ast_ty_ref_array(const char *comp_cls, int dims2) {
     else if (dims2) t.kind = AST_TY_REF_ARRAY2;
     else t.kind = AST_TY_REF_ARRAY;
     t.cls = comp_cls;
+    t.sig = NULL;
     return t;
 }
 
@@ -477,6 +483,10 @@ typedef struct {
     int import_count;
     AstClass *classes;
     int class_count;
+    /* sema 驻留的外部类名/泛型 Signature；lower 仍会读取，随 AST 一起释放。 */
+    char **sema_strings;
+    int sema_string_count;
+    int sema_string_cap;
 } AstProgram;
 
 AstExpr *ast_alloc_expr(void);

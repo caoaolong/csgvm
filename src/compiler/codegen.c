@@ -237,11 +237,8 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     if (*p == '[' && p[1] == 'L') return TY_STRING_ARRAY;
                     if (*p == 'L' && strncmp(p, "Ljava/lang/String;", 18) == 0)
                         return TY_STRING;
-                    if (*p == 'L' && program && program->class_name) {
-                        char want[128];
-                        snprintf(want, sizeof(want), "L%s;", program->class_name);
-                        if (strncmp(p, want, strlen(want)) == 0) return TY_OBJECT;
-                    }
+                    if (*p == 'L')
+                        return TY_OBJECT;
                 }
             }
             /* 泛型擦除描述符是 Object/上界，但 sema 已细化返回类型并在调用后
