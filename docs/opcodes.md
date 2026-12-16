@@ -336,7 +336,7 @@ public final class System {
 }
 ```
 
-csgc 侧：新增 `native` 修饰符（`abstract`+`native`、接口里 `native`、带体 `native`、构造器上 `native` 都报错），以及**点分全限定名**（`java.io.PrintStream` 可作类型、可 `new`，因为 csgc 仍不支持 `import`）。`System.out.println(x)` 保留为语法糖（`AST_ST_PRINT`），但产出的字节码就是 `getstatic java/lang/System.out` + `invokevirtual java/io/PrintStream.println(<desc>)V`，与 javac 逐条一致；语法糖现在支持 `out`/`err` × `print`/`println` 四种组合与无参形式。
+csgc 侧：新增 `native` 修饰符（`abstract`+`native`、接口里 `native`、带体 `native`、构造器上 `native` 都报错），以及**点分全限定名**（`java.io.PrintStream` 可作类型、可 `new`；也支持 `import` 后的简单名，见下文）。`System.out.println(x)` 保留为语法糖（`AST_ST_PRINT`），但产出的字节码就是 `getstatic java/lang/System.out` + `invokevirtual java/io/PrintStream.println(<desc>)V`，与 javac 逐条一致；语法糖现在支持 `out`/`err` × `print`/`println` 四种组合与无参形式。
 
 标量 `char` 使用 JVM 的 int 操作数栈和局部变量槽：源码类型/字段/方法描述符为 `C`，局部读写仍发 `iload`/`istore`，算术运算按 Java 二元数值提升得到 `int`。字符字面量在 parser 解码 UTF-8/转义后复用 `AST_EX_CHAR → EX_INT`；`println(char)` 选择 `(C)V`。`char[]` 的数组存取使用 `caload`/`castore`，AST/IR 元素类型保留为 `char`（`byte[]`/`short[]` 同理保留 `byte`/`short`），只是 JVM 栈上值仍为 int；因此拼接、打印和赋值适配能区分字符与整数，而数组字节码保持不变。
 
@@ -367,7 +367,16 @@ Vault.java:4: error: secret has private access in Vault
 Vault.java:4: error: reveal() has private access in Vault
 ```
 
-编译单元可以写 `package a.b;` 与 `import` 声明：`parser` 把 `package` 点分名归一成二进制前缀（`a/b`）存进 `AstProgram.pkg`，把每条 `import` 以源码点分名存进 `AstProgram.imports`（单类型 `a.b.C` 与按需 `a.b` 两种，带源码行列）。随后 `resolve_unit_names()`（`src/compiler/names.c`）在 `sema` 之前校验 import 并扫描一遍 AST，把源码里的**简单类名**改写成二进制名。解析顺序按 JLS 6.5.5 的教学子集：本编译单元声明 → 单类型导入 → 同包（`<pkg>/X` 能在 classpath 上找到）→ 按需导入（`a/b/X` 在 `CSG_BOOTSTRAP` 根或 classpath 上存在；隐式 `java.lang` 按同一条按需导入处理，多个按需导入命中不同类时报 `reference to X is ambiguous`）→ 默认包（兼容既有用例）；未命中的保留原名，由 `sema` 报「unknown class」。import 的合法性检查：单类型导入的类必须在 Bootstrap/classpath 上存在（`cannot find class ...`），按需导入的包目录必须存在（`package ... does not exist`），单类型导入与单元声明同名冲突（`X is already defined in this compilation unit`）、与另一单类型导入同名不同类冲突（`a type with the same simple name ... is already imported`），同一类型的重复单类型导入合法；`import static` 明确报 `static import is not supported`。同一单元内 `same_package` 按最后一个 `/` 之前的前缀比较，包可见与 protected 的「同包」分支因此有了真实语义。**不做** `import static`、嵌套类、跨包成员调用统一解析；包名只影响二进制名与输出目录，不改变访问控制里的其它分支。写出 class 文件时按同一套值翻译成 `ACC_PUBLIC` / `ACC_PRIVATE` / `ACC_PROTECTED`（包可见则三个位都不置），`javap -p` 与 javac 的产物逐项一致；包内多类按 `ensure_parent_dirs()` 自动建目录。
+编译单元可以写 `package a.b;` 与 `import` 声明：`parser` 把 `package` 点分名归一成二进制前缀（`a/b`）存进 `AstProgram.pkg`，把每条 `import` 以源码点分名存进 `AstProgram.imports`（单类型 `a.b.C` 与按需 `a.b` 两种，带源码行列）。随后 `resolve_unit_names()`（`src/compiler/names.c`）在 `sema` 之前校验 import 并扫描一遍 AST，把源码里的**简单类名**改写成二进制名。解析顺序按 JLS 6.5.5 的教学子集：本编译单元声明 → 单类型导入 → 同包（`<pkg>/X` 能在 classpath 上找到）→ 按需导入（`a/b/X` 在 `CSG_BOOTSTRAP` 根或 classpath 上存在；隐式 `java.lang` 按同一条按需导入处理，多个按需导入命中不同类时报 `reference to X is ambiguous`）→ 默认包（兼容既有用例）；未命中的保留原名，由 `sema` 报「unknown class」。import 的合法性检查：单类型导入的类必须在 Bootstrap/classpath 上存在（`cannot find class ...`），按需导入的包目录必须存在（`package ... does not exist`），单类型导入与单元声明同名冲突（`X is already defined in this compilation unit`）、与另一单类型导入同名不同类冲突（`a type with the same simple name ... is already imported`），同一类型的重复单类型导入合法；`import static` 明确报 `static import is not supported`。同一单元内 `same_package` 按最后一个 `/` 之前的前缀比较，包可见与 protected 的「同包」分支因此有了真实语义。**不做** `import static` 与嵌套类；包名只影响二进制名与输出目录，不改变访问控制里的其它分支。写出 class 文件时按同一套值翻译成 `ACC_PUBLIC` / `ACC_PRIVATE` / `ACC_PROTECTED`（包可见则三个位都不置），`javap -p` 与 javac 的产物逐项一致；包内多类按 `ensure_parent_dirs()` 自动建目录。
+
+#### 编译器侧：classpath 外部类的成员方法（JLS 15.12 子集）
+
+当实例方法的接收者静态类型是 classpath / Bootstrap 上的外部类（二进制名不在本编译单元的 `AstProgram` 里，例如 `import java.io.PrintStream;` 后的 `PrintStream` 或用户先编译好的另一个类），`sema` 不再只特判 `String`，而是读取该类的 `.class` 文件按描述符解析：
+
+- **沿层次查找**：按 `LOOK_EXACT → LOOK_VARARGS → LOOK_ARITY → LOOK_ANY` 顺序，在本类、`super_class` 链、`interfaces` 图上做深度优先查找（JVMS 5.4.3.3 / 5.4.3.4）；每层按需 `cf_read`，跳过 `ACC_BRIDGE` 桥方法，并用深度上限防止损坏的类文件成环。
+- **重载与实参**：把方法描述符解析成 `AstTypeRef` 参数表（`ty_from_desc_at`，支持基本类型、引用类型与最多三维数组），复用本单元同款的 `params_applicable` / `check_args_against` / `adapt_invocation_expr`：按实参类型选精确重载、调用上下文只合成宽化转换、支持 `ACC_VARARGS` 打包；错误措辞与本地方法调用一致（`wrong number of arguments`、`argument type mismatch`、`static method called on instance`、`unknown method call`）。
+- **访问控制与分派**：把 class 文件的 `public/protected/private/包可见` 映射回 `AstAccess` 走 `access_check`；普通实例方法按接收者静态类型发 `invokevirtual`，接口类型发 `invokeinterface`（`owner_iface`）。`String` 的 `length()`/`substring()` 等也统一走这条路径，不再有 `rt` 特判。
+- **仍简化**：外部类的字段读写（如将 `System.out` 当值使用）、外部类构造器的重载与实参类型检查（目前只按参数个数匹配）、泛型签名/桥方法选择、接口默认方法的专门检查。
 
 #### 编译器侧：接口与抽象类（JLS 8.1.1 / 9.1）
 

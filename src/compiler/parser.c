@@ -2429,8 +2429,9 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
             *out = ast_ty_object(q);
             return 1;
         }
-        /* 单类型 import 引入的简单类名（点分全限定名与按需导入在 names 阶段解析） */
-        if (parser_is_type_name(ps, ps->t[ps->pos].text)) {
+        /* 其余简单标识符也按引用类型接受（可能是 import / 同包 / classpath 上的
+           外部类，例如另一个编译单元编译出的类）；能否解析由 names / sema 判定。 */
+        {
             char *q = dup_text(ps->t[ps->pos].text);
             if (!q) return 0;
             ps->pos++;

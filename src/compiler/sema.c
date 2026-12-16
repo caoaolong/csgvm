@@ -2299,68 +2299,70 @@ static int desc_arg_count(const char *d) {
     return n;
 }
 
+/* 解析一个字段描述符（可能是返回类型，也可能是参数表中的一项），
+   把 *pp 推进到该描述符之后。引用类型名会 intern 进 S 的临时池。 */
+static AstTypeRef ty_from_desc_at(Sema *S, const char **pp) {
+    const char *p = pp ? *pp : NULL;
+    if (!p || !*p) return ast_ty_builtin(AST_TY_VOID);
+    if (*p == '[') {
+        const char *start = p;
+        while (*p == '[') p++;
+        if (*p == 'L') {
+            while (*p && *p != ';') p++;
+            if (*p == ';') p++;
+        } else if (*p) {
+            p++;
+        }
+        char buf[256];
+        size_t n = (size_t)(p - start);
+        if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+        memcpy(buf, start, n);
+        buf[n] = 0;
+        *pp = p;
+        AstTypeRef a = ast_ty_from_array_binary(S, buf);
+        if (a.kind != AST_TY_VOID) return a;
+        return ast_ty_object("java/lang/Object");
+    }
+    AstTypeRef t = ast_ty_builtin(AST_TY_VOID);
+    switch (*p) {
+        case 'V': t = ast_ty_builtin(AST_TY_VOID); *pp = p + 1; return t;
+        case 'I': t = ast_ty_builtin(AST_TY_INT); *pp = p + 1; return t;
+        case 'J': t = ast_ty_builtin(AST_TY_LONG); *pp = p + 1; return t;
+        case 'F': t = ast_ty_builtin(AST_TY_FLOAT); *pp = p + 1; return t;
+        case 'D': t = ast_ty_builtin(AST_TY_DOUBLE); *pp = p + 1; return t;
+        case 'B': t = ast_ty_builtin(AST_TY_BYTE); *pp = p + 1; return t;
+        case 'S': t = ast_ty_builtin(AST_TY_SHORT); *pp = p + 1; return t;
+        case 'Z': t = ast_ty_builtin(AST_TY_BOOL); *pp = p + 1; return t;
+        case 'C': t = ast_ty_builtin(AST_TY_CHAR); *pp = p + 1; return t;
+        case 'L': {
+            const char *semi = strchr(p, ';');
+            if (!semi || semi <= p + 1) {
+                *pp = p + 1;
+                return ast_ty_object("java/lang/Object");
+            }
+            size_t n = (size_t)(semi - p - 1);
+            char name[256];
+            if (n >= sizeof(name)) n = sizeof(name) - 1;
+            memcpy(name, p + 1, n);
+            name[n] = 0;
+            *pp = semi + 1;
+            const char *interned = sema_intern(S, name);
+            if (!interned) return ast_ty_builtin(AST_TY_VOID);
+            if (strcmp(interned, "java/lang/String") == 0)
+                return ast_ty_builtin(AST_TY_STRING);
+            return ast_ty_object(interned);
+        }
+        default:
+            *pp = p + 1;
+            return t;
+    }
+}
+
 static AstTypeRef ty_from_desc(Sema *S, const char *desc) {
     const char *p = desc ? strchr(desc, ')') : NULL;
     if (!p) return ast_ty_builtin(AST_TY_VOID);
     p++;
-    if (*p == 'V') return ast_ty_builtin(AST_TY_VOID);
-    if (*p == 'I') return ast_ty_builtin(AST_TY_INT);
-    if (*p == 'J') return ast_ty_builtin(AST_TY_LONG);
-    if (*p == 'F') return ast_ty_builtin(AST_TY_FLOAT);
-    if (*p == 'D') return ast_ty_builtin(AST_TY_DOUBLE);
-    if (*p == 'B') return ast_ty_builtin(AST_TY_BYTE);
-    if (*p == 'S') return ast_ty_builtin(AST_TY_SHORT);
-    if (*p == 'Z') return ast_ty_builtin(AST_TY_BOOL);
-    if (*p == 'C') return ast_ty_builtin(AST_TY_CHAR);
-    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'I')
-        return ast_ty_builtin(AST_TY_INT_ARRAY3);
-    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'B')
-        return ast_ty_builtin(AST_TY_BYTE_ARRAY3);
-    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'C')
-        return ast_ty_builtin(AST_TY_CHAR_ARRAY3);
-    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'S')
-        return ast_ty_builtin(AST_TY_SHORT_ARRAY3);
-    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'J')
-        return ast_ty_builtin(AST_TY_LONG_ARRAY3);
-    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'F')
-        return ast_ty_builtin(AST_TY_FLOAT_ARRAY3);
-    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'D')
-        return ast_ty_builtin(AST_TY_DOUBLE_ARRAY3);
-    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'L')
-        return ast_ty_builtin(AST_TY_STRING_ARRAY3);
-    if (*p == '[' && p[1] == '[' && p[2] == 'I') return ast_ty_builtin(AST_TY_INT_ARRAY2);
-    if (*p == '[' && p[1] == '[' && p[2] == 'B') return ast_ty_builtin(AST_TY_BYTE_ARRAY2);
-    if (*p == '[' && p[1] == '[' && p[2] == 'C') return ast_ty_builtin(AST_TY_CHAR_ARRAY2);
-    if (*p == '[' && p[1] == '[' && p[2] == 'S') return ast_ty_builtin(AST_TY_SHORT_ARRAY2);
-    if (*p == '[' && p[1] == '[' && p[2] == 'J') return ast_ty_builtin(AST_TY_LONG_ARRAY2);
-    if (*p == '[' && p[1] == '[' && p[2] == 'F') return ast_ty_builtin(AST_TY_FLOAT_ARRAY2);
-    if (*p == '[' && p[1] == '[' && p[2] == 'D') return ast_ty_builtin(AST_TY_DOUBLE_ARRAY2);
-    if (*p == '[' && p[1] == '[' && p[2] == 'L') return ast_ty_builtin(AST_TY_STRING_ARRAY2);
-    if (*p == '[' && p[1] == 'I') return ast_ty_builtin(AST_TY_INT_ARRAY);
-    if (*p == '[' && p[1] == 'B') return ast_ty_builtin(AST_TY_BYTE_ARRAY);
-    if (*p == '[' && p[1] == 'C') return ast_ty_builtin(AST_TY_CHAR_ARRAY);
-    if (*p == '[' && p[1] == 'S') return ast_ty_builtin(AST_TY_SHORT_ARRAY);
-    if (*p == '[' && p[1] == 'J') return ast_ty_builtin(AST_TY_LONG_ARRAY);
-    if (*p == '[' && p[1] == 'F') return ast_ty_builtin(AST_TY_FLOAT_ARRAY);
-    if (*p == '[' && p[1] == 'D') return ast_ty_builtin(AST_TY_DOUBLE_ARRAY);
-    if (*p == '[' && p[1] == 'L') return ast_ty_builtin(AST_TY_STRING_ARRAY);
-    if (*p == 'L') {
-        if (strncmp(p, "Ljava/lang/String;", 18) == 0) {
-            return ast_ty_builtin(AST_TY_STRING);
-        }
-        const char *end = strchr(p, ';');
-        if (end && end > p + 1) {
-            size_t n = (size_t)(end - p - 1);
-            if (n < 200) {
-                char name[200];
-                memcpy(name, p + 1, n);
-                name[n] = 0;
-                return ast_ty_object(sema_intern(S, name));
-            }
-        }
-        return ast_ty_object("java/lang/Object");
-    }
-    return ast_ty_builtin(AST_TY_INT);
+    return ty_from_desc_at(S, &p);
 }
 
 /* 从 classpath 加载类文件并按名 + 参数个数查找方法；成功时 *out_desc 为 malloc 的描述符。
@@ -2415,6 +2417,192 @@ static int resolve_external_method(Sema *S, const char *owner, const char *name,
     cf_free(&cf);
     free(bytes);
     return 0;
+}
+
+/* ---------- 外部类（classpath / Bootstrap）的成员方法查找 ---------- */
+
+static AstAccess ast_access_from_flags(uint16_t flags) {
+    if (flags & ACC_PUBLIC) return AST_ACCESS_PUBLIC;
+    if (flags & ACC_PROTECTED) return AST_ACCESS_PROTECTED;
+    if (flags & ACC_PRIVATE) return AST_ACCESS_PRIVATE;
+    return AST_ACCESS_PACKAGE;
+}
+
+/* 常量池下标指向 CONSTANT_Class 时取其二进制名（用于 super_class / interfaces）。 */
+static const char *cf_cp_class_name_at(const ClassFile *cf, uint16_t index) {
+    if (!cf || index == 0 || index >= cf->cp_count) return NULL;
+    const CpEntry *e = &cf->cp[index];
+    if (e->tag != 7) return NULL;
+    return cf_utf8(cf, e->u.class_ref.name_index);
+}
+
+/* 把方法描述符 + 访问标志转换成接近 AstMethod 的临时结构，供参数适用性与
+   实参检查复用（params 数组由调用方 free）。 */
+static int external_desc_to_ast_method(Sema *S, const char *desc, uint16_t flags,
+                                       AstMethod *out) {
+    if (!S || !desc || desc[0] != '(' || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    int cap = 0, count = 0;
+    AstParam *params = NULL;
+    const char *p = desc + 1;
+    while (*p && *p != ')') {
+        if (!params || count >= cap) {
+            int ncap = cap ? cap * 2 : 4;
+            AstParam *np = realloc(params, (size_t)ncap * sizeof(*np));
+            if (!np) {
+                free(params);
+                return -1;
+            }
+            params = np;
+            cap = ncap;
+        }
+        params[count].name = NULL;
+        params[count].type = ty_from_desc_at(S, &p);
+        count++;
+    }
+    if (*p != ')') {
+        free(params);
+        return -1;
+    }
+    p++;
+    out->return_type = ty_from_desc_at(S, &p);
+    out->params = params;
+    out->param_count = count;
+    out->is_static = (flags & ACC_STATIC) ? 1 : 0;
+    out->is_varargs = (flags & ACC_VARARGS) ? 1 : 0;
+    out->is_abstract = (flags & ACC_ABSTRACT) ? 1 : 0;
+    out->is_native = (flags & ACC_NATIVE) ? 1 : 0;
+    out->access = ast_access_from_flags(flags);
+    return 0;
+}
+
+typedef struct {
+    char *desc;              /* malloc：命中方法的描述符 */
+    char *decl_owner;        /* malloc：真正声明该方法的类二进制名 */
+    uint16_t flags;          /* 原始方法访问标志 */
+    int access;              /* AstAccess */
+    int is_static;
+    int is_varargs;
+    int is_interface_owner;  /* 声明类是接口（invokeinterface） */
+} ExternalMethodHit;
+
+/* 沿外部类的 super 链与父接口图做一次按名查找（JVMS 5.4.3.3 / 5.4.3.4），
+   mode 与本地 method_lookup 相同：LOOK_EXACT → LOOK_VARARGS → LOOK_ARITY → LOOK_ANY。
+   每层类文件按需读取，命中后复制所需字符串立即释放解码结果。 */
+static int external_lookup_walk(Sema *S, const char *cls_name, const char *method_name,
+                                AstExpr **args, int argc, int mode,
+                                ExternalMethodHit *out, int depth) {
+    if (depth > 32 || !cls_name || !cls_name[0]) return 0;
+    char path[512];
+    if (cl_find_class_file(S->classpath, cls_name, path, sizeof(path)) != 0) {
+        return 0;
+    }
+    size_t len = 0;
+    uint8_t *bytes = read_file(path, &len);
+    if (!bytes) return 0;
+    ClassFile cf;
+    memset(&cf, 0, sizeof(cf));
+    if (cf_read(bytes, len, &cf) != 0) {
+        free(bytes);
+        return 0;
+    }
+    int found = 0;
+    for (uint16_t i = 0; i < cf.methods_count; i++) {
+        const MethodInfo *mi = &cf.methods[i];
+        const char *nm = cf_utf8(&cf, mi->name_index);
+        if (!nm || strcmp(nm, method_name) != 0) continue;
+        if (mi->access_flags & ACC_BRIDGE) continue; /* 跳过泛型桥方法 */
+        const char *d = cf_utf8(&cf, mi->desc_index);
+        if (!d) continue;
+        int match = 0;
+        if (mode == LOOK_ANY) {
+            match = 1;
+        } else if (mode == LOOK_ARITY) {
+            match = (desc_arg_count(d) == argc);
+        } else {
+            AstMethod tmp;
+            if (external_desc_to_ast_method(S, d, mi->access_flags, &tmp) == 0) {
+                if (mode == LOOK_EXACT) {
+                    match = params_applicable(S, &tmp, args, argc);
+                } else {
+                    match = params_applicable_varargs_pack(S, &tmp, args, argc);
+                }
+                free(tmp.params);
+            }
+        }
+        if (!match) continue;
+        out->desc = dup_text(d);
+        out->decl_owner = dup_text(cls_name);
+        if (!out->desc || !out->decl_owner) {
+            free(out->desc);
+            free(out->decl_owner);
+            out->desc = NULL;
+            out->decl_owner = NULL;
+            cf_free(&cf);
+            free(bytes);
+            return -1;
+        }
+        out->flags = mi->access_flags;
+        out->access = ast_access_from_flags(mi->access_flags);
+        out->is_static = (mi->access_flags & ACC_STATIC) ? 1 : 0;
+        out->is_varargs = (mi->access_flags & ACC_VARARGS) ? 1 : 0;
+        out->is_interface_owner = (cf.access_flags & ACC_INTERFACE) ? 1 : 0;
+        found = 1;
+        break;
+    }
+    if (found) {
+        cf_free(&cf);
+        free(bytes);
+        return 1;
+    }
+    char super_name[256];
+    super_name[0] = 0;
+    const char *sn = cf_cp_class_name_at(&cf, cf.super_class);
+    if (sn && strlen(sn) < sizeof(super_name)) strcpy(super_name, sn);
+    int icount = cf.interfaces_count;
+    char (*inames)[256] = NULL;
+    if (icount > 0) {
+        inames = calloc((size_t)icount, sizeof(*inames));
+        if (!inames) {
+            cf_free(&cf);
+            free(bytes);
+            return -1;
+        }
+        for (int k = 0; k < icount; k++) {
+            const char *in = cf_cp_class_name_at(&cf, cf.interfaces[k]);
+            if (in && strlen(in) < sizeof(inames[k])) strcpy(inames[k], in);
+            else inames[k][0] = 0;
+        }
+    }
+    cf_free(&cf);
+    free(bytes);
+
+    int r = 0;
+    if (super_name[0] && strcmp(super_name, cls_name) != 0) {
+        r = external_lookup_walk(S, super_name, method_name, args, argc, mode,
+                                 out, depth + 1);
+    }
+    for (int k = 0; k < icount && r == 0; k++) {
+        if (inames[k][0] && strcmp(inames[k], cls_name) != 0) {
+            r = external_lookup_walk(S, inames[k], method_name, args, argc, mode,
+                                     out, depth + 1);
+        }
+    }
+    free(inames);
+    return r;
+}
+
+static int resolve_external_instance_method(Sema *S, const char *owner,
+                                            const char *name, AstExpr **args,
+                                            int argc, ExternalMethodHit *out) {
+    memset(out, 0, sizeof(*out));
+    if (!owner || !name) return -1;
+    for (int mode = LOOK_EXACT; mode <= LOOK_ANY; mode++) {
+        int r = external_lookup_walk(S, owner, name, args, argc, mode, out, 0);
+        if (r < 0) return -1;
+        if (r > 0) return 0;
+    }
+    return -1;
 }
 
 static int init_method_params(Sema *S, const AstMethod *m) {
@@ -4297,33 +4485,78 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 AstTypeRef rt = type_of(S, e->u.call.receiver);
                 if (S->failed) return ast_ty_builtin(AST_TY_VOID);
                 MethodRef mr;
-                if (rt.kind != AST_TY_OBJECT ||
-                    !method_lookup(S, rt.cls, e->u.call.name, e->u.call.args,
-                                   e->u.call.arg_count, &mr)) {
-                    /* String 是 Bootstrap 中的真实外部类；本编译单元没有它的 AST，
-                       按 classpath 上的 String.class 描述符生成 invokevirtual。 */
+                int unit_recv = (rt.kind == AST_TY_OBJECT && rt.cls &&
+                                 class_index(S, rt.cls) >= 0);
+                if (!unit_recv) {
+                    /* classpath / Bootstrap 上的外部类：没有 AST，按 class 文件描述符解析。
+                       String 也是这条路径（java/lang/String.class）的特例。 */
+                    const char *ext_owner = NULL;
                     if (rt.kind == AST_TY_STRING) {
-                        char *ext_desc = NULL;
-                        AstTypeRef ext_ret = ast_ty_builtin(AST_TY_VOID);
-                        int ext_arity = -1;
-                        if (resolve_external_method(S, "java/lang/String",
-                                                    e->u.call.name,
-                                                    e->u.call.arg_count, &ext_desc,
-                                                    &ext_ret, &ext_arity) == 0 &&
-                            ext_arity == e->u.call.arg_count) {
-                            e->u.call.decl_owner = dup_text("java/lang/String");
-                            if (!e->u.call.decl_owner) {
-                                free(ext_desc);
-                                fail_at(S, e->line, e->col, "out of memory");
-                                return ast_ty_builtin(AST_TY_VOID);
-                            }
-                            e->u.call.desc = ext_desc;
-                            e->u.call.invoke_kind = AST_CALL_VIRTUAL;
-                            e->ty = ext_ret;
-                            return ext_ret;
-                        }
-                        free(ext_desc);
+                        ext_owner = "java/lang/String";
+                    } else if (rt.kind == AST_TY_OBJECT && rt.cls &&
+                               class_index(S, rt.cls) < 0) {
+                        ext_owner = rt.cls;
                     }
+                    ExternalMethodHit hit;
+                    if (ext_owner &&
+                        resolve_external_instance_method(S, ext_owner,
+                                                         e->u.call.name,
+                                                         e->u.call.args,
+                                                         e->u.call.arg_count,
+                                                         &hit) == 0) {
+                        if (hit.is_static) {
+                            free(hit.desc);
+                            free(hit.decl_owner);
+                            fail_at(S, e->line, e->col,
+                                    "static method called on instance");
+                            return ast_ty_builtin(AST_TY_VOID);
+                        }
+                        char what[192];
+                        snprintf(what, sizeof(what), "%s()", e->u.call.name);
+                        if (access_check(S, hit.access, hit.decl_owner, what,
+                                         e->line, e->col) != 0) {
+                            free(hit.desc);
+                            free(hit.decl_owner);
+                            return ast_ty_builtin(AST_TY_VOID);
+                        }
+                        AstMethod tmp;
+                        if (external_desc_to_ast_method(S, hit.desc, hit.flags,
+                                                        &tmp) != 0) {
+                            free(hit.desc);
+                            free(hit.decl_owner);
+                            fail_at(S, e->line, e->col, "unknown method call");
+                            return ast_ty_builtin(AST_TY_VOID);
+                        }
+                        if (check_call_args(S, e, &tmp) != 0) {
+                            free(tmp.params);
+                            free(hit.desc);
+                            free(hit.decl_owner);
+                            return ast_ty_builtin(AST_TY_VOID);
+                        }
+                        call_set_varargs_pack(S, e, &tmp);
+                        e->ty = tmp.return_type;
+                        free(tmp.params);
+                        e->u.call.decl_owner = dup_text(ext_owner);
+                        if (!e->u.call.decl_owner) {
+                            free(hit.desc);
+                            free(hit.decl_owner);
+                            fail_at(S, e->line, e->col, "out of memory");
+                            return ast_ty_builtin(AST_TY_VOID);
+                        }
+                        e->u.call.desc = hit.desc;
+                        e->u.call.invoke_kind = hit.is_interface_owner
+                                                    ? AST_CALL_INTERFACE
+                                                    : AST_CALL_VIRTUAL;
+                        if (hit.is_interface_owner) e->u.call.owner_iface = 1;
+                        free(hit.decl_owner);
+                        return e->ty;
+                    }
+                    if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+                    fail_at(S, e->line, e->col, "unknown method call");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                if (!method_lookup(S, rt.cls, e->u.call.name, e->u.call.args,
+                                   e->u.call.arg_count, &mr)) {
                     fail_at(S, e->line, e->col, "unknown method call");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
