@@ -7701,6 +7701,32 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 return ast_ty_builtin(AST_TY_VOID);
             }
 
+            /* 混合三元分支：一侧是原始数值/boolean，另一侧是精确包装类型时，
+               先拆包装侧，随后复用普通数值提升或 boolean 分支检查。两个包装
+               引用相遇时仍按引用条件表达式处理，不在此处拆箱。 */
+            AstTypeRef tt_unboxed = unboxed_type_ref(tt);
+            AstTypeRef et_unboxed = unboxed_type_ref(et);
+            if (numeric_category(tt) >= 0 && numeric_category(et) < 0 &&
+                numeric_category(et_unboxed) >= 0) {
+                if (adapt_unbox_expr(S, &e->u.cond.else_expr, tt) != 0)
+                    return ast_ty_builtin(AST_TY_VOID);
+            } else if (numeric_category(et) >= 0 && numeric_category(tt) < 0 &&
+                       numeric_category(tt_unboxed) >= 0) {
+                if (adapt_unbox_expr(S, &e->u.cond.then_expr, et) != 0)
+                    return ast_ty_builtin(AST_TY_VOID);
+            } else if (tt.kind == AST_TY_BOOL && et.kind == AST_TY_OBJECT &&
+                       et_unboxed.kind == AST_TY_BOOL) {
+                if (adapt_unbox_expr(S, &e->u.cond.else_expr, tt) != 0)
+                    return ast_ty_builtin(AST_TY_VOID);
+            } else if (et.kind == AST_TY_BOOL && tt.kind == AST_TY_OBJECT &&
+                       tt_unboxed.kind == AST_TY_BOOL) {
+                if (adapt_unbox_expr(S, &e->u.cond.then_expr, et) != 0)
+                    return ast_ty_builtin(AST_TY_VOID);
+            }
+
+            tt = e->u.cond.then_expr->ty;
+            et = e->u.cond.else_expr->ty;
+
             AstTypeRef result;
             int tn = numeric_category(tt);
             int en = numeric_category(et);
@@ -7740,6 +7766,17 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
             }
+
+            /* 引用条件结果可能是 Number/Object 等超类型；若某一侧仍是原始值，
+               需要先装箱，保证两个分支在字节码层都是引用栈类型。精确包装混合
+               通常已在上面拆箱并走数值条件表达式，这里处理装箱后引用宽化。 */
+            if (result.kind == AST_TY_OBJECT) {
+                if (adapt_boxing_expr(S, &e->u.cond.then_expr, result) != 0 ||
+                    adapt_boxing_expr(S, &e->u.cond.else_expr, result) != 0) {
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+            }
+
             e->ty = result;
             return result;
         }

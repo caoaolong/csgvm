@@ -7,4 +7,9 @@ import java.io.Serializable;
 public class Number implements Serializable {
     public Number() {
     }
+
+    /* 教学最小实现：具体包装子类均覆盖该方法；保留父类入口便于 Number 类型调用。 */
+    public int intValue() {
+        return 0;
+    }
 }
