@@ -4225,17 +4225,77 @@ static const char *local_external_super_name(Sema *S, const char *cls_name) {
     return NULL;
 }
 
-/* 本地 AST 方法查找失败后，从外部父类链解析继承方法。
+static int binary_name_list_contains(char **names, int count, const char *name) {
+    for (int i = 0; i < count; i++) {
+        if (names[i] && strcmp(names[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+/* 收集本地类继承链上直接 implements 的外部接口；外部父类自身的接口由
+   external_lookup_walk 沿外部 super 链自行展开。 */
+static int local_collect_external_ifaces(Sema *S, const char *cls_name,
+                                         char ***out, int *count) {
+    *out = NULL;
+    *count = 0;
+    int cap = 0;
+    int ci = class_index(S, cls_name);
+    int guard = 0;
+
+    for (int c = ci; c >= 0 && guard++ <= S->class_count;
+         c = S->classes[c].super) {
+        const AstClass *k = S->classes[c].decl;
+        if (!k) break;
+        for (int j = 0; j < k->iface_count; j++) {
+            const char *iname = k->ifaces[j];
+            if (!iname || class_index(S, iname) >= 0) continue;
+            if (binary_name_list_contains(*out, *count, iname)) continue;
+
+            if (*count >= cap) {
+                int ncap = cap ? cap * 2 : 4;
+                char **next = realloc(*out, (size_t)ncap * sizeof(*next));
+                if (!next) {
+                    for (int i = 0; i < *count; i++) free((*out)[i]);
+                    free(*out);
+                    *out = NULL;
+                    *count = 0;
+                    return -1;
+                }
+                *out = next;
+                cap = ncap;
+            }
+            (*out)[*count] = dup_text(iname);
+            if (!(*out)[*count]) {
+                for (int i = 0; i < *count; i++) free((*out)[i]);
+                free(*out);
+                *out = NULL;
+                *count = 0;
+                return -1;
+            }
+            (*count)++;
+        }
+    }
+    return 0;
+}
+
+/* 本地 AST 方法查找失败后，从外部父类链或外部接口默认方法解析继承调用。
    返回 1：命中并已回填 call；0：没有适用方法；-1：已产生语义诊断。 */
 static int apply_external_inherited_call(Sema *S, AstExpr *e,
                                          const char *lookup_owner,
                                          const char *ref_owner,
-                                         int invoke_special) {
+                                         int invoke_special,
+                                         int from_interface) {
     ExternalMethodHit hit;
     if (resolve_external_instance_method(S, lookup_owner, e->u.call.name,
                                          e->u.call.args, e->u.call.arg_count,
                                          &hit) != 0)
         return 0;
+
+    /* 接口 static 方法不被实现类继承，不能通过简单方法名/this 调用。 */
+    if (from_interface && hit.is_static) {
+        external_method_hit_free(&hit);
+        return 0;
+    }
 
     int implicit_this = (e->u.call.receiver == NULL);
     if (hit.is_static && !implicit_this) {
@@ -4311,6 +4371,36 @@ static int apply_external_inherited_call(Sema *S, AstExpr *e,
         e->u.call.owner_iface = 0;
     }
     return 1;
+}
+
+/* 类父链优先于接口默认方法；super.m() 只查直接外部父类。 */
+static int apply_external_inherited_lookup(Sema *S, AstExpr *e,
+                                            const char *cls_name,
+                                            const char *ref_owner,
+                                            int invoke_special) {
+    const char *ext_super = local_external_super_name(S, cls_name);
+    if (ext_super) {
+        int rc = apply_external_inherited_call(S, e, ext_super, ref_owner,
+                                               invoke_special, 0);
+        if (rc != 0) return rc;
+    }
+    if (invoke_special) return 0;
+
+    char **ifaces = NULL;
+    int iface_count = 0;
+    if (local_collect_external_ifaces(S, cls_name, &ifaces, &iface_count) != 0) {
+        fail_at(S, e->line, e->col, "out of memory");
+        return -1;
+    }
+
+    int rc = 0;
+    for (int i = 0; i < iface_count; i++) {
+        rc = apply_external_inherited_call(S, e, ifaces[i], ref_owner, 0, 1);
+        if (rc != 0) break;
+    }
+    for (int i = 0; i < iface_count; i++) free(ifaces[i]);
+    free(ifaces);
+    return rc;
 }
 
 /* I.super.m(...)：显式调用直接父接口 I 的（默认）方法。
@@ -5507,14 +5597,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 }
                 if (!method_lookup(S, rt.cls, e->u.call.name, e->u.call.args,
                                    e->u.call.arg_count, &mr)) {
-                    const char *ext_super =
-                        local_external_super_name(S, rt.cls);
-                    int ext_rc = 0;
-                    if (ext_super) {
-                        int special = e->u.call.receiver->kind == AST_EX_SUPER;
-                        ext_rc = apply_external_inherited_call(
-                            S, e, ext_super, rt.cls, special);
-                    }
+                    int special = e->u.call.receiver->kind == AST_EX_SUPER;
+                    int ext_rc = apply_external_inherited_lookup(
+                        S, e, rt.cls, rt.cls, special);
                     if (ext_rc > 0) return e->ty;
                     if (ext_rc < 0 || S->failed) {
                         return ast_ty_builtin(AST_TY_VOID);
@@ -5564,13 +5649,8 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             MethodRef mr;
             if (!method_lookup(S, S->cls->name, e->u.call.name, e->u.call.args,
                                e->u.call.arg_count, &mr)) {
-                const char *ext_super =
-                    local_external_super_name(S, S->cls->name);
-                int ext_rc = 0;
-                if (ext_super) {
-                    ext_rc = apply_external_inherited_call(
-                        S, e, ext_super, S->cls->name, 0);
-                }
+                int ext_rc = apply_external_inherited_lookup(
+                    S, e, S->cls->name, S->cls->name, 0);
                 if (ext_rc > 0) return e->ty;
                 if (ext_rc < 0 || S->failed) {
                     return ast_ty_builtin(AST_TY_VOID);
