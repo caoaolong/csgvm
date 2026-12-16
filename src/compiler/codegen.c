@@ -1686,6 +1686,10 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             IrType ot = cg_expr_type(e->u.typeop.operand, env->program, method);
             emit_expr(e->u.typeop.operand, code, env, method);
             const char *tn = e->u.typeop.type_name;
+            if (tn && strcmp(tn, "boolean") == 0) {
+                /* Boolean 拆箱调用已在 sema 层合成；Z 栈值无需数值转换。 */
+                break;
+            }
             if (tn && strcmp(tn, "long") == 0) {
                 if (ot == TY_FLOAT) buf_u1(code, 0x8c); /* f2l */
                 else if (ot == TY_DOUBLE) buf_u1(code, 0x8f); /* d2l */

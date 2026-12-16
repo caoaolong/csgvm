@@ -8282,25 +8282,83 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             const char *tn = e->u.typeop.type_name;
             AstType target_kind;
             if (primitive_type_from_name(tn, &target_kind)) {
-                AstTypeRef ot = type_of(S, e->u.typeop.operand);
+                AstExpr *operand = e->u.typeop.operand;
+                AstTypeRef ot = type_of(S, operand);
                 if (S->failed) return ast_ty_builtin(AST_TY_VOID);
-                int tc = numeric_category(ast_ty_builtin(target_kind));
+
+                AstTypeRef dst_prim = ast_ty_builtin(target_kind);
+                AstTypeRef src_unboxed = unboxed_type_ref(ot);
+                if (target_kind == AST_TY_BOOL) {
+                    if (ot.kind != AST_TY_BOOL &&
+                        src_unboxed.kind != AST_TY_BOOL) {
+                        fail_at(S, e->line, e->col,
+                                "inconvertible types in primitive cast");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    if (src_unboxed.kind == AST_TY_BOOL &&
+                        adapt_unbox_expr(S, &e->u.typeop.operand, dst_prim) != 0) {
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    e->ty = dst_prim;
+                    return e->ty;
+                }
+
+                int tc = numeric_category(dst_prim);
                 int oc = numeric_category(ot);
                 int legacy_bool_to_int =
                     target_kind == AST_TY_INT && ot.kind == AST_TY_BOOL;
-                if (tc < 0 || (oc < 0 && !legacy_bool_to_int)) {
+                if (tc < 0) {
                     fail_at(S, e->line, e->col, "inconvertible types in primitive cast");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
-                e->ty = ast_ty_builtin(target_kind);
+                if (oc < 0 && numeric_category(src_unboxed) >= 0) {
+                    /* 拆箱转换只能搭配宽化；窄化必须再写一层原始类型 cast，
+                       例如 (byte)(int) integer。 */
+                    if (!invocation_numeric_allowed(dst_prim, src_unboxed)) {
+                        fail_at(S, e->line, e->col,
+                                "inconvertible types in primitive cast");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    if (adapt_unbox_expr(S, &e->u.typeop.operand, dst_prim) != 0)
+                        return ast_ty_builtin(AST_TY_VOID);
+                } else if (oc < 0 && !legacy_bool_to_int) {
+                    fail_at(S, e->line, e->col, "inconvertible types in primitive cast");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                e->ty = dst_prim;
                 return e->ty;
             }
+
             AstTypeRef target = ast_ty_from_binary(S, tn);
-            AstTypeRef ot2 = type_of_expected(S, e->u.typeop.operand, target);
+            AstExpr *operand = e->u.typeop.operand;
+            AstTypeRef ot2 = type_of_expected(S, operand, target);
             if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+
             if (!is_ref_type(ot2) &&
                 !(ot2.kind == AST_TY_OBJECT && !ot2.cls)) {
-                fail_at(S, e->line, e->col, "cast requires reference operand");
+                /* 装箱 cast 只做精确装箱，或装箱后向 Number/Serializable/Object
+                   引用宽化；不能把 int 先宽化/窄化再直接装箱成 Long/Byte。
+                   需要数值转换时由嵌套原始 cast 显式表达。 */
+                const char *exact_wrapper = boxed_internal_name(ot2);
+                AstTypeRef target_prim = unboxed_type_ref(target);
+                int box_cast_allowed = 0;
+                if (exact_wrapper && target.kind == AST_TY_OBJECT && target.cls) {
+                    if (target_prim.kind != AST_TY_VOID) {
+                        box_cast_allowed = ty_same(target_prim, ot2);
+                    } else {
+                        box_cast_allowed =
+                            class_name_is_sub(S, exact_wrapper, target.cls);
+                    }
+                }
+
+                if (box_cast_allowed) {
+                    if (adapt_boxing_expr(S, &e->u.typeop.operand, target) != 0)
+                        return ast_ty_builtin(AST_TY_VOID);
+                    e->ty = target;
+                    return e->ty;
+                }
+
+                fail_at(S, e->line, e->col, "inconvertible types in cast");
                 return ast_ty_builtin(AST_TY_VOID);
             }
             e->ty = target;

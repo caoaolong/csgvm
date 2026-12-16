@@ -43,8 +43,15 @@ static void parse_for(Parser *ps, AstStmt *out);
 
 /* instanceof / 强转右侧的类型名：本单元类、String/Object、单类型 import 的简单名 */
 static int parser_is_type_name(const Parser *ps, const char *name) {
+    static const char *const implicit_java_lang[] = {
+        "Boolean", "Byte", "Character", "Double", "Float", "Integer",
+        "Long", "Number", "Short"
+    };
     if (!name) return 0;
     if (strcmp(name, "String") == 0 || strcmp(name, "Object") == 0) return 1;
+    for (size_t i = 0; i < sizeof(implicit_java_lang) / sizeof(implicit_java_lang[0]); i++) {
+        if (strcmp(name, implicit_java_lang[i]) == 0) return 1;
+    }
     if (ast_find_class(ps->p, name) != NULL) return 1;
     for (int i = 0; i < ps->p->import_count; i++) {
         const AstImport *im = &ps->p->imports[i];
@@ -1115,10 +1122,11 @@ static AstExpr *parse_unary(Parser *ps) {
     }
     if (accept(ps, "+")) return parse_unary(ps);
     if (accept(ps, "(")) {
-        /* 基本类型标量强转：(int) / (long) / (float) / (double) */
-        if ((cur_is(ps, "byte") || cur_is(ps, "short") || cur_is(ps, "char") ||
-             cur_is(ps, "int") || cur_is(ps, "long") || cur_is(ps, "float") ||
-             cur_is(ps, "double")) &&
+        /* 基本类型强转：(boolean) / (int) / (long) / (float) / (double) 等 */
+        if ((cur_is(ps, "boolean") || cur_is(ps, "byte") ||
+             cur_is(ps, "short") || cur_is(ps, "char") ||
+             cur_is(ps, "int") || cur_is(ps, "long") ||
+             cur_is(ps, "float") || cur_is(ps, "double")) &&
             tok_is(ps, ps->pos + 1, ")")) {
             const char *tname = ps->t[ps->pos].text;
             ps->pos++;
