@@ -1,0 +1,3 @@
+interface PolyTarget {
+    int tag();
+}

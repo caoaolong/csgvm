@@ -1259,23 +1259,96 @@ static int exact_wrapper_name(const char *name) {
     return unboxed_type_ref(t).kind != AST_TY_VOID;
 }
 
-static int wrapper_family_name(const char *name) {
-    return exact_wrapper_name(name) ||
-           strcmp(name, "java/lang/Number") == 0 ||
-           strcmp(name, "Number") == 0;
+static void collect_interface_closure(const Sema *S, const char *name,
+                                      char out[][256], int *count, int cap,
+                                      int depth) {
+    if (!name || !out || !count || *count >= cap || depth > 24) return;
+
+    for (int i = 0; i < *count; i++) {
+        if (strcmp(out[i], name) == 0) goto walk_super;
+    }
+    snprintf(out[*count], 256, "%s", name);
+    (*count)++;
+
+walk_super: {
+    char sup[256];
+    if (classpath_super_name(S, name, sup, sizeof(sup)) == 0 &&
+        strcmp(sup, "java/lang/Object") != 0 && strcmp(sup, "Object") != 0) {
+        collect_interface_closure(S, sup, out, count, cap, depth + 1);
+    }
 }
 
-/* Boolean 与数值包装不属于同一拆箱数值体系；JLS 引用条件表达式取公共接口。
-   教学运行时已让 Number 和全部精确包装类实现 Serializable，因此这里返回该
-   lub 的最小代表类型。 */
-static const char *wrapper_reference_join(const Sema *S, AstTypeRef a, AstTypeRef b) {
+    int ci = class_index(S, name);
+    if (ci >= 0) {
+        const AstClass *k = S->classes[ci].decl;
+        if (k) {
+            for (int i = 0; i < k->iface_count; i++) {
+                if (k->ifaces[i])
+                    collect_interface_closure(S, k->ifaces[i], out, count, cap,
+                                              depth + 1);
+            }
+        }
+        return;
+    }
+
+    char path[512];
+    if (cl_find_class_file(S->classpath, name, path, sizeof(path)) != 0) return;
+    uint8_t *data = NULL;
+    size_t len = 0;
+    if (read_bytes_file(path, &data, &len) != 0) return;
+    ClassFile cf;
+    memset(&cf, 0, sizeof(cf));
+    if (cf_read(data, len, &cf) != 0) {
+        free(data);
+        return;
+    }
+    free(data);
+    for (uint16_t i = 0; i < cf.interfaces_count; i++) {
+        const char *iname =
+            cf_utf8(&cf, cf.cp[cf.interfaces[i]].u.class_ref.name_index);
+        if (iname)
+            collect_interface_closure(S, iname, out, count, cap, depth + 1);
+    }
+    cf_free(&cf);
+}
+
+static const char *common_class_lub(Sema *S, const char *a, const char *b) {
+    char cur[256];
+    snprintf(cur, sizeof(cur), "%s", a);
+    for (int guard = 0; guard < 32 && cur[0]; guard++) {
+        if (class_name_is_sub(S, b, cur))
+            return sema_intern(S, cur);
+        if (strcmp(cur, "java/lang/Object") == 0 || strcmp(cur, "Object") == 0)
+            return "java/lang/Object";
+        char sup[256];
+        if (classpath_super_name(S, cur, sup, sizeof(sup)) != 0)
+            return "java/lang/Object";
+        snprintf(cur, sizeof(cur), "%s", sup);
+    }
+    return "java/lang/Object";
+}
+
+/* 教学版 JLS 引用 lub：优先取非 Object 的公共类父类型；否则在公共接口闭包中
+   取一个确定接口作为擦除代表。完整交叉类型的多个边界仍由 poly 目标类型和
+   checkcast 分担，AstTypeRef 暂不保存 intersection 列表。 */
+static const char *reference_lub_name(Sema *S, AstTypeRef a, AstTypeRef b) {
     if (a.kind != AST_TY_OBJECT || b.kind != AST_TY_OBJECT || !a.cls || !b.cls)
-        return NULL;
-    if (!wrapper_family_name(a.cls) || !wrapper_family_name(b.cls))
         return NULL;
     if (class_name_is_sub(S, a.cls, b.cls) || class_name_is_sub(S, b.cls, a.cls))
         return NULL;
-    return "java/io/Serializable";
+
+    const char *cls = common_class_lub(S, a.cls, b.cls);
+    if (cls && strcmp(cls, "java/lang/Object") != 0) return cls;
+
+    char ifaces[64][256];
+    int count = 0;
+    collect_interface_closure(S, a.cls, ifaces, &count, 64, 0);
+    for (int i = 0; i < count; i++) {
+        if (class_name_is_sub(S, b.cls, ifaces[i]))
+            return sema_intern(S, ifaces[i]);
+    }
+    /* 只有 Object 公共边界时沿用旧的宽松 Object 汇合，不额外插入 checkcast。 */
+    return NULL;
 }
 
 /* 精确包装类都是 final，且父类/接口集合固定；两个无父子/实现关系的包装类型
@@ -7362,10 +7435,79 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
     return e->ty;
 }
 
+/* 引用赋值/返回/字段目标下的三元 poly 推断。
+   仅当两个分支都能按赋值上下文适配目标时才改写 AST；否则回退到独立三元类型
+   推断，由原有赋值/返回路径产生兼容旧测试的诊断。包装目标和原始目标已由
+   数值条件提升 + 外层装箱/拆箱覆盖，这里不重复进入。 */
+static AstTypeRef type_of_poly_cond(Sema *S, AstExpr *e, AstTypeRef expected) {
+    if (expected.kind != AST_TY_OBJECT || !expected.cls ||
+        unboxed_type_ref(expected).kind != AST_TY_VOID) {
+        return type_of(S, e);
+    }
+
+    AstExpr *cond = e->u.cond.cond;
+    AstTypeRef ct = type_of(S, cond);
+    if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+    AstTypeRef cond_prim = unboxed_type_ref(ct);
+    if (ct.kind != AST_TY_BOOL && cond_prim.kind != AST_TY_BOOL)
+        return type_of(S, e);
+
+    AstExpr **branches[2] = {&e->u.cond.then_expr, &e->u.cond.else_expr};
+    AstTypeRef branch_types[2];
+    for (int i = 0; i < 2; i++) {
+        branch_types[i] = type_of(S, *branches[i]);
+        if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+        /* 原始/包装混合数值三元继续走既有拆箱提升与外层装箱适配。 */
+        if (branch_types[i].kind != AST_TY_OBJECT || !branch_types[i].cls ||
+            unboxed_type_ref(branch_types[i]).kind != AST_TY_VOID ||
+            !ty_assignable(S, expected, branch_types[i])) {
+            return type_of(S, e);
+        }
+    }
+
+    /* 自然 lub 已经是目标子类型时，旧的三元汇合 + 赋值适配路径更稳定，
+       不额外插入目标 checkcast。只有多公共接口选择了另一个接口等场景才
+       在这里按目标类型改写。 */
+    const char *natural_join = NULL;
+    if (ty_same(branch_types[0], branch_types[1])) {
+        natural_join = branch_types[0].cls;
+    } else if (class_name_is_sub(S, branch_types[0].cls, branch_types[1].cls)) {
+        natural_join = branch_types[1].cls;
+    } else if (class_name_is_sub(S, branch_types[1].cls, branch_types[0].cls)) {
+        natural_join = branch_types[0].cls;
+    } else {
+        natural_join = reference_lub_name(S, branch_types[0], branch_types[1]);
+    }
+    if (natural_join && class_name_is_sub(S, natural_join, expected.cls))
+        return type_of(S, e);
+
+    if (ct.kind != AST_TY_BOOL &&
+        adapt_unbox_expr(S, &e->u.cond.cond, ast_ty_builtin(AST_TY_BOOL)) != 0)
+        return ast_ty_builtin(AST_TY_VOID);
+
+    for (int i = 0; i < 2; i++) {
+        AstExpr **bp = branches[i];
+        if (adapt_assignment_expr(S, bp, expected, 0) != 0)
+            return ast_ty_builtin(AST_TY_VOID);
+        AstTypeRef bt = (*bp)->ty;
+        if (!ty_assignable(S, expected, bt))
+            return type_of(S, e);
+        if (bt.kind == AST_TY_OBJECT && bt.cls && !ty_same(bt, expected) &&
+            synthesize_reference_cast(S, bp, expected) != 0) {
+            return ast_ty_builtin(AST_TY_VOID);
+        }
+    }
+
+    e->ty = expected;
+    return expected;
+}
+
 static AstTypeRef type_of_expected(Sema *S, AstExpr *e, AstTypeRef expected) {
     if (!e || S->failed) return ast_ty_builtin(AST_TY_VOID);
     if (e->kind == AST_EX_LAMBDA) return type_lambda(S, e, expected);
     if (e->kind == AST_EX_METHOD_REF) return type_method_ref(S, e, expected);
+    if (e->kind == AST_EX_COND && expected.kind != AST_TY_VOID)
+        return type_of_poly_cond(S, e, expected);
     return type_of(S, e);
 }
 
@@ -7840,7 +7982,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 } else if (et_null && is_ref_type(tt)) {
                     result = tt;
                 } else if (is_ref_type(tt) && is_ref_type(et)) {
-                    wrapper_join_name = wrapper_reference_join(S, tt, et);
+                    wrapper_join_name = reference_lub_name(S, tt, et);
                     result = wrapper_join_name
                         ? ast_ty_object(wrapper_join_name)
                         : ast_ty_object("java/lang/Object");
