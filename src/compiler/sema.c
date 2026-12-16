@@ -953,6 +953,11 @@ static int invocation_numeric_allowed(AstTypeRef dst, AstTypeRef src) {
 }
 
 static int invocation_arg_compatible(const Sema *S, AstTypeRef dst, AstTypeRef src) {
+    /* JLS 调用上下文不把 boolean 当 int：即使二者在 JVM 上都使用 int 槽，
+       true 也不能选择 f(int)，int 也不能选择 f(boolean)。 */
+    if (dst.kind == AST_TY_BOOL || src.kind == AST_TY_BOOL) {
+        return dst.kind == AST_TY_BOOL && src.kind == AST_TY_BOOL;
+    }
     if (numeric_category(dst) >= 0 && numeric_category(src) >= 0) {
         return invocation_numeric_allowed(dst, src);
     }
@@ -2731,6 +2736,340 @@ static void external_field_hit_free(ExternalFieldHit *hit) {
     free(hit->decl_owner);
     hit->desc = NULL;
     hit->decl_owner = NULL;
+}
+
+/* ---------- 外部接口抽象方法实现完整性 ---------- */
+
+typedef struct {
+    char *root;   /* 本编译单元直接实现的外部接口（限定查找起点） */
+    char *owner;  /* 抽象方法的声明接口 */
+    char *name;
+    char *desc;
+} ExtIfaceReq;
+
+static void ext_iface_req_free(ExtIfaceReq *req) {
+    if (!req) return;
+    free(req->root);
+    free(req->owner);
+    free(req->name);
+    free(req->desc);
+}
+
+static int ext_read_class(Sema *S, const char *name, ClassFile *cf,
+                          uint8_t **bytes) {
+    char path[512];
+    *bytes = NULL;
+    memset(cf, 0, sizeof(*cf));
+    if (!name || cl_find_class_file(S->classpath, name, path, sizeof(path)) != 0)
+        return -1;
+    size_t len = 0;
+    *bytes = read_file(path, &len);
+    if (!*bytes) return -1;
+    if (cf_read(*bytes, len, cf) != 0) {
+        free(*bytes);
+        *bytes = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+static int ext_iface_req_contains(const ExtIfaceReq *reqs, int count,
+                                  const char *name, const char *desc) {
+    for (int i = 0; i < count; i++) {
+        if (reqs[i].name && reqs[i].desc &&
+            strcmp(reqs[i].name, name) == 0 &&
+            strcmp(reqs[i].desc, desc) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int ext_iface_collect_abstract(Sema *S, const char *iface, int depth,
+                                      const char *root,
+                                      ExtIfaceReq **reqs, int *count, int *cap) {
+    if (depth > 32 || !iface) return 0;
+    ClassFile cf;
+    uint8_t *bytes = NULL;
+    if (ext_read_class(S, iface, &cf, &bytes) != 0) return 0;
+
+    for (uint16_t i = 0; i < cf.methods_count; i++) {
+        const MethodInfo *mi = &cf.methods[i];
+        if (!(mi->access_flags & ACC_ABSTRACT) || (mi->access_flags & ACC_STATIC))
+            continue;
+        const char *nm = cf_utf8(&cf, mi->name_index);
+        const char *ds = cf_utf8(&cf, mi->desc_index);
+        if (!nm || !ds || nm[0] == '<') continue;
+        if (ext_iface_req_contains(*reqs, *count, nm, ds)) continue;
+
+        if (*count >= *cap) {
+            int ncap = *cap ? *cap * 2 : 8;
+            ExtIfaceReq *nreq = realloc(*reqs, (size_t)ncap * sizeof(*nreq));
+            if (!nreq) {
+                cf_free(&cf);
+                free(bytes);
+                return -1;
+            }
+            *reqs = nreq;
+            *cap = ncap;
+        }
+        ExtIfaceReq *r = &(*reqs)[*count];
+        memset(r, 0, sizeof(*r));
+        r->root = dup_text(root);
+        r->owner = dup_text(iface);
+        r->name = dup_text(nm);
+        r->desc = dup_text(ds);
+        if (!r->root || !r->owner || !r->name || !r->desc) {
+            ext_iface_req_free(r);
+            cf_free(&cf);
+            free(bytes);
+            return -1;
+        }
+        (*count)++;
+    }
+
+    char (*parents)[256] = NULL;
+    int n = (int)cf.interfaces_count;
+    if (n > 0) {
+        parents = calloc((size_t)n, sizeof(*parents));
+        if (!parents) {
+            cf_free(&cf);
+            free(bytes);
+            return -1;
+        }
+        for (int i = 0; i < n; i++) {
+            const char *p = cf_cp_class_name_at(&cf, cf.interfaces[i]);
+            if (p) {
+                strncpy(parents[i], p, sizeof(parents[i]) - 1);
+                parents[i][sizeof(parents[i]) - 1] = 0;
+            }
+        }
+    }
+    cf_free(&cf);
+    free(bytes);
+
+    for (int i = 0; i < n; i++) {
+        if (!parents[i][0]) continue;
+        if (ext_iface_collect_abstract(S, parents[i], depth + 1, root,
+                                       reqs, count, cap) != 0) {
+            free(parents);
+            return -1;
+        }
+    }
+    free(parents);
+    return 0;
+}
+
+enum {
+    EXT_METHOD_NONE = 0,
+    EXT_METHOD_ABSTRACT = 1,
+    EXT_METHOD_DEFAULT = 2
+};
+
+/* 按子接口优先的简化覆写语义判断接口闭包中是否存在默认实现。 */
+static int ext_iface_method_status(Sema *S, const char *iface,
+                                   const char *name, const char *desc,
+                                   int depth) {
+    if (depth > 32 || !iface) return EXT_METHOD_NONE;
+    ClassFile cf;
+    uint8_t *bytes = NULL;
+    if (ext_read_class(S, iface, &cf, &bytes) != 0) return EXT_METHOD_NONE;
+
+    const MethodInfo *self = NULL;
+    for (uint16_t i = 0; i < cf.methods_count; i++) {
+        const MethodInfo *mi = &cf.methods[i];
+        const char *nm = cf_utf8(&cf, mi->name_index);
+        const char *ds = cf_utf8(&cf, mi->desc_index);
+        if (nm && ds && strcmp(nm, name) == 0 && strcmp(ds, desc) == 0) {
+            self = mi;
+            break;
+        }
+    }
+    if (self) {
+        int is_abstract = (self->access_flags & ACC_ABSTRACT) != 0;
+        int is_static = (self->access_flags & ACC_STATIC) != 0;
+        cf_free(&cf);
+        free(bytes);
+        if (is_abstract || is_static) return EXT_METHOD_ABSTRACT;
+        return EXT_METHOD_DEFAULT;
+    }
+
+    int result = EXT_METHOD_NONE;
+    for (uint16_t i = 0; i < cf.interfaces_count; i++) {
+        const char *p = cf_cp_class_name_at(&cf, cf.interfaces[i]);
+        if (!p) continue;
+        int st = ext_iface_method_status(S, p, name, desc, depth + 1);
+        if (st == EXT_METHOD_ABSTRACT) {
+            result = EXT_METHOD_ABSTRACT;
+            break;
+        }
+        if (st == EXT_METHOD_DEFAULT) result = EXT_METHOD_DEFAULT;
+    }
+    cf_free(&cf);
+    free(bytes);
+    return result;
+}
+
+/* 外部父类链上是否有具体实例方法（外部父类可能实现了某个外部接口）。 */
+static int ext_super_has_concrete(Sema *S, const char *super_name,
+                                  const char *name, const char *desc,
+                                  int depth) {
+    if (depth > 32 || !super_name || strcmp(super_name, "java/lang/Object") == 0)
+        return 0;
+    ClassFile cf;
+    uint8_t *bytes = NULL;
+    if (ext_read_class(S, super_name, &cf, &bytes) != 0) return 0;
+
+    int found = 0;
+    for (uint16_t i = 0; i < cf.methods_count; i++) {
+        const MethodInfo *mi = &cf.methods[i];
+        const char *nm = cf_utf8(&cf, mi->name_index);
+        const char *ds = cf_utf8(&cf, mi->desc_index);
+        if (!nm || !ds || strcmp(nm, name) != 0 || strcmp(ds, desc) != 0)
+            continue;
+        if (!(mi->access_flags & (ACC_ABSTRACT | ACC_STATIC))) found = 1;
+        break;
+    }
+
+    char next[256] = {0};
+    if (!found) {
+        const char *sn = cf_cp_class_name_at(&cf, cf.super_class);
+        if (sn) {
+            strncpy(next, sn, sizeof(next) - 1);
+            next[sizeof(next) - 1] = 0;
+        }
+    }
+    cf_free(&cf);
+    free(bytes);
+
+    if (found) return 1;
+    return next[0] ? ext_super_has_concrete(S, next, name, desc, depth + 1) : 0;
+}
+
+/* 外部父类链自身 implements 的接口也属于具体子类必须满足的接口集合。 */
+static int ext_super_collect_ifaces(Sema *S, const char *super_name, int depth,
+                                    ExtIfaceReq **reqs, int *count, int *cap) {
+    if (depth > 32 || !super_name || strcmp(super_name, "java/lang/Object") == 0)
+        return 0;
+    ClassFile cf;
+    uint8_t *bytes = NULL;
+    if (ext_read_class(S, super_name, &cf, &bytes) != 0) return 0;
+
+    char (*ifaces)[256] = NULL;
+    int n = (int)cf.interfaces_count;
+    if (n > 0) {
+        ifaces = calloc((size_t)n, sizeof(*ifaces));
+        if (!ifaces) {
+            cf_free(&cf);
+            free(bytes);
+            return -1;
+        }
+        for (int i = 0; i < n; i++) {
+            const char *p = cf_cp_class_name_at(&cf, cf.interfaces[i]);
+            if (p) {
+                strncpy(ifaces[i], p, sizeof(ifaces[i]) - 1);
+                ifaces[i][sizeof(ifaces[i]) - 1] = 0;
+            }
+        }
+    }
+
+    char next[256] = {0};
+    const char *sn = cf_cp_class_name_at(&cf, cf.super_class);
+    if (sn) {
+        strncpy(next, sn, sizeof(next) - 1);
+        next[sizeof(next) - 1] = 0;
+    }
+    cf_free(&cf);
+    free(bytes);
+
+    for (int i = 0; i < n; i++) {
+        if (!ifaces[i][0]) continue;
+        if (ext_iface_collect_abstract(S, ifaces[i], 0, ifaces[i],
+                                       reqs, count, cap) != 0) {
+            free(ifaces);
+            return -1;
+        }
+    }
+    free(ifaces);
+    return next[0] ? ext_super_collect_ifaces(S, next, depth + 1,
+                                              reqs, count, cap)
+                   : 0;
+}
+
+/* 具体类必须实现其直接/传递外部接口中的抽象方法；本地类链或外部父类中的
+   具体实现、以及子接口提供的默认方法均可满足。 */
+static int check_external_iface_impls(Sema *S, int ci) {
+    if (ci < 0 || ci >= S->class_count) return 0;
+    const AstClass *cl = S->classes[ci].decl;
+    if (!cl || cl->is_interface || cl->is_abstract) return 0;
+
+    ExtIfaceReq *reqs = NULL;
+    int count = 0, cap = 0;
+    const char *external_super = NULL;
+    int guard = 0;
+
+    for (int c = ci; c >= 0 && guard++ <= S->class_count;
+         c = S->classes[c].super) {
+        const ClassInfo *info = &S->classes[c];
+        const AstClass *k = info->decl;
+        if (!k) break;
+        if (info->super < 0 && k->super_name && k->super_name[0])
+            external_super = k->super_name;
+
+        for (int j = 0; j < k->iface_count; j++) {
+            const char *iname = k->ifaces[j];
+            if (!iname || class_index(S, iname) >= 0) continue;
+            if (ext_iface_collect_abstract(S, iname, 0, iname, &reqs,
+                                          &count, &cap) != 0) {
+                for (int i = 0; i < count; i++) ext_iface_req_free(&reqs[i]);
+                free(reqs);
+                fail_at(S, cl->line, cl->col, "out of memory");
+                return -1;
+            }
+        }
+    }
+
+    if (external_super &&
+        ext_super_collect_ifaces(S, external_super, 0, &reqs, &count, &cap) != 0) {
+        for (int i = 0; i < count; i++) ext_iface_req_free(&reqs[i]);
+        free(reqs);
+        fail_at(S, cl->line, cl->col, "out of memory");
+        return -1;
+    }
+
+    int rc = 0;
+    for (int i = 0; i < count; i++) {
+        AstMethod tmp;
+        if (external_desc_to_ast_method(S, reqs[i].desc, ACC_PUBLIC, &tmp) != 0)
+            continue;
+        tmp.name = reqs[i].name; /* 仅借用，external_desc_to_ast_method 不持有方法名 */
+        int implemented = has_concrete_impl(S, ci, &tmp);
+        if (!implemented && external_super) {
+            implemented = ext_super_has_concrete(S, external_super,
+                                                 reqs[i].name, reqs[i].desc, 0);
+        }
+        if (!implemented) {
+            int st = ext_iface_method_status(S, reqs[i].root, reqs[i].name,
+                                             reqs[i].desc, 0);
+            if (st == EXT_METHOD_DEFAULT) implemented = 1;
+        }
+        if (!implemented) {
+            char sig[160];
+            method_sig_text(&tmp, sig, sizeof(sig));
+            char msg[384];
+            snprintf(msg, sizeof(msg),
+                     "%s is not abstract and does not override abstract method "
+                     "%s in %s",
+                     cl->name, sig, reqs[i].owner);
+            fail_at(S, cl->line, cl->col, msg);
+            rc = -1;
+        }
+        free(tmp.params);
+        if (rc != 0) break;
+    }
+
+    for (int i = 0; i < count; i++) ext_iface_req_free(&reqs[i]);
+    free(reqs);
+    return rc;
 }
 
 /* 校验外部构造器的访问权限与实参；成功时 *out_desc 接管 hit.desc。 */
@@ -6093,6 +6432,7 @@ int sema_analyze(AstProgram *program, const char *classpath) {
     /* 具体类必须实现全部抽象方法（含接口里的） */
     for (int i = 0; i < program->class_count; i++) {
         if (check_abstract_impl(&S, i) != 0) goto done;
+        if (check_external_iface_impls(&S, i) != 0) goto done;
     }
     /* 覆写返回类型须兼容（含引用协变） */
     for (int i = 0; i < program->class_count; i++) {
