@@ -493,11 +493,37 @@ static int ty_same(AstTypeRef a, AstTypeRef b);
 static int adapt_unbox_expr(Sema *S, AstExpr **ep, AstTypeRef dst);
 static int adapt_unbox_operand(Sema *S, AstExpr **ep);
 static int class_name_is_sub(const Sema *S, const char *src, const char *dst);
+static int synthesize_reference_cast(Sema *S, AstExpr **ep, AstTypeRef dst);
 
 static int synthesize_primitive_cast(Sema *S, AstExpr **ep, AstTypeRef dst) {
     AstExpr *e = ep ? *ep : NULL;
     const char *name = primitive_type_name(dst);
     if (!e || !name) return 0;
+    AstExpr *cast = ast_alloc_expr();
+    char *owned = dup_text(name);
+    if (!cast || !owned) {
+        free(cast);
+        free(owned);
+        fail_at(S, e->line, e->col, "out of memory");
+        return -1;
+    }
+    cast->kind = AST_EX_CAST;
+    cast->line = e->line;
+    cast->col = e->col;
+    cast->ty = dst;
+    cast->u.typeop.operand = e;
+    cast->u.typeop.type_name = owned;
+    *ep = cast;
+    return 0;
+}
+
+/* 三元引用汇合点显式补 checkcast，使两个分支在字节码 StackMap 中具有相同的
+   公共父类型；引用宽化/向下转型在运行期仍由 JVM 校验。 */
+static int synthesize_reference_cast(Sema *S, AstExpr **ep, AstTypeRef dst) {
+    AstExpr *e = ep ? *ep : NULL;
+    const char *name = dst.kind == AST_TY_OBJECT ? dst.cls : NULL;
+    if (!e || !name) return 0;
+
     AstExpr *cast = ast_alloc_expr();
     char *owned = dup_text(name);
     if (!cast || !owned) {
@@ -1225,6 +1251,42 @@ static int class_name_is_sub(const Sema *S, const char *src, const char *dst) {
     int di = class_index(S, dst);
     if (si >= 0 && di >= 0) return class_is_sub(S, si, di);
     return binary_is_subtype_named(S, src, dst, 0);
+}
+
+static int exact_wrapper_name(const char *name) {
+    if (!name) return 0;
+    AstTypeRef t = ast_ty_object(name);
+    return unboxed_type_ref(t).kind != AST_TY_VOID;
+}
+
+static int wrapper_family_name(const char *name) {
+    return exact_wrapper_name(name) ||
+           strcmp(name, "java/lang/Number") == 0 ||
+           strcmp(name, "Number") == 0;
+}
+
+/* Boolean 与数值包装不属于同一拆箱数值体系；JLS 引用条件表达式取公共接口。
+   教学运行时已让 Number 和全部精确包装类实现 Serializable，因此这里返回该
+   lub 的最小代表类型。 */
+static const char *wrapper_reference_join(const Sema *S, AstTypeRef a, AstTypeRef b) {
+    if (a.kind != AST_TY_OBJECT || b.kind != AST_TY_OBJECT || !a.cls || !b.cls)
+        return NULL;
+    if (!wrapper_family_name(a.cls) || !wrapper_family_name(b.cls))
+        return NULL;
+    if (class_name_is_sub(S, a.cls, b.cls) || class_name_is_sub(S, b.cls, a.cls))
+        return NULL;
+    return "java/io/Serializable";
+}
+
+/* 精确包装类都是 final，且父类/接口集合固定；两个无父子/实现关系的包装类型
+   不可能通过运行期 checkcast 转换，javac 在编译期直接拒绝。 */
+static int reference_cast_possible(const Sema *S, const char *src, const char *dst) {
+    if (!src || !dst) return 1;
+    if (class_name_is_sub(S, src, dst) || class_name_is_sub(S, dst, src))
+        return 1;
+    if (exact_wrapper_name(src) || exact_wrapper_name(dst))
+        return 0;
+    return 1;
 }
 
 /* 定义在泛型 Signature 解析辅助函数之后；返回 -1 表示没有参数化签名可判定，
@@ -7696,14 +7758,22 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             if (S->failed) return ast_ty_builtin(AST_TY_VOID);
 
             if (ct.kind != AST_TY_BOOL) {
+                AstTypeRef ct_unboxed = unboxed_type_ref(ct);
+                if (ct_unboxed.kind == AST_TY_BOOL) {
+                    if (adapt_unbox_expr(S, &e->u.cond.cond,
+                                          ast_ty_builtin(AST_TY_BOOL)) != 0)
+                        return ast_ty_builtin(AST_TY_VOID);
+                    ct = ast_ty_builtin(AST_TY_BOOL);
+                }
+            }
+            if (ct.kind != AST_TY_BOOL) {
                 fail_at(S, e->u.cond.cond->line, e->u.cond.cond->col,
                         "conditional expression condition must be boolean");
                 return ast_ty_builtin(AST_TY_VOID);
             }
 
             /* 混合三元分支：一侧是原始数值/boolean，另一侧是精确包装类型时，
-               先拆包装侧，随后复用普通数值提升或 boolean 分支检查。两个包装
-               引用相遇时仍按引用条件表达式处理，不在此处拆箱。 */
+               先拆包装侧，随后复用普通数值提升或 boolean 分支检查。 */
             AstTypeRef tt_unboxed = unboxed_type_ref(tt);
             AstTypeRef et_unboxed = unboxed_type_ref(et);
             if (numeric_category(tt) >= 0 && numeric_category(et) < 0 &&
@@ -7722,12 +7792,23 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                        tt_unboxed.kind == AST_TY_BOOL) {
                 if (adapt_unbox_expr(S, &e->u.cond.then_expr, et) != 0)
                     return ast_ty_builtin(AST_TY_VOID);
+            } else if (numeric_category(tt) < 0 && numeric_category(et) < 0 &&
+                       numeric_category(tt_unboxed) >= 0 &&
+                       numeric_category(et_unboxed) >= 0 &&
+                       tt_unboxed.kind != et_unboxed.kind) {
+                /* 不同数值包装类型相遇时按 JLS 数值条件表达式双侧拆箱并提升；
+                   同类型包装分支保留引用结果，避免改变 null/对象同一性语义。 */
+                if (adapt_unbox_operand(S, &e->u.cond.then_expr) != 0 ||
+                    adapt_unbox_operand(S, &e->u.cond.else_expr) != 0) {
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
             }
 
             tt = e->u.cond.then_expr->ty;
             et = e->u.cond.else_expr->ty;
 
             AstTypeRef result;
+            const char *wrapper_join_name = NULL;
             int tn = numeric_category(tt);
             int en = numeric_category(et);
             if (tn >= 0 && en >= 0) {
@@ -7759,7 +7840,10 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 } else if (et_null && is_ref_type(tt)) {
                     result = tt;
                 } else if (is_ref_type(tt) && is_ref_type(et)) {
-                    result = ast_ty_object("java/lang/Object");
+                    wrapper_join_name = wrapper_reference_join(S, tt, et);
+                    result = wrapper_join_name
+                        ? ast_ty_object(wrapper_join_name)
+                        : ast_ty_object("java/lang/Object");
                 } else {
                     fail_at(S, e->line, e->col,
                             "conditional expression branch types are incompatible");
@@ -7774,6 +7858,23 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 if (adapt_boxing_expr(S, &e->u.cond.then_expr, result) != 0 ||
                     adapt_boxing_expr(S, &e->u.cond.else_expr, result) != 0) {
                     return ast_ty_builtin(AST_TY_VOID);
+                }
+
+                if (wrapper_join_name) {
+                    AstExpr *then_branch = e->u.cond.then_expr;
+                    AstExpr *else_branch = e->u.cond.else_expr;
+                    if (then_branch->ty.kind == AST_TY_OBJECT &&
+                        then_branch->ty.cls &&
+                        !ty_same(then_branch->ty, result) &&
+                        synthesize_reference_cast(S, &e->u.cond.then_expr, result) != 0) {
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    if (else_branch->ty.kind == AST_TY_OBJECT &&
+                        else_branch->ty.cls &&
+                        !ty_same(else_branch->ty, result) &&
+                        synthesize_reference_cast(S, &e->u.cond.else_expr, result) != 0) {
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
                 }
             }
 
@@ -8361,6 +8462,14 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 fail_at(S, e->line, e->col, "inconvertible types in cast");
                 return ast_ty_builtin(AST_TY_VOID);
             }
+
+            if (target.kind == AST_TY_OBJECT && target.cls &&
+                ot2.kind == AST_TY_OBJECT && ot2.cls &&
+                !reference_cast_possible(S, ot2.cls, target.cls)) {
+                fail_at(S, e->line, e->col, "inconvertible types in cast");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+
             e->ty = target;
             return e->ty;
         }
