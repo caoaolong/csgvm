@@ -11,6 +11,14 @@ public class AGenericVariance {
         return new AGenericBox<Object>(new Object());
     }
 
+    public static AGenericBox<? extends String> extendsStringBox() {
+        return new AGenericBox<String>("s");
+    }
+
+    public static AGenericBox<? super String> superStringBox() {
+        return new AGenericBox<String>("s");
+    }
+
     public static AGenericPair<String, String> stringPair() {
         return new AGenericPair<String, String>("l", "r");
     }

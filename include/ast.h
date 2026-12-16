@@ -79,6 +79,9 @@ typedef struct {
     /* 可选的 JVM Signature 类型串（可能含已替换的泛型实参）；
        同样借用 sema 驻留字符串，不负责释放。 */
     const char *sig;
+    /* 教学切片：该形参是否来自 extends/无界通配符捕获类型变量，
+       此时除 null 外不能向该写入位置传值。 */
+    int wildcard_write_denied;
 } AstTypeRef;
 
 static inline AstTypeRef ast_ty_builtin(AstType kind) {
@@ -86,6 +89,7 @@ static inline AstTypeRef ast_ty_builtin(AstType kind) {
     t.kind = kind;
     t.cls = NULL;
     t.sig = NULL;
+    t.wildcard_write_denied = 0;
     return t;
 }
 
@@ -94,6 +98,7 @@ static inline AstTypeRef ast_ty_object(const char *cls) {
     t.kind = AST_TY_OBJECT;
     t.cls = cls;
     t.sig = NULL;
+    t.wildcard_write_denied = 0;
     return t;
 }
 
@@ -105,6 +110,7 @@ static inline AstTypeRef ast_ty_ref_array(const char *comp_cls, int dims2) {
     else t.kind = AST_TY_REF_ARRAY;
     t.cls = comp_cls;
     t.sig = NULL;
+    t.wildcard_write_denied = 0;
     return t;
 }
 

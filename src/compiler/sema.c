@@ -3598,6 +3598,9 @@ static void ext_generic_apply_method(Sema *S, const ExternalMethodHit *hit,
     for (int i = 0; i < n && i < argc; i++) {
         char var[64];
         if (!generic_sig_var_name(param_sig[i], var, sizeof(var))) continue;
+        /* 类类型变量由接收者签名映射，不能被实参推断成方法自有变量；
+           否则 Box<? extends String>.set(x) 会按 String 形参放行。 */
+        if (ext_map_find(&class_map, var)) continue;
         AstExpr *arg = args[i];
         if (!arg || !is_ref_type(arg->ty) ||
             (arg->ty.kind == AST_TY_OBJECT && !arg->ty.cls))
@@ -3632,6 +3635,13 @@ static void ext_generic_apply_method(Sema *S, const ExternalMethodHit *hit,
         AstTypeRef refined;
         if (generic_sig_parse_type(S, param_sig[i], &class_map, &method_map,
                                    &refined, NULL)) {
+            char var[64];
+            if (generic_sig_var_name(param_sig[i], var, sizeof(var)) &&
+                !ext_map_find(&method_map, var)) {
+                const ExtTypeVar *cv = ext_map_find(&class_map, var);
+                if (cv && (cv->wildcard == '+' || cv->wildcard == '*'))
+                    refined.wildcard_write_denied = 1;
+            }
             m->params[i].type = refined;
         }
     }
@@ -5250,6 +5260,12 @@ static int check_args_against(Sema *S, AstExpr **args, int arg_count,
                 want = va_elem;
             } else {
                 break;
+            }
+            if (want.wildcard_write_denied &&
+                args[i]->kind != AST_EX_NULL) {
+                fail_at(S, args[i]->line, args[i]->col,
+                        "cannot assign argument to wildcard-parameterized parameter");
+                return -1;
             }
             if (numeric_category(want) >= 0 &&
                 numeric_category(args[i]->ty) >= 0 &&
