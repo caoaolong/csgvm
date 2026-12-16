@@ -244,6 +244,14 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     }
                 }
             }
+            /* 泛型擦除描述符是 Object/上界，但 sema 已细化返回类型并在调用后
+               插入 checkcast；打印、字符串拼接等上下文必须使用细化引用类型。 */
+            if (e->u.call.checked_return_cls) {
+                return strcmp(e->u.call.checked_return_cls,
+                              "java/lang/String") == 0
+                           ? TY_STRING
+                           : TY_OBJECT;
+            }
             const IrMethod *callee = cg_find_method(program, e->u.call.name);
             return callee ? callee->return_type : TY_INT;
         }
@@ -1625,6 +1633,10 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                                      e->u.field.name,
                                      e->u.field.desc ? e->u.field.desc
                                                      : field_desc(env->program, e->u.field.type));
+                if (e->u.field.checkcast_cls && env->checkcast) {
+                    env->checkcast(env->opaque, code,
+                                   e->u.field.checkcast_cls);
+                }
             }
             break;
         case EX_NEW:
@@ -1655,6 +1667,10 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                               e->u.field.name,
                               e->u.field.desc ? e->u.field.desc
                                               : field_desc(env->program, e->u.field.type));
+                if (e->u.field.checkcast_cls && env->checkcast) {
+                    env->checkcast(env->opaque, code,
+                                   e->u.field.checkcast_cls);
+                }
             }
             break;
         case EX_NULL:

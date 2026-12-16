@@ -280,6 +280,7 @@ struct AstExpr {
             AstExpr *object;
             char *name;
             char *decl_owner; /* sema 解析出的字段声明类 */
+            char *desc;       /* 外部字段擦除描述符；本地字段为 NULL */
             int is_static;    /* 1=Type.NAME 形式的静态字段访问 */
         } field;              /* AST_EX_FIELD */
         struct {
@@ -370,6 +371,7 @@ struct AstStmt {
     AstTypeRef type;      /* DECL / ASSIGN / ARRAY_STORE 的声明或目标元素类型 */
     char *name;           /* DECL / ASSIGN / ARRAY_STORE 的目标名字 */
     char *field_owner;    /* 字段写入的目标类（sema 解析出的声明类） */
+    char *field_desc;     /* 外部字段写入的擦除描述符；本地字段为 NULL */
     int name_is_field;    /* ASSIGN：0=局部，1=静态字段，2=实例字段（sema 填写） */
     int is_compound;      /* ASSIGN/FIELD_STORE/ARRAY_STORE：1=op= 复合赋值 */
     AstBinOp compound_op; /* is_compound 时的二元运算 */

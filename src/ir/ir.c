@@ -41,6 +41,7 @@ static void free_expr(IrExpr *e) {
             free(e->u.field.name);
             free(e->u.field.owner);
             free(e->u.field.desc);
+            free(e->u.field.checkcast_cls);
             break;
         case EX_NEW:
             free(e->u.new_object.cls);

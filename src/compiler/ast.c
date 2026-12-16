@@ -39,6 +39,7 @@ static void free_expr(AstExpr *e) {
         case AST_EX_FIELD:
             free(e->u.field.name);
             free(e->u.field.decl_owner);
+            free(e->u.field.desc);
             break;
         case AST_EX_CLASS_LIT:
             free(e->u.class_lit.binary_name);
@@ -100,11 +101,13 @@ static void free_stmt(AstStmt *s) {
     if (!s) return;
     free(s->name);
     free(s->field_owner);
+    free(s->field_desc);
     free(s->ctor_owner);
     free(s->ctor_desc);
     free(s->args);
     s->name = NULL;
     s->field_owner = NULL;
+    s->field_desc = NULL;
     s->ctor_owner = NULL;
     s->ctor_desc = NULL;
     s->args = NULL;

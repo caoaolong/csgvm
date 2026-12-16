@@ -212,6 +212,26 @@ static char *dup_desc(AstTypeRef t) {
     return dup_text(desc_of(t, buf, sizeof(buf)));
 }
 
+/* 泛型字段擦除描述符可能是 Object，而 sema 已按继承实参把字段类型细化为
+   String/具体类；读取后需要像 javac 一样补 checkcast。 */
+static char *lower_field_checkcast(const AstExpr *e) {
+    const char *d = e->u.field.desc;
+    const char *refined = NULL;
+    if (!d) return NULL;
+    if (e->ty.kind == AST_TY_STRING) refined = "java/lang/String";
+    else if (e->ty.kind == AST_TY_OBJECT && e->ty.cls) refined = e->ty.cls;
+    if (!refined || *d != 'L') return NULL;
+
+    const char *semi = strchr(d + 1, ';');
+    if (!semi) return NULL;
+    size_t len = (size_t)(semi - d - 1);
+    char erased[256];
+    if (len >= sizeof(erased)) return NULL;
+    memcpy(erased, d + 1, len);
+    erased[len] = 0;
+    return strcmp(erased, refined) == 0 ? NULL : dup_text(refined);
+}
+
 static char *build_method_desc(const AstMethod *m) {
     char buf[256];
     size_t need = 3;
@@ -1027,8 +1047,11 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                                        ? dup_text(e->u.field.decl_owner) : NULL;
                 n->u.field.name = dup_text(e->u.field.name);
                 n->u.field.type = map_type(e->ty);
-                n->u.field.desc = dup_desc(e->ty);
-                if (!n->u.field.name) {
+                n->u.field.desc = e->u.field.desc
+                                       ? dup_text(e->u.field.desc)
+                                       : dup_desc(e->ty);
+                n->u.field.checkcast_cls = lower_field_checkcast(e);
+                if (!n->u.field.name || !n->u.field.desc) {
                     fail_at(L, e->line, e->col, "out of memory");
                     return NULL;
                 }
@@ -1043,8 +1066,11 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->u.field.owner = e->u.field.decl_owner
                                    ? dup_text(e->u.field.decl_owner) : NULL;
             n->u.field.type = map_type(e->ty);
-            n->u.field.desc = dup_desc(e->ty);
-            if (!n->u.field.name) {
+            n->u.field.desc = e->u.field.desc
+                                   ? dup_text(e->u.field.desc)
+                                   : dup_desc(e->ty);
+            n->u.field.checkcast_cls = lower_field_checkcast(e);
+            if (!n->u.field.name || !n->u.field.desc) {
                 fail_at(L, e->line, e->col, "out of memory");
                 return NULL;
             }
@@ -1397,7 +1423,8 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
                 out->object = obj;
                 out->field_name = dup_text(s->name);
                 out->type = map_type(s->type);
-                out->field_desc = dup_desc(s->type);
+                out->field_desc = s->field_desc ? dup_text(s->field_desc)
+                                                : dup_desc(s->type);
                 out->expr = e;
                 if (!out->field_name) {
                     fail_at(L, s->line, s->col, "out of memory");
@@ -1409,7 +1436,8 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
                 out->kind = ST_STATIC_STORE;
                 out->field_name = dup_text(s->name);
                 out->type = map_type(s->type);
-                out->field_desc = dup_desc(s->type);
+                out->field_desc = s->field_desc ? dup_text(s->field_desc)
+                                                : dup_desc(s->type);
                 out->expr = e;
                 if (!out->field_name) {
                     fail_at(L, s->line, s->col, "out of memory");
@@ -1435,7 +1463,8 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
                 out->field_name = dup_text(s->name);
                 out->field_owner = s->field_owner ? dup_text(s->field_owner) : NULL;
                 out->type = map_type(s->type);
-                out->field_desc = dup_desc(s->type);
+                out->field_desc = s->field_desc ? dup_text(s->field_desc)
+                                                : dup_desc(s->type);
                 out->expr = lower_expr(L, s->expr);
                 if (!out->expr || !out->field_name) {
                     fail_at(L, s->line, s->col, "out of memory");
@@ -1452,7 +1481,8 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             out->field_name = dup_text(s->name);
             out->field_owner = s->field_owner ? dup_text(s->field_owner) : NULL;
             out->type = map_type(s->type);
-            out->field_desc = dup_desc(s->type);
+            out->field_desc = s->field_desc ? dup_text(s->field_desc)
+                                            : dup_desc(s->type);
             out->expr = value;
             if (!out->field_name) {
                 fail_at(L, s->line, s->col, "out of memory");

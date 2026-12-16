@@ -251,7 +251,8 @@ struct IrExpr {
             char *name;
             char *owner;    /* 字段声明类；NULL 表示本类 */
             IrType type;
-            char *desc;     /* 字段描述符，Lower 按声明类型算出 */
+            char *desc;     /* 字段擦除描述符 */
+            char *checkcast_cls; /* 泛型字段细化后读取补的 checkcast */
         } field;
         struct {            /* EX_NEW：被实例化的类与构造器实参 */
             char *cls;      /* 被实例化的类名 */
