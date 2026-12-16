@@ -29,4 +29,8 @@ public class AGenericBox<T> {
 
     public void consumeSuper(AGenericConsumer<? super T> consumer) {
     }
+
+    public String mapString(AGenericFunction<T, String> function) {
+        return function.apply(value);
+    }
 }

@@ -23,6 +23,18 @@ public class AGenericVariance {
         return new AGenericPair<String, String>("l", "r");
     }
 
+    public static AGenericMapperBox<String, String> stringStringMapper() {
+        return new AGenericMapperBox<String, String>("s");
+    }
+
+    public static AGenericMapperBox<String, Object> stringObjectMapper() {
+        return new AGenericMapperBox<String, Object>("s");
+    }
+
+    public static AGenericMapperBox<? super String, String> superStringMapper() {
+        return new AGenericMapperBox<String, String>("s");
+    }
+
     public static void acceptExtendsObject(AGenericBox<? extends Object> box) {
     }
 
