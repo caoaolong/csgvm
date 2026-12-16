@@ -10,14 +10,17 @@
 #define VT_DOUBLE 3
 #define VT_LONG 4
 #define VT_NULL 5
+#define VT_UNINIT_THIS 6
 #define VT_OBJECT 7
+#define VT_UNINIT 8
 
 #define MAX_STACK 256
 #define MAX_LOCALS 256
 
 typedef struct {
     uint8_t tag;       /* VT_* */
-    uint16_t cp_index; /* VT_OBJECT */
+    uint16_t cp_index; /* VT_OBJECT / VT_UNINIT 的类符号 */
+    uint16_t new_pc;   /* VT_UNINIT 对应的 NEW 指令偏移 */
 } VType;
 
 typedef struct {
@@ -37,6 +40,7 @@ static VType vt_top(void) {
     VType t;
     t.tag = VT_TOP;
     t.cp_index = 0;
+    t.new_pc = 0;
     return t;
 }
 
@@ -44,6 +48,7 @@ static VType vt_int(void) {
     VType t;
     t.tag = VT_INT;
     t.cp_index = 0;
+    t.new_pc = 0;
     return t;
 }
 
@@ -51,6 +56,7 @@ static VType vt_long(void) {
     VType t;
     t.tag = VT_LONG;
     t.cp_index = 0;
+    t.new_pc = 0;
     return t;
 }
 
@@ -58,6 +64,7 @@ static VType vt_float(void) {
     VType t;
     t.tag = VT_FLOAT;
     t.cp_index = 0;
+    t.new_pc = 0;
     return t;
 }
 
@@ -65,6 +72,7 @@ static VType vt_double(void) {
     VType t;
     t.tag = VT_DOUBLE;
     t.cp_index = 0;
+    t.new_pc = 0;
     return t;
 }
 
@@ -72,7 +80,27 @@ static VType vt_obj(uint16_t cp) {
     VType t;
     t.tag = VT_OBJECT;
     t.cp_index = cp;
+    t.new_pc = 0;
     return t;
+}
+
+static VType vt_uninitialized(uint16_t class_cp, uint32_t new_pc) {
+    VType t;
+    t.tag = VT_UNINIT;
+    t.cp_index = class_cp;
+    t.new_pc = (uint16_t)new_pc;
+    return t;
+}
+
+static int vt_is_uninitialized(VType t) {
+    return t.tag == VT_UNINIT || t.tag == VT_UNINIT_THIS;
+}
+
+static int vt_same_uninitialized(VType a, VType b) {
+    if (a.tag != b.tag) return 0;
+    if (a.tag == VT_UNINIT_THIS) return 1;
+    if (a.tag == VT_UNINIT) return a.new_pc == b.new_pc;
+    return 0;
 }
 
 static int vt_equal(VType a, VType b) {
@@ -81,6 +109,7 @@ static int vt_equal(VType a, VType b) {
         return 0;
     }
     if (a.tag == VT_OBJECT) return a.cp_index == b.cp_index;
+    if (a.tag == VT_UNINIT) return a.new_pc == b.new_pc;
     return 1;
 }
 
@@ -246,7 +275,8 @@ static int pop_expect(Frame *f, uint8_t tag) {
     VType t;
     if (pop(f, &t) != 0) return -1;
     if (tag == VT_OBJECT) {
-        if (t.tag != VT_OBJECT && t.tag != VT_NULL) return -1;
+        if (t.tag != VT_OBJECT && t.tag != VT_NULL &&
+            !vt_is_uninitialized(t)) return -1;
     } else if (t.tag != tag) {
         return -1;
     }
@@ -483,6 +513,28 @@ static const char *cp_ref_desc(SmtCp *cp, uint16_t ref_index) {
     uint8_t tag = cp->get_tag(cp, ref_index);
     if (tag != 9 && tag != 10 && tag != 11) return NULL;
     return cp_nat_desc(cp, cp->get_b(cp, ref_index));
+}
+
+static const char *cp_ref_name(SmtCp *cp, uint16_t ref_index) {
+    uint8_t tag = cp->get_tag(cp, ref_index);
+    uint16_t nat_index;
+    if (tag != 9 && tag != 10 && tag != 11) return NULL;
+    nat_index = cp->get_b(cp, ref_index);
+    if (cp->get_tag(cp, nat_index) != 12) return NULL;
+    return cp->get_utf8(cp, cp->get_a(cp, nat_index));
+}
+
+static void initialize_uninitialized_aliases(Frame *fr, VType recv) {
+    if (!vt_is_uninitialized(recv)) return;
+
+    for (int i = 0; i < fr->sp; i++) {
+        if (vt_same_uninitialized(fr->stack[i], recv))
+            fr->stack[i] = vt_obj(recv.cp_index);
+    }
+    for (int i = 0; i < fr->max_locals; i++) {
+        if (vt_same_uninitialized(fr->locals[i], recv))
+            fr->locals[i] = vt_obj(recv.cp_index);
+    }
 }
 
 static int insn_length(const uint8_t *code, uint32_t code_len, uint32_t pc) {
@@ -1175,22 +1227,28 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (cp->get_tag(cp, cls) == 7)
                 name = cp->get_utf8(cp, cp->get_a(cp, cls));
             if (!name) return -1;
-            return push(fr, vt_obj(cp->ensure_class(cp, name)));
+            return push(fr, vt_uninitialized(cp->ensure_class(cp, name), pc));
         }
         case 0xb6: case 0xb7: case 0xb8: case 0xb9: {
             uint16_t idx = rd16(code + pc + 1);
             const char *desc = cp_ref_desc(cp, idx);
-            if (!desc) return -1;
-            VType args[32], ret;
+            const char *method_name = cp_ref_name(cp, idx);
+            if (!desc || !method_name) return -1;
+            VType args[32], ret, recv;
             int argc = 0;
             if (parse_method_desc(cp, desc, args, &argc, &ret) != 0) return -1;
             for (int i = argc - 1; i >= 0; i--) {
                 if (pop_cat(fr, args[i]) != 0) return -1;
             }
+            recv = vt_top();
             if (op != 0xb8) {
-                /* invokevirtual / special：弹出接收者 */
-                if (pop_expect(fr, VT_OBJECT) != 0) return -1;
+                /* invokevirtual / special：弹出接收者；<init> 后同一 NEW 的副本全部初始化。 */
+                if (pop(fr, &recv) != 0) return -1;
+                if (recv.tag != VT_OBJECT && recv.tag != VT_NULL &&
+                    !vt_is_uninitialized(recv)) return -1;
             }
+            if (op == 0xb7 && strcmp(method_name, "<init>") == 0)
+                initialize_uninitialized_aliases(fr, recv);
             if (ret.tag != VT_TOP) return push_cat(fr, ret);
             return 0;
         }
@@ -1400,6 +1458,7 @@ static void write_u2(uint8_t **p, uint16_t v) {
 static void write_vt(uint8_t **p, VType t) {
     write_u1(p, t.tag);
     if (t.tag == VT_OBJECT) write_u2(p, t.cp_index);
+    if (t.tag == VT_UNINIT) write_u2(p, t.new_pc);
 }
 
 static int cmp_u32(const void *a, const void *b) {
