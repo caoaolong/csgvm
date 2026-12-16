@@ -1206,6 +1206,9 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         if (p->methods[i].is_synchronized) {
             acc |= ACC_SYNCHRONIZED;
         }
+        if (p->methods[i].is_varargs) {
+            acc |= ACC_VARARGS;
+        }
         if (p->methods[i].is_abstract) {
             /* 抽象方法只写方法头，没有 Code 属性（JVMS 4.6） */
             acc |= ACC_ABSTRACT;
@@ -1301,6 +1304,10 @@ static int parse_methods(const uint8_t *d, size_t len, size_t *pos, ClassFile *c
             if (alen > len - p) return -1;
 
             const char *name = cf_utf8(cf, aname);
+            if (name && strcmp(name, "Signature") == 0) {
+                if (alen != 2) return -1;
+                m->signature_index = rd_u2(d + p);
+            }
             if (name && strcmp(name, "Code") == 0) {
                 if (alen < 12) return -1;
                 const uint8_t *attr = d + p;
@@ -1350,6 +1357,10 @@ static int parse_class_attrs(const uint8_t *d, size_t len, size_t *pos, ClassFil
         p += 6;
         if (alen > len - p) return -1;
         const char *name = cf_utf8(cf, aname);
+        if (name && strcmp(name, "Signature") == 0) {
+            if (alen != 2) return -1;
+            cf->signature_index = rd_u2(d + p);
+        }
         if (name && strcmp(name, "BootstrapMethods") == 0) {
             if (alen < 2) return -1;
             const uint8_t *attr = d + p;
@@ -1495,6 +1506,9 @@ int cf_read(const uint8_t *d, size_t len, ClassFile *cf) {
                 if (an && strcmp(an, "ConstantValue") == 0) {
                     if (alen != 2) return -1;
                     cf->fields[i].constantvalue_index = rd_u2(d + p);
+                } else if (an && strcmp(an, "Signature") == 0) {
+                    if (alen != 2) return -1;
+                    cf->fields[i].signature_index = rd_u2(d + p);
                 }
                 p += alen;
             }

@@ -373,12 +373,12 @@ Vault.java:4: error: reveal() has private access in Vault
 
 当成员所属类型是 classpath / Bootstrap 上的外部类（二进制名不在本编译单元的 `AstProgram` 里，例如 `import java.io.PrintStream;` 后的 `PrintStream` 或用户先编译好的另一个类），`sema` 读取该类的 `.class` 文件并按描述符解析：
 
-- **方法沿层次查找**：按 `LOOK_EXACT → LOOK_VARARGS → LOOK_ARITY → LOOK_ANY` 顺序，在本类、`super_class` 链、`interfaces` 图上做深度优先查找（JVMS 5.4.3.3 / 5.4.3.4）；每层按需 `cf_read`，跳过 `ACC_BRIDGE` 桥方法，并用深度上限防止损坏的类文件成环。静态方法只匹配 `ACC_STATIC` 候选，实例调用命中静态方法时仍报 `static method called on instance`。
+- **方法沿层次查找**：按 `LOOK_EXACT → LOOK_VARARGS → LOOK_ARITY → LOOK_ANY` 顺序，在本类、`super_class` 链、`interfaces` 图上做深度优先查找（JVMS 5.4.3.3 / 5.4.3.4）；每层按需 `cf_read`，跳过 `ACC_BRIDGE` 桥方法，并用深度上限防止损坏的类文件成环。静态方法只匹配 `ACC_STATIC` 候选，实例调用命中静态方法时仍报 `static method called on instance`。类、字段和方法的可选 `Signature` 属性会解析到 `signature_index`，但当前调用解析仍以擦除后的描述符为准。
 - **重载与实参**：把方法描述符解析成 `AstTypeRef` 参数表（`ty_from_desc_at`，支持基本类型、引用类型与最多三维数组），复用本单元同款的 `params_applicable` / `check_args_against` / `adapt_invocation_expr`：按实参类型选精确重载、调用上下文只合成宽化转换、支持 `ACC_VARARGS` 打包；错误措辞与本地方法调用一致（`wrong number of arguments`、`argument type mismatch`、`static method called on instance`、`unknown method call`）。
-- **访问控制与分派**：把 class 文件的 `public/protected/private/包可见` 映射回 `AstAccess` 走 `access_check`；普通实例方法按接收者静态类型发 `invokevirtual`，静态方法发 `invokestatic`，接口类型发 `invokeinterface`（`owner_iface`）。`String` 的 `length()`/`substring()` 等也统一走这条路径，不再有 `rt` 特判。
-- **构造器**：`new Ext(args)` 与外部父类的 `super(args)` 只在目标类自身查找 `<init>`（构造器不继承），复用同一套实参适用性、宽化和访问检查；`new` 还会依据类访问标志拒绝接口/抽象类实例化。命中描述符写入 `new_object.desc` 或 `ctor_desc`，codegen 发 `invokespecial .../<init>`。直接把数组传给 varargs 形参可由精确匹配处理；松散多实参的构造器 varargs 自动打包尚未生成数组包装。
+- **访问控制与分派**：把 class 文件的 `public/protected/private/包可见` 映射回 `AstAccess` 走 `access_check`；普通类接收者发 `invokevirtual`，静态方法发 `invokestatic`，接收者静态类型本身是接口时发 `invokeinterface`（`owner_iface`）。类接收者继承到的接口默认方法仍使用类形式的 `Methodref` + `invokevirtual`，由 csgv 的默认方法选择兜底；`String` 的 `length()`/`substring()` 等也统一走这条路径，不再有 `rt` 特判。
+- **构造器**：`new Ext(args)`、外部父类的 `super(args)` 以及本单元的 `this(...)`/`super(...)` 只在目标类自身查找 `<init>`（构造器不继承），复用同一套实参适用性、宽化和访问检查；`new` 还会依据类访问标志拒绝接口/抽象类实例化。命中描述符写入 `new_object.desc` 或 `ctor_desc`，codegen 发 `invokespecial .../<init>`。直接把数组传给 varargs 形参时按精确数组类型匹配，不重新打包；松散多实参从固定形参个数开始生成数组包装，csgc 写出方法时同时设置 `ACC_VARARGS`。
 - **字段**：`obj.f`、`Type.STATIC_F`、`obj.f = v`、`Type.STATIC_F = v` 与 `+=` 等复合赋值会在当前类、super 链和父接口中查找 `FieldInfo`，把字段描述符转成 `AstTypeRef`，并把真正声明类写入 `field.decl_owner` / `field_owner`。codegen 因而发 `getfield`/`putfield` 或 `getstatic`/`putstatic`；同时检查字段可见性、静态/实例访问方式、外部 `final` 字段写保护和赋值类型。
-- **仍简化**：构造器松散 varargs 打包、泛型字段/方法签名与桥方法的完整选择、接口默认方法的专门检查、外部类字段的确定赋值与反射相关语义。
+- **仍简化**：csgc 源码还不能声明泛型类/方法/字段，也不做调用点泛型类型推断、类型实参替换和桥方法生成；外部类实现接口时的抽象方法实现完整性检查、外部类字段的确定赋值与反射相关语义仍不完整。
 
 #### 编译器侧：接口与抽象类（JLS 8.1.1 / 9.1）
 
@@ -451,7 +451,11 @@ public String callMid() { return WLayer.super.name(); }
 - I 必须是当前类型的**直接**父接口，且出现在实例上下文里，否则
   `not an enclosing class: I`（`IA.super.m()` 里 `IA` 只是传递父接口也算错，
   javac 同样这么判）；
-- 目标是抽象方法时报 `abstract method m() in JA cannot be accessed directly`。
+- 目标是抽象方法时报 `abstract method m() in JA cannot be accessed directly`；
+  静态接口方法不能经 `I.super.m()` 调用，私有方法继续走普通访问检查。
+- `I` 也可以是 classpath 上的外部接口：sema 校验当前类的直接 `implements` 列表和
+  `.class` 接口标志，按外部方法描述符检查实参/varargs/访问权限，并把源码写出的 `I`
+  作为 `InterfaceMethodref` owner；最终仍是 `invokespecial`。
 
 这也是 `invokespecial` 在 JVM 里少见的第三种用法：构造器链（`Methodref`）、
 `super.m()`（`Methodref`）、`I.super.m()`（`InterfaceMethodref`）。csgv 侧不需要

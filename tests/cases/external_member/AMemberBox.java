@@ -23,6 +23,19 @@ public class AMemberBox extends AMemberBase {
         this.text = text;
     }
 
+    public AMemberBox(String text, int... values) {
+        this.text = text;
+        this.n = 0;
+        for (int i = 0; i < values.length; i++) {
+            this.n += values[i];
+        }
+    }
+
+    public AMemberBox(String text, int marker) {
+        super(text, 2, 3, 4);
+        this.text = text;
+    }
+
     public static int scale(int x) {
         return x * 2;
     }

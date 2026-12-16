@@ -270,6 +270,8 @@ struct AstExpr {
             char *desc;       /* 构造器描述符，sema 按实参选定后填写 */
             AstExpr **args;
             int arg_count;
+            int varargs_pack_from; /* >=0：从该下标起打包为 varargs 数组 */
+            AstTypeRef varargs_elem;
         } new_object;
         struct { AstExpr *array; AstExpr *index; } at;
         struct { AstExpr *operand; char *type_name; } typeop; /* INSTANCEOF / CAST */
@@ -383,6 +385,8 @@ struct AstStmt {
     int arg_count;
     char *ctor_owner;     /* sema 解析出的目标类 */
     char *ctor_desc;      /* sema 选定的构造器描述符 */
+    int ctor_varargs_pack_from; /* >=0：构造器 varargs 松散调用打包起点 */
+    AstTypeRef ctor_varargs_elem;
     AstBlock then_block;
     AstBlock else_block;
     /* AST_ST_FOR */

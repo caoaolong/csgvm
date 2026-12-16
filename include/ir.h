@@ -257,6 +257,9 @@ struct IrExpr {
             char *desc;     /* 构造器描述符，sema 按实参选定 */
             IrExpr **args;
             int arg_count;
+            int varargs_pack_from;
+            IrType varargs_elem;
+            char *varargs_elem_cls;
         } new_object;
     } u;
 };
@@ -323,6 +326,9 @@ struct IrStmt {
     /* ST_CTOR_CALL */
     char *ctor_owner; /* 目标类：this(...) 是本类，super(...) 是直接父类 */
     char *ctor_desc;  /* 构造器描述符 */
+    int ctor_varargs_pack_from;
+    IrType ctor_varargs_elem;
+    char *ctor_varargs_elem_cls;
     IrExpr **args;
     int arg_count;
     IrBlock then_block;
@@ -365,6 +371,7 @@ typedef struct {
     int is_abstract;  /* 1=抽象方法：没有 Code 属性 */
     int is_native;    /* 1=native 方法：ACC_NATIVE，没有 Code 属性 */
     int is_synchronized; /* 1=ACC_SYNCHRONIZED；由 VM 在进出方法时加解锁 */
+    int is_varargs;      /* 1=ACC_VARARGS：末参数为数组的可变参数方法 */
     int access;       /* AstAccess：写出 class 文件时的访问标志 */
     char *desc;       /* 方法描述符，Lower 按 AST 类型算好 */
     IrLocals locals;

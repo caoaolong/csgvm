@@ -717,6 +717,23 @@ static int classpath_super_name(const Sema *S, const char *name, char *buf, size
     return 0;
 }
 
+static int classpath_is_interface(Sema *S, const char *name) {
+    char path[512];
+    if (!name || cl_find_class_file(S->classpath, name, path, sizeof(path)) != 0)
+        return -1;
+    uint8_t *data = NULL;
+    size_t len = 0;
+    if (read_bytes_file(path, &data, &len) != 0) return -1;
+    ClassFile cf;
+    memset(&cf, 0, sizeof(cf));
+    int rc = cf_read(data, len, &cf);
+    free(data);
+    if (rc != 0) return -1;
+    int is_iface = (cf.access_flags & ACC_INTERFACE) ? 1 : 0;
+    cf_free(&cf);
+    return is_iface;
+}
+
 static int binary_is_subtype_named(const Sema *S, const char *src, const char *dst,
                                    int depth) {
     if (!src || !dst || depth > 32) return 0;
@@ -1616,15 +1633,22 @@ static int method_lookup(const Sema *S, const char *cls_name, const char *name,
     return 0;
 }
 
+/* 松散 varargs 调用需要把从末参数起的实参包装成数组。精确数组实参不打包。 */
+static int varargs_pack_start(const Sema *S, const AstMethod *m,
+                              AstExpr **args, int argc, AstTypeRef *elem) {
+    if (elem) *elem = ast_ty_builtin(AST_TY_VOID);
+    if (!m || !m->is_varargs || m->param_count < 1) return -1;
+    if (params_applicable(S, m, args, argc)) return -1;
+    if (!params_applicable_varargs_pack(S, m, args, argc)) return -1;
+    if (elem) *elem = ast_ty_element(m->params[m->param_count - 1].type);
+    return m->param_count - 1;
+}
+
 static void call_set_varargs_pack(const Sema *S, AstExpr *e, const AstMethod *m) {
-    e->u.call.varargs_pack_from = -1;
-    e->u.call.varargs_elem = ast_ty_builtin(AST_TY_VOID);
-    if (!m || !m->is_varargs || m->param_count < 1) return;
-    if (params_applicable(S, m, e->u.call.args, e->u.call.arg_count)) return;
-    if (params_applicable_varargs_pack(S, m, e->u.call.args, e->u.call.arg_count)) {
-        e->u.call.varargs_pack_from = m->param_count - 1;
-        e->u.call.varargs_elem = ast_ty_element(m->params[m->param_count - 1].type);
-    }
+    AstTypeRef elem;
+    e->u.call.varargs_pack_from =
+        varargs_pack_start(S, m, e->u.call.args, e->u.call.arg_count, &elem);
+    e->u.call.varargs_elem = elem;
 }
 
 /* 只在接口图里查方法：起点是指名的接口 I，走到它的父接口为止。
@@ -1726,10 +1750,20 @@ static int check_class_table(Sema *S, AstProgram *program) {
         for (int k = 0; k < cl->iface_count; k++) {
             int ii = class_index(S, cl->ifaces[k]);
             if (ii < 0) {
-                char msg[192];
-                snprintf(msg, sizeof(msg), "unknown interface '%s'", cl->ifaces[k]);
-                fail_at(S, cl->line, cl->col, msg);
-                return -1;
+                /* 允许实现 classpath 上的外部接口。当前 ClassInfo 层次表只保存本编译
+                   单元内的类型下标；外部接口的方法解析在调用点按 .class 完成。 */
+                int external_iface = classpath_is_interface(S, cl->ifaces[k]);
+                if (external_iface < 0) {
+                    char msg[192];
+                    snprintf(msg, sizeof(msg), "unknown interface '%s'", cl->ifaces[k]);
+                    fail_at(S, cl->line, cl->col, msg);
+                    return -1;
+                }
+                if (!external_iface) {
+                    fail_at(S, cl->line, cl->col, "interface expected here");
+                    return -1;
+                }
+                continue;
             }
             if (!S->classes[ii].decl->is_interface) {
                 fail_at(S, cl->line, cl->col, "interface expected here");
@@ -2428,7 +2462,8 @@ typedef struct {
     int access;              /* AstAccess */
     int is_static;
     int is_varargs;
-    int is_interface_owner;  /* 声明类是接口（invokeinterface） */
+    int is_interface_owner;  /* 命中方法的声明类是接口 */
+    int receiver_is_interface; /* 调用接收者的静态类型本身是接口 */
     uint16_t owner_flags;    /* 声明类自身的 ACC_INTERFACE / ACC_ABSTRACT 等 */
 } ExternalMethodHit;
 
@@ -2454,6 +2489,9 @@ static int external_lookup_walk(Sema *S, const char *cls_name, const char *metho
         return 0;
     }
     int found = 0;
+    if (depth == 0) {
+        out->receiver_is_interface = (cf.access_flags & ACC_INTERFACE) ? 1 : 0;
+    }
     for (uint16_t i = 0; i < cf.methods_count; i++) {
         const MethodInfo *mi = &cf.methods[i];
         const char *nm = cf_utf8(&cf, mi->name_index);
@@ -2567,16 +2605,14 @@ static int resolve_external_static_method(Sema *S, const char *owner,
     return -1;
 }
 
-/* 构造器不继承：只查当前类自己的 <init>。松散 varargs 打包需要调用点生成数组，
-   当前 new / super 实参链还没有该元数据，因此这里不进入 LOOK_VARARGS 打包模式；
-   直接传数组给 varargs 形参仍可由 LOOK_EXACT 命中。 */
+/* 构造器不继承：只查当前类自己的 <init>。选择顺序与普通方法一致；
+   松散 varargs 命中后由 check_external_ctor_call 记录打包位置。 */
 static int resolve_external_ctor(Sema *S, const char *owner, AstExpr **args,
                                  int argc, ExternalMethodHit *out) {
-    static const int modes[] = { LOOK_EXACT, LOOK_ARITY, LOOK_ANY };
     memset(out, 0, sizeof(*out));
     if (!owner) return -1;
-    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
-        int r = external_lookup_walk(S, owner, "<init>", args, argc, modes[i],
+    for (int mode = LOOK_EXACT; mode <= LOOK_ANY; mode++) {
+        int r = external_lookup_walk(S, owner, "<init>", args, argc, mode,
                                      out, 0, 0, 0);
         if (r < 0) return -1;
         if (r > 0) return 0;
@@ -2703,7 +2739,10 @@ static int check_args_against(Sema *S, AstExpr **args, int arg_count,
 
 static int check_external_ctor_call(Sema *S, const char *owner, AstExpr **args,
                                     int argc, int line, int col, int reject_abstract,
-                                    char **out_desc) {
+                                    char **out_desc, int *pack_from,
+                                    AstTypeRef *pack_elem) {
+    if (pack_from) *pack_from = -1;
+    if (pack_elem) *pack_elem = ast_ty_builtin(AST_TY_VOID);
     ExternalMethodHit hit;
     if (resolve_external_ctor(S, owner, args, argc, &hit) != 0) {
         char msg[192];
@@ -2734,6 +2773,9 @@ static int check_external_ctor_call(Sema *S, const char *owner, AstExpr **args,
         free(tmp.params);
         external_method_hit_free(&hit);
         return -1;
+    }
+    if (pack_from && pack_elem) {
+        *pack_from = varargs_pack_start(S, &tmp, args, argc, pack_elem);
     }
     free(tmp.params);
     free(hit.decl_owner);
@@ -3826,56 +3868,154 @@ static int check_call_args(Sema *S, AstExpr *call, const AstMethod *callee) {
    （JVMS 6.5：InterfaceMethodref 形式的 invokespecial）。 */
 static AstTypeRef resolve_iface_super_call(Sema *S, AstExpr *e) {
     AstExpr *recv = e->u.call.receiver;
-    const char *iname = recv->u.iface_super;
-    int ii = class_index(S, iname);
+    const char *raw_name = recv->u.iface_super;
+    char *iname = NULL;
     int ci = S->cls ? class_index(S, S->cls->name) : -1;
     int direct = 0;
-    if (ii >= 0 && ci >= 0) {
-        for (int k = 0; k < S->classes[ci].iface_count; k++) {
-            if (S->classes[ci].ifaces[k] == ii) { direct = 1; break; }
+
+    if (resolve_binary_type_name(S, raw_name, recv->line, recv->col, &iname) != 0) {
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+    if (ci >= 0) {
+        const AstClass *decl = S->classes[ci].decl;
+        for (int k = 0; k < decl->iface_count; k++) {
+            const char *cur = decl->ifaces[k];
+            if (cur && (strcmp(cur, iname) == 0 ||
+                        (raw_name && strcmp(cur, raw_name) == 0))) {
+                direct = 1;
+                break;
+            }
         }
     }
-    if (!direct || !class_is_interface(S, ii) ||
-        !S->method || S->method->is_static) {
+    if (!direct || !S->method || S->method->is_static) {
         char msg[192];
-        snprintf(msg, sizeof(msg), "not an enclosing class: %s", iname);
+        snprintf(msg, sizeof(msg), "not an enclosing class: %s", raw_name);
         fail_at(S, recv->line, recv->col, msg);
+        free(iname);
         return ast_ty_builtin(AST_TY_VOID);
     }
-    MethodRef mr;
-    if (!iface_method_lookup(S, ii, e->u.call.name, e->u.call.args,
-                             e->u.call.arg_count, &mr)) {
+
+    int ii = class_index(S, iname);
+    if (ii >= 0) {
+        if (!class_is_interface(S, ii)) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "not an enclosing class: %s", raw_name);
+            fail_at(S, recv->line, recv->col, msg);
+            free(iname);
+            return ast_ty_builtin(AST_TY_VOID);
+        }
+
+        MethodRef mr;
+        if (!iface_method_lookup(S, ii, e->u.call.name, e->u.call.args,
+                                 e->u.call.arg_count, &mr)) {
+            fail_at(S, e->line, e->col, "unknown method call");
+            free(iname);
+            return ast_ty_builtin(AST_TY_VOID);
+        }
+        /* 抽象方法不能这样访问：I.super 只能用来「借用」默认实现 */
+        if (mr.method->is_abstract) {
+            char sig[160];
+            char msg[256];
+            method_sig_text(mr.method, sig, sizeof(sig));
+            snprintf(msg, sizeof(msg),
+                     "abstract method %s in %s cannot be accessed directly", sig,
+                     mr.owner->name);
+            fail_at(S, e->line, e->col, msg);
+            free(iname);
+            return ast_ty_builtin(AST_TY_VOID);
+        }
+        if (mr.method->is_static) {
+            fail_at(S, e->line, e->col, "unknown method call");
+            free(iname);
+            return ast_ty_builtin(AST_TY_VOID);
+        }
+        if (check_call_args(S, e, mr.method) != 0) {
+            free(iname);
+            return ast_ty_builtin(AST_TY_VOID);
+        }
+        call_set_varargs_pack(S, e, mr.method);
+        /* JVMS 4.4.2：限定类型就是写在源码里的 I，而不是真正声明该方法的接口 */
+        e->u.call.decl_owner = iname;
+        e->u.call.desc = build_ast_descriptor(S, mr.method);
+        if (!e->u.call.desc) {
+            fail_at(S, e->line, e->col, "out of memory");
+            return ast_ty_builtin(AST_TY_VOID);
+        }
+        e->u.call.invoke_kind = AST_CALL_SPECIAL;
+        e->u.call.owner_iface = 1;
+        e->ty = mr.method->return_type;
+        return e->ty;
+    }
+
+    char path[512];
+    if (cl_find_class_file(S->classpath, iname, path, sizeof(path)) != 0) {
+        char msg[192];
+        snprintf(msg, sizeof(msg), "not an enclosing class: %s", raw_name);
+        fail_at(S, recv->line, recv->col, msg);
+        free(iname);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+
+    ExternalMethodHit hit;
+    if (resolve_external_instance_method(S, iname, e->u.call.name,
+                                         e->u.call.args, e->u.call.arg_count,
+                                         &hit) != 0) {
         fail_at(S, e->line, e->col, "unknown method call");
+        free(iname);
         return ast_ty_builtin(AST_TY_VOID);
     }
-    /* 抽象方法不能这样访问：I.super 只能用来「借用」默认实现 */
-    if (mr.method->is_abstract) {
-        char sig[160];
+    if (hit.flags & ACC_ABSTRACT) {
         char msg[256];
-        method_sig_text(mr.method, sig, sizeof(sig));
         snprintf(msg, sizeof(msg),
-                 "abstract method %s in %s cannot be accessed directly", sig,
-                 mr.owner->name);
+                 "abstract method %s in %s cannot be accessed directly",
+                 e->u.call.name, hit.decl_owner ? hit.decl_owner : iname);
         fail_at(S, e->line, e->col, msg);
+        external_method_hit_free(&hit);
+        free(iname);
         return ast_ty_builtin(AST_TY_VOID);
     }
-    if (mr.method->is_static) {
+    if (hit.is_static) {
+        char msg[192];
+        snprintf(msg, sizeof(msg),
+                 "static interface method %s() cannot be accessed via %s.super",
+                 e->u.call.name, raw_name);
+        fail_at(S, e->line, e->col, msg);
+        external_method_hit_free(&hit);
+        free(iname);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+    char what[192];
+    snprintf(what, sizeof(what), "%s()", e->u.call.name);
+    if (access_check(S, hit.access, hit.decl_owner, what, e->line, e->col) != 0) {
+        external_method_hit_free(&hit);
+        free(iname);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+
+    AstMethod tmp;
+    if (external_desc_to_ast_method(S, hit.desc, hit.flags, &tmp) != 0) {
         fail_at(S, e->line, e->col, "unknown method call");
+        external_method_hit_free(&hit);
+        free(iname);
         return ast_ty_builtin(AST_TY_VOID);
     }
-    if (check_call_args(S, e, mr.method) != 0) {
+    if (check_call_args(S, e, &tmp) != 0) {
+        free(tmp.params);
+        external_method_hit_free(&hit);
+        free(iname);
         return ast_ty_builtin(AST_TY_VOID);
     }
-    /* JVMS 4.4.2：限定类型就是写在源码里的 I，而不是真正声明该方法的接口 */
-    e->u.call.decl_owner = dup_text(iname);
-    e->u.call.desc = build_ast_descriptor(S, mr.method);
-    if (!e->u.call.decl_owner || !e->u.call.desc) {
-        fail_at(S, e->line, e->col, "out of memory");
-        return ast_ty_builtin(AST_TY_VOID);
-    }
+    call_set_varargs_pack(S, e, &tmp);
+    e->ty = tmp.return_type;
+    free(tmp.params);
+
+    e->u.call.decl_owner = iname;
+    e->u.call.desc = hit.desc;
+    hit.desc = NULL;
+    external_method_hit_free(&hit);
+    /* 外部父接口默认方法同样生成 InterfaceMethodref 形式的 invokespecial。 */
     e->u.call.invoke_kind = AST_CALL_SPECIAL;
     e->u.call.owner_iface = 1;
-    e->ty = mr.method->return_type;
     return e->ty;
 }
 
@@ -4291,6 +4431,8 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             e->ty = ast_ty_builtin(AST_TY_STRING);
             return e->ty;
         case AST_EX_NEW_OBJECT: {
+            e->u.new_object.varargs_pack_from = -1;
+            e->u.new_object.varargs_elem = ast_ty_builtin(AST_TY_VOID);
             for (int i = 0; i < e->u.new_object.arg_count; i++) {
                 if (is_poly_expr(e->u.new_object.args[i])) {
                     e->u.new_object.args[i]->ty = ast_ty_builtin(AST_TY_VOID);
@@ -4307,13 +4449,18 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             e->u.new_object.desc = NULL;
             if (class_index(S, cls) < 0) {
                 char *desc = NULL;
+                int pack_from = -1;
+                AstTypeRef pack_elem;
                 if (check_external_ctor_call(S, cls,
                                              e->u.new_object.args,
                                              e->u.new_object.arg_count,
-                                             e->line, e->col, 1, &desc) != 0) {
+                                             e->line, e->col, 1, &desc,
+                                             &pack_from, &pack_elem) != 0) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 e->u.new_object.desc = desc;
+                e->u.new_object.varargs_pack_from = pack_from;
+                e->u.new_object.varargs_elem = pack_elem;
             } else {
                 MethodRef mr;
                 if (!cls || !ctor_lookup(S, cls, e->u.new_object.args,
@@ -4333,6 +4480,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                                        e->line, e->col) != 0) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
+                e->u.new_object.varargs_pack_from = varargs_pack_start(
+                    S, mr.method, e->u.new_object.args,
+                    e->u.new_object.arg_count, &e->u.new_object.varargs_elem);
                 e->u.new_object.desc = build_ast_descriptor(S, mr.method);
                 if (!e->u.new_object.desc) {
                     fail_at(S, e->line, e->col, "out of memory");
@@ -4882,10 +5032,14 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                             return ast_ty_builtin(AST_TY_VOID);
                         }
                         e->u.call.desc = hit.desc;
-                        e->u.call.invoke_kind = hit.is_interface_owner
+                        /* 接收者静态类型是接口时用 invokeinterface；类接收者继承到的
+                           接口默认方法仍走 invokevirtual，由 VM 的默认方法选择兜底。 */
+                        int invoke_iface = hit.is_interface_owner &&
+                                           hit.receiver_is_interface;
+                        e->u.call.invoke_kind = invoke_iface
                                                     ? AST_CALL_INTERFACE
                                                     : AST_CALL_VIRTUAL;
-                        if (hit.is_interface_owner) e->u.call.owner_iface = 1;
+                        e->u.call.owner_iface = invoke_iface;
                         free(hit.decl_owner);
                         return e->ty;
                     }
@@ -5506,6 +5660,8 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             free(s->ctor_desc);
             s->ctor_owner = NULL;
             s->ctor_desc = NULL;
+            s->ctor_varargs_pack_from = -1;
+            s->ctor_varargs_elem = ast_ty_builtin(AST_TY_VOID);
 
             /* this(...) 转发到本类，super(...) 转发到直接父类（JVMS 4.10.1.9） */
             const char *target = s->is_super
@@ -5529,8 +5685,11 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             if (class_index(S, target) < 0) {
                 /* classpath 上的父类：构造器描述符来自真实类文件 */
                 char *desc = NULL;
+                int pack_from = -1;
+                AstTypeRef pack_elem;
                 if (check_external_ctor_call(S, target, s->args, s->arg_count,
-                                             s->line, s->col, 0, &desc) != 0) {
+                                             s->line, s->col, 0, &desc,
+                                             &pack_from, &pack_elem) != 0) {
                     return -1;
                 }
                 s->ctor_owner = dup_text(target);
@@ -5540,6 +5699,8 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                     return -1;
                 }
                 s->ctor_desc = desc;
+                s->ctor_varargs_pack_from = pack_from;
+                s->ctor_varargs_elem = pack_elem;
                 return 0;
             }
             MethodRef mr;
@@ -5561,6 +5722,8 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                                    s->line, s->col) != 0) {
                 return -1;
             }
+            s->ctor_varargs_pack_from = varargs_pack_start(
+                S, mr.method, s->args, s->arg_count, &s->ctor_varargs_elem);
             s->ctor_owner = dup_text(mr.owner->name);
             s->ctor_desc = build_ast_descriptor(S, mr.method);
             if (!s->ctor_owner || !s->ctor_desc) {

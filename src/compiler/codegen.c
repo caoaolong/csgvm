@@ -494,14 +494,31 @@ int cg_expr_stack(const IrExpr *e) {
         case EX_STATIC:
             return ir_type_slots(e->u.field.type);
         case EX_NEW: {
-            /* new + dup 之后逐个压入实参 */
+            /* new + dup 之后逐个压入实参；varargs 打包时还要临时放数组、下标和值。 */
             int depth = 2;
             int used = 2;
-            for (int i = 0; i < e->u.new_object.arg_count; i++) {
-                int d = used + cg_expr_stack(e->u.new_object.args[i]);
-                if (d > 255) d = 255;
-                if (d > depth) depth = d;
-                used += rough_result_slots(e->u.new_object.args[i]);
+            int pack = e->u.new_object.varargs_pack_from;
+            if (pack < 0) {
+                for (int i = 0; i < e->u.new_object.arg_count; i++) {
+                    int d = used + cg_expr_stack(e->u.new_object.args[i]);
+                    if (d > 255) d = 255;
+                    if (d > depth) depth = d;
+                    used += rough_result_slots(e->u.new_object.args[i]);
+                }
+            } else {
+                for (int i = 0; i < pack && i < e->u.new_object.arg_count; i++) {
+                    int d = used + cg_expr_stack(e->u.new_object.args[i]);
+                    if (d > 255) d = 255;
+                    if (d > depth) depth = d;
+                    used += rough_result_slots(e->u.new_object.args[i]);
+                }
+                if (used + 1 > depth) depth = used + 1;
+                used += 1;
+                for (int i = pack; i < e->u.new_object.arg_count; i++) {
+                    int d = used + 2 + cg_expr_stack(e->u.new_object.args[i]);
+                    if (d > 255) d = 255;
+                    if (d > depth) depth = d;
+                }
             }
             return depth;
         }
@@ -589,11 +606,30 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
         }
         if (s->kind == ST_CTOR_CALL) {
             int cur = 1;                 /* aload_0 */
-            if (cur > depth) depth = cur;
-            for (int i = 0; i < s->arg_count; i++) {
-                cur += cg_expr_stack(s->args[i]);
-                if (cur > 255) cur = 255;
+            int used = 1;
+            int pack = s->ctor_varargs_pack_from;
+            if (pack < 0) {
                 if (cur > depth) depth = cur;
+                for (int i = 0; i < s->arg_count; i++) {
+                    cur = used + cg_expr_stack(s->args[i]);
+                    if (cur > 255) cur = 255;
+                    if (cur > depth) depth = cur;
+                    used += rough_result_slots(s->args[i]);
+                }
+            } else {
+                for (int i = 0; i < pack && i < s->arg_count; i++) {
+                    cur = used + cg_expr_stack(s->args[i]);
+                    if (cur > 255) cur = 255;
+                    if (cur > depth) depth = cur;
+                    used += rough_result_slots(s->args[i]);
+                }
+                if (used + 1 > depth) depth = used + 1;
+                used++;
+                for (int i = pack; i < s->arg_count; i++) {
+                    cur = used + 2 + cg_expr_stack(s->args[i]);
+                    if (cur > 255) cur = 255;
+                    if (cur > depth) depth = cur;
+                }
             }
         }
         if (s->kind == ST_IF || s->kind == ST_WHILE || s->kind == ST_BLOCK ||
@@ -867,6 +903,48 @@ static uint8_t dcmp_opcode(IrCmpOp op) {
 }
 
 static void emit_expr(const IrExpr *e, Buffer *code, const CgEnv *env, const IrMethod *method);
+
+/* 发出方法/构造器实参；pack >= 0 时把 pack 之后的松散 varargs 实参装进数组。 */
+static void emit_call_args(const IrExpr *const *args, int argc, int pack,
+                           IrType elem, const char *elem_cls,
+                           Buffer *code, const CgEnv *env,
+                           const IrMethod *method) {
+    if (pack < 0) {
+        for (int i = 0; i < argc; i++) emit_expr(args[i], code, env, method);
+        return;
+    }
+    for (int i = 0; i < pack; i++) emit_expr(args[i], code, env, method);
+    int npack = argc - pack;
+    if (npack >= 0 && npack <= 5) buf_u1(code, (uint8_t)(0x03 + npack));
+    else if (npack >= -128 && npack <= 127) {
+        buf_u1(code, 0x10);
+        buf_u1(code, (uint8_t)(int8_t)npack);
+    } else {
+        buf_u1(code, 0x11);
+        buf_u2(code, (uint16_t)(int16_t)npack);
+    }
+    if (env->new_array) {
+        env->new_array(env->opaque, code, elem, elem_cls, 1, 1);
+    }
+    uint8_t astore = 0x53; /* aastore */
+    if (elem == TY_INT) astore = 0x4f;
+    else if (elem == TY_LONG) astore = 0x50;
+    else if (elem == TY_FLOAT) astore = 0x51;
+    else if (elem == TY_DOUBLE) astore = 0x52;
+    else if (elem == TY_BYTE) astore = 0x54;
+    else if (elem == TY_CHAR) astore = 0x55;
+    else if (elem == TY_SHORT) astore = 0x56;
+    for (int i = 0; i < npack; i++) {
+        buf_u1(code, 0x59); /* dup */
+        if (i <= 5) buf_u1(code, (uint8_t)(0x03 + i));
+        else {
+            buf_u1(code, 0x10);
+            buf_u1(code, (uint8_t)(int8_t)i);
+        }
+        emit_expr(args[pack + i], code, env, method);
+        buf_u1(code, astore);
+    }
+}
 
 static int cg_type_wide(IrType t) {
     return t == TY_LONG || t == TY_FLOAT || t == TY_DOUBLE;
@@ -1429,49 +1507,10 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             if (e->u.call.receiver) {
                 emit_expr(e->u.call.receiver, code, env, method);
             }
-            int pack = e->u.call.varargs_pack_from;
-            if (pack < 0) {
-                for (int i = 0; i < e->u.call.arg_count; i++) {
-                    emit_expr(e->u.call.args[i], code, env, method);
-                }
-            } else {
-                for (int i = 0; i < pack; i++) {
-                    emit_expr(e->u.call.args[i], code, env, method);
-                }
-                int npack = e->u.call.arg_count - pack;
-                /* iconst / bipush 长度 + newarray/anewarray */
-                if (npack >= 0 && npack <= 5) buf_u1(code, (uint8_t)(0x03 + npack));
-                else if (npack >= -128 && npack <= 127) {
-                    buf_u1(code, 0x10);
-                    buf_u1(code, (uint8_t)(int8_t)npack);
-                } else {
-                    buf_u1(code, 0x11);
-                    buf_u2(code, (uint16_t)(int16_t)npack);
-                }
-                IrType et = e->u.call.varargs_elem;
-                if (env->new_array) {
-                    env->new_array(env->opaque, code, et, e->u.call.varargs_elem_cls,
-                                   1, 1);
-                }
-                uint8_t astore = 0x53; /* aastore */
-                if (et == TY_INT) astore = 0x4f;
-                else if (et == TY_LONG) astore = 0x50;
-                else if (et == TY_FLOAT) astore = 0x51;
-                else if (et == TY_DOUBLE) astore = 0x52;
-                else if (et == TY_BYTE) astore = 0x54;
-                else if (et == TY_CHAR) astore = 0x55;
-                else if (et == TY_SHORT) astore = 0x56;
-                for (int i = 0; i < npack; i++) {
-                    buf_u1(code, 0x59); /* dup */
-                    if (i <= 5) buf_u1(code, (uint8_t)(0x03 + i));
-                    else {
-                        buf_u1(code, 0x10);
-                        buf_u1(code, (uint8_t)(int8_t)i);
-                    }
-                    emit_expr(e->u.call.args[pack + i], code, env, method);
-                    buf_u1(code, astore);
-                }
-            }
+            emit_call_args((const IrExpr *const *)e->u.call.args,
+                           e->u.call.arg_count, e->u.call.varargs_pack_from,
+                           e->u.call.varargs_elem, e->u.call.varargs_elem_cls,
+                           code, env, method);
             if (e->u.call.name && e->u.call.desc) {
                 /* 目标类：优先用 sema 解析出的声明类，它保证常量池引用可解析 */
                 const char *owner = e->u.call.decl_owner
@@ -1589,9 +1628,12 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             if (env->new_object && e->u.new_object.cls) {
                 env->new_object(env->opaque, code, e->u.new_object.cls);
                 buf_u1(code, 0x59); /* dup */
-                for (int i = 0; i < e->u.new_object.arg_count; i++) {
-                    emit_expr(e->u.new_object.args[i], code, env, method);
-                }
+                emit_call_args((const IrExpr *const *)e->u.new_object.args,
+                               e->u.new_object.arg_count,
+                               e->u.new_object.varargs_pack_from,
+                               e->u.new_object.varargs_elem,
+                               e->u.new_object.varargs_elem_cls,
+                               code, env, method);
                 if (env->invokespecial) {
                     env->invokespecial(env->opaque, code, e->u.new_object.cls, "<init>",
                                        e->u.new_object.desc ? e->u.new_object.desc
@@ -2048,9 +2090,9 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             break;
         case ST_CTOR_CALL: {
             buf_u1(code, 0x2a); /* aload_0：此刻的 this 还是「未初始化」的 */
-            for (int i = 0; i < s->arg_count; i++) {
-                emit_expr(s->args[i], code, env, method);
-            }
+            emit_call_args((const IrExpr *const *)s->args, s->arg_count,
+                           s->ctor_varargs_pack_from, s->ctor_varargs_elem,
+                           s->ctor_varargs_elem_cls, code, env, method);
             if (env->invokespecial && s->ctor_owner && s->ctor_desc) {
                 /* JVMS 4.10.1.9：未初始化对象的 <init> 只能指向本类或直接父类 */
                 env->invokespecial(env->opaque, code, s->ctor_owner, "<init>",

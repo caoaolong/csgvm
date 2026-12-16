@@ -29,5 +29,24 @@ public class CallMember {
         System.out.println(d.text);
         System.out.println(AMemberBox.scale(21));
         System.out.println(AMemberBox.scale("z"));
+
+        AMemberBox e = new AMemberBox("va", 1, 2, 3);
+        System.out.println(e.n);
+        System.out.println(e.text);
+
+        AMemberBox f = new AMemberBox("super-va", 1);
+        System.out.println(f.inherited);
+        System.out.println(f.text);
+
+        AIDefaultImpl ai = new AIDefaultImpl();
+        System.out.println(ai.greet());
+        System.out.println(AIDefaultApi.kind());
+        System.out.println(new AIDefaultCaller().viaSuper());
+    }
+}
+
+class AIDefaultCaller implements AIDefaultApi {
+    String viaSuper() {
+        return AIDefaultApi.super.greet();
     }
 }

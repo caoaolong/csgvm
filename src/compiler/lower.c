@@ -947,6 +947,15 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->u.new_object.cls = dup_text(e->u.new_object.cls);
             n->u.new_object.desc = e->u.new_object.desc
                                        ? dup_text(e->u.new_object.desc) : NULL;
+            n->u.new_object.varargs_pack_from = e->u.new_object.varargs_pack_from;
+            n->u.new_object.varargs_elem = map_type(e->u.new_object.varargs_elem);
+            n->u.new_object.varargs_elem_cls = NULL;
+            if (e->u.new_object.varargs_pack_from >= 0 &&
+                e->u.new_object.varargs_elem.kind == AST_TY_OBJECT &&
+                e->u.new_object.varargs_elem.cls) {
+                n->u.new_object.varargs_elem_cls =
+                    dup_text(e->u.new_object.varargs_elem.cls);
+            }
             if (!n->u.new_object.cls) {
                 fail_at(L, e->line, e->col, "out of memory");
                 return NULL;
@@ -1422,6 +1431,14 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             out->kind = ST_CTOR_CALL;
             out->ctor_owner = dup_text(s->ctor_owner);
             out->ctor_desc = dup_text(s->ctor_desc);
+            out->ctor_varargs_pack_from = s->ctor_varargs_pack_from;
+            out->ctor_varargs_elem = map_type(s->ctor_varargs_elem);
+            out->ctor_varargs_elem_cls = NULL;
+            if (s->ctor_varargs_pack_from >= 0 &&
+                s->ctor_varargs_elem.kind == AST_TY_OBJECT &&
+                s->ctor_varargs_elem.cls) {
+                out->ctor_varargs_elem_cls = dup_text(s->ctor_varargs_elem.cls);
+            }
             if (!out->ctor_owner || !out->ctor_desc) {
                 fail_at(L, s->line, s->col, "out of memory");
                 return -1;
@@ -1598,6 +1615,7 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
     m->is_abstract = am->is_abstract;
     m->is_native = am->is_native;
     m->is_synchronized = am->is_synchronized;
+    m->is_varargs = am->is_varargs;
     m->access = am->access;
     m->desc = build_method_desc(am);
     if (!m->desc) {

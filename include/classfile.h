@@ -46,6 +46,7 @@ typedef struct {
     uint32_t code_len;
     ExceptionEntry *exceptions;
     uint16_t exception_count;
+    uint16_t signature_index; /* 可选 Signature 属性（泛型签名）；0=无 */
 } MethodInfo;
 
 typedef struct {
@@ -53,6 +54,7 @@ typedef struct {
     uint16_t name_index;
     uint16_t desc_index;
     uint16_t constantvalue_index; /* ConstantValue 属性的 CP 下标；0=无 */
+    uint16_t signature_index;     /* 可选 Signature 属性（泛型签名）；0=无 */
 } FieldInfo;
 
 /* 类级 BootstrapMethods 属性的一条：引导方法句柄 + 静态参数 */
@@ -76,6 +78,7 @@ typedef struct {
     FieldInfo *fields;
     uint16_t methods_count;
     MethodInfo *methods;
+    uint16_t signature_index; /* 类级 Signature 属性（泛型类声明）；0=无 */
     uint16_t bootstrap_count;
     BootstrapMethod *bootstraps;
 } ClassFile;
