@@ -245,6 +245,12 @@ foreach ($group in $groups) {
     if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
+    # 少量夹具（例如 csgc 尚不能声明的泛型类）直接提交 javac 产物；
+    # 测试按目录共享 classpath，编译当前用例前先复制这些二进制依赖。
+    Get-ChildItem -LiteralPath $dir -File -Filter *.class | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $outDir -Force
+    }
+
     $sep = [System.IO.Path]::PathSeparator
     $caseCp = $outDir
     if (Test-Path -LiteralPath $BootDir -PathType Container) {

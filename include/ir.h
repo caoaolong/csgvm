@@ -220,6 +220,7 @@ struct IrExpr {
             int varargs_pack_from; /* >=0：打包尾部实参为数组；-1=否 */
             IrType varargs_elem;   /* 打包元素类型 */
             char *varargs_elem_cls; /* 引用元素类名，可 NULL */
+            char *checked_return_cls; /* 泛型返回细化后需要插入 checkcast 的类名 */
         } call;
         struct {
             IrType elem_type;

@@ -2506,6 +2506,7 @@ static int external_desc_to_ast_method(Sema *S, const char *desc, uint16_t flags
 
 typedef struct {
     char *desc;              /* malloc：命中方法的描述符 */
+    char *signature;         /* malloc：泛型 Signature，可能为 NULL */
     char *decl_owner;        /* malloc：真正声明该方法的类二进制名 */
     uint16_t flags;          /* 原始方法访问标志 */
     int access;              /* AstAccess */
@@ -2566,12 +2567,19 @@ static int external_lookup_walk(Sema *S, const char *cls_name, const char *metho
             }
         }
         if (!match) continue;
+        const char *sig = mi->signature_index
+                              ? cf_utf8(&cf, mi->signature_index)
+                              : NULL;
         out->desc = dup_text(d);
+        out->signature = sig ? dup_text(sig) : NULL;
         out->decl_owner = dup_text(cls_name);
-        if (!out->desc || !out->decl_owner) {
+        if (!out->desc || (mi->signature_index && sig && !out->signature) ||
+            !out->decl_owner) {
             free(out->desc);
+            free(out->signature);
             free(out->decl_owner);
             out->desc = NULL;
+            out->signature = NULL;
             out->decl_owner = NULL;
             cf_free(&cf);
             free(bytes);
@@ -2769,8 +2777,10 @@ static int resolve_external_field(Sema *S, const char *owner, const char *name,
 static void external_method_hit_free(ExternalMethodHit *hit) {
     if (!hit) return;
     free(hit->desc);
+    free(hit->signature);
     free(hit->decl_owner);
     hit->desc = NULL;
+    hit->signature = NULL;
     hit->decl_owner = NULL;
 }
 
@@ -2780,6 +2790,115 @@ static void external_field_hit_free(ExternalFieldHit *hit) {
     free(hit->decl_owner);
     hit->desc = NULL;
     hit->decl_owner = NULL;
+}
+
+/* 跳过一个 JVMS 4.7.9.1 字段/方法类型签名，返回类型结尾后的位置。 */
+static const char *generic_sig_skip_type(const char *p) {
+    if (!p) return p;
+    while (*p == '[') p++;
+    if (*p == 'L') {
+        int angle = 0;
+        while (*p) {
+            if (*p == '<') angle++;
+            else if (*p == '>') angle--;
+            else if (*p == ';' && angle == 0) {
+                p++;
+                break;
+            }
+            p++;
+        }
+    } else if (*p == 'T') {
+        while (*p && *p != ';') p++;
+        if (*p == ';') p++;
+    } else if (*p) {
+        p++;
+    }
+    return p;
+}
+
+/* 若类型签名直接是类型变量（如 TT;），复制变量名并返回 1。
+   数组、参数化类型等复合签名不在这个最小切片内。 */
+static int generic_sig_var_name(const char *p, char *name, size_t cap) {
+    if (!p || !name || cap == 0 || *p != 'T') return 0;
+    p++;
+    size_t n = 0;
+    while (*p && *p != ';' && n + 1 < cap) name[n++] = *p++;
+    name[n] = 0;
+    return n > 0 && *p == ';';
+}
+
+/* 最小泛型方法实参推断：只处理形参和返回值直接使用同一个类型变量的情况，
+   例如 <T> T id(T)。擦除描述符仍用于调用和字节码，这里仅细化 sema 返回类型，
+   使 String.length() 等后续成员解析能看到实参静态类型。 */
+static void external_generic_apply_return(const ExternalMethodHit *hit,
+                                          AstExpr **args, int argc,
+                                          AstMethod *m) {
+    if (!hit || !hit->signature || !m || m->param_count <= 0) return;
+
+    const char *p = hit->signature;
+    if (*p == '<') {
+        int angle = 0;
+        do {
+            if (*p == '<') angle++;
+            else if (*p == '>') angle--;
+            p++;
+        } while (*p && angle > 0);
+    }
+    if (*p != '(') return;
+    p++;
+
+    const char *param_sig[32];
+    int n = 0;
+    while (*p && *p != ')' && n < 32) {
+        param_sig[n++] = p;
+        p = generic_sig_skip_type(p);
+    }
+    if (*p != ')' || n != m->param_count) return;
+    p++;
+
+    char names[32][64];
+    AstTypeRef types[32];
+    int valid[32];
+    int map_count = 0;
+    for (int i = 0; i < n && i < argc; i++) {
+        char var[64];
+        if (!generic_sig_var_name(param_sig[i], var, sizeof(var))) continue;
+        AstExpr *arg = args[i];
+        if (!arg || !is_ref_type(arg->ty) ||
+            (arg->ty.kind == AST_TY_OBJECT && !arg->ty.cls))
+            continue;
+
+        int slot = -1;
+        for (int j = 0; j < map_count; j++) {
+            if (strcmp(names[j], var) == 0) {
+                slot = j;
+                break;
+            }
+        }
+        if (slot < 0) {
+            if (map_count >= 32) continue;
+            slot = map_count++;
+            snprintf(names[slot], sizeof(names[slot]), "%s", var);
+            valid[slot] = 1;
+        } else if (valid[slot]) {
+            const char *old_cls = types[slot].cls;
+            const char *new_cls = arg->ty.cls;
+            int same = types[slot].kind == arg->ty.kind &&
+                       ((old_cls == new_cls) ||
+                        (old_cls && new_cls && strcmp(old_cls, new_cls) == 0));
+            if (!same) valid[slot] = 0;
+        }
+        if (valid[slot]) types[slot] = arg->ty;
+    }
+
+    char ret_var[64];
+    if (!generic_sig_var_name(p, ret_var, sizeof(ret_var))) return;
+    for (int i = 0; i < map_count; i++) {
+        if (valid[i] && strcmp(names[i], ret_var) == 0) {
+            m->return_type = types[i];
+            return;
+        }
+    }
 }
 
 /* ---------- 外部接口抽象方法实现完整性 ---------- */
@@ -4568,6 +4687,8 @@ static int apply_external_inherited_call(Sema *S, AstExpr *e,
         return -1;
     }
     call_set_varargs_pack(S, e, &tmp);
+    external_generic_apply_return(&hit, e->u.call.args,
+                                   e->u.call.arg_count, &tmp);
     e->ty = tmp.return_type;
     free(tmp.params);
 
@@ -4777,6 +4898,8 @@ static AstTypeRef resolve_iface_super_call(Sema *S, AstExpr *e) {
         return ast_ty_builtin(AST_TY_VOID);
     }
     call_set_varargs_pack(S, e, &tmp);
+    external_generic_apply_return(&hit, e->u.call.args,
+                                   e->u.call.arg_count, &tmp);
     e->ty = tmp.return_type;
     free(tmp.params);
 
@@ -5043,7 +5166,8 @@ static void ext_method_ref_hit_free(ExtMethodRefHit *hit) {
 
 static int ext_method_ref_match(Sema *S, const char *owner, const char *name,
                                 const char *desc, uint16_t flags,
-                                int owner_is_interface, const AstMethod *sam,
+                                int owner_is_interface,
+                                const AstMethod *sam,
                                 int bound, int want_static,
                                 ExtMethodRefHit *hit) {
     if ((flags & ACC_STATIC) != (want_static ? ACC_STATIC : 0)) return 0;
@@ -5175,6 +5299,106 @@ static int ext_find_method_ref_walk(Sema *S, const char *owner,
     return found;
 }
 
+static AstTypeRef type_external_ctor_ref(Sema *S, AstExpr *e,
+                                         const AstMethod *sam,
+                                         AstTypeRef expected,
+                                         char *owner_bin) {
+    ClassFile cf;
+    uint8_t *bytes = NULL;
+    if (ext_read_class(S, owner_bin, &cf, &bytes) != 0) {
+        fail_at(S, e->line, e->col, "no suitable constructor for method reference");
+        free(owner_bin);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+
+    if (cf.access_flags & (ACC_INTERFACE | ACC_ABSTRACT)) {
+        char msg[224];
+        snprintf(msg, sizeof(msg), "%s is abstract; cannot be instantiated",
+                 owner_bin);
+        fail_at(S, e->line, e->col, msg);
+        cf_free(&cf);
+        free(bytes);
+        free(owner_bin);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+
+    ExtMethodRefHit hit;
+    memset(&hit, 0, sizeof(hit));
+    int found = 0;
+    for (uint16_t i = 0; i < cf.methods_count && !found; i++) {
+        const MethodInfo *mi = &cf.methods[i];
+        const char *mn = cf_utf8(&cf, mi->name_index);
+        const char *ds = cf_utf8(&cf, mi->desc_index);
+        if (!mn || !ds || strcmp(mn, "<init>") != 0) continue;
+        int rc = ext_method_ref_match(S, owner_bin, mn, ds, mi->access_flags,
+                                      0, sam, 1, 0, &hit);
+        if (rc < 0) {
+            cf_free(&cf);
+            free(bytes);
+            free(owner_bin);
+            fail_at(S, e->line, e->col, "out of memory");
+            return ast_ty_builtin(AST_TY_VOID);
+        }
+        if (rc > 0) found = 1;
+    }
+    cf_free(&cf);
+    free(bytes);
+
+    if (!found) {
+        fail_at(S, e->line, e->col,
+                "no matching constructor for method reference");
+        free(owner_bin);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+
+    if (access_check(S, ast_access_from_flags(hit.flags), hit.owner,
+                     "<init>()", e->line, e->col) != 0) {
+        ext_method_ref_hit_free(&hit);
+        free(owner_bin);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+
+    if (!ty_assignable(S, sam->return_type, ast_ty_object(owner_bin))) {
+        fail_at(S, e->line, e->col,
+                "constructor reference return type does not match functional interface");
+        ext_method_ref_hit_free(&hit);
+        free(owner_bin);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+
+    char *sam_desc = build_ast_descriptor(S, sam);
+    char *sam_name = dup_text(sam->name);
+    char *impl_name = dup_text("<init>");
+    if (!sam_desc || !sam_name || !impl_name) {
+        fail_at(S, e->line, e->col, "out of memory");
+        free(sam_desc);
+        free(sam_name);
+        free(impl_name);
+        ext_method_ref_hit_free(&hit);
+        free(owner_bin);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+
+    free(owner_bin);
+    e->u.method_ref.iface = expected;
+    e->u.method_ref.impl_owner_iface = 0;
+    e->u.method_ref.sam_name = sam_name;
+    e->u.method_ref.sam_desc = sam_desc;
+    e->u.method_ref.sam_ret = sam->return_type;
+    e->u.method_ref.impl_owner = hit.owner;
+    e->u.method_ref.impl_name = impl_name;
+    e->u.method_ref.impl_desc = hit.desc;
+    e->u.method_ref.ref_kind = 8; /* REF_newInvokeSpecial */
+    e->ty = expected;
+
+    /* owner/desc/name 已转移给 AST；参数列表仍由 hit 的清理函数释放。 */
+    hit.owner = NULL;
+    hit.desc = NULL;
+    hit.name = NULL;
+    ext_method_ref_hit_free(&hit);
+    return e->ty;
+}
+
 static AstTypeRef type_external_method_ref(Sema *S, AstExpr *e,
                                            const AstMethod *sam,
                                            AstTypeRef expected,
@@ -5205,6 +5429,15 @@ static AstTypeRef type_external_method_ref(Sema *S, AstExpr *e,
     if (bound && is_static) {
         fail_at(S, e->line, e->col,
                 "static method cannot be referenced through an instance");
+        ext_method_ref_hit_free(&hit);
+        free(owner_bin);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+
+    char what[192];
+    snprintf(what, sizeof(what), "%s()", e->u.method_ref.name);
+    if (access_check(S, ast_access_from_flags(hit.flags), hit.owner, what,
+                     e->line, e->col) != 0) {
         ext_method_ref_hit_free(&hit);
         free(owner_bin);
         return ast_ty_builtin(AST_TY_VOID);
@@ -5267,8 +5500,7 @@ static AstTypeRef type_external_method_ref(Sema *S, AstExpr *e,
     e->u.method_ref.ref_kind = ref_kind;
     e->ty = expected;
 
-    /* owner/desc 已转移给 AST；只剩描述符转换出的参数列表需要释放。 */
-    free(hit.method.params);
+    /* owner/desc/name 已转移给 AST；参数列表仍由 hit 的清理函数释放。 */
     hit.owner = NULL;
     hit.desc = NULL;
     hit.name = NULL;
@@ -5309,13 +5541,7 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
     int ci = class_index(S, owner_bin);
     if (ci < 0) {
         if (e->u.method_ref.is_ctor) {
-            char msg[192];
-            snprintf(msg, sizeof(msg),
-                     "constructor reference target '%s' must be declared in this source file",
-                     owner_bin);
-            fail_at(S, e->line, e->col, msg);
-            free(owner_bin);
-            return ast_ty_builtin(AST_TY_VOID);
+            return type_external_ctor_ref(S, e, sam, expected, owner_bin);
         }
         return type_external_method_ref(S, e, sam, expected, owner_bin, owner_ty);
     }
@@ -5971,6 +6197,8 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 call_set_varargs_pack(S, e, &tmp);
+                external_generic_apply_return(&hit, e->u.call.args,
+                                               e->u.call.arg_count, &tmp);
                 e->ty = tmp.return_type;
                 free(tmp.params);
                 {
@@ -6049,6 +6277,8 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                             return ast_ty_builtin(AST_TY_VOID);
                         }
                         call_set_varargs_pack(S, e, &tmp);
+                        external_generic_apply_return(&hit, e->u.call.args,
+                                                       e->u.call.arg_count, &tmp);
                         e->ty = tmp.return_type;
                         free(tmp.params);
                         e->u.call.decl_owner = dup_text(ext_owner);

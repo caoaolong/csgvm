@@ -1572,6 +1572,10 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
                         }
                         break;
                 }
+                if (e->u.call.checked_return_cls && env->checkcast) {
+                    env->checkcast(env->opaque, code,
+                                   e->u.call.checked_return_cls);
+                }
             }
             break;
         }

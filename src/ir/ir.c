@@ -33,6 +33,7 @@ static void free_expr(IrExpr *e) {
             free(e->u.call.name);
             free(e->u.call.desc);
             free(e->u.call.varargs_elem_cls);
+            free(e->u.call.checked_return_cls);
             free(e->u.call.args);
             break;
         case EX_STATIC:

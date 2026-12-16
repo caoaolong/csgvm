@@ -6,6 +6,10 @@ interface ExtIfaceBoundFn {
     String get();
 }
 
+interface ExtIfaceIntFn {
+    int get();
+}
+
 public class CallIfaceRef {
     public static void main(String[] args) {
         AIDefaultImpl impl = new AIDefaultImpl();
@@ -15,5 +19,8 @@ public class CallIfaceRef {
 
         ExtIfaceBoundFn bound = impl::greet;
         System.out.println(bound.get());
+
+        ExtIfaceIntFn staticRef = AIDefaultApi::kind;
+        System.out.println(staticRef.get());
     }
 }

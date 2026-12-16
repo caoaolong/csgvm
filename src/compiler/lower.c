@@ -864,13 +864,46 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->u.call.varargs_pack_from = e->u.call.varargs_pack_from;
             n->u.call.varargs_elem = map_type(e->u.call.varargs_elem);
             n->u.call.varargs_elem_cls = NULL;
+            n->u.call.checked_return_cls = NULL;
             if (e->u.call.varargs_pack_from >= 0 &&
                 e->u.call.varargs_elem.kind == AST_TY_OBJECT &&
                 e->u.call.varargs_elem.cls) {
                 n->u.call.varargs_elem_cls = dup_text(e->u.call.varargs_elem.cls);
             }
+
+            /* 泛型方法擦除描述符仍返回 Object；sema 按实参细化返回类型后，
+               codegen 需要像 javac 一样在调用后补 checkcast。 */
+            const char *refined_cls = NULL;
+            int need_checkcast = 0;
+            if (e->ty.kind == AST_TY_STRING) {
+                refined_cls = "java/lang/String";
+            } else if (e->ty.kind == AST_TY_OBJECT && e->ty.cls) {
+                refined_cls = e->ty.cls;
+            }
+            if (refined_cls && e->u.call.desc) {
+                const char *r = strrchr(e->u.call.desc, ')');
+                if (r) {
+                    r++;
+                    if (*r == 'L') {
+                        const char *semi = strchr(r + 1, ';');
+                        if (semi) {
+                            size_t len = (size_t)(semi - r - 1);
+                            char erased_cls[256];
+                            if (len < sizeof(erased_cls)) {
+                                memcpy(erased_cls, r + 1, len);
+                                erased_cls[len] = 0;
+                                if (strcmp(erased_cls, refined_cls) != 0) {
+                                    need_checkcast = 1;
+                                    n->u.call.checked_return_cls = dup_text(refined_cls);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (!n->u.call.name || (e->u.call.owner && !n->u.call.owner) ||
-                (e->u.call.desc && !n->u.call.desc)) {
+                (e->u.call.desc && !n->u.call.desc) ||
+                (need_checkcast && !n->u.call.checked_return_cls)) {
                 fail_at(L, e->line, e->col, "out of memory");
                 return NULL;
             }
