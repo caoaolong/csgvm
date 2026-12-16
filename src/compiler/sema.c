@@ -124,7 +124,8 @@ static void fail_at(Sema *S, int line, int col, const char *msg) {
 }
 
 static int is_int_type(AstTypeRef t) {
-    /* 窄整数和 char 在 JVM 操作数栈上也是 int；布尔沿用本编译器既有的窄整数模型。 */
+    /* byte/short/char/boolean 在 JVM 操作数栈上都使用 int 槽；
+       源码类型兼容性由 ty_assignable / invocation_arg_compatible 单独约束。 */
     return t.kind == AST_TY_INT || t.kind == AST_TY_BOOL ||
            t.kind == AST_TY_BYTE || t.kind == AST_TY_SHORT ||
            t.kind == AST_TY_CHAR;
@@ -889,6 +890,11 @@ static int class_name_is_sub(const Sema *S, const char *src, const char *dst) {
 
 /* 赋值兼容性（JLS 5.2 的简化版）：窄整数同栈分类互通，支持数值宽化；引用按子类关系。 */
 static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
+    /* boolean 与 int 虽共享 JVM int 槽，但源码赋值/返回/字段写入不能隐式互通。
+       数组元素递归也会经过这里，因此 boolean[] 与 int[] 同样不会被当作协变。 */
+    if (dst.kind == AST_TY_BOOL || src.kind == AST_TY_BOOL) {
+        return dst.kind == AST_TY_BOOL && src.kind == AST_TY_BOOL;
+    }
     if (is_int_type(dst) && is_int_type(src)) return 1;
     if (is_long_type(dst) && is_long_type(src)) return 1;
     if (is_float_type(dst) && is_float_type(src)) return 1;
@@ -4201,6 +4207,112 @@ static int check_call_args(Sema *S, AstExpr *call, const AstMethod *callee) {
                               callee, call->line, call->col);
 }
 
+/* 沿本地 super 链找到跨到 classpath/Bootstrap 的第一个外部父类。
+   ClassInfo.super 在外部父类边界上没有本地下标。 */
+static const char *local_external_super_name(Sema *S, const char *cls_name) {
+    int ci = class_index(S, cls_name);
+    int guard = 0;
+    for (int c = ci; c >= 0 && guard++ <= S->class_count;
+         c = S->classes[c].super) {
+        const ClassInfo *info = &S->classes[c];
+        if (info->super >= 0) continue;
+        const AstClass *decl = info->decl;
+        const char *super_name = decl ? decl->super_name : NULL;
+        if (super_name && super_name[0] && class_index(S, super_name) < 0)
+            return super_name;
+        return NULL;
+    }
+    return NULL;
+}
+
+/* 本地 AST 方法查找失败后，从外部父类链解析继承方法。
+   返回 1：命中并已回填 call；0：没有适用方法；-1：已产生语义诊断。 */
+static int apply_external_inherited_call(Sema *S, AstExpr *e,
+                                         const char *lookup_owner,
+                                         const char *ref_owner,
+                                         int invoke_special) {
+    ExternalMethodHit hit;
+    if (resolve_external_instance_method(S, lookup_owner, e->u.call.name,
+                                         e->u.call.args, e->u.call.arg_count,
+                                         &hit) != 0)
+        return 0;
+
+    int implicit_this = (e->u.call.receiver == NULL);
+    if (hit.is_static && !implicit_this) {
+        external_method_hit_free(&hit);
+        fail_at(S, e->line, e->col, "static method called on instance");
+        return -1;
+    }
+    if (!hit.is_static) {
+        if (!S->method || S->method->is_static) {
+            external_method_hit_free(&hit);
+            fail_at(S, e->line, e->col, "instance method call from static context");
+            return -1;
+        }
+        if (implicit_this) {
+            e->u.call.receiver = synthetic_this_expr(S, e->line, e->col);
+            if (!e->u.call.receiver) {
+                external_method_hit_free(&hit);
+                fail_at(S, e->line, e->col, "out of memory");
+                return -1;
+            }
+        }
+    }
+
+    char what[192];
+    snprintf(what, sizeof(what), "%s()", e->u.call.name);
+    if (access_check(S, hit.access, hit.decl_owner, what, e->line, e->col) != 0) {
+        external_method_hit_free(&hit);
+        return -1;
+    }
+
+    AstMethod tmp;
+    if (external_desc_to_ast_method(S, hit.desc, hit.flags, &tmp) != 0) {
+        external_method_hit_free(&hit);
+        fail_at(S, e->line, e->col, "unknown method call");
+        return -1;
+    }
+    if (check_call_args(S, e, &tmp) != 0) {
+        free(tmp.params);
+        external_method_hit_free(&hit);
+        return -1;
+    }
+    call_set_varargs_pack(S, e, &tmp);
+    e->ty = tmp.return_type;
+    free(tmp.params);
+
+    const char *owner = invoke_special ? hit.decl_owner
+                                       : (ref_owner ? ref_owner : hit.decl_owner);
+    char *owner_copy = dup_text(owner);
+    char *desc = hit.desc;
+    hit.desc = NULL;
+    int owner_iface = hit.is_interface_owner;
+    int is_static = hit.is_static;
+    external_method_hit_free(&hit);
+
+    if (!owner_copy) {
+        free(desc);
+        fail_at(S, e->line, e->col, "out of memory");
+        return -1;
+    }
+    free(e->u.call.decl_owner);
+    free(e->u.call.desc);
+    e->u.call.decl_owner = owner_copy;
+    e->u.call.desc = desc;
+    if (is_static) {
+        e->u.call.invoke_kind = AST_CALL_STATIC;
+        e->u.call.owner_iface = owner_iface;
+    } else if (invoke_special) {
+        e->u.call.invoke_kind = AST_CALL_SPECIAL;
+        e->u.call.owner_iface = 0;
+    } else {
+        /* 本地子类作为 Methodref 的静态 owner；JVM 解析时会继续进入外部父类。 */
+        e->u.call.invoke_kind = AST_CALL_VIRTUAL;
+        e->u.call.owner_iface = 0;
+    }
+    return 1;
+}
+
 /* I.super.m(...)：显式调用直接父接口 I 的（默认）方法。
    JLS 15.12.1 要求 I 是当前类的直接超接口，并且只能出现在实例上下文里；
    语义上是**非虚**调用——这正是 JVM 把 invokespecial 也留给接口方法的原因
@@ -5372,12 +5484,19 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                         }
                         e->u.call.desc = hit.desc;
                         /* 接收者静态类型是接口时用 invokeinterface；类接收者继承到的
-                           接口默认方法仍走 invokevirtual，由 VM 的默认方法选择兜底。 */
+                           接口默认方法仍走 invokevirtual，由 VM 的默认方法选择兜底。
+                           super.m() 必须静态绑定到直接父类，否则子类覆写会被虚分派递归命中。 */
                         int invoke_iface = hit.is_interface_owner &&
                                            hit.receiver_is_interface;
-                        e->u.call.invoke_kind = invoke_iface
-                                                    ? AST_CALL_INTERFACE
-                                                    : AST_CALL_VIRTUAL;
+                        int invoke_super =
+                            e->u.call.receiver->kind == AST_EX_SUPER;
+                        if (invoke_iface) {
+                            e->u.call.invoke_kind = AST_CALL_INTERFACE;
+                        } else if (invoke_super) {
+                            e->u.call.invoke_kind = AST_CALL_SPECIAL;
+                        } else {
+                            e->u.call.invoke_kind = AST_CALL_VIRTUAL;
+                        }
                         e->u.call.owner_iface = invoke_iface;
                         free(hit.decl_owner);
                         return e->ty;
@@ -5388,6 +5507,18 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 }
                 if (!method_lookup(S, rt.cls, e->u.call.name, e->u.call.args,
                                    e->u.call.arg_count, &mr)) {
+                    const char *ext_super =
+                        local_external_super_name(S, rt.cls);
+                    int ext_rc = 0;
+                    if (ext_super) {
+                        int special = e->u.call.receiver->kind == AST_EX_SUPER;
+                        ext_rc = apply_external_inherited_call(
+                            S, e, ext_super, rt.cls, special);
+                    }
+                    if (ext_rc > 0) return e->ty;
+                    if (ext_rc < 0 || S->failed) {
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
                     fail_at(S, e->line, e->col, "unknown method call");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
@@ -5429,10 +5560,21 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 return e->ty;
             }
 
-            /* 3) 无限定名：本类或父类里的方法 */
+            /* 3) 无限定名：本类或父类里的方法；直接父类在 classpath 时走外部解析 */
             MethodRef mr;
             if (!method_lookup(S, S->cls->name, e->u.call.name, e->u.call.args,
                                e->u.call.arg_count, &mr)) {
+                const char *ext_super =
+                    local_external_super_name(S, S->cls->name);
+                int ext_rc = 0;
+                if (ext_super) {
+                    ext_rc = apply_external_inherited_call(
+                        S, e, ext_super, S->cls->name, 0);
+                }
+                if (ext_rc > 0) return e->ty;
+                if (ext_rc < 0 || S->failed) {
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
                 fail_at(S, e->line, e->col, "unknown method call");
                 return ast_ty_builtin(AST_TY_VOID);
             }
