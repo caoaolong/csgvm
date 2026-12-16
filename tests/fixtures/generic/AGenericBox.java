@@ -16,4 +16,13 @@ public class AGenericBox<T> {
     public void set(T value) {
         this.value = value;
     }
+
+    public void setPair(AGenericPair<T, T> pair) {
+    }
+
+    public void consume(AGenericConsumer<T> consumer) {
+    }
+
+    public void consumeSuper(AGenericConsumer<? super T> consumer) {
+    }
 }

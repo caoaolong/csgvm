@@ -3113,6 +3113,71 @@ static int generic_parameterized_assignable(const Sema *S,
     return dp == dend && sp == send;
 }
 
+/* 检查方法形参签名中是否存在“接收者通配符捕获变量”的不变嵌套使用。
+   直接 T 只限制 extends/无界捕获（? super T 仍可按下界写入）；进入
+   Pair<T>、Consumer<T> 等不变类型实参后，? super 捕获也不能接受一个
+   已按 String 构造的嵌套对象。方法签名自身写出的 ? extends/? super 使用
+   点通配符交给 generic_arg_contains，不在此做捕获身份拒绝。 */
+static int generic_param_capture_denied(const char *p,
+                                       const ExtTypeMap *class_map,
+                                       const ExtTypeMap *method_map,
+                                       int nested) {
+    if (!p) return 0;
+
+    while (*p == '[') {
+        p++;
+        nested = 1;
+    }
+
+    if (*p == 'T') {
+        char name[64];
+        if (!generic_sig_var_name(p, name, sizeof(name))) return 0;
+        if (method_map && ext_map_find(method_map, name)) return 0;
+
+        const ExtTypeVar *var = class_map ? ext_map_find(class_map, name) : NULL;
+        if (!var) return 0;
+        if (var->wildcard == '+' || var->wildcard == '*') return 1;
+        if (nested && var->wildcard == '-') return 1;
+        return 0;
+    }
+
+    if (*p == 'L') {
+        char raw[256];
+        const char *args = NULL, *args_end = NULL;
+        if (!generic_sig_class_parts(p, raw, sizeof(raw),
+                                     &args, &args_end, NULL) ||
+            !args || !args_end)
+            return 0;
+
+        const char *q = args;
+        while (q < args_end) {
+            if (*q == ',') {
+                q++;
+                continue;
+            }
+            if (*q == '*') {
+                q++;
+                continue;
+            }
+            if (*q == '+' || *q == '-') {
+                /* 使用点通配符的边界由实参包含检查处理，避免把
+                   Consumer<? super T> 与 Consumer<T> 混为一谈。 */
+                q++;
+                const char *after = generic_sig_skip_type(q);
+                if (!after || after <= q) break;
+                q = after;
+            } else {
+                if (generic_param_capture_denied(q, class_map, method_map, 1))
+                    return 1;
+                q = generic_sig_skip_type(q);
+            }
+            if (q < args_end && *q == ',') q++;
+        }
+    }
+
+    return 0;
+}
+
 /* 把替换后的 Signature 片段写入固定缓冲区。只保留类型结构，不建立完整
    参数化 AST；嵌套实参中的类类型变量会被递归替换。 */
 static int generic_sig_emit(const char *p,
@@ -3635,13 +3700,9 @@ static void ext_generic_apply_method(Sema *S, const ExternalMethodHit *hit,
         AstTypeRef refined;
         if (generic_sig_parse_type(S, param_sig[i], &class_map, &method_map,
                                    &refined, NULL)) {
-            char var[64];
-            if (generic_sig_var_name(param_sig[i], var, sizeof(var)) &&
-                !ext_map_find(&method_map, var)) {
-                const ExtTypeVar *cv = ext_map_find(&class_map, var);
-                if (cv && (cv->wildcard == '+' || cv->wildcard == '*'))
-                    refined.wildcard_write_denied = 1;
-            }
+            if (generic_param_capture_denied(param_sig[i], &class_map,
+                                            &method_map, 0))
+                refined.wildcard_write_denied = 1;
             m->params[i].type = refined;
         }
     }
