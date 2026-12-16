@@ -1,0 +1,1 @@
+inherits unrelated defaults for hello() from AIDefaultConflictA and AIDefaultConflictB
