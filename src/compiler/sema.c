@@ -485,6 +485,10 @@ static int constant_fits_narrow(Sema *S, AstExpr *e, AstTypeRef dst) {
     return 0;
 }
 
+static const char *boxed_internal_name(AstTypeRef t);
+static const char *sema_intern(Sema *S, const char *s);
+static int is_box_target(AstTypeRef dst, AstTypeRef src);
+
 static int synthesize_primitive_cast(Sema *S, AstExpr **ep, AstTypeRef dst) {
     AstExpr *e = ep ? *ep : NULL;
     const char *name = primitive_type_name(dst);
@@ -505,6 +509,82 @@ static int synthesize_primitive_cast(Sema *S, AstExpr **ep, AstTypeRef dst) {
     cast->u.typeop.type_name = owned;
     *ep = cast;
     return 0;
+}
+
+static char primitive_desc_char(AstTypeRef t) {
+    switch (t.kind) {
+        case AST_TY_BOOL: return 'Z';
+        case AST_TY_BYTE: return 'B';
+        case AST_TY_CHAR: return 'C';
+        case AST_TY_SHORT: return 'S';
+        case AST_TY_INT: return 'I';
+        case AST_TY_LONG: return 'J';
+        case AST_TY_FLOAT: return 'F';
+        case AST_TY_DOUBLE: return 'D';
+        default: return 0;
+    }
+}
+
+/* 装箱转换在 AST 层落成 Wrapper.valueOf(primitive)，使 lower/codegen 继续走
+   普通静态调用链路；JDK 字节码校验器也能看到标准 invokestatic。 */
+static int synthesize_box_call(Sema *S, AstExpr **ep) {
+    AstExpr *e = ep ? *ep : NULL;
+    const char *wrapper = e ? boxed_internal_name(e->ty) : NULL;
+    char pd = e ? primitive_desc_char(e->ty) : 0;
+    if (!e || !wrapper || pd == 0) return 0;
+
+    char desc[160];
+    int dn = snprintf(desc, sizeof(desc), "(%c)L%s;", pd, wrapper);
+    if (dn <= 0 || (size_t)dn >= sizeof(desc)) return -1;
+
+    AstExpr *call = ast_alloc_expr();
+    AstExpr **args = call ? malloc(sizeof(*args)) : NULL;
+    char *owner = dup_text(wrapper);
+    char *name = dup_text("valueOf");
+    char *desc_copy = dup_text(desc);
+    if (!call || !args || !owner || !name || !desc_copy) {
+        free(call);
+        free(args);
+        free(owner);
+        free(name);
+        free(desc_copy);
+        fail_at(S, e->line, e->col, "out of memory");
+        return -1;
+    }
+
+    call->kind = AST_EX_CALL;
+    call->line = e->line;
+    call->col = e->col;
+    call->ty = ast_ty_object(wrapper);
+    call->ty.cls = sema_intern(S, wrapper);
+    call->u.call.owner = owner;
+    call->u.call.decl_owner = dup_text(wrapper);
+    call->u.call.name = name;
+    call->u.call.desc = desc_copy;
+    call->u.call.receiver = NULL;
+    call->u.call.args = args;
+    call->u.call.arg_count = 1;
+    call->u.call.invoke_kind = AST_CALL_STATIC;
+    call->u.call.owner_iface = 0;
+    call->u.call.varargs_pack_from = -1;
+    call->u.call.varargs_elem = ast_ty_builtin(AST_TY_VOID);
+    args[0] = e;
+    if (!call->u.call.decl_owner) {
+        /* AST 释放会统一释放其余字段；这里只需补上 OOM 诊断。 */
+        fail_at(S, e->line, e->col, "out of memory");
+        *ep = call;
+        return -1;
+    }
+
+    *ep = call;
+    return 0;
+}
+
+static int adapt_boxing_expr(Sema *S, AstExpr **ep, AstTypeRef dst) {
+    AstExpr *e = ep ? *ep : NULL;
+    if (!e || !boxed_internal_name(e->ty) || !is_box_target(dst, e->ty))
+        return 0;
+    return synthesize_box_call(S, ep);
 }
 
 /* 数值适配：跨分类宽化，或在允许时合成窄化 cast。 */
@@ -542,7 +622,8 @@ static int adapt_invocation_expr(Sema *S, AstExpr **ep, AstTypeRef dst) {
                 "possible lossy conversion; required explicit cast");
         return -1;
     }
-    return adapt_numeric_ex(S, ep, dst, 0);
+    if (adapt_numeric_ex(S, ep, dst, 0) != 0) return -1;
+    return adapt_boxing_expr(S, ep, dst);
 }
 
 /* JLS 5.2 赋值上下文：窄化只接受可表示的 int 常量；复合赋值由 JLS 自动 cast。 */
@@ -558,9 +639,11 @@ static int adapt_assignment_expr(Sema *S, AstExpr **ep, AstTypeRef dst,
                        : "assignment type mismatch");
             return -1;
         }
-        return synthesize_primitive_cast(S, ep, dst);
+        if (synthesize_primitive_cast(S, ep, dst) != 0) return -1;
+    } else if (adapt_numeric_ex(S, ep, dst, 0) != 0) {
+        return -1;
     }
-    return adapt_numeric_ex(S, ep, dst, 0);
+    return adapt_boxing_expr(S, ep, dst);
 }
 
 /* 复合赋值 op= 的运算类型：普通运算符按二元数值提升；移位运算符分别提升。
@@ -879,21 +962,47 @@ static int is_ref_type(AstTypeRef t) {
     return t.kind == AST_TY_STRING || t.kind == AST_TY_OBJECT || ast_ty_is_array(t);
 }
 
-/* 教学版 lambda 返回值合并：同一引用类型直接保留；不同引用类型回退到 Object。
-   完整 JLS lub 还会处理公共父类/接口与数组协变，当前切片不需要它来生成可校验描述符。 */
+static const char *boxed_internal_name(AstTypeRef t) {
+    switch (t.kind) {
+        case AST_TY_BOOL: return "java/lang/Boolean";
+        case AST_TY_BYTE: return "java/lang/Byte";
+        case AST_TY_CHAR: return "java/lang/Character";
+        case AST_TY_SHORT: return "java/lang/Short";
+        case AST_TY_INT: return "java/lang/Integer";
+        case AST_TY_LONG: return "java/lang/Long";
+        case AST_TY_FLOAT: return "java/lang/Float";
+        case AST_TY_DOUBLE: return "java/lang/Double";
+        default: return NULL;
+    }
+}
+
+static AstTypeRef boxed_type_ref(AstTypeRef t) {
+    const char *name = boxed_internal_name(t);
+    return name ? ast_ty_object(name) : t;
+}
+
+/* 教学版 lambda 返回值合并：原始类型先归一到包装类型；同一类型保留，
+   不同引用类型回退到 Object。完整 JLS lub 还会处理公共父类/接口与数组协变。 */
 static AstTypeRef join_lambda_return(AstTypeRef a, AstTypeRef b) {
     if (a.kind == AST_TY_VOID) return b;
     if (b.kind == AST_TY_VOID) return a;
+    if (!is_ref_type(a)) a = boxed_type_ref(a);
+    if (!is_ref_type(b)) b = boxed_type_ref(b);
+    if (a.kind == AST_TY_VOID || b.kind == AST_TY_VOID)
+        return ast_ty_builtin(AST_TY_VOID);
     if (ty_same(a, b)) return a;
-    if (is_ref_type(a) && is_ref_type(b)) {
-        return ast_ty_object("java/lang/Object");
-    }
-    return ast_ty_builtin(AST_TY_VOID);
+    return ast_ty_object("java/lang/Object");
 }
 
 static int is_java_object_type(AstTypeRef t) {
     return t.kind == AST_TY_OBJECT && t.cls &&
            (strcmp(t.cls, "Object") == 0 || strcmp(t.cls, "java/lang/Object") == 0);
+}
+
+static int is_box_target(AstTypeRef dst, AstTypeRef src) {
+    const char *wrapper = boxed_internal_name(src);
+    if (!wrapper || dst.kind != AST_TY_OBJECT || !dst.cls) return 0;
+    return is_java_object_type(dst) || strcmp(dst.cls, wrapper) == 0;
 }
 
 static int is_ref_array1(AstTypeRef t) {
@@ -955,6 +1064,9 @@ static int generic_view_assignable(const Sema *S, const char *dst_sig,
 
 /* 赋值兼容性（JLS 5.2 的简化版）：窄整数同栈分类互通，支持数值宽化；引用按子类关系。 */
 static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
+    /* JLS 装箱上下文：原始类型可赋给对应包装类型或 Object。 */
+    if (boxed_internal_name(src) && is_box_target(dst, src)) return 1;
+
     /* boolean 与 int 虽共享 JVM int 槽，但源码赋值/返回/字段写入不能隐式互通。
        数组元素递归也会经过这里，因此 boolean[] 与 int[] 同样不会被当作协变。 */
     if (dst.kind == AST_TY_BOOL || src.kind == AST_TY_BOOL) {
@@ -3805,16 +3917,16 @@ static int poly_expr_inferred_return(const AstExpr *arg, AstTypeRef *out) {
     if (!arg || !out) return 0;
     if (arg->kind == AST_EX_LAMBDA &&
         arg->u.lambda.has_inferred_ret &&
-        arg->u.lambda.inferred_ret.kind != AST_TY_VOID &&
-        is_ref_type(arg->u.lambda.inferred_ret)) {
-        *out = arg->u.lambda.inferred_ret;
-        return 1;
+        arg->u.lambda.inferred_ret.kind != AST_TY_VOID) {
+        AstTypeRef ret = arg->u.lambda.inferred_ret;
+        *out = is_ref_type(ret) ? ret : boxed_type_ref(ret);
+        return out->kind != AST_TY_VOID && is_ref_type(*out);
     }
     if (arg->kind == AST_EX_METHOD_REF &&
-        arg->u.method_ref.impl_ret.kind != AST_TY_VOID &&
-        is_ref_type(arg->u.method_ref.impl_ret)) {
-        *out = arg->u.method_ref.impl_ret;
-        return 1;
+        arg->u.method_ref.impl_ret.kind != AST_TY_VOID) {
+        AstTypeRef ret = arg->u.method_ref.impl_ret;
+        *out = is_ref_type(ret) ? ret : boxed_type_ref(ret);
+        return out->kind != AST_TY_VOID && is_ref_type(*out);
     }
     return 0;
 }

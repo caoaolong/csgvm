@@ -786,6 +786,43 @@ static void emit_lambda_cast(ClassFile *cf, Buffer *code,
     buf_u2(code, class_index);
 }
 
+static const char *primitive_wrapper_internal(char desc) {
+    switch (desc) {
+        case 'Z': return "java/lang/Boolean";
+        case 'B': return "java/lang/Byte";
+        case 'C': return "java/lang/Character";
+        case 'S': return "java/lang/Short";
+        case 'I': return "java/lang/Integer";
+        case 'J': return "java/lang/Long";
+        case 'F': return "java/lang/Float";
+        case 'D': return "java/lang/Double";
+        default: return NULL;
+    }
+}
+
+/* 方法引用实现句柄可能返回原始值，而特化 SAM 返回包装类型/Object。
+   JDK LambdaMetafactory 会做装箱适配；csgv 代理在返回前显式 valueOf。 */
+static void emit_lambda_return_box(ClassFile *cf, Buffer *code,
+                                   const char *impl_desc,
+                                   const char *sam_desc) {
+    if (!cf || !code || !impl_desc || !sam_desc) return;
+    const char *impl_ret = strrchr(impl_desc, ')');
+    const char *sam_ret = strrchr(sam_desc, ')');
+    if (!impl_ret || !sam_ret) return;
+    impl_ret++;
+    sam_ret++;
+    if (*sam_ret != 'L' && *sam_ret != '[') return;
+    const char *wrapper = primitive_wrapper_internal(*impl_ret);
+    if (!wrapper) return;
+
+    char md[160];
+    int n = snprintf(md, sizeof(md), "(%c)L%s;", *impl_ret, wrapper);
+    if (n <= 0 || (size_t)n >= sizeof(md)) return;
+    uint16_t ref = syn_cp_ref(cf, 10, wrapper, "valueOf", md);
+    buf_u1(code, 0xb8); /* invokestatic */
+    buf_u2(code, ref);
+}
+
 /* 生成 lambda 代理类：实现 iface，SAM 方法把捕获字段 + 参数转发给 impl。 */
 static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
                                        const char *sam_name, const char *sam_desc,
@@ -971,6 +1008,7 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
 
     const char *ret = strchr(sam_desc, ')');
     ret = ret ? ret + 1 : "V";
+    emit_lambda_return_box(&cf, &code, impl_desc, sam_desc);
     if (*ret == 'V') buf_u1(&code, 0xb1);
     else if (*ret == 'J') buf_u1(&code, 0xad);
     else if (*ret == 'F') buf_u1(&code, 0xae);

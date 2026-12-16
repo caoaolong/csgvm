@@ -321,8 +321,20 @@ static char *resolve_any(Names *n, const char *name) {
     return resolve_simple(n, name);
 }
 
+static int is_primitive_type_name(const char *name) {
+    static const char *const kPrimitives[] = {
+        "byte", "short", "char", "int", "long",
+        "float", "double", "boolean", "void"
+    };
+    if (!name) return 0;
+    for (size_t i = 0; i < sizeof(kPrimitives) / sizeof(kPrimitives[0]); i++) {
+        if (strcmp(name, kPrimitives[i]) == 0) return 1;
+    }
+    return 0;
+}
+
 static void resolve_slot(Names *n, char **slot) {
-    if (!slot || !*slot) return;
+    if (!slot || !*slot || is_primitive_type_name(*slot)) return;
     char *bin = resolve_any(n, *slot);
     if (bin) replace_name(n, slot, bin);
 }
