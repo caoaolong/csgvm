@@ -932,6 +932,11 @@ static int generic_parameterized_assignable(const Sema *S,
                                             const char *dst_sig,
                                             const char *src_sig);
 
+/* 把 raw/参数化子类沿继承链映射到目标泛型父类型后比较实参。 */
+static int generic_view_assignable(const Sema *S, const char *dst_sig,
+                                   const char *src_owner,
+                                   const char *src_sig);
+
 /* 赋值兼容性（JLS 5.2 的简化版）：窄整数同栈分类互通，支持数值宽化；引用按子类关系。 */
 static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     /* boolean 与 int 虽共享 JVM int 槽，但源码赋值/返回/字段写入不能隐式互通。
@@ -947,8 +952,8 @@ static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     int sc = numeric_category(src);
     if (dc >= 0 && sc >= 0 && dc >= sc) return 1;
     if (dst.kind == AST_TY_OBJECT && src.kind == AST_TY_OBJECT &&
-        dst.sig && src.sig) {
-        int generic = generic_parameterized_assignable(S, dst.sig, src.sig);
+        dst.sig && src.cls) {
+        int generic = generic_view_assignable(S, dst.sig, src.cls, src.sig);
         if (generic >= 0) return generic;
     }
     if (ty_same(dst, src)) return 1;
@@ -2999,11 +3004,8 @@ static int generic_sig_ref_subtype(const Sema *S, const char *sub,
                                      &super_args, &super_end, NULL))
             return 0;
 
-        if (sub_args && super_args) {
-            int parameterized =
-                generic_parameterized_assignable(S, super, sub);
-            if (parameterized >= 0) return parameterized;
-        }
+        int parameterized = generic_view_assignable(S, super, NULL, sub);
+        if (parameterized >= 0) return parameterized;
         return class_name_is_sub(S, sub_raw, super_raw);
     }
 
@@ -3444,6 +3446,83 @@ static int ext_generic_decl_map_with_sig(Sema *S, const char *view_owner,
 
     ExtTypeMap initial = *out;
     return ext_generic_map_walk(S, view_owner, decl_owner, &initial, 0, out);
+}
+
+/* 把任意子类视图（常见为没有 Signature 实参的 raw 外部子类）映射到目标泛型
+   父类型，并逐实参执行包含检查。无法建立完整映射时返回 -1，交给旧的 raw
+   继承/未检查转换逻辑，避免把教学切片误报成硬错误。 */
+static int generic_view_assignable(const Sema *S, const char *dst_sig,
+                                   const char *src_owner,
+                                   const char *src_sig) {
+    /* 继承映射会把解析出的类名/签名驻留到 sema 临时池；调用链的类型谓词
+       本身保持 const，实际 S 在 typecheck 阶段始终可变。 */
+    Sema *MS = (Sema *)(void *)S;
+    if (!dst_sig || *dst_sig != 'L') return -1;
+
+    char dst_raw[256];
+    const char *dargs = NULL, *dargs_end = NULL;
+    if (!generic_sig_class_parts(dst_sig, dst_raw, sizeof(dst_raw),
+                                 &dargs, &dargs_end, NULL) ||
+        !dargs || !dargs_end || dargs == dargs_end)
+        return -1;
+
+    if (src_sig && *src_sig == 'L') {
+        int same_view = generic_parameterized_assignable(S, dst_sig, src_sig);
+        if (same_view >= 0) return same_view;
+    }
+
+    const char *owner = src_owner;
+    const char *sig = src_sig;
+    char sig_raw[256];
+    if (sig && *sig == 'L') {
+        if (!generic_sig_class_parts(sig, sig_raw, sizeof(sig_raw),
+                                     NULL, NULL, NULL))
+            return -1;
+        owner = sig_raw;
+    }
+    if (!owner) return -1;
+
+    ExtTypeMap formals;
+    ExtTypeMap mapped;
+    memset(&formals, 0, sizeof(formals));
+    memset(&mapped, 0, sizeof(mapped));
+    if (!ext_generic_formal_names(MS, dst_raw, &formals) ||
+        formals.count == 0)
+        return -1;
+    if (!ext_generic_decl_map_with_sig(MS, owner, sig, dst_raw, &mapped))
+        return -1;
+
+    const char *dp = dargs;
+    for (int i = 0; i < formals.count; i++) {
+        const char *dnext = generic_arg_skip(dp);
+        if (!dnext || dnext <= dp || dnext > dargs_end) return -1;
+
+        const ExtTypeVar *var = ext_map_find(&mapped, formals.items[i].name);
+        if (!var || var->resolved != 1 || !var->type.sig) return -1;
+
+        char source_arg[1100];
+        size_t len = 0;
+        if (var->wildcard == '*') {
+            snprintf(source_arg, sizeof(source_arg), "*");
+        } else {
+            if (var->wildcard == '+' || var->wildcard == '-')
+                source_arg[len++] = var->wildcard;
+            const char *bound = var->type.sig;
+            size_t bound_len = strlen(bound);
+            if (len + bound_len + 1 > sizeof(source_arg)) return -1;
+            memcpy(source_arg + len, bound, bound_len + 1);
+            len += bound_len;
+        }
+
+        if (!generic_arg_contains(S, dp, dnext,
+                                  source_arg, source_arg + strlen(source_arg)))
+            return 0;
+
+        dp = dnext;
+        if (dp < dargs_end && *dp == ',') dp++;
+    }
+
+    return dp == dargs_end;
 }
 
 static AstTypeRef ext_generic_field_type_ex(Sema *S, const char *view_owner,

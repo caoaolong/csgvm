@@ -18,6 +18,9 @@ public class AGenericVariance {
     public static void acceptExtendsObject(AGenericBox<? extends Object> box) {
     }
 
+    public static void acceptExtendsString(AGenericBox<? extends String> box) {
+    }
+
     public static void acceptExtendsPair(AGenericBox<? extends AGenericPair> box) {
     }
 
@@ -28,6 +31,12 @@ public class AGenericVariance {
     }
 
     public static void acceptObjectBox(AGenericBox<Object> box) {
+    }
+
+    public static void acceptStringBox(AGenericBox<String> box) {
+    }
+
+    public static void acceptStringId(AGenericId<String> id) {
     }
 
     public static void acceptStringPair(AGenericPair<String, String> pair) {
