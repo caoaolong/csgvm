@@ -1754,6 +1754,103 @@ static int string_alloc(Vm *vm, const char *text, size_t len) {
     return h;
 }
 
+/* 把 UTF-16 code units 编码成 VM 文本缓存使用的 UTF-8。
+   合法代理对组合成补充字符；孤立代理按 3 字节写入，以保留 substring
+   切断代理对后 Java String 仍可容纳该 UTF-16 单元的语义。 */
+static char *string_units_to_utf8(const int32_t *units, int32_t count,
+                                  size_t *out_len) {
+    if (count < 0 || (count > 0 && !units)) return NULL;
+
+    size_t cap = (size_t)count * 3u + 1u;
+    char *buf = malloc(cap);
+    if (!buf) return NULL;
+
+    size_t n = 0;
+    for (int32_t i = 0; i < count;) {
+        uint32_t cp = (uint32_t)units[i] & 0xFFFFu;
+        i++;
+
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i < count) {
+            uint32_t low = (uint32_t)units[i] & 0xFFFFu;
+            if (low >= 0xDC00u && low <= 0xDFFFu) {
+                cp = 0x10000u + ((cp - 0xD800u) << 10) + (low - 0xDC00u);
+                i++;
+            }
+        }
+
+        if (cp < 0x80u) {
+            buf[n++] = (char)cp;
+        } else if (cp < 0x800u) {
+            buf[n++] = (char)(0xC0u | (cp >> 6));
+            buf[n++] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            buf[n++] = (char)(0xE0u | (cp >> 12));
+            buf[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            buf[n++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            buf[n++] = (char)(0xF0u | (cp >> 18));
+            buf[n++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            buf[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            buf[n++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+
+    buf[n] = '\0';
+    if (out_len) *out_len = n;
+    return buf;
+}
+
+/* 从 UTF-16 code units 分配真实 String（substring/concat 等派生结果）。 */
+static int string_alloc_from_units(Vm *vm, const int32_t *units, int32_t count) {
+    if (!vm || count < 0 || (count > 0 && !units)) return -1;
+    if ((size_t)count > SIZE_MAX / sizeof(int32_t)) return -1;
+
+    LoadedClass *lc = string_class(vm);
+    if (!lc) {
+        fprintf(stderr, "csgv: cannot load java/lang/String\n");
+        return -1;
+    }
+
+    int h = heap_alloc(vm, OBJ_INSTANCE);
+    if (h < 0) return -1;
+    Obj *so = &vm->heap[h];
+    so->inst_class = lc;
+    if (init_instance_slots(vm, so, lc) != 0) return -1;
+
+    LoadedClass *value_decl = NULL;
+    int value_fi = -1;
+    if (field_find_chain(vm, lc, "value", &value_decl, &value_fi) != 0) {
+        fprintf(stderr, "csgv: java/lang/String.value field is missing\n");
+        return -1;
+    }
+    int value_si = instance_base(vm, value_decl) +
+                   instance_slot_index(&value_decl->cf, value_fi);
+    if (value_si < 0 || value_si >= so->slot_count) return -1;
+
+    int ah = heap_alloc(vm, OBJ_CHAR_ARRAY);
+    if (ah < 0) return -1;
+    Obj *ao = &vm->heap[ah];
+    ao->length = count;
+    ao->ints = malloc((size_t)(count > 0 ? count : 1) * sizeof(int32_t));
+    if (!ao->ints) {
+        fprintf(stderr, "csgv: out of memory for String.value\n");
+        return -1;
+    }
+    if (count > 0) memcpy(ao->ints, units, (size_t)count * sizeof(int32_t));
+
+    so->slots[value_si].kind = VAL_REF;
+    so->slots[value_si].data = ah;
+
+    char *text = string_units_to_utf8(units, count, NULL);
+    if (!text) {
+        fprintf(stderr, "csgv: out of memory for String text cache\n");
+        return -1;
+    }
+    so->text = text;
+    so->text_owned = 1;
+    return h;
+}
+
 /* 接口列表里的第 i 项解析成 LoadedClass（cf.interfaces[i] 是 Class 下标） */
 static LoadedClass *iface_at(Vm *vm, LoadedClass *lc, int i) {
     if (!vm->loader || !lc) return NULL;
@@ -2649,11 +2746,224 @@ static int native_string_char_at(Vm *vm, Frame *f, LoadedClass *decl,
     return 0;
 }
 
+static int native_string_substring(Vm *vm, Frame *f, LoadedClass *decl,
+                                   const MethodInfo *m, int argc,
+                                   uint32_t call_pc) {
+    (void)decl;
+    (void)m;
+    if (argc != 1 || f->sp < 2) return -1;
+
+    Value begin_value = f->stack[--f->sp];
+    Value recv = f->stack[--f->sp];
+    int32_t begin = 0;
+    if (value_as_int(&begin_value, &begin) != 0) return -1;
+
+    Obj *self = heap_get(vm, recv.data);
+    Obj *value = string_value_array(vm, self);
+    if (!value || !value->ints) return -1;
+
+    int32_t length = value->length;
+    if (begin < 0 || begin > length) {
+        return throw_exception_at(
+            vm,
+            vm_alloc_exception(vm, "java/lang/StringIndexOutOfBoundsException"),
+            call_pc);
+    }
+
+    int result = string_alloc_from_units(vm, value->ints + begin, length - begin);
+    if (result < 0) return -1;
+    if (f->sp >= f->stack_cap) return -1;
+    f->stack[f->sp++] = v_ref(result);
+    return 0;
+}
+
+static int native_string_substring_range(Vm *vm, Frame *f, LoadedClass *decl,
+                                         const MethodInfo *m, int argc,
+                                         uint32_t call_pc) {
+    (void)decl;
+    (void)m;
+    if (argc != 2 || f->sp < 3) return -1;
+
+    Value end_value = f->stack[--f->sp];
+    Value begin_value = f->stack[--f->sp];
+    Value recv = f->stack[--f->sp];
+    int32_t begin = 0;
+    int32_t end = 0;
+    if (value_as_int(&begin_value, &begin) != 0 ||
+        value_as_int(&end_value, &end) != 0) {
+        return -1;
+    }
+
+    Obj *self = heap_get(vm, recv.data);
+    Obj *value = string_value_array(vm, self);
+    if (!value || !value->ints) return -1;
+
+    int32_t length = value->length;
+    if (begin < 0 || end > length || begin > end) {
+        return throw_exception_at(
+            vm,
+            vm_alloc_exception(vm, "java/lang/StringIndexOutOfBoundsException"),
+            call_pc);
+    }
+
+    int result = string_alloc_from_units(vm, value->ints + begin, end - begin);
+    if (result < 0) return -1;
+    if (f->sp >= f->stack_cap) return -1;
+    f->stack[f->sp++] = v_ref(result);
+    return 0;
+}
+
+static int32_t string_index_of_code_point(const Obj *value, int32_t ch,
+                                          int32_t from_index) {
+    int32_t length = value->length;
+    if (from_index < 0) from_index = 0;
+    if (from_index > length) from_index = length;
+
+    int32_t key[2];
+    int32_t key_length = 1;
+    if (ch >= 0x10000) {
+        if (ch > 0x10FFFF) return -1;
+        uint32_t cp = (uint32_t)ch - 0x10000u;
+        key[0] = 0xD800 + (int32_t)(cp >> 10);
+        key[1] = 0xDC00 + (int32_t)(cp & 0x3FFu);
+        key_length = 2;
+    } else if (ch < 0) {
+        return -1;
+    } else {
+        key[0] = ch;
+    }
+
+    for (int32_t i = from_index; i + key_length <= length; i++) {
+        int matched = 1;
+        for (int32_t j = 0; j < key_length; j++) {
+            if (value->ints[i + j] != key[j]) {
+                matched = 0;
+                break;
+            }
+        }
+        if (matched) return i;
+    }
+    return -1;
+}
+
+static int native_string_index_of(Vm *vm, Frame *f, LoadedClass *decl,
+                                  const MethodInfo *m, int argc,
+                                  uint32_t call_pc) {
+    (void)decl;
+    (void)m;
+    (void)call_pc;
+    if (argc != 1 || f->sp < 2) return -1;
+
+    Value ch_value = f->stack[--f->sp];
+    Value recv = f->stack[--f->sp];
+    int32_t ch = 0;
+    if (value_as_int(&ch_value, &ch) != 0) return -1;
+
+    Obj *self = heap_get(vm, recv.data);
+    Obj *value = string_value_array(vm, self);
+    if (!value) return -1;
+
+    if (f->sp >= f->stack_cap) return -1;
+    f->stack[f->sp++] = v_int(string_index_of_code_point(value, ch, 0));
+    return 0;
+}
+
+static int native_string_index_of_from(Vm *vm, Frame *f, LoadedClass *decl,
+                                       const MethodInfo *m, int argc,
+                                       uint32_t call_pc) {
+    (void)decl;
+    (void)m;
+    (void)call_pc;
+    if (argc != 2 || f->sp < 3) return -1;
+
+    Value from_value = f->stack[--f->sp];
+    Value ch_value = f->stack[--f->sp];
+    Value recv = f->stack[--f->sp];
+    int32_t ch = 0;
+    int32_t from_index = 0;
+    if (value_as_int(&ch_value, &ch) != 0 ||
+        value_as_int(&from_value, &from_index) != 0) {
+        return -1;
+    }
+
+    Obj *self = heap_get(vm, recv.data);
+    Obj *value = string_value_array(vm, self);
+    if (!value) return -1;
+
+    if (f->sp >= f->stack_cap) return -1;
+    f->stack[f->sp++] = v_int(
+        string_index_of_code_point(value, ch, from_index));
+    return 0;
+}
+
+static int native_string_concat(Vm *vm, Frame *f, LoadedClass *decl,
+                                const MethodInfo *m, int argc,
+                                uint32_t call_pc) {
+    (void)decl;
+    (void)m;
+    if (argc != 1 || f->sp < 2) return -1;
+
+    Value arg = f->stack[--f->sp];
+    Value recv = f->stack[--f->sp];
+
+    if (arg.kind == VAL_NULL) {
+        return throw_null_pointer(vm, call_pc);
+    }
+
+    Obj *self = heap_get(vm, recv.data);
+    Obj *left = string_value_array(vm, self);
+    Obj *other_obj = (arg.kind == VAL_REF && arg.data >= 0)
+                         ? heap_get(vm, arg.data)
+                         : NULL;
+    Obj *right = string_value_array(vm, other_obj);
+    if (!left || !right) return -1;
+
+    /* JDK：参数为空串时直接返回 this。 */
+    if (right->length == 0) {
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = recv;
+        return 0;
+    }
+
+    int64_t total64 = (int64_t)left->length + (int64_t)right->length;
+    if (left->length < 0 || right->length < 0 || total64 > INT32_MAX) return -1;
+    int32_t total = (int32_t)total64;
+
+    int32_t *joined = malloc((size_t)total * sizeof(int32_t));
+    if (!joined) {
+        fprintf(stderr, "csgv: out of memory for String.concat\n");
+        return -1;
+    }
+    if (left->length > 0) {
+        memcpy(joined, left->ints, (size_t)left->length * sizeof(int32_t));
+    }
+    if (right->length > 0) {
+        memcpy(joined + left->length, right->ints,
+               (size_t)right->length * sizeof(int32_t));
+    }
+
+    int result = string_alloc_from_units(vm, joined, total);
+    free(joined);
+    if (result < 0) return -1;
+
+    if (f->sp >= f->stack_cap) return -1;
+    f->stack[f->sp++] = v_ref(result);
+    return 0;
+}
+
 static const NativeEntry NATIVES[] = {
     {"java/lang/String", "length", "()I", native_string_length},
     {"java/lang/String", "equals", "(Ljava/lang/Object;)Z", native_string_equals},
     {"java/lang/String", "hashCode", "()I", native_string_hash_code},
     {"java/lang/String", "charAt", "(I)C", native_string_char_at},
+    {"java/lang/String", "substring", "(I)Ljava/lang/String;",
+     native_string_substring},
+    {"java/lang/String", "substring", "(II)Ljava/lang/String;",
+     native_string_substring_range},
+    {"java/lang/String", "indexOf", "(I)I", native_string_index_of},
+    {"java/lang/String", "indexOf", "(II)I", native_string_index_of_from},
+    {"java/lang/String", "concat",
+     "(Ljava/lang/String;)Ljava/lang/String;", native_string_concat},
     {"java/io/PrintStream", "print", "()V", native_printstream},
     {"java/io/PrintStream", "print", "(Ljava/lang/String;)V", native_printstream},
     {"java/io/PrintStream", "print", "(I)V", native_printstream},
@@ -4680,7 +4990,7 @@ static void default_cp_from_entry(const char *entry, char *buf, size_t cap) {
     buf[n] = 0;
 }
 
-int vm_run_class(const char *classpath, const char *entry, int trace) {
+static int vm_run_once(const char *classpath, const char *entry, int trace) {
     if (!entry) return -1;
 
     char cp_buf[1024];
@@ -4765,5 +5075,66 @@ int vm_run_class(const char *classpath, const char *entry, int trace) {
     vm.frame_count = 0;
     heap_release(&vm);
     cl_free(loader);
+    return rc;
+}
+
+static int csg_vm_run_class(csg_vm_t *self, const char *classpath,
+                            const char *entry) {
+    if (!self) return -1;
+    self->last_status = vm_run_once(classpath, entry, self->trace);
+    return self->last_status;
+}
+
+static int csg_vm_run(csg_vm_t *self, const char *entry) {
+    if (!self) return -1;
+    return self->run_class(self, self->classpath, entry);
+}
+
+static int csg_vm_set_classpath(csg_vm_t *self, const char *classpath) {
+    char *copied;
+    if (!self) return -1;
+    copied = vm_dup_str(classpath);
+    if (classpath && !copied) return -1;
+    free(self->classpath);
+    self->classpath = copied;
+    return 0;
+}
+
+static void csg_vm_set_trace(csg_vm_t *self, int trace) {
+    if (self) self->trace = trace ? 1 : 0;
+}
+
+csg_vm_t *csg_vm_create(const char *classpath, int trace) {
+    csg_vm_t *vm = calloc(1, sizeof(*vm));
+    if (!vm) return NULL;
+
+    vm->trace = trace ? 1 : 0;
+    vm->last_status = 0;
+    vm->run_class = csg_vm_run_class;
+    vm->run = csg_vm_run;
+    vm->set_classpath = csg_vm_set_classpath;
+    vm->set_trace = csg_vm_set_trace;
+    vm->destroy = csg_vm_destroy;
+
+    if (csg_vm_set_classpath(vm, classpath) != 0) {
+        free(vm);
+        return NULL;
+    }
+    return vm;
+}
+
+void csg_vm_destroy(csg_vm_t *vm) {
+    if (!vm) return;
+    free(vm->classpath);
+    vm->classpath = NULL;
+    free(vm);
+}
+
+int vm_run_class(const char *classpath, const char *entry, int trace) {
+    csg_vm_t *vm = csg_vm_create(classpath, trace);
+    int rc;
+    if (!vm) return vm_run_once(classpath, entry, trace);
+    rc = vm->run_class(vm, classpath, entry);
+    vm->destroy(vm);
     return rc;
 }

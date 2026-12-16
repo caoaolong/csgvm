@@ -4,10 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* 名称解析：把源码里的简单类名解析成二进制名。
-   这是 JLS 6.5.5「类型名的意义」的教学子集——只做单类型导入之外的三种候选：
-   本编译单元声明、同包、隐式 java.lang（再加默认包兼容既有用例）。 */
-
 typedef struct {
     AstProgram *prog;
     const char *pkg;       /* 单元包（"a/b"）；"" 表示默认包 */

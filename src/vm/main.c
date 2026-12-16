@@ -38,5 +38,14 @@ int main(int argc, char **argv) {
         usage(argv[0]);
         return 1;
     }
-    return vm_run_class(classpath, path, trace) == 0 ? 0 : 1;
+
+    csg_vm_t *vm = csg_vm_create(classpath, trace);
+    if (!vm) {
+        fprintf(stderr, "csgv: out of memory creating VM\n");
+        return 1;
+    }
+
+    int rc = vm->run(vm, path);
+    vm->destroy(vm);
+    return rc == 0 ? 0 : 1;
 }

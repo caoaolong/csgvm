@@ -13,4 +13,9 @@ public final class String {
     public native boolean equals(Object other);
     public native int hashCode();
     public native char charAt(int index);
+    public native String substring(int beginIndex);
+    public native String substring(int beginIndex, int endIndex);
+    public native int indexOf(int ch);
+    public native int indexOf(int ch, int fromIndex);
+    public native String concat(String str);
 }

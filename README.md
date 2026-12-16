@@ -6,6 +6,18 @@
 - 回归：`make test`（`tests/cases/`）。
 - 互通 smoke：`make smoke`（`tests/smoke/`；缺 JDK 时跳过对应轨）。
 
+## 嵌入接口
+
+`csgv` 也提供面向对象风格的 C 句柄；方法直接声明为 `csg_vm_t` 的函数指针成员：
+
+```c
+csg_vm_t *vm = csg_vm_create("classes", 0);
+int rc = vm->run(vm, "Main");
+vm->destroy(vm);
+```
+
+同一个句柄可重复运行；每次调用使用独立的类加载器、堆和调用栈。旧入口 `vm_run_class(classpath, entry, trace)` 仍保留。
+
 对标不是做成 OpenJDK，而是在「常见课堂程序」与「能跑一批 javac 产物」上对齐语义。
 
 ---
@@ -33,7 +45,7 @@
 | **窄整数、转换与复合赋值** | 支持标量 `byte`/`short`/`char`（描述符 `B/S/C`）、数值宽化（`i2l/i2f/i2d`、`l2f/l2d`、`f2d` 等）与显式窄化/截断 cast（含 `i2b/i2s/i2c`）。普通赋值/返回/字段/数组写入按 javac 口径：仅可表示的编译期 `int` 常量允许隐式窄化，其余要求显式 cast；`+=`、`-=`、`*=`、`/=`、`%=`、位运算和移位复合赋值自动补结果窄化。方法/构造器/varargs 实参只做调用宽化，不做隐式窄化；三元表达式支持数值提升、布尔分支、简单引用子类型/null 合并与常量三元窄化；`++/--` 支持前缀/后缀、局部/静态字段/实例字段/数组元素及 `for` 更新表达式，`B/S/C` 运算后按变量类型截断回存。`final` 局部变量与 `static final` 字段若初始化式本身是常量表达式，可被记录为整数/字符/`long`/`boolean` 常量；整数常量参与编译期窄化判断，布尔常量可进入三元条件，`switch` 标签支持常量名、静态字段名和常量算术表达式。运行期初始化、非 final、实例字段、浮点和 `String` 暂不折叠。`byte[]`/`short[]`/`char[]` 保留精确元素类型，字节码使用 int 槽和 `baload/saload/caload` 等指令 | 完整 JLS 常量变量体系（`String`/浮点常量、常量表达式完整类型推断）、`switch` 的 `long`/枚举/字符串选择器、JLS 重载分阶段解析、装箱/拆箱、三元 poly 类型推断与完整引用 lub | `narrow_const`、`const_var_narrow`、`const_var_range_bad`、`const_var_runtime_bad`、`const_field_range_bad`、`const_field_nonfinal_bad`、`switch_const_names`、`switch_nonconst_bad`、`switch_long_bad`、`narrow_nonconst_bad`、`invoke_narrow_bad`、`compound_assign`、`varargs_primitive`、`ternary_numeric`、`ternary_narrow_bad`、`incdec`、`incdec_final_bad`、`incdec_type_bad`、`incdec_lvalue_bad`；smoke `CompoundAssign`、`VarargsPrimitive`、`TernaryNumeric`、`IncDec`、`ConstFold`、`SwitchConstNames`、`NumericConvert` |
 | **`char` 链** | `char` 字面量、局部变量、参数、返回值、字段、`char` 拼接与 `PrintStream.print(char)/println(char)` 已打通；`String.charAt(int)` 返回 `C`，越界抛 `StringIndexOutOfBoundsException` | 完整字符编码与 `Character` API | `char_basic`、`array_char`；smoke `CharAt`、`NumericConvert` |
 | **`final` 语义** | 字段与局部 `final` 已支持：class 写 `ACC_FINAL`；final 局部声明后不可再赋值；`static final` 只能声明处初始化，实例 `final` 只能在声明处或**本类**构造器里赋值一次（方法内赋值、构造器二次赋值、已有初始化表达式再赋、子类写父类 final 均编译报错）。**未做**：final 形参、final 方法/类的 `ACC_FINAL`、blank final「每个构造器必赋值」的确定赋值分析（漏赋时保持零默认值） | JLS 4.12.4 / 8.3.1.2 / 8.8 | `final_basic`、`final_local_assign`、`final_field_assign`、`final_field_twice`、`final_field_init_ctor` |
-| **`String` 对象化（S3 第一阶段）** | `java/lang/String` 是 Bootstrap 真类，内部为 `private final char[] value`；`ldc`/String `ConstantValue`/拼接结果都是真实 `String` 实例，驻留字面量按文本去重；`length`/`equals`/`hashCode`/`charAt` 走 native 注册表；`charAt` 越界抛 `StringIndexOutOfBoundsException`。csgc 对 String 实例方法按 `String.class` 描述符生成普通 `invokevirtual`。**未做**：`new String(...)` 构造器、`substring`/`indexOf`/`valueOf`/`intern`、`StringBuilder` 与完整字符编码 API | JDK 完整 `String` API；JDK 9+ 紧凑 `byte[] + coder` 表示 | `string_methods`、`char_basic`；smoke `StringMethods`、`CharAt`（javac→csgv、csgc→java 两轨） |
+| **`String` 对象化（S3 第一阶段 + S3h 常用查询）** | `java/lang/String` 是 Bootstrap 真类，内部为 `private final char[] value`；`ldc`/String `ConstantValue`/拼接结果都是真实 `String` 实例，驻留字面量按文本去重；`length`/`equals`/`hashCode`/`charAt`/`substring`/`indexOf`/`concat` 走 native 注册表；下标越界抛 `StringIndexOutOfBoundsException`，`concat(null)` 抛 `NullPointerException`。csgc 对 String 实例方法按 `String.class` 描述符生成普通 `invokevirtual`。**未做**：`new String(...)` 构造器、`valueOf`/`intern`/`replace`/`split`、`StringBuilder` 与完整字符编码 API | JDK 完整 `String` API；JDK 9+ 紧凑 `byte[] + coder` 表示 | `string_methods`、`string_api`、`char_basic`；smoke `StringMethods`、`StringApi`、`CharAt`（javac→csgv、csgc→java 两轨） |
 | **空接收者方法调用** | `invokevirtual`、`invokespecial`、`invokeinterface` 在方法解析后检查接收者；`null` 接收者抛出可被 Java `catch` 捕获的 `java/lang/NullPointerException`。`invokestatic` 没有接收者，不做此检查 | JVMS 6.5 各 invoke 指令的运行时异常约定 | `npe_invoke`、`npe_invoke_catch`；smoke `InvokeNpe` |
 
 **数组协变（L1 已支持）：** `Object[]`、本单元 `T[]`/`T[][]`/`T[][][]`、`String[]`→`Object[]` 等；`instanceof`/`checkcast`/`aastore` 按组件子类型检查。四维与任意 JDK 类数组仍不做。
@@ -135,6 +147,7 @@ flowchart TB
 12. **三元表达式（已完成）**：补齐 `cond ? a : b` 的 parser/AST/sema/IR/codegen 链路，支持数值提升、宽化转换、布尔与简单引用分支、嵌套表达式及常量三元赋值窄化；分支生成 `ifeq/goto` 并由 StackMap 抽象解释器计算合并帧。
 13. **自增自减（已完成）**：补齐 `++/--` 的前缀/后缀语法、左值与 final/数值语义检查、IR 节点和字节码序列；覆盖局部变量、静态/实例字段、一维数组元素、方法实参、赋值 RHS 与 `for` 更新表达式。
 14. **S3g 常量变量折叠（已完成）**：记录 `final` 局部与 `static final` 字段的整数/字符/`long`/`boolean` 编译期值，并按需求值、缓存和拦截循环引用；整数常量可用于 `byte/short/char` 隐式窄化，布尔常量可进入三元条件，`switch` 标签支持常量名、静态字段名与常量算术表达式。运行期值、非 final、实例字段、浮点和 `String` 不折叠。
+15. **S3h String 查询 API 第一刀（已完成）**：支持 `substring(int)`、`substring(int,int)`、`indexOf(int)`、`indexOf(int,int)` 与 `concat(String)`；派生字符串复制 `char[]` 并维护 VM 文本缓存，覆盖空串、起始下标钳制、越界异常和 `concat(null)` 的 NPE。
 
 #### L3 — 现代 Java / javac 深互通
 
@@ -172,6 +185,7 @@ flowchart TB
 | **S3e-ternary** | 三元表达式 AST、数值提升、分支 codegen、常量窄化与双轨回归 | **已完成**；完整 poly/lub/装箱推断待后续 |
 | **S3f-incdec** | `++/--` 前缀后缀、字段/数组左值、类型截断、StackMap 与双轨回归 | **已完成** |
 | **S3g-const-var** | final 局部与 static final 整数/`long`/`boolean` 字段常量求值、窄化赋值、switch 常量标签和双轨回归 | **已完成**；`String`/浮点常量与 long/enum/String switch 待后续 |
+| **S3h-string-api** | `substring`、`indexOf`、`concat` 与对应异常语义 | **已完成**；构造器、`valueOf`、`intern`、正则与 `StringBuilder` 待后续 |
 | **M5** | 选修：generics 擦除 / record / GC 或验证器 | 待定 |
 
 **硬原则**

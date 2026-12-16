@@ -21,9 +21,6 @@
 #define CSG_MKDIR(p) mkdir((p), 0755)
 #endif
 
-/* 由输出路径推导旁路文件：替换最后一段扩展名为 suffix
-   （如 ".ir.json" / ".ast.json" / ".class.json"）；
-   没有扩展名则追加。例：build/Main.class + ".class.json" -> build/Main.class.json */
 static void derive_sidecar_path(const char *class_path, const char *suffix,
                                 char *buf, size_t cap) {
     if (!class_path || !suffix || cap == 0) return;
@@ -40,7 +37,6 @@ static void derive_sidecar_path(const char *class_path, const char *suffix,
     snprintf(buf + n, cap - n, "%s", suffix);
 }
 
-/* 从一个文件路径取出所在目录；没有分隔符时返回 "." */
 static const char *dir_of(const char *path, char *buf, size_t cap) {
     snprintf(buf, cap, "%s", path);
     char *slash = strrchr(buf, '/');
@@ -53,7 +49,6 @@ static const char *dir_of(const char *path, char *buf, size_t cap) {
     return buf;
 }
 
-/* 递归创建目录（相当于 mkdir -p）：path 是文件路径，只建它所在的部分 */
 static void ensure_parent_dirs(const char *path) {
     if (!path) return;
     char buf[1024];

@@ -396,9 +396,8 @@ typedef struct {
     int method_count;
 } IrProgram;
 
-/* 表达式统一由 IR 分配 */
-IrExpr *ir_alloc_expr(void);
-/* 深释放整棵程序树，传 NULL 安全 */
+IrExpr *ir_alloc_expr();
+
 void ir_free(IrProgram *program);
 
 #endif
