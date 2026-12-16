@@ -316,6 +316,8 @@ struct AstExpr {
             char *sam_desc;       /* 擦除后的 SAM 描述符（JVM 接口实现） */
             char *inst_desc;      /* 捕获实参特化后的实例方法描述符 */
             AstTypeRef ret_type;  /* 语义返回类型（lower 生成 lambda 方法） */
+            AstTypeRef inferred_ret; /* 从 return 表达式收集的实际返回类型 */
+            int has_inferred_ret;
             char **cap_names;     /* 捕获的局部变量名；"this" 表示外围实例 */
             AstTypeRef *cap_types;
             int cap_count;
@@ -334,6 +336,7 @@ struct AstExpr {
             char *sam_desc;
             char *inst_desc;
             AstTypeRef sam_ret;
+            AstTypeRef impl_ret;  /* 实现方法的语义返回类型，用于 R 反向推断 */
             char *impl_owner;     /* 目标方法声明类（sema 填写） */
             char *impl_name;      /* 目标方法名（构造器为 <init>） */
             char *impl_desc;

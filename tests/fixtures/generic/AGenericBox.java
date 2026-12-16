@@ -33,4 +33,8 @@ public class AGenericBox<T> {
     public String mapString(AGenericFunction<T, String> function) {
         return function.apply(value);
     }
+
+    public <X> X mapPoly(AGenericFunction<T, X> function) {
+        return function.apply(value);
+    }
 }

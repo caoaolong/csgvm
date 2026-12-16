@@ -87,6 +87,10 @@ typedef struct {
     /* lambda 体的 return 目标类型（覆盖当前方法返回类型） */
     AstTypeRef ret_override;
     int has_ret_override;
+    /* 泛型方法返回变量推断：lambda 首轮按擦除上界检查时收集实际 return 类型。 */
+    AstTypeRef lambda_join_ret;
+    int lambda_has_return;
+    int lambda_return_collect;
     /* effectively final：当前方法内局部赋值与捕获登记 */
     int next_local_uid;
     int *mutated_uids;
@@ -873,6 +877,18 @@ static int ty_same(AstTypeRef a, AstTypeRef b) {
 
 static int is_ref_type(AstTypeRef t) {
     return t.kind == AST_TY_STRING || t.kind == AST_TY_OBJECT || ast_ty_is_array(t);
+}
+
+/* 教学版 lambda 返回值合并：同一引用类型直接保留；不同引用类型回退到 Object。
+   完整 JLS lub 还会处理公共父类/接口与数组协变，当前切片不需要它来生成可校验描述符。 */
+static AstTypeRef join_lambda_return(AstTypeRef a, AstTypeRef b) {
+    if (a.kind == AST_TY_VOID) return b;
+    if (b.kind == AST_TY_VOID) return a;
+    if (ty_same(a, b)) return a;
+    if (is_ref_type(a) && is_ref_type(b)) {
+        return ast_ty_object("java/lang/Object");
+    }
+    return ast_ty_builtin(AST_TY_VOID);
 }
 
 static int is_java_object_type(AstTypeRef t) {
@@ -2965,6 +2981,26 @@ static const char *generic_arg_skip(const char *p) {
     return generic_sig_skip_type(p);
 }
 
+/* 取参数化类型最外层最后一个类型实参中的裸变量名。
+   用于识别 AGenericFunction<T,R> 的 R 返回位置；通配符仅剥掉一层方差标记。 */
+static int generic_sig_last_type_var(const char *sig, char *var, size_t cap) {
+    char raw[256];
+    const char *args = NULL, *args_end = NULL;
+    if (!generic_sig_class_parts(sig, raw, sizeof(raw), &args, &args_end, NULL) ||
+        !args || !args_end || args == args_end)
+        return 0;
+
+    const char *p = args;
+    const char *last = args;
+    while (p && p < args_end) {
+        last = p;
+        p = generic_arg_skip(p);
+    }
+    if (!p || p != args_end) return 0;
+    if (*last == '+' || *last == '-') last++;
+    return generic_sig_var_name(last, var, cap);
+}
+
 /* 取一个类型签名的擦除 raw 名；未替换类型变量按其上界 Object 处理。 */
 static int generic_erased_raw(const char *p, char *raw, size_t cap) {
     if (!p || !raw || cap == 0) return 0;
@@ -3644,10 +3680,11 @@ static AstTypeRef ext_generic_field_type(Sema *S, const char *view_owner,
 
 /* 泛型方法签名替换：先推断方法自有类型变量，再叠加声明类的类型实参。
    擦除描述符仍用于方法解析和字节码；这里只细化 sema 类型。 */
-static void ext_generic_apply_method(Sema *S, const ExternalMethodHit *hit,
-                                     const char *view_owner,
-                                     const char *view_sig,
-                                     AstExpr **args, int argc, AstMethod *m) {
+static void ext_generic_apply_method_ex(Sema *S, const ExternalMethodHit *hit,
+                                        const char *view_owner,
+                                        const char *view_sig,
+                                        AstExpr **args, int argc, AstMethod *m,
+                                        const ExtTypeMap *forced) {
     if (!hit || !hit->signature || !m) return;
 
     ExtTypeMap class_map;
@@ -3659,6 +3696,31 @@ static void ext_generic_apply_method(Sema *S, const ExternalMethodHit *hit,
     const char *p = hit->signature;
     generic_sig_collect_formals(p, &method_map);
     p = generic_sig_skip_formals(p);
+
+    /* 多态 lambda/方法引用实参在首轮检查后才能反向确定嵌套返回变量；
+       二次解析时用 forced 覆盖这些方法自有变量。 */
+    if (forced) {
+        for (int fi = 0; fi < forced->count; fi++) {
+            const ExtTypeVar *in = &forced->items[fi];
+            if (!in->resolved) continue;
+            int slot = -1;
+            for (int mi = 0; mi < method_map.count; mi++) {
+                if (strcmp(method_map.items[mi].name, in->name) == 0) {
+                    slot = mi;
+                    break;
+                }
+            }
+            if (slot >= 0) {
+                method_map.items[slot].type = in->type;
+                if (method_map.items[slot].type.cls)
+                    method_map.items[slot].type.cls =
+                        sema_intern(S, method_map.items[slot].type.cls);
+                method_map.items[slot].resolved = in->resolved;
+            } else {
+                ext_map_put(S, &method_map, in->name, in->type, in->resolved);
+            }
+        }
+    }
 
     if (*p != '(') return;
     p++;
@@ -3728,6 +3790,176 @@ static void ext_generic_apply_method(Sema *S, const ExternalMethodHit *hit,
     if (generic_sig_parse_type(S, p, &class_map, &method_map,
                                &return_type, NULL)) {
         m->return_type = return_type;
+    }
+}
+
+static void ext_generic_apply_method(Sema *S, const ExternalMethodHit *hit,
+                                     const char *view_owner,
+                                     const char *view_sig,
+                                     AstExpr **args, int argc, AstMethod *m) {
+    ext_generic_apply_method_ex(S, hit, view_owner, view_sig,
+                                args, argc, m, NULL);
+}
+
+static int poly_expr_inferred_return(const AstExpr *arg, AstTypeRef *out) {
+    if (!arg || !out) return 0;
+    if (arg->kind == AST_EX_LAMBDA &&
+        arg->u.lambda.has_inferred_ret &&
+        arg->u.lambda.inferred_ret.kind != AST_TY_VOID &&
+        is_ref_type(arg->u.lambda.inferred_ret)) {
+        *out = arg->u.lambda.inferred_ret;
+        return 1;
+    }
+    if (arg->kind == AST_EX_METHOD_REF &&
+        arg->u.method_ref.impl_ret.kind != AST_TY_VOID &&
+        is_ref_type(arg->u.method_ref.impl_ret)) {
+        *out = arg->u.method_ref.impl_ret;
+        return 1;
+    }
+    return 0;
+}
+
+static char *descriptor_replace_return(const char *desc, AstTypeRef ret) {
+    if (!desc) return NULL;
+    const char *rp = strrchr(desc, ')');
+    if (!rp) return dup_text(desc);
+    char type_buf[128];
+    const char *rd = ty_desc(ret, type_buf, sizeof(type_buf));
+    size_t head = (size_t)(rp - desc) + 1;
+    size_t tail = strlen(rd);
+    char *out = malloc(head + tail + 1);
+    if (!out) return NULL;
+    memcpy(out, desc, head);
+    memcpy(out + head, rd, tail + 1);
+    return out;
+}
+
+static void poly_expr_refine_return_desc(AstExpr *arg, AstTypeRef ret) {
+    if (!arg) return;
+    if (arg->kind == AST_EX_LAMBDA) {
+        char *next = descriptor_replace_return(
+            arg->u.lambda.inst_desc ? arg->u.lambda.inst_desc
+                                    : arg->u.lambda.sam_desc,
+            ret);
+        if (next) {
+            free(arg->u.lambda.inst_desc);
+            arg->u.lambda.inst_desc = next;
+        }
+        arg->u.lambda.ret_type = ret;
+    } else if (arg->kind == AST_EX_METHOD_REF) {
+        char *next = descriptor_replace_return(
+            arg->u.method_ref.inst_desc ? arg->u.method_ref.inst_desc
+                                        : arg->u.method_ref.sam_desc,
+            ret);
+        if (next) {
+            free(arg->u.method_ref.inst_desc);
+            arg->u.method_ref.inst_desc = next;
+        }
+        arg->u.method_ref.sam_ret = ret;
+    }
+}
+
+/* 方法自有变量位于函数式实参的嵌套返回位置时（例如 <R> R m(Function<T,R>)），
+   首轮只能按上界 Object 检查 lambda；check_args_against 完成后用实际返回类型
+   反向绑定 R，并重解析外层方法返回签名与 poly 实参的实例描述符。 */
+static void ext_generic_infer_poly_returns(Sema *S,
+                                           const ExternalMethodHit *hit,
+                                           const char *view_owner,
+                                           const char *view_sig,
+                                           AstExpr **args, int argc,
+                                           AstMethod *m) {
+    if (!hit || !hit->signature || !m || argc <= 0) return;
+
+    ExtTypeMap class_map;
+    ext_generic_decl_map_with_sig(S, view_owner, view_sig,
+                                  hit->decl_owner, &class_map);
+
+    ExtTypeMap formals;
+    memset(&formals, 0, sizeof(formals));
+    const char *p = generic_sig_skip_formals(hit->signature);
+    generic_sig_collect_formals(hit->signature, &formals);
+    if (*p != '(') return;
+    p++;
+
+    const char *param_sig[32];
+    int n = 0;
+    while (*p && *p != ')' && n < 32) {
+        param_sig[n++] = p;
+        p = generic_sig_skip_type(p);
+    }
+    if (*p != ')' || n != m->param_count) return;
+
+    ExtTypeMap forced;
+    memset(&forced, 0, sizeof(forced));
+    int poly_arg[32];
+    int poly_count = 0;
+
+    for (int i = 0; i < n && i < argc; i++) {
+        if (!args[i] || !is_poly_expr(args[i])) continue;
+
+        char var[64];
+        if (!generic_sig_last_type_var(param_sig[i], var, sizeof(var))) continue;
+        if (ext_map_find(&class_map, var)) continue;
+        if (!ext_map_find(&formals, var)) continue;
+
+        /* 同一变量若也出现在直接形参位置，普通实参推断优先；嵌套返回推断只补位。 */
+        int directly_bound = 0;
+        for (int j = 0; j < n && j < argc; j++) {
+            char direct[64];
+            if (j == i || !args[j] || is_poly_expr(args[j])) continue;
+            if (generic_sig_var_name(param_sig[j], direct, sizeof(direct)) &&
+                strcmp(direct, var) == 0 && is_ref_type(args[j]->ty)) {
+                directly_bound = 1;
+                break;
+            }
+        }
+        if (directly_bound) continue;
+
+        AstTypeRef ret;
+        if (!poly_expr_inferred_return(args[i], &ret)) continue;
+
+        int slot = -1;
+        for (int fi = 0; fi < forced.count; fi++) {
+            if (strcmp(forced.items[fi].name, var) == 0) {
+                slot = fi;
+                break;
+            }
+        }
+        if (slot < 0) {
+            if (forced.count >= 32) continue;
+            slot = forced.count++;
+            memset(&forced.items[slot], 0, sizeof(forced.items[slot]));
+            snprintf(forced.items[slot].name,
+                     sizeof(forced.items[slot].name), "%s", var);
+            forced.items[slot].type = ret;
+            if (forced.items[slot].type.cls)
+                forced.items[slot].type.cls =
+                    sema_intern(S, forced.items[slot].type.cls);
+            forced.items[slot].resolved = 1;
+        } else if (forced.items[slot].resolved == 1) {
+            forced.items[slot].type =
+                join_lambda_return(forced.items[slot].type, ret);
+            if (forced.items[slot].type.kind == AST_TY_VOID)
+                forced.items[slot].resolved = 2;
+        }
+
+        if (poly_count < 32) poly_arg[poly_count++] = i;
+    }
+
+    if (forced.count == 0) return;
+    for (int fi = 0; fi < forced.count; fi++) {
+        if (forced.items[fi].resolved != 1) return;
+    }
+
+    ext_generic_apply_method_ex(S, hit, view_owner, view_sig,
+                               args, argc, m, &forced);
+
+    /* 二次 apply 只更新 AstMethod 形参/返回；lambda/method_ref 自身的
+       instantiatedMethodType 返回段仍需同步，否则桥接描述符会停留在 Object。 */
+    for (int i = 0; i < poly_count; i++) {
+        AstTypeRef ret;
+        if (poly_expr_inferred_return(args[poly_arg[i]], &ret))
+            poly_expr_refine_return_desc(args[poly_arg[i]], ret);
     }
 }
 
@@ -5535,6 +5767,8 @@ static int apply_external_inherited_call(Sema *S, AstExpr *e,
         external_method_hit_free(&hit);
         return -1;
     }
+    ext_generic_infer_poly_returns(S, &hit, lookup_owner, recv_sig,
+                                   e->u.call.args, e->u.call.arg_count, &tmp);
     call_set_varargs_pack(S, e, &tmp);
     e->ty = tmp.return_type;
     free(tmp.params);
@@ -5746,6 +5980,8 @@ static AstTypeRef resolve_iface_super_call(Sema *S, AstExpr *e) {
         free(iname);
         return ast_ty_builtin(AST_TY_VOID);
     }
+    ext_generic_infer_poly_returns(S, &hit, iname, NULL,
+                                   e->u.call.args, e->u.call.arg_count, &tmp);
     call_set_varargs_pack(S, e, &tmp);
     e->ty = tmp.return_type;
     free(tmp.params);
@@ -6123,8 +6359,14 @@ static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
     }
     AstTypeRef saved_ret = S->ret_override;
     int saved_has = S->has_ret_override;
+    AstTypeRef saved_join = S->lambda_join_ret;
+    int saved_lambda_has = S->lambda_has_return;
+    int saved_collect = S->lambda_return_collect;
     S->ret_override = sam->return_type;
     S->has_ret_override = 1;
+    S->lambda_join_ret = ast_ty_builtin(AST_TY_VOID);
+    S->lambda_has_return = 0;
+    S->lambda_return_collect = 1;
     AstBlock body;
     body.items = e->u.lambda.body_items;
     body.count = e->u.lambda.body_count;
@@ -6134,8 +6376,13 @@ static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
         fail_at(S, e->line, e->col, "lambda body must return a value");
         rc = -1;
     }
+    AstTypeRef inferred_ret = S->lambda_join_ret;
+    int inferred_has = S->lambda_has_return;
     S->ret_override = saved_ret;
     S->has_ret_override = saved_has;
+    S->lambda_join_ret = saved_join;
+    S->lambda_has_return = saved_lambda_has;
+    S->lambda_return_collect = saved_collect;
     scope_pop(S);
     if (rc != 0) {
         ext_sam_free(&ext_sam);
@@ -6146,6 +6393,9 @@ static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
        作为接口方法类型，并在运行时生成到特化实例类型的桥接适配。 */
     ext_sam_free(&ext_sam);
 
+    e->u.lambda.inferred_ret = inferred_ret;
+    e->u.lambda.has_inferred_ret = inferred_has &&
+                                   inferred_ret.kind != AST_TY_VOID;
     e->ty = expected;
     return e->ty;
 }
@@ -6446,6 +6696,7 @@ static AstTypeRef type_external_ctor_ref(Sema *S, AstExpr *e,
     e->u.method_ref.sam_desc = sam_desc;
     e->u.method_ref.inst_desc = inst_desc;
     e->u.method_ref.sam_ret = sam->return_type;
+    e->u.method_ref.impl_ret = ast_ty_object(hit.owner);
     e->u.method_ref.impl_owner = hit.owner;
     e->u.method_ref.impl_name = impl_name;
     e->u.method_ref.impl_desc = hit.desc;
@@ -6558,6 +6809,7 @@ static AstTypeRef type_external_method_ref(Sema *S, AstExpr *e,
     e->u.method_ref.sam_desc = sam_desc;
     e->u.method_ref.inst_desc = inst_desc;
     e->u.method_ref.sam_ret = sam->return_type;
+    e->u.method_ref.impl_ret = hit.method.return_type;
     e->u.method_ref.impl_owner = hit.owner;
     e->u.method_ref.impl_name = impl_name;
     e->u.method_ref.impl_desc = hit.desc;
@@ -6732,6 +6984,7 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
     e->u.method_ref.sam_desc = sam_desc;
     e->u.method_ref.inst_desc = inst_desc;
     e->u.method_ref.sam_ret = sam->return_type;
+    e->u.method_ref.impl_ret = impl->return_type;
     e->u.method_ref.impl_owner = owner_bin;
     e->u.method_ref.impl_name = impl_name;
     e->u.method_ref.impl_desc = desc;
@@ -7295,6 +7548,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     external_method_hit_free(&hit);
                     return ast_ty_builtin(AST_TY_VOID);
                 }
+                ext_generic_infer_poly_returns(
+                    S, &hit, e->u.call.owner, NULL,
+                    e->u.call.args, e->u.call.arg_count, &tmp);
                 call_set_varargs_pack(S, e, &tmp);
                 e->ty = tmp.return_type;
                 free(tmp.params);
@@ -7376,6 +7632,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                             free(hit.decl_owner);
                             return ast_ty_builtin(AST_TY_VOID);
                         }
+                        ext_generic_infer_poly_returns(
+                            S, &hit, ext_owner, rt.sig,
+                            e->u.call.args, e->u.call.arg_count, &tmp);
                         call_set_varargs_pack(S, e, &tmp);
                         e->ty = tmp.return_type;
                         free(tmp.params);
@@ -7728,6 +7987,12 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             if (!ty_assignable(S, want, got)) {
                 fail_at(S, s->line, s->col, "return type mismatch");
                 return -1;
+            }
+            if (S->lambda_return_collect) {
+                S->lambda_join_ret = S->lambda_has_return
+                    ? join_lambda_return(S->lambda_join_ret, got)
+                    : got;
+                S->lambda_has_return = 1;
             }
             if (adapt_assignment_expr(S, &s->expr, want, 0) != 0) return -1;
             return 0;
