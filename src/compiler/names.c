@@ -744,6 +744,9 @@ static void walk_expr(Names *n, AstExpr *e) {
             walk_expr(n, e->u.new_array.size);
             walk_expr(n, e->u.new_array.size2);
             walk_expr(n, e->u.new_array.size3);
+            /* new T[] { Expr, ... }：初始化器里的限定类型名同样要归一化，
+               否则 Type.CONSTANT 会以简单名进入 sema，被误判成局部变量。 */
+            walk_expr(n, e->u.new_array.init);
             break;
         case AST_EX_ARRAY_LOAD:
             walk_expr(n, e->u.at.array);
@@ -784,6 +787,15 @@ static void walk_expr(Names *n, AstExpr *e) {
             walk_expr(n, e->u.method_ref.receiver);
             walk_type(n, &e->u.method_ref.iface);
             walk_type(n, &e->u.method_ref.sam_ret);
+            break;
+        case AST_EX_SWITCH:
+            /* switch 表达式复用 switch 语句体，case 标签与表达式中的类型名
+               必须一起走过名称归一化。 */
+            walk_stmt(n, e->u.switch_expr.stmt);
+            break;
+        case AST_EX_ASSIGN:
+            walk_expr(n, e->u.assign.lhs);
+            walk_expr(n, e->u.assign.rhs);
             break;
         default:
             break;
