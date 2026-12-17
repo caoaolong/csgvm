@@ -2333,6 +2333,7 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
     out->is_interface = ast->is_interface;
     /* 接口天然是抽象的（JVMS 4.1：ACC_INTERFACE 必须同时带 ACC_ABSTRACT） */
     out->is_abstract = ast->is_interface || ast->is_abstract;
+    out->is_enum = ast->is_enum;
     if (ast->outer_name && ast->enclosing_method) {
         out->enclosing_class = dup_text(ast->outer_name);
         out->enclosing_method = dup_text(ast->enclosing_method);
@@ -2372,6 +2373,7 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
             out->fields[i].desc = dup_desc(ast->fields[i].type);
             out->fields[i].is_static = ast->fields[i].is_static;
             out->fields[i].is_final = ast->fields[i].is_final;
+            out->fields[i].is_enum_constant = ast->fields[i].is_enum_constant;
             out->fields[i].access = ast->fields[i].access;
             if (!out->fields[i].name) {
                 out->field_count = i;

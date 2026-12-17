@@ -538,6 +538,7 @@ typedef struct {
     AstTypeRef type;
     int is_static;        /* 1=static 字段，0=实例字段 */
     int is_final;         /* 1=final 字段（class 文件写 ACC_FINAL，sema 查一次赋值） */
+    int is_enum_constant; /* 1=枚举常量字段（ACC_ENUM 且 static final） */
     int access;           /* AstAccess */
     char *annotations;    /* P1：字段注解源码摘要（可空） */
     AstExpr *init;        /* 可选初始化表达式 */

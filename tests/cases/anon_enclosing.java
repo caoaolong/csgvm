@@ -1,4 +1,4 @@
-﻿public class anon_enclosing {
+public class anon_enclosing {
     interface Task { int run(int x); }
     interface Action { void go(); }
 
@@ -12,8 +12,8 @@
         };
     }
 
-    static int compute(int base) {
-        final int k = base + 1;
+    static int compute(int AnonBase) {
+        final int k = AnonBase + 1;
         Task t = new Task() {
             public int run(int x) { return x * k; }
         };
@@ -26,15 +26,15 @@
         anon_enclosing a = new anon_enclosing();
         System.out.println(compute(2));
         System.out.println(a.make(3).run(5));
-        Base b = new Base(9) {
+        AnonBase b = new AnonBase(9) {
             public int get() { return v * 3; }
         };
         System.out.println(b.get());
     }
 }
 
-abstract class Base {
+abstract class AnonBase {
     int v;
-    Base(int x) { this.v = x; }
+    AnonBase(int x) { this.v = x; }
     abstract int get();
 }

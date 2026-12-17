@@ -1112,6 +1112,21 @@ static int same_nest_host(const char *a, const char *b) {
     return la == lb && strncmp(a, b, la) == 0;
 }
 
+/* use_cls 的父类链上是否出现 decl_cls（decl_cls 可以是外部类，如 java/lang/Enum）。 */
+static int class_chain_has(Sema *S, const char *use_cls, const char *decl_cls) {
+    if (!use_cls || !decl_cls) return 0;
+    const char *cur = use_cls;
+    for (int guard = 0; cur && guard < 64; guard++) {
+        if (strcmp(cur, decl_cls) == 0) return 1;
+        int ci = class_index(S, cur);
+        if (ci < 0) break;
+        const AstClass *c = S->classes[ci].decl;
+        if (!c) break;
+        cur = c->super_name;
+    }
+    return 0;
+}
+
 static int access_allowed(const Sema *S, int access, const char *decl_cls) {
     const char *use_cls = S->cls ? S->cls->name : NULL;
     switch (access) {
@@ -1123,7 +1138,8 @@ static int access_allowed(const Sema *S, int access, const char *decl_cls) {
                     same_nest_host(use_cls, decl_cls));
         case AST_ACCESS_PROTECTED:
             return same_package(use_cls, decl_cls) ||
-                   class_is_sub(S, class_index(S, use_cls), class_index(S, decl_cls));
+                   class_is_sub(S, class_index(S, use_cls), class_index(S, decl_cls)) ||
+                   class_chain_has((Sema *)S, use_cls, decl_cls);
         case AST_ACCESS_PACKAGE:
         default:
             return same_package(use_cls, decl_cls);
@@ -6798,6 +6814,10 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             }
             if (resolve_expr(S, e->u.field.object) != 0) return -1;
             AstTypeRef ot = e->u.field.object->ty;
+            /* 接收者的类型尚未在 resolve 阶段确定（例如链式调用 H.valueOf(x).v）：
+               延迟到 typecheck 的 AST_EX_FIELD 分支完成字段解析。 */
+            if (ot.kind == AST_TY_VOID || (ot.kind == AST_TY_OBJECT && !ot.cls))
+                return 0;
             FieldRef fr;
             if (ot.kind == AST_TY_OBJECT && ot.cls &&
                 class_index(S, ot.cls) < 0) {

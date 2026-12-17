@@ -441,6 +441,7 @@ typedef struct {
     IrType type;
     int is_static;
     int is_final;     /* ACC_FINAL */
+    int is_enum_constant; /* ACC_ENUM：枚举常量字段 */
     int access;       /* AstAccess */
     char *desc;       /* 字段描述符 */
 } IrField;
@@ -463,6 +464,7 @@ typedef struct {
     int is_public;    /* 顶层类型访问级别：public 或包可见 */
     int is_interface; /* 1=接口：ACC_INTERFACE | ACC_ABSTRACT，方法默认抽象 */
     int is_abstract;  /* 1=抽象类：ACC_ABSTRACT */
+    int is_enum;      /* 1=枚举类：ACC_ENUM */
     IrField *fields;
     int field_count;
     IrMethod *methods;

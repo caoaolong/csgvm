@@ -3495,40 +3495,79 @@ static void parse_throws(Parser *ps, AstMethod *m) {
     }
 }
 
-/* enum E { A, B } → 自包含类：name/ordinal 字段、私有构造、静态常量、values/name/ordinal */
+/* enum E { A, B(1) { ... }; ... }
+   真实枚举模型：E extends java.lang.Enum，常量字段带 ACC_ENUM，构造器为
+   private (String name, int ordinal, ...用户参数) 并调用 super(name, ordinal)，
+   合成 values() 与 valueOf(String)。常量类体生成匿名子类 E$anonN extends E。 */
+static AstExpr *enum_name_expr(const char *name, int line, int col) {
+    AstExpr *e = new_node(AST_EX_NAME);
+    if (!e) return NULL;
+    e->line = line;
+    e->col = col;
+    e->u.name.name = dup_text(name);
+    return e;
+}
+
+static AstStmt enum_super_name_ordinal(int line, int col) {
+    AstStmt st;
+    memset(&st, 0, sizeof(st));
+    st.kind = AST_ST_CTOR_CALL;
+    st.is_super = 1;
+    st.line = line;
+    st.col = col;
+    st.args = calloc(2, sizeof(AstExpr *));
+    if (st.args) {
+        st.args[0] = enum_name_expr("$enumName", line, col);
+        st.args[1] = enum_name_expr("$enumOrdinal", line, col);
+        st.arg_count = 2;
+    }
+    return st;
+}
+
 static void parse_enum_body(Parser *ps, AstClass *cl) {
     char **names = NULL;
+    AstExpr ***cargs = NULL;
+    int *cargc = NULL;
+    char **body_names = NULL;
     int nconst = 0;
     while (!ps->failed && ps->pos < ps->n) {
         skip_annotations(ps);
         if (ps->t[ps->pos].kind != TK_IDENT) break;
+        int cline = ps->t[ps->pos].line;
+        int ccol = ps->t[ps->pos].col;
         char **tmp = realloc(names, (size_t)(nconst + 1) * sizeof(char *));
         if (!tmp) { fail(ps, "out of memory"); return; }
         names = tmp;
+        AstExpr ***ta = realloc(cargs, (size_t)(nconst + 1) * sizeof(*ta));
+        if (!ta) { fail(ps, "out of memory"); return; }
+        cargs = ta;
+        int *tc = realloc(cargc, (size_t)(nconst + 1) * sizeof(int));
+        if (!tc) { fail(ps, "out of memory"); return; }
+        cargc = tc;
+        char **tb = realloc(body_names, (size_t)(nconst + 1) * sizeof(char *));
+        if (!tb) { fail(ps, "out of memory"); return; }
+        body_names = tb;
         names[nconst] = dup_text(ps->t[ps->pos].text);
+        cargs[nconst] = NULL;
+        cargc[nconst] = 0;
+        body_names[nconst] = NULL;
         if (!names[nconst]) { fail(ps, "out of memory"); return; }
-        nconst++;
         ps->pos++;
-        /* 常量实参：A(1, "x")；P1 解析并校验语法，旧半步代码生成仍按无参常量处理 */
         if (cur_is(ps, "(")) {
-            AstExpr **ignored = NULL;
-            int ignored_count = 0;
-            if (parse_arg_list(ps, &ignored, &ignored_count) != 0) {
-                for (int i = 0; i < nconst; i++) free(names[i]);
-                free(names);
-                return;
-            }
-            free(ignored);
+            AstExpr **args = NULL;
+            int arg_count = 0;
+            if (parse_arg_list(ps, &args, &arg_count) != 0) return;
+            cargs[nconst] = args;
+            cargc[nconst] = arg_count;
         }
-        /* 常量类体：A { ... } */
         if (cur_is(ps, "{")) {
-            parse_anonymous_body(ps, cl->name);
-            if (ps->failed) {
-                for (int i = 0; i < nconst; i++) free(names[i]);
-                free(names);
-                return;
-            }
+            AstClass *ac = parse_anonymous_body(ps, cl->name);
+            if (ps->failed || !ac) return;
+            body_names[nconst] = dup_text(ac->name);
+            if (!body_names[nconst]) { fail(ps, "out of memory"); return; }
         }
+        (void)cline; (void)ccol;
+        nconst++;
         if (accept(ps, ",")) {
             if (cur_is(ps, ";") || cur_is(ps, "}")) break;
             continue;
@@ -3538,136 +3577,77 @@ static void parse_enum_body(Parser *ps, AstClass *cl) {
     accept(ps, ";");
     int members_pos = ps->pos;
     if (ps->failed) {
-        for (int i = 0; i < nconst; i++) free(names[i]);
-        free(names);
+        for (int i = 0; i < nconst; i++) {
+            free(names[i]); free(cargs[i]); free(body_names[i]);
+        }
+        free(names); free(cargs); free(cargc); free(body_names);
         return;
     }
 
-    /* String name; int ordinal; */
-    AstField *fields = calloc((size_t)(2 + nconst), sizeof(AstField));
-    AstMethod *methods = calloc(4, sizeof(AstMethod));
+    /* 枚举继承 java.lang.Enum（而非 Object） */
+    free(cl->super_name);
+    cl->super_name = dup_text("java/lang/Enum");
+    if (!cl->super_name) { fail(ps, "out of memory"); return; }
+
+    AstField *fields = calloc((size_t)(nconst ? nconst : 1), sizeof(AstField));
+    AstMethod *methods = calloc(2, sizeof(AstMethod));
     if (!fields || !methods) {
         fail(ps, "out of memory");
         free(fields); free(methods);
-        for (int i = 0; i < nconst; i++) free(names[i]);
+        for (int i = 0; i < nconst; i++) {
+            free(names[i]); free(cargs[i]); free(body_names[i]);
+        }
+        free(names); free(cargs); free(cargc); free(body_names);
         return;
     }
     cl->fields = fields;
-    cl->field_count = 2 + nconst;
-    /* 字段名避开与 name()/ordinal() 冲突（本工程禁止同名字段/方法） */
-    fields[0].name = dup_text("$name");
-    fields[0].type = ast_ty_builtin(AST_TY_STRING);
-    fields[0].access = AST_ACCESS_PRIVATE;
-    fields[1].name = dup_text("$ordinal");
-    fields[1].type = ast_ty_builtin(AST_TY_INT);
-    fields[1].access = AST_ACCESS_PRIVATE;
-
-    /* private E(String name, int ordinal) { this.name=name; this.ordinal=ordinal; } */
-    AstMethod *ctor = &methods[0];
-    memset(ctor, 0, sizeof(*ctor));
-    ctor->name = dup_text("<init>");
-    ctor->is_ctor = 1;
-    ctor->access = AST_ACCESS_PRIVATE;
-    ctor->return_type = ast_ty_builtin(AST_TY_VOID);
-    ctor->params = calloc(2, sizeof(AstParam));
-    ctor->param_count = 2;
-    ctor->params[0].name = dup_text("name");
-    ctor->params[0].type = ast_ty_builtin(AST_TY_STRING);
-    ctor->params[1].name = dup_text("ordinal");
-    ctor->params[1].type = ast_ty_builtin(AST_TY_INT);
-    {
-        AstStmt *body = calloc(2, sizeof(AstStmt));
-        AstExpr *th0 = new_node(AST_EX_NAME);
-        AstExpr *nv0 = new_node(AST_EX_NAME);
-        AstExpr *th1 = new_node(AST_EX_NAME);
-        AstExpr *nv1 = new_node(AST_EX_NAME);
-        if (!body || !th0 || !nv0 || !th1 || !nv1) { fail(ps, "out of memory"); return; }
-        th0->u.name.name = dup_text("this");
-        nv0->u.name.name = dup_text("name");
-        th1->u.name.name = dup_text("this");
-        nv1->u.name.name = dup_text("ordinal");
-        body[0].kind = AST_ST_FIELD_STORE;
-        body[0].object = th0;
-        body[0].name = dup_text("$name");
-        body[0].expr = nv0;
-        body[1].kind = AST_ST_FIELD_STORE;
-        body[1].object = th1;
-        body[1].name = dup_text("$ordinal");
-        body[1].expr = nv1;
-        ctor->body.items = body;
-        ctor->body.count = 2;
-    }
+    cl->field_count = nconst;
 
     for (int i = 0; i < nconst; i++) {
-        AstField *f = &fields[2 + i];
-        f->name = names[i];
+        AstField *f = &fields[i];
+        f->name = names[i]; /* 所有权转移 */
         f->type = ast_ty_object(cl->name);
         f->is_static = 1;
+        f->is_final = 1;
+        f->is_enum_constant = 1;
         f->access = AST_ACCESS_PUBLIC;
+        f->line = cl->line;
+        f->col = cl->col;
         AstExpr *ne = new_node(AST_EX_NEW_OBJECT);
         if (!ne) { fail(ps, "out of memory"); return; }
         ne->u.new_object.cls = dup_text(cl->name);
-        ne->u.new_object.arg_count = 2;
-        ne->u.new_object.args = calloc(2, sizeof(AstExpr *));
-        AstExpr *sn = new_node(AST_EX_STRING);
-        AstExpr *ord = new_node(AST_EX_INT);
-        if (!ne->u.new_object.cls || !ne->u.new_object.args || !sn || !ord) {
+        if (body_names[i]) {
+            ne->u.new_object.is_anonymous = 1;
+            ne->u.new_object.anon_name = dup_text(body_names[i]);
+        }
+        int total = 2 + cargc[i];
+        ne->u.new_object.args = calloc((size_t)total, sizeof(AstExpr *));
+        if (!ne->u.new_object.cls || !ne->u.new_object.args) {
             fail(ps, "out of memory");
             return;
         }
+        AstExpr *sn = new_node(AST_EX_STRING);
+        AstExpr *ord = new_node(AST_EX_INT);
+        if (!sn || !ord) { fail(ps, "out of memory"); return; }
         sn->u.string = dup_text(names[i]);
         ord->u.int_value = i;
         ne->u.new_object.args[0] = sn;
         ne->u.new_object.args[1] = ord;
+        for (int k = 0; k < cargc[i]; k++)
+            ne->u.new_object.args[2 + k] = cargs[i][k];
+        ne->u.new_object.arg_count = total;
         f->init = ne;
     }
 
-    /* public String name() { return this.name; } */
-    AstMethod *mn = &methods[1];
-    memset(mn, 0, sizeof(*mn));
-    mn->name = dup_text("name");
-    mn->return_type = ast_ty_builtin(AST_TY_STRING);
-    mn->access = AST_ACCESS_PUBLIC;
-    {
-        AstStmt *st = calloc(1, sizeof(AstStmt));
-        AstExpr *th = new_node(AST_EX_NAME);
-        AstExpr *fld = new_node(AST_EX_FIELD);
-        if (!st || !th || !fld) { fail(ps, "out of memory"); return; }
-        th->u.name.name = dup_text("this");
-        fld->u.field.object = th;
-        fld->u.field.name = dup_text("$name");
-        st->kind = AST_ST_RETURN;
-        st->expr = fld;
-        mn->body.items = st;
-        mn->body.count = 1;
-    }
-
-    AstMethod *mo = &methods[2];
-    memset(mo, 0, sizeof(*mo));
-    mo->name = dup_text("ordinal");
-    mo->return_type = ast_ty_builtin(AST_TY_INT);
-    mo->access = AST_ACCESS_PUBLIC;
-    {
-        AstStmt *st = calloc(1, sizeof(AstStmt));
-        AstExpr *th = new_node(AST_EX_NAME);
-        AstExpr *fld = new_node(AST_EX_FIELD);
-        if (!st || !th || !fld) { fail(ps, "out of memory"); return; }
-        th->u.name.name = dup_text("this");
-        fld->u.field.object = th;
-        fld->u.field.name = dup_text("$ordinal");
-        st->kind = AST_ST_RETURN;
-        st->expr = fld;
-        mo->body.items = st;
-        mo->body.count = 1;
-    }
-
-    /* public static E[] values() { E[] a = new E[n]; a[i]=E.Ci; return a; } */
-    AstMethod *mv = &methods[3];
+    /* public static E[] values() { E[] $va = new E[n]; $va[i] = E.Ci; return $va; } */
+    AstMethod *mv = &methods[0];
     memset(mv, 0, sizeof(*mv));
     mv->name = dup_text("values");
     mv->return_type = ast_ty_ref_array(cl->name, 0);
     mv->is_static = 1;
     mv->access = AST_ACCESS_PUBLIC;
+    mv->line = cl->line;
+    mv->col = cl->col;
     {
         int ns = 2 + nconst;
         AstStmt *st = calloc((size_t)ns, sizeof(AstStmt));
@@ -3687,39 +3667,182 @@ static void parse_enum_body(Parser *ps, AstClass *cl) {
         }
         for (int i = 0; i < nconst; i++) {
             AstExpr *ix = new_node(AST_EX_INT);
-            AstExpr *cv = new_node(AST_EX_NAME);
+            AstExpr *cv = enum_name_expr(names[i], cl->line, cl->col);
             if (!ix || !cv) { fail(ps, "out of memory"); return; }
             ix->u.int_value = i;
-            cv->u.name.name = dup_text(names[i]);
-            /* 静态字段简单名：sema 解析为本类静态字段 */
             st[1 + i].kind = AST_ST_ARRAY_STORE;
             st[1 + i].name = dup_text("$va");
             st[1 + i].index = ix;
             st[1 + i].expr = cv;
-            if (!st[1 + i].name || !cv->u.name.name) {
-                fail(ps, "out of memory");
-                return;
-            }
+            if (!st[1 + i].name) { fail(ps, "out of memory"); return; }
         }
-        AstExpr *retn = new_node(AST_EX_NAME);
+        AstExpr *retn = enum_name_expr("$va", cl->line, cl->col);
         if (!retn) { fail(ps, "out of memory"); return; }
-        retn->u.name.name = dup_text("$va");
         st[1 + nconst].kind = AST_ST_RETURN;
         st[1 + nconst].expr = retn;
         mv->body.items = st;
         mv->body.count = ns;
     }
 
-    /* names[i] 已转移给对应静态字段，不能在这里释放字符串本体 */
-    free(names);
+    /* public static E valueOf(String $vn) {
+           if ($vn.equals("A")) return A; ...
+           throw new IllegalArgumentException("No enum constant");
+       } */
+    AstMethod *mvo = &methods[1];
+    memset(mvo, 0, sizeof(*mvo));
+    mvo->name = dup_text("valueOf");
+    mvo->return_type = ast_ty_object(cl->name);
+    mvo->is_static = 1;
+    mvo->access = AST_ACCESS_PUBLIC;
+    mvo->line = cl->line;
+    mvo->col = cl->col;
+    mvo->params = calloc(1, sizeof(AstParam));
+    mvo->param_count = 1;
+    if (!mvo->params) { fail(ps, "out of memory"); return; }
+    mvo->params[0].name = dup_text("$vn");
+    mvo->params[0].type = ast_ty_builtin(AST_TY_STRING);
+    {
+        int ns = nconst + 1;
+        AstStmt *st = calloc((size_t)ns, sizeof(AstStmt));
+        if (!st) { fail(ps, "out of memory"); return; }
+        for (int i = 0; i < nconst; i++) {
+            AstStmt *is = &st[i];
+            is->kind = AST_ST_IF;
+            is->line = cl->line;
+            is->col = cl->col;
+            AstExpr *recv = enum_name_expr("$vn", cl->line, cl->col);
+            AstExpr *lit = new_node(AST_EX_STRING);
+            AstExpr *call = new_node(AST_EX_CALL);
+            if (!recv || !lit || !call) { fail(ps, "out of memory"); return; }
+            lit->u.string = dup_text(names[i]);
+            if (!lit->u.string) { fail(ps, "out of memory"); return; }
+            call->line = cl->line;
+            call->col = cl->col;
+            call->u.call.name = dup_text("equals");
+            call->u.call.receiver = recv;
+            call->u.call.args = calloc(1, sizeof(AstExpr *));
+            if (!call->u.call.name || !call->u.call.args) {
+                fail(ps, "out of memory");
+                return;
+            }
+            call->u.call.args[0] = lit;
+            call->u.call.arg_count = 1;
+            is->expr = call;
+            is->then_block.items = calloc(1, sizeof(AstStmt));
+            if (!is->then_block.items) { fail(ps, "out of memory"); return; }
+            is->then_block.count = 1;
+            is->then_block.items[0].kind = AST_ST_RETURN;
+            is->then_block.items[0].expr =
+                enum_name_expr(names[i], cl->line, cl->col);
+        }
+        AstStmt *th = &st[nconst];
+        th->kind = AST_ST_THROW;
+        th->line = cl->line;
+        th->col = cl->col;
+        AstExpr *ne = new_node(AST_EX_NEW_OBJECT);
+        AstExpr *msg = new_node(AST_EX_STRING);
+        if (!ne || !msg) { fail(ps, "out of memory"); return; }
+        ne->u.new_object.cls = dup_text("java/lang/IllegalArgumentException");
+        msg->u.string = dup_text("No enum constant");
+        ne->u.new_object.args = calloc(1, sizeof(AstExpr *));
+        if (!ne->u.new_object.cls || !msg->u.string || !ne->u.new_object.args) {
+            fail(ps, "out of memory");
+            return;
+        }
+        ne->u.new_object.args[0] = msg;
+        ne->u.new_object.arg_count = 1;
+        th->expr = ne;
+        mvo->body.items = st;
+        mvo->body.count = ns;
+    }
+
     cl->methods = methods;
-    cl->method_count = 4;
+    cl->method_count = 2;
+    free(names); free(cargs); free(cargc);
+    for (int i = 0; i < nconst; i++) free(body_names[i]);
+    free(body_names);
+
     /* 常量声明之后的成员：字段、构造器、方法、嵌套类型 */
     ps->pos = members_pos;
     if (!ps->failed && !cur_is(ps, "}")) parse_class_body(ps, cl);
-}
+    if (ps->failed) return;
 
-/* 在当前外层类上追加一个嵌套/局部/匿名类型槽位并返回指针 */
+    /* 构造器变换：追加隐式 (String $enumName, int $enumOrdinal) 前置参数，
+       并在首句调用 super($enumName, $enumOrdinal)。无用户构造器时合成默认构造器。 */
+    int has_ctor = 0;
+    for (int i = 0; i < cl->method_count; i++)
+        if (cl->methods[i].is_ctor) has_ctor = 1;
+    if (!has_ctor) {
+        AstMethod *nm = realloc(cl->methods,
+                                (size_t)(cl->method_count + 1) * sizeof(*nm));
+        if (!nm) { fail(ps, "out of memory"); return; }
+        cl->methods = nm;
+        AstMethod *m = &cl->methods[cl->method_count++];
+        memset(m, 0, sizeof(*m));
+        m->name = dup_text("<init>");
+        m->is_ctor = 1;
+        m->access = AST_ACCESS_PRIVATE;
+        m->line = cl->line;
+        m->col = cl->col;
+        m->return_type = ast_ty_builtin(AST_TY_VOID);
+        m->params = calloc(2, sizeof(AstParam));
+        if (!m->params) { fail(ps, "out of memory"); return; }
+        m->param_count = 2;
+        m->params[0].name = dup_text("$enumName");
+        m->params[0].type = ast_ty_builtin(AST_TY_STRING);
+        m->params[1].name = dup_text("$enumOrdinal");
+        m->params[1].type = ast_ty_builtin(AST_TY_INT);
+        m->body.items = calloc(1, sizeof(AstStmt));
+        if (!m->body.items) { fail(ps, "out of memory"); return; }
+        m->body.count = 1;
+        m->body.items[0] = enum_super_name_ordinal(cl->line, cl->col);
+        if (!m->body.items[0].args) { fail(ps, "out of memory"); return; }
+    } else {
+        for (int i = 0; i < cl->method_count; i++) {
+            AstMethod *m = &cl->methods[i];
+            if (!m->is_ctor) continue;
+            m->access = AST_ACCESS_PRIVATE;
+            AstParam *np = realloc(m->params,
+                                   (size_t)(m->param_count + 2) * sizeof(*np));
+            if (!np) { fail(ps, "out of memory"); return; }
+            m->params = np;
+            if (m->param_count > 0)
+                memmove(&m->params[2], &m->params[0],
+                        (size_t)m->param_count * sizeof(*np));
+            memset(&m->params[0], 0, sizeof(*np));
+            memset(&m->params[1], 0, sizeof(*np));
+            m->params[0].name = dup_text("$enumName");
+            m->params[0].type = ast_ty_builtin(AST_TY_STRING);
+            m->params[1].name = dup_text("$enumOrdinal");
+            m->params[1].type = ast_ty_builtin(AST_TY_INT);
+            m->param_count += 2;
+            if (m->body.count > 0 && m->body.items[0].kind == AST_ST_CTOR_CALL) {
+                /* this(...) 或 super(...)：前置 name/ordinal 实参 */
+                AstStmt *cc = &m->body.items[0];
+                int oldn = cc->arg_count;
+                AstExpr **na = calloc((size_t)(oldn + 2), sizeof(AstExpr *));
+                if (!na) { fail(ps, "out of memory"); return; }
+                na[0] = enum_name_expr("$enumName", m->line, m->col);
+                na[1] = enum_name_expr("$enumOrdinal", m->line, m->col);
+                for (int k = 0; k < oldn; k++) na[2 + k] = cc->args[k];
+                free(cc->args);
+                cc->args = na;
+                cc->arg_count = oldn + 2;
+            } else {
+                AstStmt sup = enum_super_name_ordinal(m->line, m->col);
+                if (!sup.args) { fail(ps, "out of memory"); return; }
+                AstStmt *items = realloc(m->body.items,
+                                         (size_t)(m->body.count + 1) * sizeof(*items));
+                if (!items) { fail(ps, "out of memory"); return; }
+                m->body.items = items;
+                memmove(&items[1], &items[0],
+                        (size_t)m->body.count * sizeof(*items));
+                items[0] = sup;
+                m->body.count++;
+            }
+        }
+    }
+}
 static AstClass *add_nested_class(Parser *ps, const char *name, int line, int col) {
     AstClass *outer = ps->current_class;
     if (!outer) {

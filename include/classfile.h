@@ -8,6 +8,7 @@
 #define ACC_PRIVATE   0x0002u
 #define ACC_PROTECTED 0x0004u
 #define ACC_STATIC    0x0008u
+#define ACC_ENUM      0x4000u
 #define ACC_FINAL     0x0010u
 #define ACC_SUPER         0x0020u /* 类：ACC_SUPER；方法同值位为 ACC_SYNCHRONIZED */
 #define ACC_SYNCHRONIZED  0x0020u

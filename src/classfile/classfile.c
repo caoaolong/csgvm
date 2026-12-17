@@ -1665,6 +1665,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     } else {
         class_flags |= ACC_SUPER;
         if (p->is_abstract) class_flags |= ACC_ABSTRACT;
+        if (p->is_enum) class_flags |= ACC_ENUM;
     }
     buf_u2(out, class_flags);
     buf_u2(out, this_class);
@@ -1679,6 +1680,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         uint16_t facc = access_bits(p->fields[i].access);
         if (p->fields[i].is_static) facc |= ACC_STATIC;
         if (p->fields[i].is_final) facc |= ACC_FINAL;
+        if (p->fields[i].is_enum_constant) facc |= ACC_ENUM;
         /* JLS 9.3：接口字段是 public static final（parser 已置 final，这里兜底） */
         if (p->is_interface) facc |= ACC_FINAL;
         buf_u2(out, facc);
