@@ -5569,10 +5569,28 @@ static int ext_generic_map_walk(Sema *S, const char *current,
 
 /* 源码风格类型实参串（类 super_args / iface_args）按上下文 class_map 解析。 */
 static int sema_parse_src_args_ctx(Sema *S, const char *text,
-                                   const SemTypeVar *vars, int vn,
-                                   const ExtTypeMap *ctx,
-                                   AstTypeRef *out, int max) {
+                                    const SemTypeVar *vars, int vn,
+                                    const ExtTypeMap *ctx,
+                                    AstTypeRef *out, int max) {
     if (!text || !out || max <= 0) return 0;
+    /* 当前类自身的类型变量必须以「擦除上界 + TS; 签名」保留变量身份：
+       generic_sig_parse_type 只认 class_map/method_map，顶层类没有外层映射时
+       会把 TS; 当未推断变量擦成 Object。例如 <S extends AvailabilityState>
+       extends PayloadApplicationEvent<S> 曾把父类 T 错绑成 Object，使
+       getPayload() 返回 Object 而非 S。外层映射同名时仍以外层为准。 */
+    ExtTypeMap var_map;
+    if (ctx) var_map = *ctx;
+    else memset(&var_map, 0, sizeof(var_map));
+    for (int vi = 0; vi < vn; vi++) {
+        if (!vars[vi].name[0] || ext_map_find(&var_map, vars[vi].name)) continue;
+        AstTypeRef vr = ast_ty_object(sema_intern(
+            S, (vars[vi].erasure && vars[vi].erasure[0])
+                   ? vars[vi].erasure : "java/lang/Object"));
+        char tbuf[96];
+        snprintf(tbuf, sizeof(tbuf), "T%s;", vars[vi].name);
+        vr.sig = sema_intern(S, tbuf);
+        ext_map_put(S, &var_map, vars[vi].name, vr, 1);
+    }
     int n = 0;
     const char *p = text;
     while (*p && n < max) {
@@ -5598,7 +5616,7 @@ static int sema_parse_src_args_ctx(Sema *S, const char *text,
         if (!sig_from_source(S, &q, vars, vn, sbuf, sizeof(sbuf), &used))
             break;
         memset(&out[n], 0, sizeof(out[n]));
-        if (!generic_sig_parse_type(S, sbuf, ctx, NULL, &out[n], NULL))
+        if (!generic_sig_parse_type(S, sbuf, &var_map, NULL, &out[n], NULL))
             break;
         if (out[n].cls) out[n].cls = sema_intern(S, out[n].cls);
         n++;
@@ -6230,7 +6248,12 @@ static void local_build_owner_map(Sema *S, const AstClass *owner,
                 seg[len] = 0;
                 AstTypeRef at;
                 if (wild == '*') {
-                    at = ast_ty_object(sema_intern(S, "java/lang/Object"));
+                    /* ? 的捕获上界取对应形参的擦除上界（JLS 4.5.1）：
+                       E extends State 的 Ev<?> 捕获为 State，而不是 Object。 */
+                    const char *bound = (i < in && ivars[i].erasure)
+                                            ? ivars[i].erasure
+                                            : "java/lang/Object";
+                    at = ast_ty_object(sema_intern(S, bound));
                     map->items[i].type = at;
                     map->items[i].resolved = 1;
                     map->items[i].wildcard = '*';
@@ -6664,7 +6687,10 @@ static int local_generic_apply_method(Sema *S, const AstClass *cl,
                 seg[len] = 0;
                 AstTypeRef at;
                 if (wild == '*') {
-                    at = ast_ty_object(sema_intern(S, "java/lang/Object"));
+                    const char *bound = (i < cn && cvars[i].erasure)
+                                            ? cvars[i].erasure
+                                            : "java/lang/Object";
+                    at = ast_ty_object(sema_intern(S, bound));
                     class_map.items[i].type = at;
                     class_map.items[i].resolved = 1;
                     class_map.items[i].wildcard = '*';
@@ -14444,13 +14470,10 @@ static int typecheck_method(Sema *S, AstMethod *m) {
 
 static int pass_typecheck(Sema *S, AstClass *cl) {
     S->cls = cl;
-    for (int i = 0; i < cl->method_count; i++) {
-        AstMethod *m = &cl->methods[i];
-        if (strcmp(m->name, "main") == 0 && !m->is_static) {
-            fail_at(S, m->line, m->col, "main must be static");
-            return -1;
-        }
-    }
+    /* JLS 12.1.4 只是把 public static void main(String[]) 定义为入口点，
+       并不禁止同名的实例方法或不同参数的重载（如
+       SpringApplicationBuilder.main(Class<?>)）。运行时找不到合格入口
+       由启动器报错，编译期不能对所有 main 同名方法一律要求 static。 */
     locals_reset(S);
     S->method = NULL;
     for (int i = 0; i < cl->field_count; i++) {
