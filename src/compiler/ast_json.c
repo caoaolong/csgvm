@@ -44,6 +44,9 @@ static const char *type_name(AstTypeRef t) {
         case AST_TY_REF_ARRAY2:   return t.cls ? t.cls : "Object[][]";
         case AST_TY_REF_ARRAY3:   return t.cls ? t.cls : "Object[][][]";
         case AST_TY_BOOL:         return "boolean";
+        case AST_TY_BOOL_ARRAY:   return "boolean[]";
+        case AST_TY_BOOL_ARRAY2:  return "boolean[][]";
+        case AST_TY_BOOL_ARRAY3:  return "boolean[][][]";
         case AST_TY_OBJECT:       return t.cls ? t.cls : "Object";
         default:                  return "unknown";
     }
@@ -91,6 +94,9 @@ static const char *expr_kind_name(AstExprKind k) {
         case AST_EX_NULL:         return "AST_EX_NULL";
         case AST_EX_CLASS_LIT:    return "AST_EX_CLASS_LIT";
         case AST_EX_CHAR:         return "AST_EX_CHAR";
+        case AST_EX_ARRAY_INIT:   return "AST_EX_ARRAY_INIT";
+        case AST_EX_SWITCH:       return "AST_EX_SWITCH";
+        case AST_EX_ASSIGN:       return "AST_EX_ASSIGN";
         default:                  return "UNKNOWN";
     }
 }
@@ -117,6 +123,9 @@ static const char *stmt_kind_name(AstStmtKind k) {
         case AST_ST_TRY:         return "AST_ST_TRY";
         case AST_ST_THROW:       return "AST_ST_THROW";
         case AST_ST_SYNC:        return "AST_ST_SYNC";
+        case AST_ST_YIELD:       return "AST_ST_YIELD";
+        case AST_ST_FOREACH:     return "AST_ST_FOREACH";
+        case AST_ST_LOCAL_CLASS: return "AST_ST_LOCAL_CLASS";
         default:                 return "UNKNOWN";
     }
 }
@@ -273,6 +282,32 @@ static cJSON *expr_to_json(const AstExpr *e) {
             cJSON_AddStringToObject(o, "elem_type",
                                     type_name(e->u.new_array.elem_type));
             add_expr(o, "size", e->u.new_array.size);
+            add_expr(o, "size2", e->u.new_array.size2);
+            add_expr(o, "size3", e->u.new_array.size3);
+            if (e->u.new_array.init)
+                add_expr(o, "init", e->u.new_array.init);
+            cJSON_AddNumberToObject(o, "dims", e->u.new_array.dims);
+            break;
+        case AST_EX_ARRAY_INIT: {
+            cJSON *items = cJSON_CreateArray();
+            for (int i = 0; i < e->u.array_init.count; i++) {
+                AstExpr *it = e->u.array_init.items ? e->u.array_init.items[i] : NULL;
+                push_item(items, it ? expr_to_json(it) : NULL);
+            }
+            cJSON_AddItemToObject(o, "items", items);
+            break;
+        }
+        case AST_EX_SWITCH:
+            add_item(o, "switch", e->u.switch_expr.stmt
+                                      ? stmt_to_json(e->u.switch_expr.stmt)
+                                      : NULL);
+            break;
+        case AST_EX_ASSIGN:
+            add_expr(o, "lhs", e->u.assign.lhs);
+            add_expr(o, "rhs", e->u.assign.rhs);
+            cJSON_AddBoolToObject(o, "compound", e->u.assign.compound);
+            if (e->u.assign.compound)
+                cJSON_AddStringToObject(o, "op", bin_op_name(e->u.assign.op));
             break;
         case AST_EX_ARRAY_LOAD:
             add_expr(o, "array", e->u.at.array);
@@ -283,6 +318,10 @@ static cJSON *expr_to_json(const AstExpr *e) {
             if (e->u.new_object.desc) {
                 cJSON_AddStringToObject(o, "ctor", e->u.new_object.desc);
             }
+            if (e->u.new_object.qualifier)
+                add_expr(o, "qualifier", e->u.new_object.qualifier);
+            if (e->u.new_object.is_anonymous)
+                cJSON_AddBoolToObject(o, "anonymous", 1);
             cJSON *args = cJSON_CreateArray();
             for (int i = 0; i < e->u.new_object.arg_count; i++) {
                 AstExpr *arg = e->u.new_object.args ? e->u.new_object.args[i] : NULL;
@@ -303,6 +342,8 @@ static cJSON *expr_to_json(const AstExpr *e) {
         case AST_EX_CAST:
             add_expr(o, "operand", e->u.typeop.operand);
             cJSON_AddStringToObject(o, "type_name", safe(e->u.typeop.type_name));
+            if (e->kind == AST_EX_INSTANCEOF && e->u.typeop.pattern_name)
+                cJSON_AddStringToObject(o, "pattern", e->u.typeop.pattern_name);
             break;
         case AST_EX_NULL:
             break;
@@ -393,6 +434,18 @@ static cJSON *stmt_to_json(const AstStmt *s) {
             add_expr(o, "expr", s->expr);
             add_item(o, "body", block_to_json(&s->then_block));
             break;
+        case AST_ST_YIELD:
+            add_expr(o, "expr", s->expr);
+            break;
+        case AST_ST_FOREACH:
+            add_expr(o, "expr", s->expr);
+            if (s->name) cJSON_AddStringToObject(o, "name", s->name);
+            add_item(o, "body", block_to_json(&s->then_block));
+            break;
+        case AST_ST_LOCAL_CLASS:
+            cJSON_AddStringToObject(o, "name", safe(s->local_class_name));
+            cJSON_AddNumberToObject(o, "class_kind", s->local_class_kind);
+            break;
         case AST_ST_TRY: {
             add_item(o, "body", block_to_json(&s->try_block));
             cJSON *res = cJSON_CreateArray();
@@ -428,8 +481,15 @@ static cJSON *stmt_to_json(const AstStmt *s) {
                     cJSON_AddBoolToObject(c, "default", 1);
                 } else {
                     add_expr(c, "label", s->cases[i].label);
+                    cJSON *labs = cJSON_CreateArray();
+                    for (int j = 0; j < s->cases[i].label_count; j++) {
+                        AstExpr *le = s->cases[i].labels ? s->cases[i].labels[j] : NULL;
+                        push_item(labs, le ? expr_to_json(le) : NULL);
+                    }
+                    cJSON_AddItemToObject(c, "labels", labs);
                     cJSON_AddNumberToObject(c, "value", s->cases[i].value);
                 }
+                cJSON_AddBoolToObject(c, "arrow", s->cases[i].arrow ? 1 : 0);
                 cJSON_AddItemToObject(c, "body", block_to_json(&s->cases[i].body));
                 push_item(cases, c);
             }
@@ -466,6 +526,9 @@ static cJSON *method_to_json(const AstMethod *m) {
     cJSON_AddBoolToObject(o, "is_ctor", m->is_ctor ? 1 : 0);
     if (m->is_abstract) cJSON_AddBoolToObject(o, "is_abstract", 1);
     if (m->is_default) cJSON_AddBoolToObject(o, "is_default", 1);
+    if (m->is_compact_ctor) cJSON_AddBoolToObject(o, "is_compact_ctor", 1);
+    if (m->type_params) cJSON_AddStringToObject(o, "type_params", m->type_params);
+    if (m->annotations) cJSON_AddStringToObject(o, "annotations", m->annotations);
     cJSON_AddStringToObject(o, "access", access_name(m->access));
 
     cJSON *params = cJSON_CreateArray();
@@ -473,6 +536,8 @@ static cJSON *method_to_json(const AstMethod *m) {
         cJSON *p = cJSON_CreateObject();
         cJSON_AddStringToObject(p, "name", safe(m->params[i].name));
         cJSON_AddStringToObject(p, "type", type_name(m->params[i].type));
+        if (m->params[i].annotations)
+            cJSON_AddStringToObject(p, "annotations", m->params[i].annotations);
         push_item(params, p);
     }
     cJSON_AddItemToObject(o, "params", params);
@@ -494,6 +559,33 @@ static cJSON *class_to_json(const AstClass *cl) {
     cJSON_AddStringToObject(o, "super", safe(cl->super_name));
     if (cl->is_interface) cJSON_AddBoolToObject(o, "is_interface", 1);
     if (cl->is_abstract) cJSON_AddBoolToObject(o, "is_abstract", 1);
+    if (cl->is_enum) cJSON_AddBoolToObject(o, "is_enum", 1);
+    if (cl->is_record) cJSON_AddBoolToObject(o, "is_record", 1);
+    if (cl->is_annotation) cJSON_AddBoolToObject(o, "is_annotation", 1);
+    if (cl->is_sealed) cJSON_AddBoolToObject(o, "is_sealed", 1);
+    if (cl->is_nested) cJSON_AddBoolToObject(o, "is_nested", 1);
+    if (cl->is_local) cJSON_AddBoolToObject(o, "is_local", 1);
+    if (cl->is_anonymous) cJSON_AddBoolToObject(o, "is_anonymous", 1);
+    if (cl->type_params) cJSON_AddStringToObject(o, "type_params", cl->type_params);
+    if (cl->annotations) cJSON_AddStringToObject(o, "annotations", cl->annotations);
+    if (cl->permit_count > 0) {
+        cJSON *ps = cJSON_CreateArray();
+        for (int i = 0; i < cl->permit_count; i++)
+            push_item(ps, cJSON_CreateString(safe(cl->permit_names[i])));
+        cJSON_AddItemToObject(o, "permits", ps);
+    }
+    if (cl->record_param_count > 0) {
+        cJSON *rp = cJSON_CreateArray();
+        for (int i = 0; i < cl->record_param_count; i++) {
+            cJSON *po = cJSON_CreateObject();
+            cJSON_AddStringToObject(po, "name", safe(cl->record_params[i].name));
+            cJSON_AddStringToObject(po, "type", type_name(cl->record_params[i].type));
+            if (cl->record_params[i].annotations)
+                cJSON_AddStringToObject(po, "annotations", cl->record_params[i].annotations);
+            push_item(rp, po);
+        }
+        cJSON_AddItemToObject(o, "record_params", rp);
+    }
     cJSON *ifaces = cJSON_CreateArray();
     for (int i = 0; i < cl->iface_count && cl->ifaces; i++) {
         push_item(ifaces, cJSON_CreateString(cl->ifaces[i]));
@@ -512,6 +604,8 @@ static cJSON *class_to_json(const AstClass *cl) {
         cJSON_AddBoolToObject(fo, "is_static", f->is_static ? 1 : 0);
         cJSON_AddStringToObject(fo, "access", access_name(f->access));
         if (f->init) add_expr(fo, "init", f->init);
+        if (f->annotations)
+            cJSON_AddStringToObject(fo, "annotations", f->annotations);
         push_item(fields, fo);
     }
     cJSON_AddItemToObject(o, "fields", fields);
@@ -521,6 +615,13 @@ static cJSON *class_to_json(const AstClass *cl) {
         push_item(methods, method_to_json(&cl->methods[i]));
     }
     cJSON_AddItemToObject(o, "methods", methods);
+    if (cl->nested_count > 0) {
+        cJSON *nested = cJSON_CreateArray();
+        for (int i = 0; i < cl->nested_count && cl->nested; i++) {
+            push_item(nested, class_to_json(&cl->nested[i]));
+        }
+        cJSON_AddItemToObject(o, "nested", nested);
+    }
     return o;
 }
 
@@ -535,6 +636,8 @@ char *ast_to_json(const AstProgram *program) {
         cJSON *io = cJSON_CreateObject();
         cJSON_AddStringToObject(io, "name", safe(program->imports[i].name));
         cJSON_AddBoolToObject(io, "is_wildcard", program->imports[i].is_wildcard ? 1 : 0);
+        if (program->imports[i].is_static)
+            cJSON_AddBoolToObject(io, "is_static", 1);
         cJSON_AddNumberToObject(io, "line", program->imports[i].line);
         cJSON_AddNumberToObject(io, "col", program->imports[i].col);
         push_item(imports, io);

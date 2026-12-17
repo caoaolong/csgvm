@@ -22,7 +22,7 @@ CSGC_OBJ := $(CSGC_SRC:%.c=$(OBJ_DIR)/%.o)
 CSGV_OBJ := $(CSGV_SRC:%.c=$(OBJ_DIR)/%.o)
 CSGP_OBJ := $(CSGP_SRC:%.c=$(OBJ_DIR)/%.o)
 
-.PHONY: all csgc csgv csgp test smoke clean
+.PHONY: all csgc csgv csgp test test-p1 smoke clean
 
 all: $(BUILD_DIR)/csgc $(BUILD_DIR)/csgv $(BUILD_DIR)/csgp
 
@@ -53,9 +53,13 @@ $(BUILD_DIR)/csgp: $(COMMON_OBJ) $(CSGP_OBJ)
 # 测试驱动：PowerShell 脚本，全量跑 tests/cases；smoke 为 javac↔csgv / csgc↔java
 POWERSHELL ?= powershell.exe
 
+test-p1: all
+	@$(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tests/p1-parse.ps1
+
 test: all
 	@$(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tests/test.ps1
 	@$(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tests/smoke.ps1
+	@$(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tests/p1-parse.ps1
 
 smoke: all
 	@$(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tests/smoke.ps1

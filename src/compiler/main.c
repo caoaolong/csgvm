@@ -95,7 +95,11 @@ int main(int argc, char **argv) {
         return compile_module(module_root, out_dir, classpath, parse_only,
                               parameters) == 0 ? 0 : 1;
     }
-    if (parse_only) return compile_source_parse_only(src) == 0 ? 0 : 1;
+    if (parse_only) {
+        if (dump_ast)
+            return compile_source_parse_only_ast_json(src, out) == 0 ? 0 : 1;
+        return compile_source_parse_only(src) == 0 ? 0 : 1;
+    }
     cf_set_emit_parameters(parameters);
     return compile_source_to_class(src, out, out_dir, classpath, dump_ir,
                                    dump_ast, dump_class) == 0

@@ -142,6 +142,12 @@ ApplicationPid.java:38:65: error: expected expression
 
 **出口**：`--parse-only` 全量扫描 **2171/2171（核心 4 模块）、3431/3431（全部 main）通过**；AST 节点能完整表示上述结构（`--ast` 抽查）。
 
+**P1 状态（已完成，只到语法/AST，语义留 P2）**：
+- 解析结果：核心 4 模块 **2170/2170（100%）**；当前快照 `spring-boot-project` 全部 `src/main/java` **3430/3430**（原计划口径 3431 少 1 个文件）；若把 `spring-boot-tests` / `buildSrc` 等全树 `src/main/java` 计入为 **3839/3839**。
+- 语法覆盖：`import static`；`@interface` 声明与各位置注解；嵌套/局部/匿名类和 `outer.new Inner()`、`I.super.m()`；enum 常量实参/类体与 switch；`instanceof` 模式绑定；switch 表达式/箭头 case/`yield`；record/紧凑构造器、sealed/`permits`、文本块；数组初始化器、内嵌赋值表达式、`Type<?>[]::new` 方法引用等。
+- AST：`AstExpr` 新增 `AST_EX_ARRAY_INIT` / `AST_EX_SWITCH` / `AST_EX_ASSIGN`，`AstStmt` 新增 `AST_ST_YIELD` / `AST_ST_FOREACH` / `AST_ST_LOCAL_CLASS`；`AstClass`/`AstMethod`/`AstField`/`AstParam`/`AstImport`/`AstSwitchCase` 增加对应 P1 字段；`--parse-only --ast -o <out.json>` 可导出并抽查；`make test-p1` 冒烟通过。
+- 语义/降级：新节点在 `lower.c` 显式报 `P1 ... not yet lowered`，`sema` 仍按旧子集处理，按计划留给 P2.1–P2.6；`make test` 回归（含 smoke、P1 AST smoke）全部通过，`make clean && make` 零告警。
+
 ### P2 语义与类型系统（最大工作量，按频率+依赖切片）
 
 | 切片 | 内容 | 依赖 | 说明 |

@@ -252,7 +252,6 @@ static int cp_load_archive(CpRoot *r) {
     }
     if ((size_t)cd_size > eocd) { free(data); return -1; }
     size_t cd_actual = eocd - (size_t)cd_size;
-    size_t base = cd_actual >= (size_t)cd_off ? cd_actual - (size_t)cd_off : 0;
     size_t p = cd_actual;
     int cap = 0;
     for (uint32_t i = 0; i < total; i++) {

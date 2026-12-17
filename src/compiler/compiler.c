@@ -209,6 +209,29 @@ int compile_source_parse_only(const char *src_path) {
     return 0;
 }
 
+int compile_source_parse_only_ast_json(const char *src_path,
+                                       const char *out_path) {
+    AstProgram ast;
+    if (parse_source_file(src_path, &ast) != 0) return -1;
+    char json_path[1024];
+    if (out_path) {
+        snprintf(json_path, sizeof(json_path), "%s", out_path);
+    } else {
+        snprintf(json_path, sizeof(json_path), "%s.ast.json", src_path);
+    }
+    char *json = ast_to_json(&ast);
+    int rc = -1;
+    if (!json || write_file(json_path, (const uint8_t *)json, strlen(json)) != 0) {
+        fprintf(stderr, "csgc: cannot write AST JSON: %s\n", json_path);
+    } else {
+        printf("csgc: wrote %s (%zu bytes)\n", json_path, strlen(json));
+        rc = 0;
+    }
+    ast_json_free(json);
+    ast_free(&ast);
+    return rc;
+}
+
 typedef struct {
     char **items;
     int count;

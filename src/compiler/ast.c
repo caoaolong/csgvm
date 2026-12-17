@@ -19,6 +19,10 @@ AstExpr *ast_alloc_expr(void) {
     return e;
 }
 
+static void free_stmt(AstStmt *s);
+static void free_method(AstMethod *m);
+static void free_class_body(AstClass *cl);
+
 static void free_expr(AstExpr *e) {
     if (!e) return;
     switch (e->kind) {
@@ -55,6 +59,17 @@ static void free_expr(AstExpr *e) {
         case AST_EX_INSTANCEOF:
         case AST_EX_CAST:
             free(e->u.typeop.type_name);
+            free(e->u.typeop.pattern_name);
+            break;
+        case AST_EX_ARRAY_INIT:
+            free(e->u.array_init.items);
+            break;
+        case AST_EX_SWITCH:
+            if (e->u.switch_expr.stmt) {
+                free_stmt(e->u.switch_expr.stmt);
+                free(e->u.switch_expr.stmt);
+                e->u.switch_expr.stmt = NULL;
+            }
             break;
         case AST_EX_LAMBDA: {
             for (int i = 0; i < e->u.lambda.param_count; i++) {
@@ -89,8 +104,6 @@ static void free_expr(AstExpr *e) {
     }
 }
 
-static void free_stmt(AstStmt *s);
-
 static void free_block(AstBlock *b) {
     if (!b) return;
     for (int i = 0; i < b->count; i++) free_stmt(&b->items[i]);
@@ -108,6 +121,8 @@ static void free_stmt(AstStmt *s) {
     free(s->ctor_desc);
     free(s->args);
     free(s->label);
+    free(s->local_class_name);
+    s->local_class_name = NULL;
     s->label = NULL;
     s->name = NULL;
     s->field_owner = NULL;
@@ -137,6 +152,7 @@ static void free_stmt(AstStmt *s) {
     }
     if (s->kind == AST_ST_SWITCH && s->cases) {
         for (int i = 0; i < s->case_count; i++) {
+            free(s->cases[i].labels);
             free_block(&s->cases[i].body);
         }
         free(s->cases);
@@ -174,11 +190,51 @@ static void free_stmt(AstStmt *s) {
 static void free_method(AstMethod *m) {
     if (!m) return;
     free(m->name);
-    for (int i = 0; i < m->param_count; i++) free(m->params[i].name);
+    free(m->type_params);
+    free(m->annotations);
+    for (int i = 0; i < m->param_count; i++) {
+        free(m->params[i].name);
+        free(m->params[i].annotations);
+    }
     free(m->params);
     for (int i = 0; i < m->throws_count; i++) free(m->throws_names[i]);
     free(m->throws_names);
     free_block(&m->body);
+}
+
+static void free_class_body(AstClass *cl) {
+    if (!cl) return;
+    for (int i = 0; i < cl->field_count; i++) {
+        free(cl->fields[i].name);
+        free(cl->fields[i].annotations);
+        /* init 表达式由 g_exprs 统一释放 */
+    }
+    free(cl->fields);
+    for (int i = 0; i < cl->method_count; i++) free_method(&cl->methods[i]);
+    free(cl->methods);
+    for (int i = 0; i < cl->iface_count; i++) free(cl->ifaces[i]);
+    free(cl->ifaces);
+    for (int i = 0; i < cl->permit_count; i++) free(cl->permit_names[i]);
+    free(cl->permit_names);
+    for (int i = 0; i < cl->record_param_count; i++) {
+        free(cl->record_params[i].name);
+        free(cl->record_params[i].annotations);
+    }
+    free(cl->record_params);
+    free(cl->type_params);
+    free(cl->annotations);
+    for (int i = 0; i < cl->nested_count; i++) {
+        free_class_body(&cl->nested[i]);
+        free(cl->nested[i].name);
+        free(cl->nested[i].super_name);
+    }
+    free(cl->nested);
+    cl->fields = NULL;
+    cl->methods = NULL;
+    cl->ifaces = NULL;
+    cl->permit_names = NULL;
+    cl->record_params = NULL;
+    cl->nested = NULL;
 }
 
 void ast_free(AstProgram *program) {
@@ -197,19 +253,9 @@ void ast_free(AstProgram *program) {
 
     for (int c = 0; c < program->class_count; c++) {
         AstClass *cl = &program->classes[c];
-        for (int i = 0; i < cl->field_count; i++) {
-            free(cl->fields[i].name);
-            /* init 表达式由 g_exprs 统一释放 */
-        }
-        free(cl->fields);
-        for (int i = 0; i < cl->method_count; i++) free_method(&cl->methods[i]);
-        free(cl->methods);
+        free_class_body(cl);
         free(cl->name);
         free(cl->super_name);
-        for (int i = 0; i < cl->iface_count; i++) free(cl->ifaces[i]);
-        free(cl->ifaces);
-        cl->ifaces = NULL;
-        cl->iface_count = 0;
     }
     free(program->classes);
     program->classes = NULL;

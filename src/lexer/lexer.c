@@ -67,6 +67,10 @@ int lex_source(const char *src, const char *src_name, TokenList *out) {
     lx.p = src;
     lx.line = 1;
     lx.col = 1;
+    /* 跳过 UTF-8 BOM（Windows 编辑器保存的源文件常见） */
+    if ((unsigned char)lx.p[0] == 0xEF && (unsigned char)lx.p[1] == 0xBB &&
+        (unsigned char)lx.p[2] == 0xBF)
+        lx.p += 3;
 
     int failed = 0;
     while (*lx.p && !failed) {
@@ -107,14 +111,83 @@ int lex_source(const char *src, const char *src_name, TokenList *out) {
             }
             continue;
         }
-        if (isdigit((unsigned char)*lx.p)) {
+        if (*lx.p == '"' && lx.p[1] == '"' && lx.p[2] == '"') {
             const char *start = lx.p;
-            while (isdigit((unsigned char)*lx.p)) advance(&lx);
+            advance(&lx); advance(&lx); advance(&lx);
+            int closed = 0;
+            while (*lx.p) {
+                if (*lx.p == '\\' && lx.p[1]) {
+                    advance(&lx); advance(&lx);
+                    continue;
+                }
+                if (lx.p[0] == '"' && lx.p[1] == '"' && lx.p[2] == '"') {
+                    advance(&lx); advance(&lx); advance(&lx);
+                    closed = 1;
+                    break;
+                }
+                advance(&lx);
+            }
+            if (!closed) {
+                lx.line = line; lx.col = col;
+                failed = lex_error(&lx, "unterminated text block") != 0;
+                break;
+            }
+            if (push(&lx, TK_LITERAL, start, (size_t)(lx.p - start), line, col) != 0) {
+                failed = 1; break;
+            }
+            continue;
+        }
+        if (isdigit((unsigned char)*lx.p) ||
+            (*lx.p == '.' && isdigit((unsigned char)lx.p[1]))) {
+            const char *start = lx.p;
             int is_floatish = 0;
+            if (*lx.p == '0' && (lx.p[1] == 'x' || lx.p[1] == 'X')) {
+                advance(&lx); advance(&lx);
+                while (isxdigit((unsigned char)*lx.p) || *lx.p == '_') advance(&lx);
+                if (*lx.p == '.') {
+                    is_floatish = 1;
+                    advance(&lx);
+                    while (isxdigit((unsigned char)*lx.p) || *lx.p == '_') advance(&lx);
+                }
+                if (*lx.p == 'p' || *lx.p == 'P') {
+                    is_floatish = 1;
+                    advance(&lx);
+                    if (*lx.p == '+' || *lx.p == '-') advance(&lx);
+                    if (!isdigit((unsigned char)*lx.p)) {
+                        lx.line = line; lx.col = col;
+                        failed = lex_error(&lx, "invalid hex float literal exponent") != 0;
+                        break;
+                    }
+                    while (isdigit((unsigned char)*lx.p) || *lx.p == '_') advance(&lx);
+                }
+                if (*lx.p == 'f' || *lx.p == 'F' || *lx.p == 'd' || *lx.p == 'D') advance(&lx);
+                else if (*lx.p == 'L' || *lx.p == 'l') {
+                    if (is_floatish) {
+                        lx.line = line; lx.col = col;
+                        failed = lex_error(&lx, "floating literal cannot use L suffix") != 0;
+                        break;
+                    }
+                    advance(&lx);
+                }
+                if (push(&lx, TK_NUMBER, start, (size_t)(lx.p - start), line, col) != 0) {
+                    failed = 1; break;
+                }
+                continue;
+            }
+            if (*lx.p == '0' && (lx.p[1] == 'b' || lx.p[1] == 'B')) {
+                advance(&lx); advance(&lx);
+                while (*lx.p == '0' || *lx.p == '1' || *lx.p == '_') advance(&lx);
+                if (*lx.p == 'L' || *lx.p == 'l') advance(&lx);
+                if (push(&lx, TK_NUMBER, start, (size_t)(lx.p - start), line, col) != 0) {
+                    failed = 1; break;
+                }
+                continue;
+            }
+            while (isdigit((unsigned char)*lx.p) || *lx.p == '_') advance(&lx);
             if (*lx.p == '.') {
                 is_floatish = 1;
                 advance(&lx);
-                while (isdigit((unsigned char)*lx.p)) advance(&lx);
+                while (isdigit((unsigned char)*lx.p) || *lx.p == '_') advance(&lx);
             }
             if (*lx.p == 'e' || *lx.p == 'E') {
                 is_floatish = 1;
@@ -126,7 +199,7 @@ int lex_source(const char *src, const char *src_name, TokenList *out) {
                     failed = lex_error(&lx, "invalid float literal exponent") != 0;
                     break;
                 }
-                while (isdigit((unsigned char)*lx.p)) advance(&lx);
+                while (isdigit((unsigned char)*lx.p) || *lx.p == '_') advance(&lx);
             }
             if (*lx.p == 'f' || *lx.p == 'F' || *lx.p == 'd' || *lx.p == 'D') {
                 advance(&lx);

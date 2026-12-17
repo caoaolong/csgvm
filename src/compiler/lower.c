@@ -1123,6 +1123,12 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             }
             return n;
         }
+    case AST_EX_ARRAY_INIT:
+        case AST_EX_SWITCH:
+        case AST_EX_ASSIGN:
+            /* P1 仅完成语法与 AST；这些节点的语义/降级在 P2.6 等切片实现。 */
+            fail_at(L, e->line, e->col, "P1 expression not yet lowered");
+            return NULL;
     }
     fail_at(L, e->line, e->col, "unsupported expression");
     return NULL;
@@ -1703,6 +1709,12 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             out->expr = value;
             return 0;
         }
+    case AST_ST_YIELD:
+        case AST_ST_FOREACH:
+        case AST_ST_LOCAL_CLASS:
+            /* P1 仅完成语法与 AST；这些语句的语义/降级在 P2 切片实现。 */
+            fail_at(L, s->line, s->col, "P1 statement not yet lowered");
+            return -1;
     }
     fail_at(L, s->line, s->col, "unsupported statement");
     return -1;

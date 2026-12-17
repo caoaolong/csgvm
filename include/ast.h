@@ -66,7 +66,11 @@ typedef enum {
     AST_TY_LONG_ARRAY3,
     AST_TY_FLOAT_ARRAY3,
     AST_TY_DOUBLE_ARRAY3,
-    AST_TY_REF_ARRAY3
+    AST_TY_REF_ARRAY3,
+    /* Java 数组/语法扩展（P1）：boolean 数组与局部 var（语义阶段暂不消费） */
+    AST_TY_BOOL_ARRAY,
+    AST_TY_BOOL_ARRAY2,
+    AST_TY_BOOL_ARRAY3
 } AstType;
 
 /* 源码级类型：种类 + 类名。
@@ -139,7 +143,9 @@ static inline int ast_ty_is_array(AstTypeRef t) {
            t.kind == AST_TY_BYTE_ARRAY3 || t.kind == AST_TY_CHAR_ARRAY3 ||
            t.kind == AST_TY_SHORT_ARRAY3 || t.kind == AST_TY_STRING_ARRAY3 ||
            t.kind == AST_TY_LONG_ARRAY3 || t.kind == AST_TY_FLOAT_ARRAY3 ||
-           t.kind == AST_TY_DOUBLE_ARRAY3 || t.kind == AST_TY_REF_ARRAY3;
+           t.kind == AST_TY_DOUBLE_ARRAY3 || t.kind == AST_TY_REF_ARRAY3 ||
+           t.kind == AST_TY_BOOL_ARRAY || t.kind == AST_TY_BOOL_ARRAY2 ||
+           t.kind == AST_TY_BOOL_ARRAY3;
 }
 
 /* 数组的元素类型；高维外层剥一层；一维元素保留 byte/short/char 源码类型。 */
@@ -165,6 +171,9 @@ static inline AstTypeRef ast_ty_element(AstTypeRef t) {
     if (t.kind == AST_TY_LONG_ARRAY) return ast_ty_builtin(AST_TY_LONG);
     if (t.kind == AST_TY_FLOAT_ARRAY) return ast_ty_builtin(AST_TY_FLOAT);
     if (t.kind == AST_TY_DOUBLE_ARRAY) return ast_ty_builtin(AST_TY_DOUBLE);
+    if (t.kind == AST_TY_BOOL_ARRAY3) return ast_ty_builtin(AST_TY_BOOL_ARRAY2);
+    if (t.kind == AST_TY_BOOL_ARRAY2) return ast_ty_builtin(AST_TY_BOOL_ARRAY);
+    if (t.kind == AST_TY_BOOL_ARRAY) return ast_ty_builtin(AST_TY_BOOL);
     if (t.kind == AST_TY_INT_ARRAY) return ast_ty_builtin(AST_TY_INT);
     if (t.kind == AST_TY_BYTE_ARRAY) return ast_ty_builtin(AST_TY_BYTE);
     if (t.kind == AST_TY_CHAR_ARRAY) return ast_ty_builtin(AST_TY_CHAR);
@@ -236,7 +245,10 @@ typedef enum {
     AST_EX_CAST,           /* (TypeName) operand */
     AST_EX_NULL,           /* null 字面量 */
     AST_EX_CLASS_LIT,      /* T.class / int.class：载荷 u.class_lit.binary_name */
-    AST_EX_CHAR            /* char 字面量：复用 int_value，值为 UTF-16 单元 */
+    AST_EX_CHAR,           /* char 字面量：复用 int_value，值为 UTF-16 单元 */
+    AST_EX_ARRAY_INIT,     /* { a, b, ... } 数组初始化式 */
+    AST_EX_SWITCH,         /* switch 表达式：u.switch_expr 指向合成 AST_ST_SWITCH */
+    AST_EX_ASSIGN          /* 赋值表达式：lhs = rhs / lhs op= rhs（P1 解析） */
 } AstExprKind;
 
 typedef struct AstExpr AstExpr;
@@ -285,6 +297,7 @@ struct AstExpr {
             AstExpr *size;
             AstExpr *size2; /* 矩形第二维；锯齿 new T[m][] / new T[m][][] 对应维为 NULL */
             AstExpr *size3; /* 矩形第三维；不足三维或该维锯齿为 NULL */
+            AstExpr *init;  /* 数组初始化式 { ... }（new T[] { ... }） */
             int dims;       /* 结果数组维度：1..3（含锯齿） */
         } new_array;
         struct {
@@ -294,10 +307,19 @@ struct AstExpr {
             int arg_count;
             int varargs_pack_from; /* >=0：从该下标起打包为 varargs 数组 */
             AstTypeRef varargs_elem;
+            AstExpr *qualifier;    /* outer.new Inner() 的外层表达式；NULL=无 */
+            int is_anonymous;      /* 1=new X(...) { ... } */
         } new_object;
         struct { AstExpr *array; AstExpr *index; } at;
-        struct { AstExpr *operand; char *type_name; } typeop; /* INSTANCEOF / CAST */
+        struct { AstExpr *operand; char *type_name; char *pattern_name; } typeop; /* INSTANCEOF / CAST / 模式绑定 */
         struct { char *binary_name; } class_lit; /* AST_EX_CLASS_LIT */
+        struct { AstExpr **items; int count; } array_init; /* AST_EX_ARRAY_INIT */
+        struct { AstStmt *stmt; } switch_expr; /* AST_EX_SWITCH */
+        struct {
+            AstExpr *lhs, *rhs;
+            int compound;   /* 0='='；1=复合赋值，op 给出对应二元运算 */
+            AstBinOp op;
+        } assign;           /* AST_EX_ASSIGN */
         struct {
             AstExpr *object;
             char *name;
@@ -367,7 +389,10 @@ typedef enum {
     AST_ST_LABEL,    /* label: stmt：label + labeled_stmt */
     AST_ST_TRY,    /* try_block + catches + 可选 finally */
     AST_ST_THROW,  /* expr */
-    AST_ST_SYNC    /* synchronized (expr) block：expr + then_block */
+    AST_ST_SYNC,   /* synchronized (expr) block：expr + then_block */
+    AST_ST_YIELD,  /* switch 表达式 arm 中的 yield expr; */
+    AST_ST_FOREACH,/* 复杂表达式增强 for（P1 语法占位，旧数组脱糖路径不变） */
+    AST_ST_LOCAL_CLASS /* 局部类型声明（P1 语法占位） */
 } AstStmtKind;
 
 typedef struct {
@@ -383,14 +408,27 @@ typedef struct {
     int col;
 } AstCatch;
 
+typedef struct AstSwitchCase AstSwitchCase;
 typedef struct {
+    AstExpr *labels;     /* 保留旧字段式单标签访问（P1 多标签见 label_list） */
+    AstExpr **label_list;/* case A, B -> / case A, B: 的全部标签 */
+    int label_count;
+    int arrow;           /* 1=case ... -> 形式 */
+    int line;
+    int col;
+} AstSwitch;
+
+struct AstSwitchCase {
     AstExpr *label;      /* case 标签常量表达式；default 为 NULL */
+    AstExpr **labels;    /* 多标签 case：A, B */
+    int label_count;
+    int arrow;           /* 1=case ... -> 形式（body 为表达式语句/yield/块） */
     int32_t value;       /* sema 求值后的 int case 标签；default 不用 */
     int is_default;      /* 1=default 臂 */
     AstBlock body;       /* 该标签后的语句，直到下一个 case/default/} */
     int line;
     int col;
-} AstSwitchCase;
+};
 
 typedef struct {
     AstTypeRef type;
@@ -447,16 +485,21 @@ struct AstStmt {
     int has_finally;
     /* AST_ST_BREAK / AST_ST_CONTINUE / AST_ST_LABEL */
     char *label;            /* 目标或声明的标签名；无标签跳转为 NULL */
+    char *local_class_name; /* AST_ST_LOCAL_CLASS：局部类型名（P1 语法占位） */
+    int local_class_kind;   /* 1=class, 2=interface, 3=enum, 4=record, 5=@interface */
     AstStmt *labeled_stmt;  /* AST_ST_LABEL：被标签修饰的语句，所有权在本节点 */
     /* AST_ST_TRY：try-with-resources 资源列表（可空） */
     AstResource *resources;
     int resource_count;
 };
 
-typedef struct {
+typedef struct AstParam AstParam;
+struct AstParam {
     char *name;
     AstTypeRef type;
-} AstParam;
+    char *annotations; /* P1：参数注解源码摘要（可空） */
+};
+typedef struct AstClass AstClass;
 
 typedef struct {
     char *name;
@@ -476,6 +519,9 @@ typedef struct {
     /* throws 子句：names 为规范化后的二进制名数组，由 names 趟填充 */
     char **throws_names;
     int throws_count;
+    char *type_params;    /* P1：方法/构造器泛型类型参数源码摘要（可空） */
+    char *annotations;    /* P1：方法注解源码摘要（可空） */
+    int is_compact_ctor;  /* record 紧凑构造器 */
     /* 外部泛型方法的擦除描述符（sema 驻留字符串）；代码生成必须用它实现接口。 */
     const char *erased_desc;
     AstBlock body;
@@ -489,34 +535,50 @@ typedef struct {
     int is_static;        /* 1=static 字段，0=实例字段 */
     int is_final;         /* 1=final 字段（class 文件写 ACC_FINAL，sema 查一次赋值） */
     int access;           /* AstAccess */
+    char *annotations;    /* P1：字段注解源码摘要（可空） */
     AstExpr *init;        /* 可选初始化表达式 */
 } AstField;
 
 /* 一个顶层类型声明：类或接口。一个编译单元可以有多个（javac 的
    CompilationUnit 语义），其中最多一个 public。 */
-typedef struct {
+struct AstClass {
     char *name;           /* 二进制名（本工程没有包，等同于简单名） */
     const char *src_name; /* 声明所在源文件（模块批编译时用于诊断定位，借用） */
     char *super_name;     /* class 的 extends；NULL 表示 java/lang/Object */
     char **ifaces;        /* class 的 implements / interface 的 extends 列表 */
     int iface_count;
+    char **permit_names;  /* sealed permits 列表 */
+    int permit_count;
+    char *type_params;    /* 泛型类型参数源码摘要（可空） */
+    char *annotations;    /* 类型注解源码摘要（可空） */
     int is_public;
     int is_interface;     /* 1=interface 声明 */
     int is_abstract;      /* 1=abstract class 声明（接口本身天然抽象） */
-    int is_enum;          /* 1=enum 半步：自包含 final 风格类，非 java.lang.Enum */
+    int is_enum;          /* 1=enum：自包含 final 风格类，非 java.lang.Enum */
+    int is_record;        /* 1=record 声明 */
+    int is_annotation;    /* 1=@interface 声明 */
+    int is_sealed;        /* 1=sealed 声明 */
+    int is_nested;        /* 1=成员嵌套类型 */
+    int is_local;         /* 1=局部类型 */
+    int is_anonymous;     /* 1=匿名类 */
     int line;
     int col;
     AstField *fields;
     int field_count;
     AstMethod *methods;
     int method_count;
-} AstClass;
+    AstParam *record_params; /* record 组件：类型 + 名字 */
+    int record_param_count;
+    AstClass *nested;     /* 成员/局部/匿名嵌套类型（P1 语法树保存） */
+    int nested_count;
+};
 
 /* import 声明（JLS 7.5）：保留源码写法（点分名）。
    is_wildcard=0：单类型导入 a.b.C；is_wildcard=1：按需导入 a.b.*。 */
 typedef struct {
     char *name;          /* 点分名：a.b.C 或 a.b（不含末尾 .* ） */
     int is_wildcard;
+    int is_static;       /* P1：import static（成员/按需静态导入） */
     int line;
     int col;
 } AstImport;

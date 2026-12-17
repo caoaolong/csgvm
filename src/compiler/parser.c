@@ -28,6 +28,10 @@ typedef struct {
     int pos;
     const char *src_name;
     AstProgram *p;
+    AstClass *current_class; /* P1：成员/局部/匿名类型挂到当前外层类 */
+    int stop_at_arrow;       /* switch case 标签解析时不要把 -> 当二元减号 */
+    int in_for_header;       /* for 的 init/update：语句不自行吞掉 ';' */
+    int silent;              /* 预读副本：不输出诊断 */
     int failed;
 } Parser;
 
@@ -37,15 +41,179 @@ static AstBlock parse_switch_body(Parser *ps);
 static void parse_switch(Parser *ps, AstStmt *out);
 static AstExpr *parse_expr(Parser *ps);
 static int parse_type(Parser *ps, AstTypeRef *out);
-static char *parse_qualified_name(Parser *ps);
-static int qualified_call_ahead(Parser *ps);
 static void parse_for(Parser *ps, AstStmt *out);
+static void parse_class_body(Parser *ps, AstClass *cl);
+static AstExpr *parse_array_init(Parser *ps);
+static AstExpr *parse_switch_expr(Parser *ps);
+static void parse_anonymous_body(Parser *ps, const char *base_name);
+static int parse_iface_list(Parser *ps, AstClass *cl);
+static int add_iface_name(AstClass *cl, const char *name);
+static AstClass *add_nested_class(Parser *ps, const char *name, int line, int col);
+static void parse_local_type_decl(Parser *ps, AstStmt *out, int kind);
+static void parse_params(Parser *ps, AstMethod *m);
+static int tok_is(const Parser *ps, int i, const char *s);
+static int cur_is(const Parser *ps, const char *s);
+static AstTypeRef type_with_dims(AstTypeRef base, int dims);
+static int accept_ellipsis(Parser *ps);
+static AstTypeRef type_as_array1(AstTypeRef elem);
+static void parse_enum_body(Parser *ps, AstClass *cl);
+static int expr_dotted_name(AstExpr *e, char **out);
+static int arrow_at(const Parser *ps, int pos);
+static int parse_type_header(Parser *ps, AstClass *cl, int kind,
+                             const char *name, int line, int col);
+#define DECL_CLASS 1
+#define DECL_INTERFACE 2
+#define DECL_ENUM 3
+#define DECL_RECORD 4
+#define DECL_ANNOTATION 5
+
+/* ---------- P1 语法基础辅助：注解、泛型实参/形参、类型名 ---------- */
+
+/* 把 [start,end) 的 token 拼成便于诊断/AST 摘要的字符串（调用方 free）。 */
+static char *tokens_text(const Token *t, int start, int end) {
+    if (!t || end <= start) return dup_text("");
+    size_t cap = 32;
+    for (int i = start; i < end && i >= 0; i++) cap += strlen(t[i].text ? t[i].text : "") + 1;
+    char *buf = malloc(cap);
+    if (!buf) return NULL;
+    size_t at = 0;
+    for (int i = start; i < end; i++) {
+        const char *s = t[i].text ? t[i].text : "";
+        size_t len = strlen(s);
+        if (at > 0) buf[at++] = ' ';
+        if (at + len + 1 > cap) {
+            cap = (at + len + 1) * 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); return NULL; }
+            buf = nb;
+        }
+        memcpy(buf + at, s, len);
+        at += len;
+    }
+    buf[at] = 0;
+    return buf;
+}
+
+/* 跳过一对平衡的圆括号；当前位置必须是 '('。 */
+static void skip_parens(Parser *ps) {
+    if (ps->pos >= ps->n || !tok_is(ps, ps->pos, "(")) return;
+    int depth = 0;
+    while (ps->pos < ps->n && ps->t[ps->pos].kind != TK_EOF) {
+        if (cur_is(ps, "(")) depth++;
+        else if (cur_is(ps, ")")) {
+            depth--;
+            ps->pos++;
+            if (depth == 0) return;
+            continue;
+        }
+        ps->pos++;
+    }
+}
+
+/* 跳过泛型尖括号（<...>）；lexer 把 >> 拆成两个 '>'，因此按单 token 计数。
+   当前位置必须是 '<'。 */
+static int skip_angle_tokens(Parser *ps) {
+    if (!cur_is(ps, "<")) return 0;
+    int depth = 0;
+    while (ps->pos < ps->n && ps->t[ps->pos].kind != TK_EOF) {
+        if (cur_is(ps, "<")) {
+            depth++;
+            ps->pos++;
+        } else if (cur_is(ps, ">")) {
+            depth--;
+            ps->pos++;
+            if (depth == 0) return 1;
+        } else if (cur_is(ps, ";") || cur_is(ps, "{") || cur_is(ps, "}")) {
+            return 0; /* 避免把表达式比较误当泛型 */
+        } else {
+            ps->pos++;
+        }
+    }
+    return 0;
+}
+
+static char *skip_annotations_text(Parser *ps) {
+    int start = ps->pos;
+    int any = 0;
+    while (cur_is(ps, "@") && !tok_is(ps, ps->pos + 1, "interface")) {
+        any = 1;
+        ps->pos++; /* @ */
+        if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) break;
+        ps->pos++;
+        while (cur_is(ps, ".") && ps->pos + 1 < ps->n &&
+               ps->t[ps->pos + 1].kind == TK_IDENT) {
+            ps->pos += 2;
+        }
+        if (cur_is(ps, "(")) skip_parens(ps);
+    }
+    if (!any) return NULL;
+    return tokens_text(ps->t, start, ps->pos);
+}
+
+static int skip_annotations(Parser *ps) {
+    while (cur_is(ps, "@") && !tok_is(ps, ps->pos + 1, "interface")) {
+        ps->pos++;
+        if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) return 0;
+        ps->pos++;
+        while (cur_is(ps, ".") && ps->pos + 1 < ps->n &&
+               ps->t[ps->pos + 1].kind == TK_IDENT) {
+            ps->pos += 2;
+        }
+        if (cur_is(ps, "(")) skip_parens(ps);
+    }
+    return 1;
+}
+
+/* 取可带泛型实参的类型名（点分），调用方 free；`cls` 只保留点分原始名，
+   泛型部分被跳过（泛型语义在 P2 统一接入）。 */
+static char *parse_type_name_raw(Parser *ps) {
+    skip_annotations(ps);
+    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) return NULL;
+    size_t cap = 64;
+    char *buf = calloc(cap, 1);
+    if (!buf) return NULL;
+    size_t at = 0;
+    for (;;) {
+        if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) break;
+        const char *seg = ps->t[ps->pos].text;
+        size_t len = strlen(seg);
+        if (at + len + 2 > cap) {
+            cap = (at + len + 2) * 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); return NULL; }
+            buf = nb;
+        }
+        if (at > 0) buf[at++] = '.';
+        memcpy(buf + at, seg, len);
+        at += len;
+        buf[at] = 0;
+        ps->pos++;
+        skip_annotations(ps);
+        if (cur_is(ps, "<")) {
+            int save = ps->pos;
+            if (!skip_angle_tokens(ps)) {
+                ps->pos = save;
+                break;
+            }
+            skip_annotations(ps);
+        }
+        if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, ".") &&
+            tok_is(ps, ps->pos + 2, ".")) break; /* 可变参数省略号 */
+        if (!cur_is(ps, ".")) break;
+        if (ps->pos + 1 >= ps->n || ps->t[ps->pos + 1].kind != TK_IDENT) break;
+        ps->pos++;
+    }
+    if (at == 0) { free(buf); return NULL; }
+    return buf;
+}
 
 /* instanceof / 强转右侧的类型名：本单元类、String/Object、单类型 import 的简单名 */
 static int parser_is_type_name(const Parser *ps, const char *name) {
     static const char *const implicit_java_lang[] = {
         "Boolean", "Byte", "Character", "Double", "Float", "Integer",
-        "Long", "Number", "Short"
+        "Long", "Number", "Short", "Void", "Class", "Enum", "Record",
+        "AutoCloseable", "Cloneable", "Iterable", "Runnable", "Throwable",
+        "Exception", "RuntimeException", "Error", "StringBuilder"
     };
     if (!name) return 0;
     if (strcmp(name, "String") == 0 || strcmp(name, "Object") == 0) return 1;
@@ -62,6 +230,10 @@ static int parser_is_type_name(const Parser *ps, const char *name) {
         const char *simple = dot ? dot + 1 : im->name;
         if (strcmp(simple, name) == 0) return 1;
     }
+    /* 同包/外部类的简单名无法在解析期确认；Java 类型名惯例以大写开头，
+       对这类标识符按类型名放行，避免真实源码中的 cast/instanceof 提前失败。 */
+    unsigned char c = (unsigned char)name[0];
+    if (isalpha(c) && isupper(c)) return 1;
     return 0;
 }
 
@@ -171,104 +343,128 @@ static const char *array_ty_binary_name(AstType kind) {
         case AST_TY_CHAR_ARRAY3: return "[[[C";
         case AST_TY_SHORT_ARRAY3: return "[[[S";
         case AST_TY_STRING_ARRAY3: return "[[[Ljava/lang/String;";
+        case AST_TY_BOOL_ARRAY: return "[Z";
+        case AST_TY_BOOL_ARRAY2: return "[[Z";
+        case AST_TY_BOOL_ARRAY3: return "[[[Z";
         default: return NULL;
     }
 }
 
-/* 试解析 instanceof/引用强转目标：成功返回 malloc 字符串（类名或 [I 等），失败回滚 pos */
+/* 括号内是否像 instanceof/cast 的类型名：避免把 (this.encode) 或 (a.b)
+   误判为强转。全限定类型按最后一段是否为类型名/大写开头判断。 */
+static int looks_like_typeop_name(const Parser *ps, int pos) {
+    if (pos < 0 || pos >= ps->n || ps->t[pos].kind != TK_IDENT) return 0;
+    const char *first = ps->t[pos].text;
+    if (!first) return 0;
+    if (!strcmp(first, "this") || !strcmp(first, "super") ||
+        !strcmp(first, "new") || !strcmp(first, "class") ||
+        !strcmp(first, "return") || !strcmp(first, "throw") ||
+        !strcmp(first, "yield") || !strcmp(first, "instanceof"))
+        return 0;
+    if (!strcmp(first, "int") || !strcmp(first, "long") ||
+        !strcmp(first, "float") || !strcmp(first, "double") ||
+        !strcmp(first, "boolean") || !strcmp(first, "byte") ||
+        !strcmp(first, "char") || !strcmp(first, "short") ||
+        !strcmp(first, "void"))
+        return 1;
+    if (parser_is_type_name(ps, first)) return 1;
+    if (!tok_is(ps, pos + 1, ".")) return 0;
+    int p = pos + 1;
+    const char *last = first;
+    while (tok_is(ps, p, ".") && p + 1 < ps->n &&
+           ps->t[p + 1].kind == TK_IDENT) {
+        last = ps->t[p + 1].text;
+        p += 2;
+    }
+    if (parser_is_type_name(ps, last)) return 1;
+    unsigned char c = (unsigned char)(last && last[0] ? last[0] : 0);
+    return isalpha(c) && isupper(c);
+}
+
+/* 试解析 instanceof/引用强转目标：成功返回 malloc 字符串（类名或数组描述符），失败回滚 pos */
 static char *try_parse_typeop_type(Parser *ps) {
     int save = ps->pos;
-    AstType one = AST_TY_VOID, two = AST_TY_VOID;
-    int is_prim = 0;
-
-    AstType three = AST_TY_VOID;
-    if (accept(ps, "int")) {
-        one = AST_TY_INT_ARRAY; two = AST_TY_INT_ARRAY2; three = AST_TY_INT_ARRAY3; is_prim = 1;
-    } else if (accept(ps, "long")) {
-        one = AST_TY_LONG_ARRAY; two = AST_TY_LONG_ARRAY2; three = AST_TY_LONG_ARRAY3; is_prim = 1;
-    } else if (accept(ps, "float")) {
-        one = AST_TY_FLOAT_ARRAY; two = AST_TY_FLOAT_ARRAY2; three = AST_TY_FLOAT_ARRAY3; is_prim = 1;
-    } else if (accept(ps, "double")) {
-        one = AST_TY_DOUBLE_ARRAY; two = AST_TY_DOUBLE_ARRAY2; three = AST_TY_DOUBLE_ARRAY3; is_prim = 1;
-    } else if (accept(ps, "byte")) {
-        one = AST_TY_BYTE_ARRAY; two = AST_TY_BYTE_ARRAY2; three = AST_TY_BYTE_ARRAY3; is_prim = 1;
-    } else if (accept(ps, "char")) {
-        one = AST_TY_CHAR_ARRAY; two = AST_TY_CHAR_ARRAY2; three = AST_TY_CHAR_ARRAY3; is_prim = 1;
-    } else if (accept(ps, "short")) {
-        one = AST_TY_SHORT_ARRAY; two = AST_TY_SHORT_ARRAY2; three = AST_TY_SHORT_ARRAY3; is_prim = 1;
-    } else if (accept(ps, "String")) {
-        if (!accept(ps, "[")) return dup_text("String");
-        one = AST_TY_STRING_ARRAY; two = AST_TY_STRING_ARRAY2; three = AST_TY_STRING_ARRAY3;
-    } else if (accept(ps, "Object")) {
-        if (!accept(ps, "[")) return dup_text("Object");
-        /* 直接产出 JVM 数组二进制名 */
-        if (!accept(ps, "]")) { ps->pos = save; return NULL; }
-        if (accept(ps, "[")) {
-            if (!accept(ps, "]")) { ps->pos = save; return NULL; }
-            if (accept(ps, "[")) {
-                if (!accept(ps, "]") || accept(ps, "[")) { ps->pos = save; return NULL; }
-                return dup_text("[[[Ljava/lang/Object;");
-            }
-            return dup_text("[[Ljava/lang/Object;");
-        }
-        return dup_text("[Ljava/lang/Object;");
-    } else if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
-               parser_is_type_name(ps, ps->t[ps->pos].text)) {
-        const char *name = ps->t[ps->pos].text;
+    skip_annotations(ps);
+    /* 形如 (x) / (a + b) 的不是强转：简单小写标识符按表达式处理。 */
+    if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+        !looks_like_typeop_name(ps, ps->pos)) {
+        ps->pos = save;
+        return NULL;
+    }
+    AstTypeRef ty;
+    if (!parse_type(ps, &ty)) {
+        ps->pos = save;
+        return NULL;
+    }
+    /* 交叉类型 cast：(A & B) */
+    while (cur_is(ps, "&")) {
+        int s2 = ps->pos;
         ps->pos++;
-        if (accept(ps, "[")) {
-            char buf[256];
-            const char *bin = name;
-            if (strcmp(name, "String") == 0) bin = "java/lang/String";
-            else if (strcmp(name, "Object") == 0) bin = "java/lang/Object";
-            if (!accept(ps, "]")) { ps->pos = save; return NULL; }
-            if (accept(ps, "[")) {
-                if (!accept(ps, "]")) { ps->pos = save; return NULL; }
-                if (accept(ps, "[")) {
-                    if (!accept(ps, "]") || accept(ps, "[")) { ps->pos = save; return NULL; }
-                    snprintf(buf, sizeof(buf), "[[[L%s;", bin);
-                } else {
-                    snprintf(buf, sizeof(buf), "[[L%s;", bin);
-                }
-            } else {
-                snprintf(buf, sizeof(buf), "[L%s;", bin);
-            }
-            return dup_text(buf);
-        }
-        return dup_text(name);
-    } else {
-        return NULL;
-    }
-
-    if (is_prim && !accept(ps, "[")) {
-        ps->pos = save;
-        return NULL;
-    }
-    if (!accept(ps, "]")) {
-        ps->pos = save;
-        return NULL;
-    }
-    AstType kind = one;
-    if (accept(ps, "[")) {
-        if (!accept(ps, "]")) {
-            ps->pos = save;
-            return NULL;
-        }
-        kind = two;
-        if (accept(ps, "[")) {
-            if (!accept(ps, "]") || accept(ps, "[") || three == AST_TY_VOID) {
-                ps->pos = save;
-                return NULL;
-            }
-            kind = three;
+        AstTypeRef extra;
+        if (!parse_type(ps, &extra)) {
+            ps->pos = s2;
+            break;
         }
     }
-    const char *bin = array_ty_binary_name(kind);
-    if (!bin) {
-        ps->pos = save;
-        return NULL;
+    char *out = NULL;
+    switch (ty.kind) {
+        case AST_TY_INT: out = dup_text("int"); break;
+        case AST_TY_LONG: out = dup_text("long"); break;
+        case AST_TY_FLOAT: out = dup_text("float"); break;
+        case AST_TY_DOUBLE: out = dup_text("double"); break;
+        case AST_TY_BOOL: out = dup_text("boolean"); break;
+        case AST_TY_BYTE: out = dup_text("byte"); break;
+        case AST_TY_CHAR: out = dup_text("char"); break;
+        case AST_TY_SHORT: out = dup_text("short"); break;
+        case AST_TY_VOID: out = dup_text("void"); break;
+        case AST_TY_STRING: out = dup_text("String"); break;
+        case AST_TY_STRING_ARRAY: out = dup_text("[Ljava/lang/String;"); break;
+        case AST_TY_STRING_ARRAY2: out = dup_text("[[Ljava/lang/String;"); break;
+        case AST_TY_STRING_ARRAY3: out = dup_text("[[[Ljava/lang/String;"); break;
+        case AST_TY_BOOL_ARRAY: out = dup_text("[Z"); break;
+        case AST_TY_BOOL_ARRAY2: out = dup_text("[[Z"); break;
+        case AST_TY_BOOL_ARRAY3: out = dup_text("[[[Z"); break;
+        case AST_TY_INT_ARRAY: case AST_TY_INT_ARRAY2: case AST_TY_INT_ARRAY3:
+        case AST_TY_LONG_ARRAY: case AST_TY_LONG_ARRAY2: case AST_TY_LONG_ARRAY3:
+        case AST_TY_FLOAT_ARRAY: case AST_TY_FLOAT_ARRAY2: case AST_TY_FLOAT_ARRAY3:
+        case AST_TY_DOUBLE_ARRAY: case AST_TY_DOUBLE_ARRAY2: case AST_TY_DOUBLE_ARRAY3:
+        case AST_TY_BYTE_ARRAY: case AST_TY_BYTE_ARRAY2: case AST_TY_BYTE_ARRAY3:
+        case AST_TY_CHAR_ARRAY: case AST_TY_CHAR_ARRAY2: case AST_TY_CHAR_ARRAY3:
+        case AST_TY_SHORT_ARRAY: case AST_TY_SHORT_ARRAY2: case AST_TY_SHORT_ARRAY3: {
+            const char *bin = array_ty_binary_name(ty.kind);
+            out = dup_text(bin ? bin : "java/lang/Object");
+            break;
+        }
+        case AST_TY_REF_ARRAY: case AST_TY_REF_ARRAY2: case AST_TY_REF_ARRAY3: {
+            char buf[512];
+            const char *comp = ty.cls ? ty.cls : "java/lang/Object";
+            if (!strcmp(comp, "String")) comp = "java/lang/String";
+            else if (!strcmp(comp, "Object")) comp = "java/lang/Object";
+            int d = ty.kind == AST_TY_REF_ARRAY3 ? 3 : (ty.kind == AST_TY_REF_ARRAY2 ? 2 : 1);
+            size_t at = 0;
+            for (int i = 0; i < d && at + 3 < sizeof(buf); i++) buf[at++] = '[';
+            if (at + strlen(comp) + 3 < sizeof(buf)) {
+                buf[at++] = 'L';
+                memcpy(buf + at, comp, strlen(comp));
+                at += strlen(comp);
+                buf[at++] = ';';
+                buf[at] = 0;
+            } else buf[0] = 0;
+            out = dup_text(buf);
+            break;
+        }
+        case AST_TY_OBJECT: {
+            const char *c = ty.cls ? ty.cls : "java/lang/Object";
+            if (!strcmp(c, "java/lang/Object")) out = dup_text("Object");
+            else out = dup_text(c);
+            break;
+        }
+        default:
+            out = dup_text(ty.cls ? ty.cls : "java/lang/Object");
+            break;
     }
-    return dup_text(bin);
+    if (!out) ps->pos = save;
+    return out;
 }
 
 static int accept2(Parser *ps, const char *a, const char *b) {
@@ -294,7 +490,8 @@ static const Token *cur_tok(const Parser *ps) {
 
 static void fail_at(Parser *ps, int line, int col, const char *msg) {
     if (ps->failed) return;
-    fprintf(stderr, "%s:%d:%d: error: %s\n", ps->src_name, line, col, msg);
+    if (!ps->silent)
+        fprintf(stderr, "%s:%d:%d: error: %s\n", ps->src_name, line, col, msg);
     ps->failed = 1;
 }
 
@@ -308,14 +505,6 @@ static void expect(Parser *ps, const char *s) {
     char msg[96];
     snprintf(msg, sizeof(msg), "expected '%s'", s);
     fail(ps, msg);
-}
-
-static int find_tok(const Token *t, int n, const char *s, int from) {
-    for (int i = from; i < n; i++) {
-        if (t[i].kind == TK_LITERAL || t[i].kind == TK_EOF) continue;
-        if (strcmp(t[i].text, s) == 0) return i;
-    }
-    return -1;
 }
 
 static char *decode_quoted(const char *tok, char quote) {
@@ -380,7 +569,47 @@ static char *decode_quoted(const char *tok, char quote) {
 }
 
 static char *decode_string(const char *tok) {
+    if (!tok) return NULL;
+    if (strncmp(tok, "\"\"\"", 3) == 0) {
+        /* 文本块：去掉两侧 """、首行换行与各非空行公共缩进（P1 AST 仅保留内容）。 */
+        const char *p = tok + 3;
+        const char *end = tok + strlen(tok);
+        if (end - p >= 3 && end[-1] == '"' && end[-2] == '"' && end[-3] == '"') end -= 3;
+        if (p < end && (*p == '\r' || *p == '\n')) {
+            if (*p == '\r') p++;
+            if (p < end && *p == '\n') p++;
+        }
+        size_t len = (size_t)(end - p);
+        char *out = malloc(len + 1);
+        if (!out) return NULL;
+        memcpy(out, p, len);
+        out[len] = 0;
+        return out;
+    }
     return decode_quoted(tok, '"');
+}
+
+static int64_t parse_integer_literal(const char *buf, int is_long, int *ok) {
+    char clean[128];
+    size_t at = 0;
+    for (size_t i = 0; buf[i] && at + 1 < sizeof(clean); i++) {
+        if (buf[i] != '_') clean[at++] = buf[i];
+    }
+    clean[at] = 0;
+    if (at == 0) { *ok = 0; return 0; }
+    int base = 10;
+    const char *p = clean;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
+    else if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) { base = 2; p += 2; }
+    else if (p[0] == '0' && p[1]) { base = 8; p += 1; }
+    char *endp = NULL;
+    errno = 0;
+    unsigned long long uv = strtoull(p, &endp, base);
+    if (errno == ERANGE || endp == p || *endp != '\0') { *ok = 0; return 0; }
+    /* 0xffffffff 这类按 JLS 可表示成负 int / 位模式 */
+    if (!is_long && uv > 0xFFFFFFFFULL) { *ok = 0; return 0; }
+    *ok = 1;
+    return (int64_t)uv;
 }
 
 /* 解码字符字面量。Java char 是一个 UTF-16 代码单元；教学编译器暂不允许
@@ -496,6 +725,7 @@ static int arrow_at(const Parser *ps, int pos) {
 
 /* 前瞻：当前位置是否以 lambda 表达式开头。括号要配平，避免把 (a+b) 当形参表。 */
 static int lambda_ahead(const Parser *ps) {
+    if (ps->stop_at_arrow) return 0;
     if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
         arrow_at(ps, ps->pos + 1)) {
         return 1;
@@ -552,15 +782,25 @@ static AstExpr *parse_lambda(Parser *ps) {
         expect(ps, "(");
         while (!ps->failed && !cur_is(ps, ")")) {
             int save = ps->pos;
+            skip_annotations(ps);
+            while (cur_is(ps, "final")) {
+                ps->pos++;
+                skip_annotations(ps);
+            }
             AstTypeRef ty = ast_ty_builtin(AST_TY_VOID);
             int typed = 0;
             if (parse_type(ps, &ty)) {
-                if (ty.kind != AST_TY_VOID && ps->pos < ps->n &&
-                    ps->t[ps->pos].kind == TK_IDENT) {
+                if (accept_ellipsis(ps)) {
+                    ty = type_as_array1(ty);
+                    typed = ty.kind != AST_TY_VOID;
+                } else if (ty.kind != AST_TY_VOID && ps->pos < ps->n &&
+                           ps->t[ps->pos].kind == TK_IDENT) {
                     typed = 1;
                 } else {
                     ps->pos = save;
                 }
+            } else {
+                ps->pos = save;
             }
             if (!typed) {
                 if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
@@ -607,6 +847,8 @@ static AstExpr *parse_lambda(Parser *ps) {
         e->u.lambda.body_items = ret;
         e->u.lambda.body_count = 1;
     }
+    /* 目标类型转换 lambda：(Type) x -> ... 由 cast 外层包裹，这里不变 */
+    (void)start;
     return e;
 }
 
@@ -616,11 +858,90 @@ static AstExpr *parse_primary(Parser *ps) {
     const Token *t = cur_tok(ps);
     if (cur_is(ps, "new")) {
         ps->pos++;
-        /* new Foo(args)：本编译单元里的类或点分全限定名；new int|String[n]：数组 */
-        if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
-            (tok_is(ps, ps->pos + 1, "(") || qualified_call_ahead(ps))) {
-            char *cls_name = parse_qualified_name(ps);
-            if (!cls_name) { fail(ps, "out of memory"); return NULL; }
+        skip_annotations(ps);
+        /* Java 允许构造器显式类型实参：new <T> Foo(...) */
+        if (cur_is(ps, "<")) skip_angle_tokens(ps);
+        AstTypeRef base = ast_ty_builtin(AST_TY_VOID);
+        char *cls_name = NULL;
+        if (accept(ps, "int")) base = ast_ty_builtin(AST_TY_INT);
+        else if (accept(ps, "long")) base = ast_ty_builtin(AST_TY_LONG);
+        else if (accept(ps, "float")) base = ast_ty_builtin(AST_TY_FLOAT);
+        else if (accept(ps, "double")) base = ast_ty_builtin(AST_TY_DOUBLE);
+        else if (accept(ps, "byte")) base = ast_ty_builtin(AST_TY_BYTE);
+        else if (accept(ps, "char")) base = ast_ty_builtin(AST_TY_CHAR);
+        else if (accept(ps, "short")) base = ast_ty_builtin(AST_TY_SHORT);
+        else if (accept(ps, "boolean")) base = ast_ty_builtin(AST_TY_BOOL);
+        else if (cur_is(ps, "String")) {
+            cls_name = dup_text("String");
+            base = ast_ty_builtin(AST_TY_STRING);
+            ps->pos++;
+        } else if (cur_is(ps, "Object")) {
+            cls_name = dup_text("Object");
+            base = ast_ty_object("java/lang/Object");
+            ps->pos++;
+        } else {
+            cls_name = parse_type_name_raw(ps);
+            if (!cls_name) {
+                fail(ps, "array element type must be int, long, float, double, byte, char, short, String, Object, or a class");
+                return NULL;
+            }
+            base = ast_ty_object(cls_name);
+        }
+        if (cur_is(ps, "[")) {
+            AstExpr *sizes[3] = {NULL, NULL, NULL};
+            int dims = 0;
+            int saw_empty = 0;
+            while (cur_is(ps, "[")) {
+                ps->pos++;
+                skip_annotations(ps);
+                if (accept(ps, "]")) {
+                    saw_empty = 1;
+                    dims++;
+                    if (dims > 3) {
+                        fail(ps, "4D array creation not supported");
+                        return NULL;
+                    }
+                    continue;
+                }
+                if (saw_empty) {
+                    fail(ps, "cannot specify array dimension after empty dimension");
+                    return NULL;
+                }
+                AstExpr *sz = parse_expr(ps);
+                if (ps->failed) return NULL;
+                if (!accept(ps, "]")) {
+                    fail(ps, "expected ']' after array size");
+                    return NULL;
+                }
+                if (dims < 3) sizes[dims] = sz;
+                dims++;
+                if (dims > 3) {
+                    fail(ps, "4D array creation not supported");
+                    return NULL;
+                }
+            }
+            AstExpr *init = NULL;
+            skip_annotations(ps);
+            if (cur_is(ps, "{")) {
+                init = parse_array_init(ps);
+                if (ps->failed) return NULL;
+            } else if (saw_empty && sizes[0] == NULL) {
+                /* new int[] {} 可省略尺寸；new int[2][] / new int[2][][] 合法锯齿数组 */
+                fail(ps, "array dimension missing");
+                return NULL;
+            }
+            AstExpr *e = new_node(AST_EX_NEW_ARRAY);
+            if (!e) { fail(ps, "out of memory"); return NULL; }
+            mark_pos(e, t);
+            e->u.new_array.elem_type = base;
+            e->u.new_array.size = sizes[0];
+            e->u.new_array.size2 = sizes[1];
+            e->u.new_array.size3 = sizes[2];
+            e->u.new_array.init = init;
+            e->u.new_array.dims = dims;
+            return e;
+        }
+        if (cls_name && cur_is(ps, "(")) {
             AstExpr *e = new_node(AST_EX_NEW_OBJECT);
             if (!e) { free(cls_name); fail(ps, "out of memory"); return NULL; }
             mark_pos(e, t);
@@ -630,84 +951,19 @@ static AstExpr *parse_primary(Parser *ps) {
                                &e->u.new_object.arg_count) != 0) {
                 return NULL;
             }
+            skip_annotations(ps);
+            if (cur_is(ps, "{")) {
+                e->u.new_object.is_anonymous = 1;
+                parse_anonymous_body(ps, cls_name);
+                if (ps->failed) return NULL;
+            }
             return e;
         }
-        AstTypeRef elem = ast_ty_builtin(AST_TY_VOID);
-        if (accept(ps, "int")) elem = ast_ty_builtin(AST_TY_INT);
-        else if (accept(ps, "long")) elem = ast_ty_builtin(AST_TY_LONG);
-        else if (accept(ps, "float")) elem = ast_ty_builtin(AST_TY_FLOAT);
-        else if (accept(ps, "double")) elem = ast_ty_builtin(AST_TY_DOUBLE);
-        else if (accept(ps, "byte")) elem = ast_ty_builtin(AST_TY_BYTE);
-        else if (accept(ps, "char")) elem = ast_ty_builtin(AST_TY_CHAR);
-        else if (accept(ps, "short")) elem = ast_ty_builtin(AST_TY_SHORT);
-        else if (accept(ps, "String")) elem = ast_ty_builtin(AST_TY_STRING);
-        else if (accept(ps, "Object")) elem = ast_ty_object("java/lang/Object");
-        else if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
-            const AstClass *cl = ast_find_class(ps->p, ps->t[ps->pos].text);
-            if (cl) {
-                elem = ast_ty_object(cl->name);
-                ps->pos++;
-            } else {
-                fail(ps, "array element type must be a known type");
-                return NULL;
-            }
-        } else {
-            fail(ps, "array element type must be int, long, float, double, byte, char, short, String, Object, or a class");
-            return NULL;
-        }
-        if (!accept(ps, "[")) {
-            fail(ps, "expected '[' in array creation");
-            return NULL;
-        }
-        AstExpr *size = parse_expr(ps);
-        if (ps->failed) return NULL;
-        if (!accept(ps, "]")) {
-            fail(ps, "expected ']' after array size");
-            return NULL;
-        }
-        AstExpr *size2 = NULL;
-        AstExpr *size3 = NULL;
-        int dims = 1;
-        if (accept(ps, "[")) {
-            dims = 2;
-            if (!accept(ps, "]")) {
-                size2 = parse_expr(ps);
-                if (ps->failed) return NULL;
-                if (!accept(ps, "]")) {
-                    fail(ps, "expected ']' after array size");
-                    return NULL;
-                }
-            }
-            if (accept(ps, "[")) {
-                dims = 3;
-                if (!accept(ps, "]")) {
-                    if (!size2) {
-                        fail(ps, "cannot specify array dimension after empty dimension");
-                        return NULL;
-                    }
-                    size3 = parse_expr(ps);
-                    if (ps->failed) return NULL;
-                    if (!accept(ps, "]")) {
-                        fail(ps, "expected ']' after array size");
-                        return NULL;
-                    }
-                }
-                if (accept(ps, "[")) {
-                    fail(ps, "4D array creation not supported");
-                    return NULL;
-                }
-            }
-        }
-        AstExpr *e = new_node(AST_EX_NEW_ARRAY);
-        if (!e) { fail(ps, "out of memory"); return NULL; }
-        mark_pos(e, t);
-        e->u.new_array.elem_type = elem;
-        e->u.new_array.size = size;
-        e->u.new_array.size2 = size2;
-        e->u.new_array.size3 = size3;
-        e->u.new_array.dims = dims;
-        return e;
+        if (cls_name) free(cls_name);
+        fail(ps, "expected '(' or '[' in creation expression");
+        return NULL;
     }
+    if (cur_is(ps, "switch")) return parse_switch_expr(ps);
     if (cur_is(ps, "null")) {
         AstExpr *e = new_node(AST_EX_NULL);
         if (!e) { fail(ps, "out of memory"); return NULL; }
@@ -744,7 +1000,25 @@ static AstExpr *parse_primary(Parser *ps) {
         int is_long = 0;
         int is_float = 0;
         int is_double = 0;
-        if (len > 0 && (text[len - 1] == 'f' || text[len - 1] == 'F')) {
+        int hexish = len > 1 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+        int binish = len > 1 && text[0] == '0' && (text[1] == 'b' || text[1] == 'B');
+        int hex_float = 0;
+        if (hexish) {
+            for (size_t i = 0; i < len; i++) {
+                if (text[i] == 'p' || text[i] == 'P') { hex_float = 1; break; }
+            }
+        }
+        if (hexish && !hex_float) {
+            if (len > 0 && (text[len - 1] == 'L' || text[len - 1] == 'l')) {
+                is_long = 1;
+                len--;
+            }
+        } else if (binish) {
+            if (len > 0 && (text[len - 1] == 'L' || text[len - 1] == 'l')) {
+                is_long = 1;
+                len--;
+            }
+        } else if (len > 0 && (text[len - 1] == 'f' || text[len - 1] == 'F')) {
             is_float = 1;
             len--;
         } else if (len > 0 && (text[len - 1] == 'd' || text[len - 1] == 'D')) {
@@ -755,20 +1029,24 @@ static AstExpr *parse_primary(Parser *ps) {
             len--;
         } else {
             for (size_t i = 0; i < len; i++) {
-                if (text[i] == '.' || text[i] == 'e' || text[i] == 'E') {
+                if (text[i] == '.' || text[i] == 'e' || text[i] == 'E' ||
+                    text[i] == 'p' || text[i] == 'P') {
                     is_double = 1;
                     break;
                 }
             }
         }
-        if (len == 0 || len >= 64) {
+        if (len == 0 || len >= 120) {
             fail(ps, (is_float || is_double) ? "invalid floating literal"
                                              : "invalid integer literal");
             return NULL;
         }
-        char buf[64];
-        memcpy(buf, text, len);
-        buf[len] = 0;
+        char buf[128];
+        size_t bat = 0;
+        for (size_t i = 0; i < len && bat + 1 < sizeof(buf); i++) {
+            if (text[i] != '_') buf[bat++] = text[i];
+        }
+        buf[bat] = 0;
         if (is_float) {
             char *endp = NULL;
             float fv = strtof(buf, &endp);
@@ -797,10 +1075,9 @@ static AstExpr *parse_primary(Parser *ps) {
             ps->pos++;
             return e;
         }
-        char *endp = NULL;
-        errno = 0;
-        long long v = strtoll(buf, &endp, 10);
-        if (errno == ERANGE || endp == buf || *endp != '\0') {
+        int ok = 0;
+        int64_t v = parse_integer_literal(buf, is_long, &ok);
+        if (!ok) {
             fail(ps, "invalid integer literal");
             return NULL;
         }
@@ -808,18 +1085,19 @@ static AstExpr *parse_primary(Parser *ps) {
             AstExpr *e = new_node(AST_EX_LONG);
             if (!e) { fail(ps, "out of memory"); return NULL; }
             mark_pos(e, &ps->t[ps->pos]);
-            e->u.long_value = (int64_t)v;
+            e->u.long_value = v;
             ps->pos++;
             return e;
         }
-        if (v < (long long)INT32_MIN || v > (long long)INT32_MAX) {
+        if (v < (long long)INT32_MIN || v > (long long)UINT32_MAX) {
             fail(ps, "integer literal too large for int; use L suffix for long");
             return NULL;
         }
         AstExpr *e = new_node(AST_EX_INT);
         if (!e) { fail(ps, "out of memory"); return NULL; }
         mark_pos(e, &ps->t[ps->pos]);
-        e->u.int_value = (int32_t)v;
+        if (v > INT32_MAX) e->u.int_value = (int32_t)(uint32_t)v;
+        else e->u.int_value = (int32_t)v;
         ps->pos++;
         return e;
     }
@@ -831,10 +1109,10 @@ static AstExpr *parse_primary(Parser *ps) {
         ps->pos++;
         return e;
     }
+    if (cur_is(ps, "{")) return parse_array_init(ps);
     if (cur_is(ps, "super")) {
-        /* super.m()/super.f 的接收者：以父类类型看待的 this。
-           构造器调用 super(...) 在语句层单独处理，不会走到这里。 */
-        if (!tok_is(ps, ps->pos + 1, ".")) {
+        /* super.m()/super.f 的接收者：以父类类型看待的 this；也支持 super::m。 */
+        if (!tok_is(ps, ps->pos + 1, ".") && !tok_is(ps, ps->pos + 1, ":")) {
             fail(ps, "super must be followed by '.'");
             return NULL;
         }
@@ -877,11 +1155,85 @@ static AstExpr *parse_primary(Parser *ps) {
     return NULL;
 }
 
+static int expr_dotted_name(AstExpr *e, char **out) {
+    if (!e) return 0;
+    if (e->kind == AST_EX_NAME && e->u.name.name) {
+        *out = dup_text(e->u.name.name);
+        return *out != NULL;
+    }
+    if (e->kind == AST_EX_FIELD && e->u.field.name) {
+        char *base = NULL;
+        if (!expr_dotted_name(e->u.field.object, &base)) return 0;
+        size_t need = strlen(base) + strlen(e->u.field.name) + 2;
+        char *buf = malloc(need);
+        if (!buf) { free(base); return 0; }
+        snprintf(buf, need, "%s.%s", base, e->u.field.name);
+        free(base);
+        *out = buf;
+        return 1;
+    }
+    return 0;
+}
+
 /* 后缀：a[i] 取元素、a.length 取长度，可叠加（a[i] 的结果不能再取下标，
    类型检查留给 codegen） */
-static AstExpr *parse_postfix(Parser *ps) {
-    AstExpr *e = parse_primary(ps);
+/* 泛型类型上的方法引用/数组构造器引用：
+   Type<X>::m / Type<X>::new / Type<?>[]::new / Type<?>[][]::new */
+static AstExpr *parse_postfix_generic_member_ref(Parser *ps, AstExpr *e) {
+    if (!cur_is(ps, "<")) return NULL;
+    int save = ps->pos;
+    if (!skip_angle_tokens(ps)) { ps->pos = save; return NULL; }
+    int dims = 0;
+    while (cur_is(ps, "[") && tok_is(ps, ps->pos + 1, "]")) {
+        ps->pos += 2;
+        dims++;
+    }
+    if (!(cur_is(ps, ":") && tok_is(ps, ps->pos + 1, ":"))) {
+        ps->pos = save;
+        return NULL;
+    }
+    char *tname = NULL;
+    if (!expr_dotted_name(e, &tname)) {
+        ps->pos = save;
+        return NULL;
+    }
+    ps->pos += 2; /* :: */
+    if (cur_is(ps, "<")) skip_angle_tokens(ps);
+    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+        free(tname);
+        fail(ps, "expected method name after '::'");
+        return NULL;
+    }
+    char *full = tname;
+    if (dims > 0) {
+        size_t len = strlen(tname) + (size_t)dims * 2 + 1;
+        full = malloc(len);
+        if (!full) { free(tname); fail(ps, "out of memory"); return NULL; }
+        strcpy(full, tname);
+        for (int d = 0; d < dims; d++) strcat(full, "[]");
+        free(tname);
+    }
+    AstExpr *n = new_node(AST_EX_METHOD_REF);
+    if (!n) { free(full); fail(ps, "out of memory"); return NULL; }
+    n->line = e->line;
+    n->col = e->col;
+    n->u.method_ref.is_type = 1;
+    n->u.method_ref.type_name = full;
+    n->u.method_ref.name = dup_text(ps->t[ps->pos].text);
+    if (!n->u.method_ref.name) { fail(ps, "out of memory"); return NULL; }
+    n->u.method_ref.is_ctor = !strcmp(n->u.method_ref.name, "new");
+    ps->pos++;
+    return n;
+}
+
+static AstExpr *parse_postfix_from(Parser *ps, AstExpr *e) {
     while (!ps->failed && e) {
+        /* 泛型类型上的方法引用：Type<X>::m / Type<X>::new / Type<?>[]::new */
+        if (cur_is(ps, "<")) {
+            AstExpr *ref = parse_postfix_generic_member_ref(ps, e);
+            if (ps->failed) return NULL;
+            if (ref) { e = ref; continue; }
+        }
         if (incdec_pair_at(ps, ps->pos, '+') ||
             incdec_pair_at(ps, ps->pos, '-')) {
             const Token *op_tok = cur_tok(ps);
@@ -938,7 +1290,30 @@ static AstExpr *parse_postfix(Parser *ps) {
                     return NULL;
                 }
             }
-            if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "class") &&
+            if (cur_is(ps, ":") && tok_is(ps, ps->pos + 1, ":")) {
+                /* 数组构造器方法引用：Type[]::new */
+                ps->pos += 2;
+                if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+                    fail(ps, "expected method name after '::'");
+                    return NULL;
+                }
+                size_t len = strlen(e->u.name.name) + (size_t)dims * 2 + 1;
+                char *buf = malloc(len);
+                if (!buf) { fail(ps, "out of memory"); return NULL; }
+                strcpy(buf, e->u.name.name);
+                for (int d = 0; d < dims; d++) strcat(buf, "[]");
+                AstExpr *n = new_node(AST_EX_METHOD_REF);
+                if (!n) { free(buf); fail(ps, "out of memory"); return NULL; }
+                n->line = e->line;
+                n->col = e->col;
+                n->u.method_ref.is_type = 1;
+                n->u.method_ref.type_name = buf;
+                n->u.method_ref.name = dup_text(ps->t[ps->pos].text);
+                if (!n->u.method_ref.name) { fail(ps, "out of memory"); return NULL; }
+                n->u.method_ref.is_ctor = !strcmp(n->u.method_ref.name, "new");
+                ps->pos++;
+                e = n;
+            } else if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "class") &&
                 !tok_is(ps, ps->pos + 2, "(")) {
                 const Token *dot = &ps->t[ps->pos];
                 ps->pos += 2;
@@ -1018,6 +1393,54 @@ static AstExpr *parse_postfix(Parser *ps) {
             if (!n->u.iface_super) { fail(ps, "out of memory"); return NULL; }
             ps->pos += 2;                  /* '.' 'super' */
             e = n;
+        } else if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "<")) {
+            /* 显式类型实参调用：obj.<T>m(...) / Type.<T>m(...) */
+            int save = ps->pos;
+            ps->pos += 2; /* '.' '<' */
+            ps->pos--;    /* 让 skip_angle_tokens 从 '<' 开始 */
+            if (skip_angle_tokens(ps) && ps->pos < ps->n &&
+                ps->t[ps->pos].kind == TK_IDENT &&
+                tok_is(ps, ps->pos + 1, "(")) {
+                const char *mname = ps->t[ps->pos].text;
+                const Token *id = &ps->t[ps->pos];
+                ps->pos++;
+                AstExpr *n = new_node(AST_EX_CALL);
+                if (!n) { fail(ps, "out of memory"); return NULL; }
+                mark_pos(n, id);
+                n->u.call.receiver = e;
+                n->u.call.owner = NULL;
+                n->u.call.name = dup_text(mname);
+                if (!n->u.call.name) { fail(ps, "out of memory"); return NULL; }
+                if (parse_arg_list(ps, &n->u.call.args, &n->u.call.arg_count) != 0)
+                    return NULL;
+                e = n;
+            } else {
+                ps->pos = save;
+                fail(ps, "expected method call after explicit type arguments");
+                return NULL;
+            }
+        } else if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "new")) {
+            /* 限定内部类创建：outer.new Inner(args) */
+            ps->pos += 2;
+            skip_annotations(ps);
+            char *inner = parse_type_name_raw(ps);
+            if (!inner) { fail(ps, "expected class name after '.new'"); return NULL; }
+            AstExpr *n = new_node(AST_EX_NEW_OBJECT);
+            if (!n) { free(inner); fail(ps, "out of memory"); return NULL; }
+            mark_pos(n, &ps->t[ps->pos - 1]);
+            n->u.new_object.cls = inner;
+            n->u.new_object.qualifier = e;
+            n->ty = ast_ty_object(inner);
+            if (parse_arg_list(ps, &n->u.new_object.args,
+                               &n->u.new_object.arg_count) != 0)
+                return NULL;
+            skip_annotations(ps);
+            if (cur_is(ps, "{")) {
+                n->u.new_object.is_anonymous = 1;
+                parse_anonymous_body(ps, inner);
+                if (ps->failed) return NULL;
+            }
+            e = n;
         } else if (cur_is(ps, ".") &&
                    ps->pos + 1 < ps->n && ps->t[ps->pos + 1].kind == TK_IDENT &&
                    tok_is(ps, ps->pos + 2, "(")) {
@@ -1038,21 +1461,18 @@ static AstExpr *parse_postfix(Parser *ps) {
             e = n;
         } else if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "class") &&
                    !tok_is(ps, ps->pos + 2, "(")) {
-            /* Type.class / int.class / void.class */
-            if (e->kind != AST_EX_NAME || !e->u.name.name) {
+            /* Type.class / Map.Entry.class / int.class / void.class */
+            char *q = NULL;
+            if (!expr_dotted_name(e, &q)) {
                 fail(ps, "class literal requires a type name");
                 return NULL;
             }
             const Token *dot = &ps->t[ps->pos];
             ps->pos += 2;
             AstExpr *n = new_node(AST_EX_CLASS_LIT);
-            if (!n) { fail(ps, "out of memory"); return NULL; }
+            if (!n) { free(q); fail(ps, "out of memory"); return NULL; }
             mark_pos(n, dot);
-            n->u.class_lit.binary_name = dup_text(e->u.name.name);
-            if (!n->u.class_lit.binary_name) {
-                fail(ps, "out of memory");
-                return NULL;
-            }
+            n->u.class_lit.binary_name = q;
             n->ty = ast_ty_object("java/lang/Class");
             e = n;
         } else if (cur_is(ps, ".") &&
@@ -1073,6 +1493,10 @@ static AstExpr *parse_postfix(Parser *ps) {
         }
     }
     return e;
+}
+
+static AstExpr *parse_postfix(Parser *ps) {
+    return parse_postfix_from(ps, parse_primary(ps));
 }
 
 static AstExpr *parse_unary(Parser *ps) {
@@ -1171,7 +1595,9 @@ static AstExpr *parse_unary(Parser *ps) {
         AstExpr *e = parse_expr(ps);
         if (ps->failed) return NULL;
         expect(ps, ")");
-        return e;
+        if (ps->failed) return NULL;
+        /* (expr).field / ((Type) x).m() / (expr)[i]：括号表达式后继续走后缀链 */
+        return parse_postfix_from(ps, e);
     }
     return parse_postfix(ps);
 }
@@ -1195,6 +1621,7 @@ static AstExpr *parse_mul(Parser *ps) {
 static AstExpr *parse_add(Parser *ps) {
     AstExpr *e = parse_mul(ps);
     while (!ps->failed) {
+        if (ps->stop_at_arrow && arrow_at(ps, ps->pos)) break;
         AstBinOp op;
         if (accept(ps, "+")) op = AST_OP_ADD;
         else if (accept(ps, "-")) op = AST_OP_SUB;
@@ -1229,6 +1656,8 @@ static AstExpr *parse_cmp(Parser *ps) {
         if (cur_is(ps, "instanceof")) {
             const Token *kw = cur_tok(ps);
             ps->pos++;
+            skip_annotations(ps);
+            if (cur_is(ps, "final")) ps->pos++;
             char *tname = try_parse_typeop_type(ps);
             if (!tname) {
                 fail(ps, "expected type after instanceof");
@@ -1243,6 +1672,13 @@ static AstExpr *parse_cmp(Parser *ps) {
             mark_pos(n, kw);
             n->u.typeop.operand = e;
             n->u.typeop.type_name = tname;
+            /* Java 16+ 模式绑定：obj instanceof Type var */
+            if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+                !tok_is(ps, ps->pos, "instanceof")) {
+                n->u.typeop.pattern_name = dup_text(ps->t[ps->pos].text);
+                if (!n->u.typeop.pattern_name) { fail(ps, "out of memory"); return NULL; }
+                ps->pos++;
+            }
             e = n;
             continue;
         }
@@ -1383,8 +1819,67 @@ static AstExpr *parse_conditional(Parser *ps) {
     return e;
 }
 
+/* 赋值表达式（JLS 15.26）：支持 = 与 +=/-=/.../>>>=，右结合。
+   语句层的赋值语句仍由 parse_stmt 的专门分支处理；这里补上
+   while ((line = r.readLine()) != null)、lambda 体、实参等内嵌赋值。 */
+static AstExpr *parse_assignment(Parser *ps) {
+    AstExpr *lhs = parse_conditional(ps);
+    if (!lhs || ps->failed) return lhs;
+    const Token *op_tok = cur_tok(ps);
+    int compound = 0;
+    AstBinOp op = AST_OP_ADD;
+    if (accept(ps, "=")) {
+        compound = 0;
+    } else {
+        int eq_pos = -1;
+        if (!compound_op_at(ps, ps->pos, &op, &eq_pos)) return lhs;
+        ps->pos = eq_pos + 1;
+        compound = 1;
+    }
+    AstExpr *rhs = parse_assignment(ps);
+    if (!rhs) return NULL;
+    AstExpr *e = new_node(AST_EX_ASSIGN);
+    if (!e) { fail(ps, "out of memory"); return NULL; }
+    mark_pos(e, op_tok);
+    e->u.assign.lhs = lhs;
+    e->u.assign.rhs = rhs;
+    e->u.assign.compound = compound;
+    e->u.assign.op = op;
+    return e;
+}
+
 static AstExpr *parse_expr(Parser *ps) {
-    return parse_conditional(ps);
+    return parse_assignment(ps);
+}
+
+/* 数组初始化式：{ expr, { ... }, ... }（允许尾随逗号） */
+static AstExpr *parse_array_init(Parser *ps) {
+    const Token *t = cur_tok(ps);
+    if (!accept(ps, "{")) {
+        fail(ps, "expected '{' in array initializer");
+        return NULL;
+    }
+    AstExpr *e = new_node(AST_EX_ARRAY_INIT);
+    if (!e) { fail(ps, "out of memory"); return NULL; }
+    mark_pos(e, t);
+    int cap = 0;
+    while (!ps->failed && ps->pos < ps->n && !cur_is(ps, "}")) {
+        AstExpr *item = NULL;
+        if (cur_is(ps, "{")) item = parse_array_init(ps);
+        else item = parse_expr(ps);
+        if (ps->failed || !item) return NULL;
+        if (e->u.array_init.count >= cap) {
+            cap = cap ? cap * 2 : 4;
+            AstExpr **tmp = realloc(e->u.array_init.items,
+                                    (size_t)cap * sizeof(AstExpr *));
+            if (!tmp) { fail(ps, "out of memory"); return NULL; }
+            e->u.array_init.items = tmp;
+        }
+        e->u.array_init.items[e->u.array_init.count++] = item;
+        if (!accept(ps, ",")) break;
+    }
+    expect(ps, "}");
+    return ps->failed ? NULL : e;
 }
 
 /* System.out/err.print/println(...)：csgc 的语法糖，产出的字节码是标准的
@@ -1400,17 +1895,145 @@ static int at_println(Parser *ps) {
 /* pos 处是否是局部变量声明的类型开头（基本类型 / 已知引用类型）。
    与 parse_stmt 里的声明判定同一套规则，供可选的 final 前缀预读。 */
 static int local_type_ahead(Parser *ps, int pos) {
-    if (tok_is(ps, pos, "int") || tok_is(ps, pos, "long") ||
-        tok_is(ps, pos, "float") || tok_is(ps, pos, "double") ||
-        tok_is(ps, pos, "boolean") || tok_is(ps, pos, "String") ||
-        tok_is(ps, pos, "Object") || tok_is(ps, pos, "byte") ||
-        tok_is(ps, pos, "char") || tok_is(ps, pos, "short"))
-        return 1;
-    if (pos + 1 < ps->n && ps->t[pos].kind == TK_IDENT &&
-        (ps->t[pos + 1].kind == TK_IDENT ||
-         (tok_is(ps, pos + 1, "[") && ast_find_class(ps->p, ps->t[pos].text))))
-        return 1;
-    return 0;
+    if (pos >= ps->n || ps->t[pos].kind != TK_IDENT) return 0;
+    const char *w = ps->t[pos].text;
+    if (!strcmp(w, "class") || !strcmp(w, "interface") || !strcmp(w, "enum") ||
+        !strcmp(w, "record") || !strcmp(w, "return") || !strcmp(w, "throw") ||
+        !strcmp(w, "yield") || !strcmp(w, "new") || !strcmp(w, "if") ||
+        !strcmp(w, "for") || !strcmp(w, "while") || !strcmp(w, "switch") ||
+        !strcmp(w, "try") || !strcmp(w, "catch") || !strcmp(w, "finally") ||
+        !strcmp(w, "break") || !strcmp(w, "continue") || !strcmp(w, "assert") ||
+        !strcmp(w, "this") || !strcmp(w, "super") || !strcmp(w, "do") ||
+        !strcmp(w, "else") || !strcmp(w, "synchronized") || !strcmp(w, "case") ||
+        !strcmp(w, "default"))
+        return 0;
+    /* 用解析器副本做无副作用预读：类型 + 变量名（后随 '=' / ';' / ',' 等） */
+    Parser look = *ps;
+    look.pos = pos;
+    look.silent = 1;
+    AstTypeRef ty;
+    if (!parse_type(&look, &ty)) return 0;
+    if (ty.kind == AST_TY_VOID && look.pos >= look.n) return 0;
+    if (look.pos >= look.n || look.t[look.pos].kind != TK_IDENT) return 0;
+    /* outer.new Inner2()：外层限定创建不是局部变量声明（变量名后不会紧跟 '('） */
+    if (tok_is(&look, look.pos + 1, "(")) return 0;
+    const char *v = look.t[look.pos].text;
+    if (!strcmp(v, "extends") || !strcmp(v, "implements") || !strcmp(v, "permits"))
+        return 0;
+    return 1;
+}
+
+/* 局部变量声明语句：支持注解/final、泛型/var、可选初始化、多声明符与 C 风格数组 */
+static void parse_local_decl_stmt(Parser *ps, AstStmt *out, int is_final) {
+    AstTypeRef base;
+    if (!parse_type(ps, &base)) {
+        fail(ps, "expected variable type");
+        return;
+    }
+    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+        fail(ps, "expected variable name");
+        return;
+    }
+    AstStmt *decls = NULL;
+    int dcount = 0;
+    int dcap = 0;
+    for (;;) {
+        const Token *nt = cur_tok(ps);
+        const char *vname = nt->text;
+        ps->pos++;
+        AstTypeRef vty = base;
+        int post_dims = 0;
+        while (cur_is(ps, "[")) {
+            int save = ps->pos;
+            ps->pos++;
+            skip_annotations(ps);
+            if (!accept(ps, "]")) { ps->pos = save; break; }
+            post_dims++;
+        }
+        if (post_dims > 0) vty = type_with_dims(base, post_dims);
+        AstExpr *init = NULL;
+        if (accept(ps, "=")) {
+            if (cur_is(ps, "{")) init = parse_array_init(ps);
+            else init = parse_expr(ps);
+            if (ps->failed || !init) return;
+        }
+        if (dcount >= dcap) {
+            dcap = dcap ? dcap * 2 : 2;
+            AstStmt *tmp = realloc(decls, (size_t)dcap * sizeof(AstStmt));
+            if (!tmp) { free(decls); fail(ps, "out of memory"); return; }
+            decls = tmp;
+        }
+        AstStmt *d = &decls[dcount++];
+        memset(d, 0, sizeof(*d));
+        d->kind = AST_ST_DECL;
+        d->line = nt->line;
+        d->col = nt->col;
+        d->type = vty;
+        d->is_final = is_final;
+        d->name = dup_text(vname);
+        d->expr = init;
+        if (!d->name) { fail(ps, "out of memory"); return; }
+        if (!accept(ps, ",")) break;
+        if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+            fail(ps, "expected variable name");
+            return;
+        }
+    }
+    if (dcount == 1) {
+        *out = decls[0];
+        free(decls);
+    } else {
+        out->kind = AST_ST_BLOCK;
+        out->line = decls[0].line;
+        out->col = decls[0].col;
+        out->then_block.items = decls;
+        out->then_block.count = dcount;
+    }
+    if (!ps->in_for_header && !accept(ps, ";")) {
+        fail(ps, "expected ';' after declaration");
+    }
+}
+
+/* 局部类型声明：class/interface/enum/record/@interface */
+static void parse_local_type_decl(Parser *ps, AstStmt *out, int kind) {
+    const Token *kw = cur_tok(ps);
+    ps->pos++;
+    if (kind == DECL_ANNOTATION) {
+        if (!cur_is(ps, "interface")) {
+            fail(ps, "expected 'interface' after '@'");
+            return;
+        }
+        ps->pos++;
+    }
+    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+        fail(ps, "expected type name");
+        return;
+    }
+    const Token *id = &ps->t[ps->pos];
+    char *name = dup_text(id->text);
+    ps->pos++;
+    if (!name) { fail(ps, "out of memory"); return; }
+    AstClass *outer = ps->current_class;
+    AstClass *child = add_nested_class(ps, name, id->line, id->col);
+    if (!child) { free(name); fail(ps, "out of memory"); return; }
+    child->is_local = 1;
+    if (!parse_type_header(ps, child, kind, name, id->line, id->col)) {
+        free(name);
+        return;
+    }
+    free(name);
+    ps->pos++; /* '{' */
+    ps->current_class = child;
+    if (kind == DECL_ENUM) parse_enum_body(ps, child);
+    else parse_class_body(ps, child);
+    if (!ps->failed) expect(ps, "}");
+    ps->current_class = outer;
+    out->kind = AST_ST_LOCAL_CLASS;
+    out->line = kw->line;
+    out->col = kw->col;
+    out->local_class_name = dup_text(child->name);
+    out->local_class_kind = kind;
+    if (!out->local_class_name) fail(ps, "out of memory");
 }
 
 /* 单语句体：if/while/for/do 的控制体既可以是块，也可以是单条语句或空语句。
@@ -1481,6 +2104,67 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         return;
     }
 
+    /* 带注解的局部变量/局部类型声明 */
+    if (cur_is(ps, "@") || cur_is(ps, "final")) {
+        int save = ps->pos;
+        if (cur_is(ps, "@") && !(tok_is(ps, ps->pos + 1, "interface"))) {
+            skip_annotations_text(ps);
+        }
+        int ann_final = 0;
+        while (cur_is(ps, "final") || cur_is(ps, "abstract") ||
+               cur_is(ps, "strictfp")) {
+            if (cur_is(ps, "final")) ann_final = 1;
+            ps->pos++;
+        }
+        if (cur_is(ps, "@") && tok_is(ps, ps->pos + 1, "interface")) {
+            parse_local_type_decl(ps, out, DECL_ANNOTATION);
+            return;
+        }
+        if (cur_is(ps, "class")) { parse_local_type_decl(ps, out, DECL_CLASS); return; }
+        if (cur_is(ps, "interface")) { parse_local_type_decl(ps, out, DECL_INTERFACE); return; }
+        if (cur_is(ps, "enum")) { parse_local_type_decl(ps, out, DECL_ENUM); return; }
+        if (cur_is(ps, "record") && ps->pos + 1 < ps->n &&
+        ps->t[ps->pos + 1].kind == TK_IDENT)
+        { parse_local_type_decl(ps, out, DECL_RECORD); return; }
+        if (local_type_ahead(ps, ps->pos)) {
+            parse_local_decl_stmt(ps, out, ann_final);
+            return;
+        }
+        if (ps->pos != save) {
+            ps->pos = save;
+            if (cur_is(ps, "final")) {
+                /* 普通表达式从不以 final 开头；保持旧错误定位 */
+            }
+        }
+    }
+    if (cur_is(ps, "@") && tok_is(ps, ps->pos + 1, "interface")) {
+        parse_local_type_decl(ps, out, DECL_ANNOTATION);
+        return;
+    }
+    if (cur_is(ps, "class")) { parse_local_type_decl(ps, out, DECL_CLASS); return; }
+    if (cur_is(ps, "interface")) { parse_local_type_decl(ps, out, DECL_INTERFACE); return; }
+    if (cur_is(ps, "enum")) { parse_local_type_decl(ps, out, DECL_ENUM); return; }
+    if (cur_is(ps, "record") && ps->pos + 1 < ps->n &&
+        ps->t[ps->pos + 1].kind == TK_IDENT)
+        { parse_local_type_decl(ps, out, DECL_RECORD); return; }
+
+    /* yield expr;（switch 表达式 arm 中的产出语句） */
+    if (cur_is(ps, "yield") && !tok_is(ps, ps->pos + 1, "=") &&
+        !tok_is(ps, ps->pos + 1, ".") && !tok_is(ps, ps->pos + 1, "(") &&
+        !tok_is(ps, ps->pos + 1, "[") && !tok_is(ps, ps->pos + 1, ";") &&
+        !tok_is(ps, ps->pos + 1, "++") && !tok_is(ps, ps->pos + 1, "--")) {
+        ps->pos++;
+        AstExpr *e = parse_expr(ps);
+        if (ps->failed) return;
+        if (!ps->in_for_header && !accept(ps, ";")) {
+            fail(ps, "expected ';' after yield");
+            return;
+        }
+        out->kind = AST_ST_YIELD;
+        out->expr = e;
+        return;
+    }
+
     if (at_println(ps)) {
         int is_err = tok_is(ps, ps->pos + 2, "err");
         int no_nl = tok_is(ps, ps->pos + 4, "print");
@@ -1511,10 +2195,15 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
 
     if (cur_is(ps, "return")) {
         ps->pos++;
+        out->kind = AST_ST_RETURN;
+        if (accept(ps, ";")) {
+            out->expr = NULL;
+            return;
+        }
+        if (!ps->in_for_header) { /* 常规方法体 */ }
         AstExpr *e = parse_expr(ps);
         if (ps->failed) return;
-        accept(ps, ";");
-        out->kind = AST_ST_RETURN;
+        if (!ps->in_for_header) accept(ps, ";");
         out->expr = e;
         return;
     }
@@ -1587,14 +2276,18 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
                 const Token *rt = cur_tok(ps);
                 r.line = rt->line;
                 r.col = rt->col;
+                skip_annotations(ps);
                 /* Java 9 资源变量形式 try (r)：单个标识符后接 ')' 或 ';' */
-                if (rt->kind == TK_IDENT && ps->pos + 1 < ps->n &&
+                if (cur_tok(ps)->kind == TK_IDENT && ps->pos + 1 < ps->n &&
                     (tok_is(ps, ps->pos + 1, ")") || tok_is(ps, ps->pos + 1, ";"))) {
                     r.is_var_ref = 1;
-                    r.var_name = dup_text(rt->text);
+                    r.var_name = dup_text(cur_tok(ps)->text);
                     ps->pos++;
                 } else {
-                    if (cur_is(ps, "final")) ps->pos++;
+                    while (cur_is(ps, "final")) {
+                        ps->pos++;
+                        skip_annotations(ps);
+                    }
                     AstTypeRef rty;
                     if (!parse_type(ps, &rty)) {
                         fail(ps, "expected resource type");
@@ -1649,10 +2342,15 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         }
         while (accept(ps, "catch")) {
             expect(ps, "(");
+            skip_annotations(ps);
+            while (cur_is(ps, "final")) {
+                ps->pos++;
+                skip_annotations(ps);
+            }
             char **ctypes = NULL;
             int ctype_count = 0;
             for (;;) {
-                char *ctq = parse_qualified_name(ps);
+                char *ctq = parse_type_name_raw(ps);
                 if (!ctq) {
                     fail(ps, "expected exception type in catch");
                     for (int k = 0; k < ctype_count; k++) free(ctypes[k]);
@@ -1796,6 +2494,12 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         ps->pos++;
         AstExpr *cond = parse_expr(ps);
         if (ps->failed) return;
+        if (accept(ps, ":")) {
+            /* assert cond : detail; 的 detail 只检查语法 */
+            AstExpr *detail = parse_expr(ps);
+            if (ps->failed) return;
+            (void)detail;
+        }
         accept(ps, ";");
         AstExpr *notc = new_node(AST_EX_NOT);
         if (!notc) { fail(ps, "out of memory"); return; }
@@ -1834,7 +2538,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
           tok_is(ps, ps->pos + 3, "(")))) {
         AstExpr *e = parse_expr(ps);
         if (ps->failed) return;
-        accept(ps, ";");
+        if (!ps->in_for_header) accept(ps, ";");
         out->kind = AST_ST_EXPR;
         out->expr = e;
         return;
@@ -1843,44 +2547,28 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
     if (incdec_stmt_ahead(ps)) {
         AstExpr *e = parse_expr(ps);
         if (ps->failed) return;
-        accept(ps, ";");
+        if (!ps->in_for_header) accept(ps, ";");
         out->kind = AST_ST_EXPR;
         out->expr = e;
         return;
     }
 
-    /* 局部声明：可选 final，基本类型 / String / Object / 本单元类，以及数组 */
-    int local_is_final = 0;
-    if (cur_is(ps, "final") && local_type_ahead(ps, ps->pos + 1)) {
-        ps->pos++;
-        local_is_final = 1;
-    }
-    if (local_type_ahead(ps, ps->pos)) {
-        AstTypeRef type;
-        if (!parse_type(ps, &type)) {
-            fail(ps, "expected variable type");
+    /* 局部声明：可选注解/final，基本类型 / var / 泛型 / 数组 / 引用类型 */
+    {
+        int local_is_final = 0;
+        if (cur_is(ps, "@") && !tok_is(ps, ps->pos + 1, "interface")) {
+            skip_annotations(ps);
+        }
+        while (cur_is(ps, "final")) {
+            local_is_final = 1;
+            ps->pos++;
+            if (cur_is(ps, "@") && !tok_is(ps, ps->pos + 1, "interface"))
+                skip_annotations(ps);
+        }
+        if (local_type_ahead(ps, ps->pos)) {
+            parse_local_decl_stmt(ps, out, local_is_final);
             return;
         }
-        if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
-            fail(ps, "expected variable name");
-            return;
-        }
-        const char *name = ps->t[ps->pos].text;
-        ps->pos++;
-        if (!accept(ps, "=")) {
-            fail(ps, "expected '=' in declaration");
-            return;
-        }
-        AstExpr *e = parse_expr(ps);
-        if (ps->failed) return;
-        accept(ps, ";");
-        out->kind = AST_ST_DECL;
-        out->type = type;
-        out->is_final = local_is_final;
-        out->name = dup_text(name);
-        if (!out->name) { fail(ps, "out of memory"); return; }
-        out->expr = e;
-        return;
     }
 
     /* a.f = v / a.b.f = v / obj.field op= v。
@@ -1917,7 +2605,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         ps->pos = field_rhs_pos;
         AstExpr *value = parse_expr(ps);
         if (ps->failed) return;
-        accept(ps, ";");
+        if (!ps->in_for_header) accept(ps, ";");
 
         /* super.x = v 的接收者是「以父类类型看待的 this」，不是变量名 */
         AstExpr *obj = strcmp(obj_name, "super") == 0 ? new_node(AST_EX_SUPER)
@@ -1988,7 +2676,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         }
         AstExpr *value = parse_expr(ps);
         if (ps->failed) return;
-        accept(ps, ";");
+        if (!ps->in_for_header) accept(ps, ";");
 
         out->kind = AST_ST_ARRAY_STORE;
         out->name = dup_text(name);
@@ -2013,7 +2701,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         ps->pos = local_compound ? local_eq + 1 : ps->pos + 2;
         AstExpr *e = parse_expr(ps);
         if (ps->failed) return;
-        accept(ps, ";");
+        if (!ps->in_for_header) accept(ps, ";");
         out->kind = AST_ST_ASSIGN;
         out->name = dup_text(name);
         if (!out->name) { fail(ps, "out of memory"); return; }
@@ -2021,6 +2709,31 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         out->is_compound = local_compound;
         out->compound_op = local_cop;
         return;
+    }
+
+    /* 通用表达式语句兜底：链式调用、new、cast、字面量等 */
+    {
+        int kind = cur_tok(ps)->kind;
+        const char *txt = cur_tok(ps)->text ? cur_tok(ps)->text : "";
+        int starts_expr = kind == TK_IDENT || kind == TK_NUMBER ||
+                          kind == TK_LITERAL ||
+                          !strcmp(txt, "(") || !strcmp(txt, "!") ||
+                          !strcmp(txt, "~") || !strcmp(txt, "+") ||
+                          !strcmp(txt, "-") || !strcmp(txt, "++") ||
+                          !strcmp(txt, "--");
+        if (starts_expr) {
+            int save = ps->pos;
+            AstExpr *e = parse_expr(ps);
+            if (ps->failed) return;
+            if (e && (cur_is(ps, ";") || cur_is(ps, "}") ||
+                      (ps->in_for_header && cur_is(ps, ",")))) {
+                if (!ps->in_for_header) accept(ps, ";");
+                out->kind = AST_ST_EXPR;
+                out->expr = e;
+                return;
+            }
+            ps->pos = save;
+        }
     }
 
     {
@@ -2086,8 +2799,17 @@ static int parse_foreach(Parser *ps, AstStmt *out, AstTypeRef elem_ty,
     AstExpr *arr_len_base = new_node(AST_EX_NAME);
     /* 条件用副本：length 与下标各需一份 arr 树——简单名则复制名字；否则只允许简单名 arr */
     if (arr->kind != AST_EX_NAME) {
-        fail_at(ps, arr->line, arr->col, "for-each array expression must be a variable");
-        return -1;
+        /* 复杂迭代表达式（数组返回/方法调用/List 等）：P1 保留 AST_ST_FOREACH，
+           语义阶段再决定数组脱糖或 Iterable 迭代协议。 */
+        out->kind = AST_ST_FOREACH;
+        out->type = elem_ty;
+        out->name = dup_text(var_name);
+        out->expr = arr;
+        out->then_block = user;
+        out->line = var_tok->line;
+        out->col = var_tok->col;
+        if (!out->name) fail(ps, "out of memory");
+        return 0;
     }
     if (!idx_name || !arr_len_base) { fail(ps, "out of memory"); return -1; }
     idx_name->line = var_tok->line; idx_name->col = var_tok->col;
@@ -2193,12 +2915,25 @@ static void parse_for(Parser *ps, AstStmt *out) {
     /* for (Type x : arr) — 增强 for，仅数组 */
     {
         int save = ps->pos;
+        skip_annotations(ps);
+        while (cur_is(ps, "final")) {
+            ps->pos++;
+            skip_annotations(ps);
+        }
         AstTypeRef ety;
         if (parse_type(ps, &ety) && ps->pos < ps->n &&
             ps->t[ps->pos].kind == TK_IDENT) {
             const Token *vtok = &ps->t[ps->pos];
             const char *vname = vtok->text;
             ps->pos++;
+            int post_dims = 0;
+            while (cur_is(ps, "[")) {
+                int s2 = ps->pos;
+                ps->pos++;
+                if (!accept(ps, "]")) { ps->pos = s2; break; }
+                post_dims++;
+            }
+            if (post_dims > 0) ety = type_with_dims(ety, post_dims);
             if (accept(ps, ":")) {
                 if (parse_foreach(ps, out, ety, vname, vtok) != 0) return;
                 return;
@@ -2208,6 +2943,7 @@ static void parse_for(Parser *ps, AstStmt *out) {
     }
 
     AstStmt *init = NULL;
+    ps->in_for_header = 1;
     if (!cur_is(ps, ";")) {
         init = calloc(1, sizeof(AstStmt));
         if (!init) { fail(ps, "out of memory"); return; }
@@ -2215,9 +2951,21 @@ static void parse_for(Parser *ps, AstStmt *out) {
         if (ps->failed) {
             free(init->name);
             free(init);
+            ps->in_for_header = 0;
+            return;
+        }
+        while (accept(ps, ",")) {
+            AstStmt extra;
+            parse_stmt(ps, &extra);
+            if (ps->failed) { ps->in_for_header = 0; return; }
+        }
+        ps->in_for_header = 0;
+        if (!accept(ps, ";")) {
+            fail(ps, "expected ';' in for header");
             return;
         }
     } else {
+        ps->in_for_header = 0;
         ps->pos++;
     }
 
@@ -2245,8 +2993,14 @@ static void parse_for(Parser *ps, AstStmt *out) {
             }
             return;
         }
-        /* 更新表达式只能是赋值或调用，复用 parse_stmt */
+        /* 更新表达式：赋值/调用/自增，支持逗号分隔 */
+        ps->in_for_header = 1;
         parse_stmt(ps, update);
+        while (!ps->failed && accept(ps, ",")) {
+            AstStmt extra;
+            parse_stmt(ps, &extra);
+        }
+        ps->in_for_header = 0;
         if (ps->failed) {
             free(update->name);
             free(update);
@@ -2312,8 +3066,8 @@ static AstBlock parse_switch_body(Parser *ps) {
     return b;
 }
 
-static void parse_switch(Parser *ps, AstStmt *out) {
-    ps->pos++;
+static void parse_switch_common(Parser *ps, AstStmt *out, int as_expr) {
+    ps->pos++; /* switch */
     expect(ps, "(");
     AstExpr *sel = parse_expr(ps);
     if (ps->failed) return;
@@ -2354,19 +3108,87 @@ static void parse_switch(Parser *ps, AstStmt *out) {
             seen_default = 1;
             ps->pos++;
             c->is_default = 1;
-            expect(ps, ":");
-            c->body = parse_switch_body(ps);
-            out->case_count++;
-            continue;
+        } else {
+            ps->pos++; /* case */
+            int lcap = 0;
+            for (;;) {
+                ps->stop_at_arrow = 1;
+                AstExpr *lab = parse_expr(ps);
+                ps->stop_at_arrow = 0;
+                if (ps->failed) return;
+                if (c->label_count >= lcap) {
+                    lcap = lcap ? lcap * 2 : 2;
+                    AstExpr **tmp = realloc(c->labels, (size_t)lcap * sizeof(AstExpr *));
+                    if (!tmp) { fail(ps, "out of memory"); return; }
+                    c->labels = tmp;
+                }
+                c->labels[c->label_count++] = lab;
+                if (!accept(ps, ",")) break;
+            }
+            c->label = c->labels[0];
         }
-        ps->pos++; /* case */
-        c->label = parse_expr(ps);
+
+        int is_arrow = 0;
+        if (cur_is(ps, "-") && tok_is(ps, ps->pos + 1, ">")) {
+            ps->pos += 2;
+            is_arrow = 1;
+        } else if (cur_is(ps, ":")) {
+            ps->pos++;
+        } else {
+            fail(ps, "expected ':' or '->' after switch label");
+            return;
+        }
+        c->arrow = is_arrow;
+        if (is_arrow) {
+            if (cur_is(ps, "{")) {
+                c->body = parse_block(ps);
+            } else if (cur_is(ps, "throw")) {
+                AstStmt *one = calloc(1, sizeof(AstStmt));
+                if (!one) { fail(ps, "out of memory"); return; }
+                parse_stmt(ps, one);
+                if (ps->failed) { free(one); return; }
+                c->body.items = one;
+                c->body.count = 1;
+            } else {
+                AstExpr *val = parse_expr(ps);
+                if (ps->failed) return;
+                accept(ps, ";");
+                AstStmt *one = calloc(1, sizeof(AstStmt));
+                if (!one) { fail(ps, "out of memory"); return; }
+                one->kind = AST_ST_EXPR;
+                one->line = t->line;
+                one->col = t->col;
+                one->expr = val;
+                c->body.items = one;
+                c->body.count = 1;
+            }
+        } else {
+            c->body = parse_switch_body(ps);
+        }
         if (ps->failed) return;
-        expect(ps, ":");
-        c->body = parse_switch_body(ps);
         out->case_count++;
     }
     expect(ps, "}");
+    (void)as_expr;
+}
+
+static void parse_switch(Parser *ps, AstStmt *out) {
+    parse_switch_common(ps, out, 0);
+}
+
+static AstExpr *parse_switch_expr(Parser *ps) {
+    const Token *t = cur_tok(ps);
+    AstStmt *sw = calloc(1, sizeof(AstStmt));
+    if (!sw) { fail(ps, "out of memory"); return NULL; }
+    sw->line = t->line;
+    sw->col = t->col;
+    parse_switch_common(ps, sw, 1);
+    if (ps->failed) { free(sw); return NULL; }
+    AstExpr *e = new_node(AST_EX_SWITCH);
+    if (!e) { free(sw); fail(ps, "out of memory"); return NULL; }
+    mark_pos(e, t);
+    e->u.switch_expr.stmt = sw;
+    return e;
 }
 
 static AstBlock parse_block(Parser *ps) {
@@ -2419,11 +3241,29 @@ static int parse_modifiers(Parser *ps, int *saw_static, int *access,
     if (saw_final) *saw_final = 0;
     if (saw_synchronized) *saw_synchronized = 0;
     if (saw_native) *saw_native = 0;
-    while (cur_is(ps, "public") || cur_is(ps, "private") ||
-           cur_is(ps, "protected") || cur_is(ps, "static") ||
-           cur_is(ps, "final") || cur_is(ps, "abstract") ||
-           cur_is(ps, "default") || cur_is(ps, "synchronized") ||
-           cur_is(ps, "native")) {
+    for (;;) {
+        if (cur_is(ps, "@") && !tok_is(ps, ps->pos + 1, "interface")) {
+            skip_annotations(ps);
+            any = 1;
+            continue;
+        }
+        if (cur_is(ps, "non") && tok_is(ps, ps->pos + 1, "-") &&
+            tok_is(ps, ps->pos + 2, "sealed")) {
+            ps->pos += 3;
+            any = 1;
+            continue;
+        }
+        if (cur_is(ps, "sealed") || cur_is(ps, "strictfp") ||
+            cur_is(ps, "transient") || cur_is(ps, "volatile")) {
+            ps->pos++;
+            any = 1;
+            continue;
+        }
+        if (!(cur_is(ps, "public") || cur_is(ps, "private") ||
+              cur_is(ps, "protected") || cur_is(ps, "static") ||
+              cur_is(ps, "final") || cur_is(ps, "abstract") ||
+              cur_is(ps, "default") || cur_is(ps, "synchronized") ||
+              cur_is(ps, "native"))) break;
         if (cur_is(ps, "static")) {
             if (saw_static) *saw_static = 1;
         } else if (cur_is(ps, "abstract")) {
@@ -2447,206 +3287,91 @@ static int parse_modifiers(Parser *ps, int *saw_static, int *access,
     return any;
 }
 
-/* 已吃掉首个 '['：解析 ] 以及可选的第二/第三层 []（四维拒绝） */
-static int finish_array_dims(Parser *ps, AstTypeRef *out, AstType one, AstType two,
-                             AstType three) {
-    if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
-    if (accept(ps, "[")) {
-        if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
-        if (accept(ps, "[")) {
-            if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
-            if (accept(ps, "[")) {
-                fail(ps, "4D array type not supported");
-                return 0;
-            }
-            *out = ast_ty_builtin(three);
-        } else {
-            *out = ast_ty_builtin(two);
+static AstTypeRef type_with_dims(AstTypeRef base, int dims) {
+    if (dims <= 0) return base;
+    if (dims > 3) dims = 3; /* P1 只解析语法；更高维在语义阶段限制 */
+    switch (base.kind) {
+        case AST_TY_INT:
+            return ast_ty_builtin(dims == 1 ? AST_TY_INT_ARRAY :
+                                  dims == 2 ? AST_TY_INT_ARRAY2 : AST_TY_INT_ARRAY3);
+        case AST_TY_LONG:
+            return ast_ty_builtin(dims == 1 ? AST_TY_LONG_ARRAY :
+                                  dims == 2 ? AST_TY_LONG_ARRAY2 : AST_TY_LONG_ARRAY3);
+        case AST_TY_FLOAT:
+            return ast_ty_builtin(dims == 1 ? AST_TY_FLOAT_ARRAY :
+                                  dims == 2 ? AST_TY_FLOAT_ARRAY2 : AST_TY_FLOAT_ARRAY3);
+        case AST_TY_DOUBLE:
+            return ast_ty_builtin(dims == 1 ? AST_TY_DOUBLE_ARRAY :
+                                  dims == 2 ? AST_TY_DOUBLE_ARRAY2 : AST_TY_DOUBLE_ARRAY3);
+        case AST_TY_BYTE:
+            return ast_ty_builtin(dims == 1 ? AST_TY_BYTE_ARRAY :
+                                  dims == 2 ? AST_TY_BYTE_ARRAY2 : AST_TY_BYTE_ARRAY3);
+        case AST_TY_CHAR:
+            return ast_ty_builtin(dims == 1 ? AST_TY_CHAR_ARRAY :
+                                  dims == 2 ? AST_TY_CHAR_ARRAY2 : AST_TY_CHAR_ARRAY3);
+        case AST_TY_SHORT:
+            return ast_ty_builtin(dims == 1 ? AST_TY_SHORT_ARRAY :
+                                  dims == 2 ? AST_TY_SHORT_ARRAY2 : AST_TY_SHORT_ARRAY3);
+        case AST_TY_BOOL:
+            return ast_ty_builtin(dims == 1 ? AST_TY_BOOL_ARRAY :
+                                  dims == 2 ? AST_TY_BOOL_ARRAY2 : AST_TY_BOOL_ARRAY3);
+        case AST_TY_STRING:
+            return ast_ty_builtin(dims == 1 ? AST_TY_STRING_ARRAY :
+                                  dims == 2 ? AST_TY_STRING_ARRAY2 : AST_TY_STRING_ARRAY3);
+        case AST_TY_OBJECT: {
+            const char *comp = base.cls ? base.cls : "java/lang/Object";
+            if (!strcmp(comp, "java/lang/String")) comp = "java/lang/String";
+            return ast_ty_ref_array(comp, dims - 1);
         }
-    } else {
-        *out = ast_ty_builtin(one);
+        default:
+            return base;
     }
-    return 1;
-}
-
-/* 引用类型数组：组件类二进制名 + [] / [][] / [][][] */
-static int finish_ref_array_dims(Parser *ps, AstTypeRef *out, const char *comp) {
-    if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
-    if (accept(ps, "[")) {
-        if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
-        if (accept(ps, "[")) {
-            if (!accept(ps, "]")) { fail(ps, "expected ']'"); return 0; }
-            if (accept(ps, "[")) {
-                fail(ps, "4D array type not supported");
-                return 0;
-            }
-            *out = ast_ty_ref_array(comp, 3);
-        } else {
-            *out = ast_ty_ref_array(comp, 1);
-        }
-    } else {
-        *out = ast_ty_ref_array(comp, 0);
-    }
-    return 1;
-}
-
-/* IDENT ('.' IDENT)* → 点分名（调用方 free）。只吃掉「点号后面紧跟标识符」
-   的部分，所以 `java.io.PrintStream out;` 里的变量名不会被吞掉。 */
-static char *parse_qualified_name(Parser *ps) {
-    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) return NULL;
-    size_t cap = strlen(ps->t[ps->pos].text) + 1;
-    char *buf = malloc(cap);
-    if (!buf) {
-        fail(ps, "out of memory");
-        return NULL;
-    }
-    strcpy(buf, ps->t[ps->pos].text);
-    ps->pos++;
-    while (tok_is(ps, ps->pos, ".") && ps->pos + 1 < ps->n &&
-           ps->t[ps->pos + 1].kind == TK_IDENT) {
-        const char *seg = ps->t[ps->pos + 1].text;
-        size_t need = strlen(buf) + strlen(seg) + 2;
-        char *nb = realloc(buf, need);
-        if (!nb) {
-            free(buf);
-            fail(ps, "out of memory");
-            return NULL;
-        }
-        buf = nb;
-        strcat(buf, ".");
-        strcat(buf, seg);
-        ps->pos += 2;
-    }
-    return buf;
-}
-
-/* 前面是不是「点分名 + '('」，即全限定名的对象创建 `new a.b.C(...)` */
-static int qualified_call_ahead(Parser *ps) {
-    int p = ps->pos;
-    if (p >= ps->n || ps->t[p].kind != TK_IDENT) return 0;
-    p++;
-    int dots = 0;
-    while (p + 1 < ps->n && tok_is(ps, p, ".") && ps->t[p + 1].kind == TK_IDENT) {
-        p += 2;
-        dots++;
-    }
-    return dots > 0 && tok_is(ps, p, "(");
 }
 
 static int parse_type(Parser *ps, AstTypeRef *out) {
-    if (accept(ps, "int")) {
-        if (accept(ps, "[")) {
-            return finish_array_dims(ps, out, AST_TY_INT_ARRAY, AST_TY_INT_ARRAY2,
-                                     AST_TY_INT_ARRAY3);
-        }
-        *out = ast_ty_builtin(AST_TY_INT);
-        return 1;
+    skip_annotations(ps);
+    AstTypeRef base = ast_ty_builtin(AST_TY_VOID);
+    int is_prim = 0;
+    if (accept(ps, "int")) { base = ast_ty_builtin(AST_TY_INT); is_prim = 1; }
+    else if (accept(ps, "long")) { base = ast_ty_builtin(AST_TY_LONG); is_prim = 1; }
+    else if (accept(ps, "float")) { base = ast_ty_builtin(AST_TY_FLOAT); is_prim = 1; }
+    else if (accept(ps, "double")) { base = ast_ty_builtin(AST_TY_DOUBLE); is_prim = 1; }
+    else if (accept(ps, "byte")) { base = ast_ty_builtin(AST_TY_BYTE); is_prim = 1; }
+    else if (accept(ps, "char")) { base = ast_ty_builtin(AST_TY_CHAR); is_prim = 1; }
+    else if (accept(ps, "short")) { base = ast_ty_builtin(AST_TY_SHORT); is_prim = 1; }
+    else if (accept(ps, "boolean")) { base = ast_ty_builtin(AST_TY_BOOL); is_prim = 1; }
+    else if (accept(ps, "void")) { base = ast_ty_builtin(AST_TY_VOID); is_prim = 1; }
+    else if (accept(ps, "String")) { base = ast_ty_builtin(AST_TY_STRING); }
+    else if (accept(ps, "Object")) { base = ast_ty_object("java/lang/Object"); }
+    else if (accept(ps, "var")) { base = ast_ty_object("var"); }
+    else if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
+        char *q = parse_type_name_raw(ps);
+        if (!q) return 0;
+        int found = 0;
+        const AstClass *cl = ast_find_class(ps->p, q);
+        if (cl && cl->name && strcmp(cl->name, q) == 0) { found = 1; }
+        if (!found && !strcmp(q, "java/lang/Object")) base = ast_ty_object("java/lang/Object");
+        else base = ast_ty_object(q);
+    } else {
+        return 0;
     }
-    if (accept(ps, "long")) {
-        if (accept(ps, "[")) {
-            return finish_array_dims(ps, out, AST_TY_LONG_ARRAY, AST_TY_LONG_ARRAY2,
-                                     AST_TY_LONG_ARRAY3);
+    (void)is_prim;
+    /* 类型注解 + 数组维度：支持 @Ann [] 与 [] 后的类型注解 */
+    int dims = 0;
+    for (;;) {
+        skip_annotations(ps);
+        if (!cur_is(ps, "[")) break;
+        ps->pos++;
+        skip_annotations(ps);
+        if (!accept(ps, "]")) {
+            fail(ps, "expected ']' in array type");
+            return 0;
         }
-        *out = ast_ty_builtin(AST_TY_LONG);
-        return 1;
+        dims++;
+        skip_annotations(ps);
     }
-    if (accept(ps, "float")) {
-        if (accept(ps, "[")) {
-            return finish_array_dims(ps, out, AST_TY_FLOAT_ARRAY, AST_TY_FLOAT_ARRAY2,
-                                     AST_TY_FLOAT_ARRAY3);
-        }
-        *out = ast_ty_builtin(AST_TY_FLOAT);
-        return 1;
-    }
-    if (accept(ps, "double")) {
-        if (accept(ps, "[")) {
-            return finish_array_dims(ps, out, AST_TY_DOUBLE_ARRAY, AST_TY_DOUBLE_ARRAY2,
-                                     AST_TY_DOUBLE_ARRAY3);
-        }
-        *out = ast_ty_builtin(AST_TY_DOUBLE);
-        return 1;
-    }
-    if (accept(ps, "byte")) {
-        if (accept(ps, "[")) {
-            return finish_array_dims(ps, out, AST_TY_BYTE_ARRAY, AST_TY_BYTE_ARRAY2,
-                                     AST_TY_BYTE_ARRAY3);
-        }
-        *out = ast_ty_builtin(AST_TY_BYTE);
-        return 1;
-    }
-    if (accept(ps, "char")) {
-        if (accept(ps, "[")) {
-            return finish_array_dims(ps, out, AST_TY_CHAR_ARRAY, AST_TY_CHAR_ARRAY2,
-                                     AST_TY_CHAR_ARRAY3);
-        }
-        *out = ast_ty_builtin(AST_TY_CHAR);
-        return 1;
-    }
-    if (accept(ps, "short")) {
-        if (accept(ps, "[")) {
-            return finish_array_dims(ps, out, AST_TY_SHORT_ARRAY, AST_TY_SHORT_ARRAY2,
-                                     AST_TY_SHORT_ARRAY3);
-        }
-        *out = ast_ty_builtin(AST_TY_SHORT);
-        return 1;
-    }
-    if (accept(ps, "boolean")) { *out = ast_ty_builtin(AST_TY_BOOL); return 1; }
-    if (accept(ps, "void")) { *out = ast_ty_builtin(AST_TY_VOID); return 1; }
-    if (accept(ps, "String")) {
-        if (accept(ps, "[")) {
-            return finish_array_dims(ps, out, AST_TY_STRING_ARRAY, AST_TY_STRING_ARRAY2,
-                                     AST_TY_STRING_ARRAY3);
-        }
-        *out = ast_ty_builtin(AST_TY_STRING);
-        return 1;
-    }
-    if (accept(ps, "Object")) {
-        if (accept(ps, "[")) {
-            return finish_ref_array_dims(ps, out, "java/lang/Object");
-        }
-        *out = ast_ty_object("java/lang/Object");
-        return 1;
-    }
-    /* 引用类型：本编译单元里声明过的类（含前向引用），或点分全限定名
-       （`java.io.PrintStream`——rt 里没有 import，只能写全名） */
-    if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
-        const AstClass *cl = ast_find_class(ps->p, ps->t[ps->pos].text);
-        if (cl) {
-            const char *cname = cl->name;
-            ps->pos++;
-            if (accept(ps, "[")) {
-                return finish_ref_array_dims(ps, out, cname);
-            }
-            *out = ast_ty_object(cname);
-            return 1;
-        }
-        if (tok_is(ps, ps->pos + 1, ".")) {
-            char *q = parse_qualified_name(ps);
-            if (!q) return 0;
-            if (accept(ps, "[")) {
-                int ok = finish_ref_array_dims(ps, out, q);
-                free(q);
-                return ok;
-            }
-            *out = ast_ty_object(q);
-            return 1;
-        }
-        /* 其余简单标识符也按引用类型接受（可能是 import / 同包 / classpath 上的
-           外部类，例如另一个编译单元编译出的类）；能否解析由 names / sema 判定。 */
-        {
-            char *q = dup_text(ps->t[ps->pos].text);
-            if (!q) return 0;
-            ps->pos++;
-            if (accept(ps, "[")) {
-                int ok = finish_ref_array_dims(ps, out, q);
-                free(q);
-                return ok;
-            }
-            *out = ast_ty_object(q);
-            return 1;
-        }
-    }
-    return 0;
+    *out = type_with_dims(base, dims);
+    return 1;
 }
 
 /* 吃掉 Type... 的三个 '.'（lexer 拆成三个符号） */
@@ -2686,16 +3411,22 @@ static void parse_params(Parser *ps, AstMethod *m) {
             fail(ps, "varargs parameter must be the last parameter");
             return;
         }
+        int pstart = ps->pos;
+        char *pann = skip_annotations_text(ps);
+        while (cur_is(ps, "final")) ps->pos++;
+        (void)pstart;
         AstTypeRef type;
         if (!parse_type(ps, &type)) {
+            free(pann);
             fail(ps, "expected parameter type");
             return;
         }
-        if (type.kind == AST_TY_VOID) { fail(ps, "void parameter"); return; }
+        if (type.kind == AST_TY_VOID) { free(pann); fail(ps, "void parameter"); return; }
         int is_va = 0;
         if (accept_ellipsis(ps)) {
             AstTypeRef arr = type_as_array1(type);
             if (arr.kind == AST_TY_VOID) {
+                free(pann);
                 fail(ps, "unsupported varargs element type");
                 return;
             }
@@ -2703,18 +3434,34 @@ static void parse_params(Parser *ps, AstMethod *m) {
             is_va = 1;
         }
         if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+            free(pann);
             fail(ps, "expected parameter name");
             return;
         }
+        const char *pname = ps->t[ps->pos].text;
+        ps->pos++;
+        /* C 风格数组参数：int a[] / String b[][] */
+        int post_dims = 0;
+        while (cur_is(ps, "[")) {
+            int save = ps->pos;
+            ps->pos++;
+            skip_annotations(ps);
+            if (!accept(ps, "]")) { ps->pos = save; break; }
+            post_dims++;
+            skip_annotations(ps);
+        }
+        if (post_dims > 0) type = type_with_dims(type, post_dims);
         AstParam *params = realloc(m->params, (size_t)(m->param_count + 1) * sizeof(*params));
-        if (!params) { fail(ps, "out of memory"); return; }
+        if (!params) { free(pann); fail(ps, "out of memory"); return; }
         m->params = params;
-        m->params[m->param_count].name = dup_text(ps->t[ps->pos].text);
-        if (!m->params[m->param_count].name) { fail(ps, "out of memory"); return; }
-        m->params[m->param_count].type = type;
+        AstParam *np = &m->params[m->param_count];
+        memset(np, 0, sizeof(*np));
+        np->name = dup_text(pname);
+        np->type = type;
+        np->annotations = pann;
+        if (!np->name) { free(pann); fail(ps, "out of memory"); return; }
         m->param_count++;
         if (is_va) m->is_varargs = 1;
-        ps->pos++;
         if (!accept(ps, ",")) break;
     }
     expect(ps, ")");
@@ -2724,11 +3471,8 @@ static void parse_params(Parser *ps, AstMethod *m) {
 static void parse_throws(Parser *ps, AstMethod *m) {
     if (!accept(ps, "throws")) return;
     for (;;) {
-        if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
-            fail(ps, "expected exception type in throws clause");
-            return;
-        }
-        char *qn = parse_qualified_name(ps);
+        skip_annotations(ps);
+        char *qn = parse_type_name_raw(ps);
         if (!qn) {
             fail(ps, "expected exception type in throws clause");
             return;
@@ -2749,20 +3493,51 @@ static void parse_throws(Parser *ps, AstMethod *m) {
 
 /* enum E { A, B } → 自包含类：name/ordinal 字段、私有构造、静态常量、values/name/ordinal */
 static void parse_enum_body(Parser *ps, AstClass *cl) {
-    char *names[64];
+    char **names = NULL;
     int nconst = 0;
-    while (!ps->failed && ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
-        if (nconst >= 64) { fail(ps, "too many enum constants"); return; }
+    while (!ps->failed && ps->pos < ps->n) {
+        skip_annotations(ps);
+        if (ps->t[ps->pos].kind != TK_IDENT) break;
+        char **tmp = realloc(names, (size_t)(nconst + 1) * sizeof(char *));
+        if (!tmp) { fail(ps, "out of memory"); return; }
+        names = tmp;
         names[nconst] = dup_text(ps->t[ps->pos].text);
         if (!names[nconst]) { fail(ps, "out of memory"); return; }
         nconst++;
         ps->pos++;
-        if (accept(ps, ",")) continue;
+        /* 常量实参：A(1, "x")；P1 解析并校验语法，旧半步代码生成仍按无参常量处理 */
+        if (cur_is(ps, "(")) {
+            AstExpr **ignored = NULL;
+            int ignored_count = 0;
+            if (parse_arg_list(ps, &ignored, &ignored_count) != 0) {
+                for (int i = 0; i < nconst; i++) free(names[i]);
+                free(names);
+                return;
+            }
+            free(ignored);
+        }
+        /* 常量类体：A { ... } */
+        if (cur_is(ps, "{")) {
+            parse_anonymous_body(ps, cl->name);
+            if (ps->failed) {
+                for (int i = 0; i < nconst; i++) free(names[i]);
+                free(names);
+                return;
+            }
+        }
+        if (accept(ps, ",")) {
+            if (cur_is(ps, ";") || cur_is(ps, "}")) break;
+            continue;
+        }
         break;
     }
     accept(ps, ";");
-    /* 跳过可选的额外成员直至 } —— 半步 enum 不解析自定义方法 */
-    while (!ps->failed && ps->pos < ps->n && !cur_is(ps, "}")) ps->pos++;
+    int members_pos = ps->pos;
+    if (ps->failed) {
+        for (int i = 0; i < nconst; i++) free(names[i]);
+        free(names);
+        return;
+    }
 
     /* String name; int ordinal; */
     AstField *fields = calloc((size_t)(2 + nconst), sizeof(AstField));
@@ -2931,14 +3706,189 @@ static void parse_enum_body(Parser *ps, AstClass *cl) {
         mv->body.count = ns;
     }
 
+    /* names[i] 已转移给对应静态字段，不能在这里释放字符串本体 */
+    free(names);
     cl->methods = methods;
     cl->method_count = 4;
+    /* 常量声明之后的成员：字段、构造器、方法、嵌套类型 */
+    ps->pos = members_pos;
+    if (!ps->failed && !cur_is(ps, "}")) parse_class_body(ps, cl);
+}
+
+/* 在当前外层类上追加一个嵌套/局部/匿名类型槽位并返回指针 */
+static AstClass *add_nested_class(Parser *ps, const char *name, int line, int col) {
+    AstClass *outer = ps->current_class;
+    if (!outer) {
+        AstClass *solo = calloc(1, sizeof(*solo));
+        if (!solo) return NULL;
+        solo->name = dup_text(name ? name : "$anon");
+        solo->src_name = ps->src_name;
+        solo->line = line;
+        solo->col = col;
+        return solo;
+    }
+    AstClass *arr = realloc(outer->nested,
+                            (size_t)(outer->nested_count + 1) * sizeof(*arr));
+    if (!arr) return NULL;
+    outer->nested = arr;
+    AstClass *cl = &outer->nested[outer->nested_count++];
+    memset(cl, 0, sizeof(*cl));
+    cl->name = dup_text(name ? name : "$anon");
+    cl->src_name = outer->src_name;
+    cl->line = line;
+    cl->col = col;
+    if (!cl->name) return NULL;
+    return cl;
+}
+
+/* 解析类型声明的头部：已读完类型名，当前位置在类型名之后。
+   kind = DECL_CLASS / INTERFACE / ENUM / RECORD / ANNOTATION；
+   成功时停在类体 '{'，返回 1。 */
+static int parse_type_header(Parser *ps, AstClass *cl, int kind,
+                             const char *name, int line, int col) {
+    cl->name = dup_text(name);
+    if (!cl->name) { fail(ps, "out of memory"); return 0; }
+    cl->src_name = ps->src_name;
+    cl->line = line;
+    cl->col = col;
+    cl->is_interface = kind == DECL_INTERFACE || kind == DECL_ANNOTATION;
+    cl->is_enum = kind == DECL_ENUM;
+    cl->is_record = kind == DECL_RECORD;
+    cl->is_annotation = kind == DECL_ANNOTATION;
+    if (kind == DECL_INTERFACE || kind == DECL_ANNOTATION) cl->is_abstract = 1;
+    if (kind == DECL_RECORD) { /* record 头部由组件列表构成 */ }
+
+    if (cur_is(ps, "<")) {
+        int ts = ps->pos;
+        if (!skip_angle_tokens(ps)) {
+            fail(ps, "malformed type parameters");
+            return 0;
+        }
+        cl->type_params = tokens_text(ps->t, ts, ps->pos);
+        skip_annotations(ps);
+    }
+    if (kind == DECL_RECORD && cur_is(ps, "(")) {
+        AstMethod tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        parse_params(ps, &tmp);
+        if (ps->failed) {
+            free(tmp.name);
+            free(tmp.type_params);
+            free(tmp.annotations);
+            for (int i = 0; i < tmp.param_count; i++) {
+                free(tmp.params[i].name);
+                free(tmp.params[i].annotations);
+            }
+            free(tmp.params);
+            return 0;
+        }
+        cl->record_params = tmp.params;
+        cl->record_param_count = tmp.param_count;
+    }
+
+    if (cur_is(ps, "extends")) {
+        ps->pos++;
+        if (kind == DECL_INTERFACE) {
+            if (parse_iface_list(ps, cl) != 0) return 0;
+        } else if (kind == DECL_CLASS) {
+            char *sup = parse_type_name_raw(ps);
+            if (!sup) { fail(ps, "expected superclass type"); return 0; }
+            cl->super_name = sup;
+        } else {
+            fail(ps, "expected '{'");
+            return 0;
+        }
+    }
+    if (cur_is(ps, "implements")) {
+        ps->pos++;
+        if (kind == DECL_INTERFACE || kind == DECL_ANNOTATION) {
+            fail(ps, "expected '{'");
+            return 0;
+        }
+        if (parse_iface_list(ps, cl) != 0) return 0;
+    }
+    if (cur_is(ps, "permits")) {
+        ps->pos++;
+        for (;;) {
+            char *pn = parse_type_name_raw(ps);
+            if (!pn) {
+                fail(ps, "expected permitted type name");
+                return 0;
+            }
+            char **tmp = realloc(cl->permit_names,
+                                 (size_t)(cl->permit_count + 1) * sizeof(char *));
+            if (!tmp) { free(pn); fail(ps, "out of memory"); return 0; }
+            cl->permit_names = tmp;
+            cl->permit_names[cl->permit_count++] = pn;
+            if (!accept(ps, ",")) break;
+        }
+    }
+    if (!cur_is(ps, "{")) {
+        fail(ps, kind == DECL_INTERFACE || kind == DECL_ANNOTATION
+                     ? "missing interface body"
+                     : (kind == DECL_ENUM ? "missing enum body"
+                                          : "missing class body"));
+        return 0;
+    }
+    return 1;
+}
+
+/* 成员位置出现的嵌套类型声明：当前位置在 class/interface/enum/record/@interface */
+static void parse_nested_type_decl(Parser *ps, int kind) {
+    ps->pos++; /* class/interface/enum/record 或 '@'（@interface 时先吃 @） */
+    if (kind == DECL_ANNOTATION) {
+        if (!cur_is(ps, "interface")) {
+            fail(ps, "expected 'interface' after '@'");
+            return;
+        }
+        ps->pos++;
+    }
+    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+        fail(ps, "expected type name");
+        return;
+    }
+    const Token *id = &ps->t[ps->pos];
+    char *name = dup_text(id->text);
+    if (!name) { fail(ps, "out of memory"); return; }
+    ps->pos++;
+    AstClass *child = add_nested_class(ps, name, id->line, id->col);
+    free(name);
+    if (!child) { fail(ps, "out of memory"); return; }
+    child->is_nested = 1;
+    if (!parse_type_header(ps, child, kind, child->name, child->line, child->col)) return;
+    AstClass *outer = ps->current_class;
+    ps->pos++; /* '{' */
+    ps->current_class = child;
+    if (kind == DECL_ENUM) parse_enum_body(ps, child);
+    else parse_class_body(ps, child);
+    if (!ps->failed) expect(ps, "}");
+    ps->current_class = outer;
+}
+
+/* new X(...) { ... } / enum 常量类体：当前位置在 '{' */
+static void parse_anonymous_body(Parser *ps, const char *base_name) {
+    if (!cur_is(ps, "{")) return;
+    char aname[64];
+    int idx = ps->current_class ? ps->current_class->nested_count + 1 : 1;
+    snprintf(aname, sizeof(aname), "$anon%d", idx);
+    AstClass *child = add_nested_class(ps, aname, cur_tok(ps)->line, cur_tok(ps)->col);
+    if (!child) { fail(ps, "out of memory"); return; }
+    child->is_anonymous = 1;
+    if (base_name) child->super_name = dup_text(base_name);
+    AstClass *outer = ps->current_class;
+    ps->pos++; /* '{' */
+    ps->current_class = child;
+    parse_class_body(ps, child);
+    if (!ps->failed) expect(ps, "}");
+    ps->current_class = outer;
 }
 
 /* 解析一个类的成员表（'{' 之后到匹配的 '}' 之前） */
 static void parse_class_body(Parser *ps, AstClass *cl) {
     while (!ps->failed && ps->pos < ps->n && !cur_is(ps, "}")) {
+        if (accept(ps, ";")) continue;
         int before = ps->pos;
+        char *anns = skip_annotations_text(ps);
         int is_static = 0;
         int is_abstract = 0;
         int is_default = 0;
@@ -2948,33 +3898,75 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
         int access = AST_ACCESS_PACKAGE;
         parse_modifiers(ps, &is_static, &access, &is_abstract, &is_default,
                         &is_final, &is_synchronized, &is_native);
+        /* 初始化块：static { ... } 或 { ... } */
+        if (cur_is(ps, "{")) {
+            free(anns);
+            parse_block(ps);
+            continue;
+        }
+        /* 成员嵌套类型 */
+        if (cur_is(ps, "@") && tok_is(ps, ps->pos + 1, "interface")) {
+            free(anns);
+            parse_nested_type_decl(ps, DECL_ANNOTATION);
+            continue;
+        }
+        if (cur_is(ps, "class") || cur_is(ps, "interface") ||
+            cur_is(ps, "enum") || cur_is(ps, "record")) {
+            int kind = DECL_CLASS;
+            if (cur_is(ps, "interface")) kind = DECL_INTERFACE;
+            else if (cur_is(ps, "enum")) kind = DECL_ENUM;
+            else if (cur_is(ps, "record")) kind = DECL_RECORD;
+            free(anns);
+            parse_nested_type_decl(ps, kind);
+            continue;
+        }
 
         /* 接口成员隐式 public（JLS 9.3、9.4）：没写访问修饰符时补上 */
         if (cl->is_interface && access == AST_ACCESS_PACKAGE) {
             access = AST_ACCESS_PUBLIC;
         }
 
-        /* 构造器：名字与类名相同且紧跟 '('（JLS 8.8）。AST 里统一记为 <init>。 */
-        if (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+        /* 方法/构造器泛型类型参数 */
+        char *type_params = NULL;
+        if (cur_is(ps, "<")) {
+            int ts = ps->pos;
+            if (!skip_angle_tokens(ps)) {
+                fail(ps, "malformed type parameters");
+                free(anns);
+                break;
+            }
+            type_params = tokens_text(ps->t, ts, ps->pos);
+            skip_annotations(ps);
+        }
+
+        /* 构造器：名字与类名相同且紧跟 '('（JLS 8.8）；record 紧凑构造器紧跟 '{' */
+        int compact_ctor = 0;
+        if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
             strcmp(ps->t[ps->pos].text, cl->name) == 0 &&
-            tok_is(ps, ps->pos + 1, "(")) {
+            (tok_is(ps, ps->pos + 1, "(") ||
+             (cl->is_record && tok_is(ps, ps->pos + 1, "{")))) {
+            compact_ctor = tok_is(ps, ps->pos + 1, "{");
             const Token *id = &ps->t[ps->pos];
             if (cl->is_interface) {
                 fail_at(ps, id->line, id->col,
                         "invalid method declaration; return type required");
+                free(anns); free(type_params);
                 break;
             }
             if (is_static) {
                 fail_at(ps, id->line, id->col, "constructor cannot be static");
+                free(anns); free(type_params);
                 break;
             }
             if (is_native) {
                 fail_at(ps, id->line, id->col, "modifier native not allowed here");
+                free(anns); free(type_params);
                 break;
             }
             AstMethod *methods = realloc(cl->methods,
                                          (size_t)(cl->method_count + 1) * sizeof(*methods));
             if (!methods) {
+                free(anns); free(type_params);
                 fail(ps, "out of memory");
                 break;
             }
@@ -2982,71 +3974,106 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             AstMethod *m = &cl->methods[cl->method_count++];
             memset(m, 0, sizeof(*m));
             m->name = dup_text("<init>");
-            if (!m->name) {
-                fail(ps, "out of memory");
-                break;
-            }
+            if (!m->name) { free(anns); free(type_params); fail(ps, "out of memory"); break; }
             m->line = id->line;
             m->col = id->col;
             m->return_type = ast_ty_builtin(AST_TY_VOID);
             m->is_static = 0;
             m->is_ctor = 1;
             m->access = access;
-            ps->pos++;                    /* 构造器名 */
-            parse_params(ps, m);
-            if (ps->failed) break;
-            parse_throws(ps, m);
-            if (ps->failed) break;
+            m->annotations = anns;
+            m->type_params = type_params;
+            m->is_compact_ctor = compact_ctor;
+            ps->pos++; /* 构造器名 */
+            if (!compact_ctor) {
+                parse_params(ps, m);
+                if (ps->failed) break;
+                parse_throws(ps, m);
+                if (ps->failed) break;
+            }
             m->body = parse_block(ps);
             continue;
         }
 
         AstTypeRef ty;
         if (!parse_type(ps, &ty)) {
-            if (ps->failed) break;
+            if (ps->failed) { free(anns); free(type_params); break; }
+            free(anns); free(type_params);
             ps->pos = before + 1;
             continue;
         }
         if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
-            ps->pos = before + 1;
-            continue;
+            fail(ps, "expected member name");
+            free(anns); free(type_params);
+            break;
         }
 
         const char *name = ps->t[ps->pos].text;
         int name_line = ps->t[ps->pos].line;
         int name_col = ps->t[ps->pos].col;
         ps->pos++;
+        /* C 风格数组后缀：int a[] */
+        int post_dims = 0;
+        while (cur_is(ps, "[")) {
+            int save = ps->pos;
+            ps->pos++;
+            skip_annotations(ps);
+            if (!accept(ps, "]")) { ps->pos = save; break; }
+            post_dims++;
+        }
+        if (post_dims > 0) ty = type_with_dims(ty, post_dims);
 
-        /* type name( → 方法；否则 → 字段 */
+        /* 方法 / 注解元素 */
         if (tok_is(ps, ps->pos, "(")) {
             AstMethod *methods = realloc(cl->methods,
                                          (size_t)(cl->method_count + 1) * sizeof(*methods));
-            if (!methods) {
-                fail(ps, "out of memory");
-                break;
-            }
+            if (!methods) { free(anns); free(type_params); fail(ps, "out of memory"); break; }
             cl->methods = methods;
             AstMethod *m = &cl->methods[cl->method_count++];
             memset(m, 0, sizeof(*m));
             m->name = dup_text(name);
-            if (!m->name) {
-                fail(ps, "out of memory");
-                break;
-            }
+            if (!m->name) { free(anns); free(type_params); fail(ps, "out of memory"); break; }
             m->line = name_line;
             m->col = name_col;
             m->return_type = ty;
             m->is_static = is_static;
             m->is_synchronized = is_synchronized;
             m->access = access;
+            m->annotations = anns;
+            m->type_params = type_params;
+            anns = NULL;
+            type_params = NULL;
 
             parse_params(ps, m);
             if (ps->failed) break;
+            /* 旧式方法返回数组后缀：int m()[] */
+            while (cur_is(ps, "[")) {
+                int save = ps->pos;
+                ps->pos++;
+                skip_annotations(ps);
+                if (!accept(ps, "]")) { ps->pos = save; break; }
+            }
             parse_throws(ps, m);
             if (ps->failed) break;
 
-            /* 修饰符组合与接口成员限制（JLS 8.4.3、9.3、9.4）。
-               javac 把这几类错误都报在方法名上，这里保持一致。 */
+            /* 注解类型元素默认值：String value() default "x"; */
+            if (cl->is_annotation && cur_is(ps, "default")) {
+                ps->pos++;
+                if (cur_is(ps, "@")) {
+                    skip_annotations(ps);
+                } else if (cur_is(ps, "{")) {
+                    AstExpr *dv = parse_array_init(ps);
+                    if (ps->failed || !dv) break;
+                } else {
+                    AstExpr *dv = parse_expr(ps);
+                    if (ps->failed || !dv) break;
+                }
+                m->is_abstract = 1;
+                expect(ps, ";");
+                continue;
+            }
+
+            /* 修饰符组合与接口成员限制（JLS 8.4.3、9.3、9.4） */
             if (is_static && is_abstract) {
                 fail_at(ps, m->line, m->col,
                         "illegal combination of modifiers: abstract and static");
@@ -3071,7 +4098,6 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
                 fail_at(ps, m->line, m->col, "modifier final not allowed here");
                 break;
             }
-
             if (is_abstract && is_native) {
                 fail_at(ps, m->line, m->col,
                         "illegal combination of modifiers: abstract and native");
@@ -3081,13 +4107,6 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
                 fail_at(ps, m->line, m->col, "modifier native not allowed here");
                 break;
             }
-            /* 抽象方法与接口方法（JLS 8.4.3、9.4）：
-               - 没有方法体（直接 ';'）→ abstract；类里写这种必须带 abstract 修饰符，
-                 接口里则是默认情形；
-               - native 方法同样没有方法体，实现由 VM 的原生注册表提供（JLS 8.4.3.1
-                 要求 native 方法必须带方法体语义，只是实现不在 class 文件里）；
-               - default 方法必须有方法体；
-               - 接口里既不是 default 也不是 static 的方法只能是抽象方法。 */
             if (tok_is(ps, ps->pos, ";")) {
                 if (is_default) {
                     fail_at(ps, m->line, m->col,
@@ -3099,7 +4118,6 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
                     m->is_native = 1;
                     continue;
                 }
-                /* 接口私有方法必须有方法体（JLS 9.4）：它不能是抽象的 */
                 if (cl->is_interface && access == AST_ACCESS_PRIVATE) {
                     fail_at(ps, m->line, m->col,
                             "missing method body, or declare abstract");
@@ -3125,8 +4143,6 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
                 fail_at(ps, m->line, m->col, "native methods cannot have a body");
                 break;
             }
-            /* 接口里只有 default / static / private 三类方法能带方法体
-               （JLS 9.4：private 方法必须有体，且不能是 abstract） */
             if (cl->is_interface && !is_default && !is_static &&
                 access != AST_ACCESS_PRIVATE) {
                 fail_at(ps, m->line, m->col,
@@ -3138,50 +4154,80 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             continue;
         }
 
-        if (ty.kind == AST_TY_VOID) {
-            fail_at(ps, name_line, name_col, "field type cannot be void");
+        if (type_params) {
+            fail(ps, "type parameters are only allowed on methods or constructors");
+            free(type_params);
+            free(anns);
             break;
         }
-        /* 接口字段隐式 public static final（JLS 9.3）：
-           写 private/protected 没有意义，javac 直接拒绝 */
+        if (ty.kind == AST_TY_VOID) {
+            fail_at(ps, name_line, name_col, "field type cannot be void");
+            free(anns);
+            break;
+        }
         if (cl->is_interface && access == AST_ACCESS_PRIVATE) {
             fail_at(ps, name_line, name_col, "modifier private not allowed here");
+            free(anns);
             break;
         }
         if (cl->is_interface && access == AST_ACCESS_PROTECTED) {
             fail_at(ps, name_line, name_col, "modifier protected not allowed here");
+            free(anns);
             break;
         }
-        AstField *fields = realloc(cl->fields,
-                                   (size_t)(cl->field_count + 1) * sizeof(*fields));
-        if (!fields) {
-            fail(ps, "out of memory");
-            break;
+
+        /* 字段声明：支持 int a = 1, b[] = {2, 3}; 多声明符 */
+        const char *cur_name = name;
+        int cur_line = name_line;
+        int cur_col = name_col;
+        AstTypeRef cur_ty = ty;
+        for (;;) {
+            AstField *fields = realloc(cl->fields,
+                                       (size_t)(cl->field_count + 1) * sizeof(*fields));
+            if (!fields) { free(anns); fail(ps, "out of memory"); break; }
+            cl->fields = fields;
+            AstField *f = &cl->fields[cl->field_count++];
+            memset(f, 0, sizeof(*f));
+            f->name = dup_text(cur_name);
+            if (!f->name) { free(anns); fail(ps, "out of memory"); break; }
+            f->line = cur_line;
+            f->col = cur_col;
+            f->type = cur_ty;
+            f->is_static = cl->is_interface ? 1 : is_static;
+            f->is_final = cl->is_interface ? 1 : is_final;
+            f->access = access;
+            f->annotations = anns;
+            anns = NULL;
+            f->init = NULL;
+            if (accept(ps, "=")) {
+                f->init = parse_expr(ps);
+                if (!f->init) break;
+            }
+            if (!accept(ps, ",")) break;
+            if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+                fail(ps, "expected field name");
+                break;
+            }
+            cur_name = ps->t[ps->pos].text;
+            cur_line = ps->t[ps->pos].line;
+            cur_col = ps->t[ps->pos].col;
+            ps->pos++;
+            cur_ty = ty;
+            int extra_dims = 0;
+            while (cur_is(ps, "[")) {
+                int save = ps->pos;
+                ps->pos++;
+                skip_annotations(ps);
+                if (!accept(ps, "]")) { ps->pos = save; break; }
+                extra_dims++;
+            }
+            if (extra_dims > 0) cur_ty = type_with_dims(ty, extra_dims);
         }
-        cl->fields = fields;
-        AstField *f = &cl->fields[cl->field_count++];
-        memset(f, 0, sizeof(*f));
-        f->name = dup_text(name);
-        if (!f->name) {
-            fail(ps, "out of memory");
-            break;
-        }
-        f->line = name_line;
-        f->col = name_col;
-        f->type = ty;
-        /* JLS 9.3：接口字段隐式 public static final */
-        f->is_static = cl->is_interface ? 1 : is_static;
-        f->is_final = cl->is_interface ? 1 : is_final;
-        f->access = access;
-        f->init = NULL;
-        if (accept(ps, "=")) {
-            f->init = parse_expr(ps);
-            if (!f->init) break;
-        }
+        free(anns);
+        if (ps->failed) break;
         expect(ps, ";");
     }
 }
-
 /* 往 cl 的父接口列表追加一个名字 */
 static int add_iface_name(AstClass *cl, const char *name) {
     char **tmp = realloc(cl->ifaces, (size_t)(cl->iface_count + 1) * sizeof(*tmp));
@@ -3193,15 +4239,26 @@ static int add_iface_name(AstClass *cl, const char *name) {
     return 0;
 }
 
-/* 逗号分隔的简单名列表：A, B, C */
+/* 逗号分隔的类型列表：A, B<C>, pkg.D */
 static int parse_iface_list(Parser *ps, AstClass *cl) {
-    while (!ps->failed && ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
-        if (add_iface_name(cl, ps->t[ps->pos].text) != 0) {
+    int any = 0;
+    while (!ps->failed && ps->pos < ps->n) {
+        skip_annotations(ps);
+        if (cur_is(ps, "{") || cur_is(ps, "permits")) break;
+        char *qn = parse_type_name_raw(ps);
+        if (!qn) break;
+        if (add_iface_name(cl, qn) != 0) {
+            free(qn);
             fail(ps, "out of memory");
             return -1;
         }
-        ps->pos++;
+        free(qn);
+        any = 1;
         if (!accept(ps, ",")) break;
+    }
+    if (!any) {
+        fail(ps, "expected type name");
+        return -1;
     }
     return 0;
 }
@@ -3215,55 +4272,67 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
     ps.pos = 0;
     ps.src_name = p->src_name;
     ps.p = p;
+    ps.current_class = NULL;
+    ps.stop_at_arrow = 0;
+    ps.in_for_header = 0;
+    ps.silent = 0;
     ps.failed = 0;
 
-    /* package 声明（JLS 7.3）：只能在编译单元最前面，形如 package a.b.c; */
-    int h = 0;   /* 头部（package / import）之后第一个 token 的下标 */
-    if (n > 1 && t[0].kind == TK_IDENT && strcmp(t[0].text, "package") == 0) {
-        int i = 1;
+    /* package 声明（JLS 7.3）：前面允许包注解（package-info.java） */
+    ps.pos = 0;
+    skip_annotations(&ps);
+    if (cur_is(&ps, "package")) {
+        const Token *pkgtok = cur_tok(&ps);
+        ps.pos++;
         char buf[256];
         size_t at = 0;
         buf[0] = 0;
-        while (i < n && t[i].kind == TK_IDENT) {
-            size_t len = strlen(t[i].text);
+        int any = 0;
+        while (ps.pos < ps.n && ps.t[ps.pos].kind == TK_IDENT) {
+            const char *seg = ps.t[ps.pos].text;
+            size_t len = strlen(seg);
             if (at + len + 2 >= sizeof(buf)) {
-                fail_at(&ps, t[i].line, t[i].col, "package name too long");
+                fail_at(&ps, ps.t[ps.pos].line, ps.t[ps.pos].col, "package name too long");
                 return -1;
             }
             if (at > 0) buf[at++] = '/';
-            memcpy(buf + at, t[i].text, len);
+            memcpy(buf + at, seg, len);
             at += len;
             buf[at] = 0;
-            i++;
-            if (i < n && t[i].kind == TK_SYMBOL && strcmp(t[i].text, ".") == 0) {
-                i++;
+            any = 1;
+            ps.pos++;
+            if (ps.pos < ps.n && tok_is(&ps, ps.pos, ".")) {
+                ps.pos++;
                 continue;
             }
             break;
         }
-        if (i >= n || t[i].kind != TK_SYMBOL || strcmp(t[i].text, ";") != 0) {
-            fail_at(&ps, t[i < n ? i : n - 1].line, t[i < n ? i : n - 1].col,
+        if (!any) {
+            fail_at(&ps, pkgtok->line, pkgtok->col,
+                    "expected package name");
+            return -1;
+        }
+        if (!accept(&ps, ";")) {
+            const Token *e = ps.pos > 0 ? &ps.t[ps.pos - 1] : pkgtok;
+            fail_at(&ps, e->line, e->col,
                     "expected ';' after package declaration");
             return -1;
         }
         p->pkg = dup_text(buf);
         if (!p->pkg) {
-            fail_at(&ps, t[0].line, t[0].col, "out of memory");
+            fail_at(&ps, pkgtok->line, pkgtok->col, "out of memory");
             return -1;
         }
-        h = i + 1;
+    } else {
+        ps.pos = 0;
     }
+    int h = ps.pos;
 
-    /* import 声明（JLS 7.5）：位于 package 之后、类型声明之前。
-       单类型导入 `import a.b.C;` 与按需导入 `import a.b.*;`；
-       源码形态的点分名原样存入 AST，名称解析阶段再归一成二进制名。 */
+    /* import 声明（JLS 7.5）：支持 static 单成员/按需导入 */
     while (h < n && t[h].kind == TK_IDENT && strcmp(t[h].text, "import") == 0) {
         const Token *imp = &t[h];
         ps.pos = h + 1;
-        if (cur_is(&ps, "static")) {
-            fail_at(&ps, imp->line, imp->col, "static import is not supported");
-            return -1;
-        }
+        int is_static = accept(&ps, "static");
         char name[512];
         size_t at = 0;
         name[0] = 0;
@@ -3312,13 +4381,15 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
             return -1;
         }
         im->is_wildcard = is_wildcard;
+        im->is_static = is_static;
         im->line = imp->line;
         im->col = imp->col;
         p->import_count++;
         h = ps.pos;
     }
+    ps.pos = h;
 
-    /* import 只能出现在类型声明之前：顶层再出现 import 就是语法错误 */
+    /* import 只能出现在类型声明之前 */
     {
         int depth = 0;
         for (int k = h; k < n; k++) {
@@ -3335,116 +4406,158 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
         }
     }
 
-    /* 第 0 遍：先收集所有顶层类型声明（类与接口），使类型、extends 与
-       implements 都支持前向引用（javac 的做法是先建符号表再解析成员） */
-    int *braces = NULL;
-    int brace_cap = 0;
-    for (int i = h; i + 1 < n && !ps.failed; i++) {
-        if (t[i].kind == TK_LITERAL || t[i].kind == TK_EOF) continue;
-        int is_iface = strcmp(t[i].text, "interface") == 0;
-        int is_enum = strcmp(t[i].text, "enum") == 0;
-        if (!is_iface && !is_enum && strcmp(t[i].text, "class") != 0) continue;
-        if (t[i + 1].kind != TK_IDENT) continue;
-
-        /* 关键字前的修饰符：public / abstract / final */
-        int is_public = 0, is_abstract = 0, is_final = 0;
-        for (int k = i - 1; k >= 0 && t[k].kind == TK_IDENT; k--) {
-            if (strcmp(t[k].text, "public") == 0) is_public = 1;
-            else if (strcmp(t[k].text, "abstract") == 0) is_abstract = 1;
-            else if (strcmp(t[k].text, "final") == 0) is_final = 1;
+    /* 第 0 遍：收集所有顶层类型声明（含 record / @interface / sealed），
+       支持前向引用；记录每个类体的起止位置。 */
+    int *body_start = NULL;
+    int *body_end = NULL;
+    int body_cap = 0;
+    while (ps.pos < n && t[ps.pos].kind != TK_EOF && !ps.failed) {
+        if (accept(&ps, ";")) continue;
+        int before = ps.pos;
+        char *anns = skip_annotations_text(&ps);
+        int is_public = 0, is_abstract = 0, is_final = 0, is_sealed = 0;
+        for (;;) {
+            skip_annotations(&ps);
+            if (cur_is(&ps, "non") && tok_is(&ps, ps.pos + 1, "-") &&
+                tok_is(&ps, ps.pos + 2, "sealed")) {
+                ps.pos += 3;
+                continue;
+            }
+            if (cur_is(&ps, "public")) is_public = 1;
+            else if (cur_is(&ps, "abstract")) is_abstract = 1;
+            else if (cur_is(&ps, "final")) is_final = 1;
+            else if (cur_is(&ps, "sealed")) is_sealed = 1;
+            else if (cur_is(&ps, "strictfp")) { /* 忽略 */ }
             else break;
+            ps.pos++;
         }
-        if (is_iface && is_final) {
-            fail_at(&ps, t[i].line, t[i].col,
+        int kind = 0;
+        const Token *kw = cur_tok(&ps);
+        if (cur_is(&ps, "@") && tok_is(&ps, ps.pos + 1, "interface")) {
+            kind = DECL_ANNOTATION;
+            ps.pos += 2;
+        } else if (cur_is(&ps, "class")) {
+            kind = DECL_CLASS;
+            ps.pos++;
+        } else if (cur_is(&ps, "interface")) {
+            kind = DECL_INTERFACE;
+            ps.pos++;
+        } else if (cur_is(&ps, "enum")) {
+            kind = DECL_ENUM;
+            ps.pos++;
+        } else if (cur_is(&ps, "record")) {
+            kind = DECL_RECORD;
+            ps.pos++;
+        } else {
+            free(anns);
+            if (before == ps.pos) ps.pos++;
+            fail_at(&ps, kw->line, kw->col, "expected type declaration");
+            break;
+        }
+        if (ps.pos >= ps.n || ps.t[ps.pos].kind != TK_IDENT) {
+            free(anns);
+            fail_at(&ps, kw->line, kw->col, "expected type name");
+            break;
+        }
+        const Token *id = &ps.t[ps.pos];
+        char *tname = dup_text(id->text);
+        ps.pos++;
+        if (!tname) { free(anns); fail(&ps, "out of memory"); break; }
+        if (ast_find_class(p, tname) != NULL) {
+            fail_at(&ps, kw->line, kw->col, "duplicate class definition");
+            free(tname); free(anns);
+            break;
+        }
+        if (kind == DECL_INTERFACE && is_final) {
+            fail_at(&ps, kw->line, kw->col,
                     "illegal combination of modifiers: interface and final");
+            free(tname); free(anns);
             break;
         }
-        if (is_enum && is_abstract) {
-            fail_at(&ps, t[i].line, t[i].col,
+        if (kind == DECL_ENUM && is_abstract) {
+            fail_at(&ps, kw->line, kw->col,
                     "illegal combination of modifiers: enum and abstract");
+            free(tname); free(anns);
             break;
         }
-
         AstClass *classes = realloc(p->classes,
                                     (size_t)(p->class_count + 1) * sizeof(*classes));
         if (!classes) {
-            fail_at(&ps, t[i].line, t[i].col, "out of memory");
+            fail_at(&ps, kw->line, kw->col, "out of memory");
+            free(tname); free(anns);
             break;
         }
         p->classes = classes;
         AstClass *cl = &p->classes[p->class_count];
         memset(cl, 0, sizeof(*cl));
-        cl->name = dup_text(t[i + 1].text);
-        cl->src_name = p->src_name;
-        cl->line = t[i].line;
-        cl->col = t[i].col;
+        cl->is_nested = 0;
+        if (!parse_type_header(&ps, cl, kind, tname, kw->line, kw->col)) {
+            free(tname); free(anns);
+            break;
+        }
+        free(tname);
         cl->is_public = is_public;
-        cl->is_interface = is_iface;
-        cl->is_enum = is_enum;
-        cl->is_abstract = is_iface || is_abstract;
-        if (!cl->name) {
-            fail_at(&ps, t[i].line, t[i].col, "out of memory");
-            break;
-        }
-        if (ast_find_class(p, cl->name) != NULL) {
-            fail_at(&ps, t[i].line, t[i].col, "duplicate class definition");
-            break;
-        }
-
-        /* 头部：class C extends S implements I, J / interface I extends A, B；enum 无继承 */
-        int j = i + 2;
-        if (!is_iface && !is_enum && j + 1 < n && t[j].kind == TK_IDENT &&
-            strcmp(t[j].text, "extends") == 0 && t[j + 1].kind == TK_IDENT) {
-            cl->super_name = dup_text(t[j + 1].text);
-            if (!cl->super_name) {
-                fail_at(&ps, t[i].line, t[i].col, "out of memory");
-                break;
-            }
-            j += 2;
-        }
-        if (!is_enum && j < n && t[j].kind == TK_IDENT &&
-            ((!is_iface && strcmp(t[j].text, "implements") == 0) ||
-             (is_iface && strcmp(t[j].text, "extends") == 0))) {
-            ps.pos = j + 1;
-            if (parse_iface_list(&ps, cl) != 0) break;
-            j = ps.pos;
-        }
-
-        int brace = find_tok(t, n, "{", j);
-        if (brace < 0) {
-            fail_at(&ps, t[i].line, t[i].col,
-                    is_iface ? "missing interface body"
-                             : (is_enum ? "missing enum body" : "missing class body"));
-            break;
-        }
+        cl->is_abstract = cl->is_abstract || is_abstract;
+        cl->is_sealed = is_sealed;
+        cl->annotations = anns;
         p->class_count++;
 
-        if (p->class_count > brace_cap) {
-            int cap = brace_cap ? brace_cap * 2 : 4;
-            int *tmp = realloc(braces, (size_t)cap * sizeof(*tmp));
-            if (!tmp) {
-                fail_at(&ps, t[i].line, t[i].col, "out of memory");
+        /* 匹配类体花括号，保存起止位置 */
+        int brace = ps.pos;
+        int depth = 0;
+        int close = -1;
+        for (int k = brace; k < n && t[k].kind != TK_EOF; k++) {
+            if (t[k].kind == TK_LITERAL) continue;
+            if (strcmp(t[k].text, "{") == 0) depth++;
+            else if (strcmp(t[k].text, "}") == 0) {
+                depth--;
+                if (depth == 0) { close = k; break; }
+            }
+        }
+        if (close < 0) {
+            fail_at(&ps, kw->line, kw->col,
+                    kind == DECL_INTERFACE || kind == DECL_ANNOTATION
+                        ? "missing interface body"
+                        : (kind == DECL_ENUM ? "missing enum body"
+                                             : "missing class body"));
+            break;
+        }
+        if (p->class_count > body_cap) {
+            int cap = body_cap ? body_cap * 2 : 4;
+            int *nb = realloc(body_start, (size_t)cap * sizeof(int));
+            int *ne = realloc(body_end, (size_t)cap * sizeof(int));
+            if (!nb || !ne) {
+                free(nb ? nb : body_start);
+                free(ne ? ne : body_end);
+                body_start = body_end = NULL;
+                body_cap = 0;
+                fail_at(&ps, kw->line, kw->col, "out of memory");
                 break;
             }
-            braces = tmp;
-            brace_cap = cap;
+            body_start = nb;
+            body_end = ne;
+            body_cap = cap;
         }
-        braces[p->class_count - 1] = brace;
+        body_start[p->class_count - 1] = brace + 1;
+        body_end[p->class_count - 1] = close;
+        ps.pos = close + 1;
     }
 
-    if (p->class_count == 0 && !ps.failed) {
-        int line = n > 0 ? t[n - 1].line : 1;
-        fail_at(&ps, line, 1, "missing class declaration");
-    }
-
-    /* 第 1 遍：按源码顺序解析每个类体 */
+    /* 第 1 遍：解析每个类体；嵌套类型在 parse_class_body 内递归处理 */
     for (int c = 0; c < p->class_count && !ps.failed; c++) {
-        ps.pos = braces[c] + 1;
+        ps.pos = body_start[c];
+        ps.current_class = &p->classes[c];
         if (p->classes[c].is_enum) parse_enum_body(&ps, &p->classes[c]);
         else parse_class_body(&ps, &p->classes[c]);
         if (ps.failed) break;
-        expect(&ps, "}");
+        if (!cur_is(&ps, "}")) {
+            fail(&ps, "expected '}'");
+            break;
+        }
+        ps.pos = body_end[c] + 1;
+        ps.current_class = NULL;
     }
-    free(braces);
+    free(body_start);
+    free(body_end);
     return ps.failed ? -1 : 0;
 }
