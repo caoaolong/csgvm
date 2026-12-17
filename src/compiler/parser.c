@@ -33,6 +33,14 @@ typedef struct {
     int in_for_header;       /* for 的 init/update：语句不自行吞掉 ';' */
     int silent;              /* 预读副本：不输出诊断 */
     int failed;
+    /* P2：TYPE_USE 注解收集。tpath 是当前类型节点在声明类型内的 JVM type_path
+       前缀（每步两字节：kind, type_argument_index）；tsink 收集 parse_type 及其
+       类型实参解析期间读到的注解，由声明解析方取走合并到 anno_list。 */
+    AstAnno **tsink;
+    int tsink_count;
+    int tsink_cap;
+    unsigned char tpath[24];
+    int tpath_len;
 } Parser;
 
 static void parse_stmt(Parser *ps, AstStmt *out);
@@ -294,6 +302,105 @@ static AstAnno *parse_one_anno(Parser *ps) {
     return a;
 }
 
+/* ---------- P2：TYPE_USE 深层路径解析 ----------
+   JVMS 4.7.20.2 type_path 每步两个 u1：kind 0=ARRAY, 1=INNER_TYPE,
+   2=WILDCARD, 3=TYPE_ARGUMENT（后跟 type_argument_index）。
+   数组维度在类型文本之后才看到时，把 ARRAY 步插到已有路径前缀之后。 */
+static int tpath_push(Parser *ps, int kind, int arg) {
+    if (ps->tpath_len + 2 > (int)sizeof(ps->tpath)) return -1;
+    ps->tpath[ps->tpath_len++] = (unsigned char)kind;
+    ps->tpath[ps->tpath_len++] = (unsigned char)arg;
+    return 0;
+}
+
+static int tsink_add(Parser *ps, AstAnno *a) {
+    if (!a) return -1;
+    a->type_path_set = 1;
+    a->type_path_len = ps->tpath_len;
+    if (a->type_path_len > 0)
+        memcpy(a->type_path, ps->tpath, (size_t)a->type_path_len);
+    if (ps->tsink_count >= ps->tsink_cap) {
+        int cap = ps->tsink_cap ? ps->tsink_cap * 2 : 8;
+        AstAnno **nl = realloc(ps->tsink, (size_t)cap * sizeof(*nl));
+        if (!nl) return -1;
+        ps->tsink = nl;
+        ps->tsink_cap = cap;
+    }
+    ps->tsink[ps->tsink_count++] = a;
+    return 0;
+}
+
+static int collect_type_annos(Parser *ps) {
+    while (cur_is(ps, "@") && !tok_is(ps, ps->pos + 1, "interface")) {
+        AstAnno *a = parse_one_anno(ps);
+        if (!a) return 0;
+        if (tsink_add(ps, a) != 0) { fail(ps, "out of memory"); return 0; }
+    }
+    return 1;
+}
+
+static void anno_path_append_arr(AstAnno *a, int n) {
+    if (!a) return;
+    for (int i = 0; i < n; i++) {
+        if (a->type_path_len + 2 > (int)sizeof(a->type_path)) return;
+        a->type_path[a->type_path_len++] = 0; /* ARRAY */
+        a->type_path[a->type_path_len++] = 0;
+    }
+}
+
+static void anno_path_insert_arr(AstAnno *a, int at_byte, int n) {
+    if (!a || n <= 0) return;
+    int len = a->type_path_len;
+    if (at_byte < 0) at_byte = 0;
+    if (at_byte > len) at_byte = len;
+    int add = 2 * n;
+    if (len + add > (int)sizeof(a->type_path))
+        add = ((int)sizeof(a->type_path) - len) & ~1;
+    if (add <= 0) return;
+    memmove(a->type_path + at_byte + add, a->type_path + at_byte,
+            (size_t)(len - at_byte));
+    for (int i = 0; i < add; i += 2) {
+        a->type_path[at_byte + i] = 0; /* ARRAY */
+        a->type_path[at_byte + i + 1] = 0;
+    }
+    a->type_path_len = len + add;
+}
+
+static int ty_array_dims(AstTypeRef t) {
+    int n = 0;
+    while (n < 8 && ast_ty_is_array(t)) {
+        n++;
+        t = ast_ty_element(t);
+    }
+    return n;
+}
+
+static void fixup_leading_type_paths(AstAnno **list, int count, int dims) {
+    if (!list) return;
+    for (int i = 0; i < count; i++) {
+        AstAnno *a = list[i];
+        if (!a || a->type_path_set) continue;
+        a->type_path_set = 1;
+        a->type_path_len = 0;
+        anno_path_append_arr(a, dims);
+    }
+}
+
+static void prepend_array_dims_to_sink(Parser *ps, int dims) {
+    if (dims <= 0) return;
+    for (int i = 0; i < ps->tsink_count; i++)
+        anno_path_insert_arr(ps->tsink[i], 0, dims);
+}
+
+static AstAnno **merge_type_annos(Parser *ps, AstAnno **list, int *count) {
+    if (ps->tsink_count <= 0) return list;
+    AstAnno **nl = realloc(list, (size_t)(*count + ps->tsink_count) * sizeof(*nl));
+    if (!nl) { fail(ps, "out of memory"); ps->tsink_count = 0; return list; }
+    for (int i = 0; i < ps->tsink_count; i++) nl[(*count)++] = ps->tsink[i];
+    ps->tsink_count = 0;
+    return nl;
+}
+
 /* 取可带泛型实参的类型名（点分），调用方 free；`cls` 只保留点分原始名，
    泛型部分被跳过（泛型语义在 P2 统一接入）。 */
 static char *parse_type_name_raw(Parser *ps) {
@@ -361,18 +468,28 @@ static char *parse_type_args_text(Parser *ps);
 static char *parse_type_name_parts(Parser *ps, char **out_args);
 
 static char *parse_type_arg_source(Parser *ps) {
-    skip_annotations(ps);
+    int prefix_len = ps->tpath_len;
+    unsigned char save_prefix[24];
+    if (prefix_len > 0) memcpy(save_prefix, ps->tpath, (size_t)prefix_len);
+    int base_start = ps->tsink_count;
+    collect_type_annos(ps);
     char *buf = NULL;
     size_t len = 0, cap = 0;
     if (accept(ps, "?")) {
         sb_pushc(&buf, &len, &cap, '?');
         if (accept(ps, "extends")) {
             sb_push(&buf, &len, &cap, " extends ");
+            int saved = ps->tpath_len;
+            tpath_push(ps, 2, 0); /* WILDCARD */
             char *t = parse_type_arg_source(ps);
+            ps->tpath_len = saved;
             if (t) { sb_push(&buf, &len, &cap, t); free(t); }
         } else if (accept(ps, "super")) {
             sb_push(&buf, &len, &cap, " super ");
+            int saved = ps->tpath_len;
+            tpath_push(ps, 2, 0);
             char *t = parse_type_arg_source(ps);
+            ps->tpath_len = saved;
             if (t) { sb_push(&buf, &len, &cap, t); free(t); }
         }
         if (!buf) return dup_text("?");
@@ -402,15 +519,37 @@ static char *parse_type_arg_source(Parser *ps) {
             free(args);
         }
     }
+    int base_end = ps->tsink_count;
+    int dims = 0;
+    int suffix_idx[64], suffix_j[64], suffix_n = 0;
     for (;;) {
-        skip_annotations(ps);
+        int mark = ps->tsink_count;
+        collect_type_annos(ps);
         if (!cur_is(ps, "[")) break;
-        int save = ps->pos;
         ps->pos++;
-        skip_annotations(ps);
-        if (!accept(ps, "]")) { ps->pos = save; break; }
+        int j = ++dims;
+        collect_type_annos(ps);
+        int mark_end = ps->tsink_count;
+        for (int k = mark; k < mark_end && suffix_n < 64; k++) {
+            suffix_idx[suffix_n] = k;
+            suffix_j[suffix_n] = j;
+            suffix_n++;
+        }
+        if (!accept(ps, "]")) {
+            fail(ps, "expected ']' in array type");
+            free(buf);
+            return NULL;
+        }
         sb_push(&buf, &len, &cap, "[]");
     }
+    for (int k = 0; k < suffix_n; k++) {
+        AstAnno *a = ps->tsink[suffix_idx[k]];
+        a->type_path_len = prefix_len;
+        if (prefix_len > 0) memcpy(a->type_path, save_prefix, (size_t)prefix_len);
+        anno_path_append_arr(a, suffix_j[k] - 1);
+    }
+    for (int k = base_start; k < base_end; k++)
+        anno_path_insert_arr(ps->tsink[k], prefix_len, dims);
     if (!buf) return dup_text("Object");
     return buf;
 }
@@ -419,10 +558,14 @@ static char *parse_type_args_text(Parser *ps) {
     if (!accept(ps, "<")) return NULL;
     char *buf = NULL;
     size_t len = 0, cap = 0;
+    int arg_index = 0;
     for (;;) {
         while (ps->pos < ps->n && cur_is(ps, ",")) ps->pos++;
         if (cur_is(ps, ">")) { ps->pos++; break; }
+        int saved = ps->tpath_len;
+        tpath_push(ps, 3, arg_index); /* TYPE_ARGUMENT */
         char *one = parse_type_arg_source(ps);
+        ps->tpath_len = saved;
         if (!one) {
             fail(ps, "expected type argument");
             free(buf);
@@ -430,6 +573,7 @@ static char *parse_type_args_text(Parser *ps) {
         }
         sb_push(&buf, &len, &cap, one);
         free(one);
+        arg_index++;
         if (accept(ps, ",")) {
             sb_pushc(&buf, &len, &cap, ',');
             continue;
@@ -445,7 +589,7 @@ static char *parse_type_args_text(Parser *ps) {
 
 static char *parse_type_name_parts(Parser *ps, char **out_args) {
     if (out_args) *out_args = NULL;
-    skip_annotations(ps);
+    collect_type_annos(ps);
     if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) return NULL;
     char *buf = NULL;
     size_t len = 0, cap = 0;
@@ -454,7 +598,7 @@ static char *parse_type_name_parts(Parser *ps, char **out_args) {
         if (len > 0) sb_pushc(&buf, &len, &cap, '.');
         sb_push(&buf, &len, &cap, ps->t[ps->pos].text);
         ps->pos++;
-        skip_annotations(ps);
+        collect_type_annos(ps);
         if (cur_is(ps, "<")) {
             char *args = parse_type_args_text(ps);
             if (!args) { free(buf); return NULL; }
@@ -462,7 +606,7 @@ static char *parse_type_name_parts(Parser *ps, char **out_args) {
                 free(*out_args);
                 *out_args = args;
             } else free(args);
-            skip_annotations(ps);
+            collect_type_annos(ps);
         }
         if (cur_is(ps, ".") && ps->pos + 1 < ps->n &&
             ps->t[ps->pos + 1].kind == TK_IDENT) {
@@ -3996,7 +4140,12 @@ static AstTypeRef type_with_dims(AstTypeRef base, int dims) {
 }
 
 static int parse_type(Parser *ps, AstTypeRef *out) {
-    skip_annotations(ps);
+    ps->tsink_count = 0;
+    int prefix_len = ps->tpath_len;
+    unsigned char save_prefix[24];
+    if (prefix_len > 0) memcpy(save_prefix, ps->tpath, (size_t)prefix_len);
+    int base_start = ps->tsink_count;
+    collect_type_annos(ps);
     AstTypeRef base = ast_ty_builtin(AST_TY_VOID);
     int is_prim = 0;
     if (accept(ps, "int")) { base = ast_ty_builtin(AST_TY_INT); is_prim = 1; }
@@ -4025,20 +4174,37 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
         return 0;
     }
     (void)is_prim;
-    /* 类型注解 + 数组维度：支持 @Ann [] 与 [] 后的类型注解 */
+    int base_end = ps->tsink_count;
+    /* 类型注解 + 数组维度：javac 语义下最左侧的 [] 是最外层数组；
+       @A String[] 的 @A 在元素上 → [ARRAY]，String @A [] → []。 */
     int dims = 0;
+    int suffix_idx[64], suffix_j[64], suffix_n = 0;
     for (;;) {
-        skip_annotations(ps);
+        int mark = ps->tsink_count;
+        collect_type_annos(ps);
         if (!cur_is(ps, "[")) break;
         ps->pos++;
-        skip_annotations(ps);
+        int j = ++dims;
+        collect_type_annos(ps);
+        int mark_end = ps->tsink_count;
+        for (int k = mark; k < mark_end && suffix_n < 64; k++) {
+            suffix_idx[suffix_n] = k;
+            suffix_j[suffix_n] = j;
+            suffix_n++;
+        }
         if (!accept(ps, "]")) {
             fail(ps, "expected ']' in array type");
             return 0;
         }
-        dims++;
-        skip_annotations(ps);
     }
+    for (int k = 0; k < suffix_n; k++) {
+        AstAnno *a = ps->tsink[suffix_idx[k]];
+        a->type_path_len = prefix_len;
+        if (prefix_len > 0) memcpy(a->type_path, save_prefix, (size_t)prefix_len);
+        anno_path_append_arr(a, suffix_j[k] - 1);
+    }
+    for (int k = base_start; k < base_end; k++)
+        anno_path_insert_arr(ps->tsink[k], prefix_len, dims);
     *out = type_with_dims(base, dims);
     return 1;
 }
@@ -4126,6 +4292,13 @@ static void parse_params(Parser *ps, AstMethod *m) {
         AstParam *params = realloc(m->params, (size_t)(m->param_count + 1) * sizeof(*params));
         if (!params) { free(pann); fail(ps, "out of memory"); return; }
         m->params = params;
+        /* TYPE_USE：parse_type 收集的深层注解 + 形参前导注解补数组路径 */
+        {
+            int extra_dims = (is_va ? 1 : 0) + post_dims;
+            prepend_array_dims_to_sink(ps, extra_dims);
+            fixup_leading_type_paths(plist, pcount, ty_array_dims(type));
+            plist = merge_type_annos(ps, plist, &pcount);
+        }
         AstParam *np = &m->params[m->param_count];
         memset(np, 0, sizeof(*np));
         np->name = dup_text(pname);
@@ -4796,6 +4969,7 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             m->is_ctor = 1;
             m->access = access;
             m->annotations = anns;
+            fixup_leading_type_paths(alist, acount, 0);
             m->anno_list = alist;
             m->anno_count = acount;
             m->type_params = type_params;
@@ -4838,6 +5012,11 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             post_dims++;
         }
         if (post_dims > 0) ty = type_with_dims(ty, post_dims);
+        /* 成员声明的 TYPE_USE：前导注解按类型顶层数组维度补路径，
+           parse_type 收集的类型内部注解合并到同一 anno_list。 */
+        prepend_array_dims_to_sink(ps, post_dims);
+        fixup_leading_type_paths(alist, acount, ty_array_dims(ty));
+        alist = merge_type_annos(ps, alist, &acount);
 
         /* 方法 / 注解元素 */
         if (tok_is(ps, ps->pos, "(")) {
@@ -5091,6 +5270,7 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
     memset(p, 0, sizeof(*p));
     p->src_name = src_name ? src_name : "<input>";
     Parser ps;
+    memset(&ps, 0, sizeof(ps));
     ps.t = t;
     ps.n = n;
     ps.pos = 0;

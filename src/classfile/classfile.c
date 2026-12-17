@@ -1437,7 +1437,15 @@ static void typeanno_add_attrs(AnnAttrPack *pk, const IrTypeAnno *list,
                 default:
                     break;
             }
-            buf_u1(&body, 0); /* type_path_length = 0 */
+            int tplen = ta->type_path_len;
+            if (tplen < 0) tplen = 0;
+            if (tplen > (int)sizeof(ta->type_path)) tplen = (int)sizeof(ta->type_path);
+            tplen -= tplen % 2;
+            buf_u1(&body, (uint8_t)(tplen / 2));
+            for (int pi = 0; pi < tplen; pi += 2) {
+                buf_u1(&body, ta->type_path[pi]);     /* type_path_kind */
+                buf_u1(&body, ta->type_path[pi + 1]); /* type_argument_index */
+            }
             anno_emit_body(&body, ta->anno, cp, n);
         }
         annpack_add_attr(pk, cp, n,

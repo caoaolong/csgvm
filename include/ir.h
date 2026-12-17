@@ -432,6 +432,8 @@ typedef struct IrAnno {
 typedef struct IrTypeAnno {
     int target_type;   /* JVM type_annotation target_type */
     int target_index;  /* formal parameter index / throws index */
+    unsigned char type_path[24]; /* JVM type_path 字节串（成对 kind,index） */
+    int type_path_len;
     IrAnno *anno;
 } IrTypeAnno;
 

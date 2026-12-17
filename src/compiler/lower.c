@@ -2559,6 +2559,10 @@ static int lower_type_anno_list(AstAnno **list, int count, int target_type,
         arr[at].target_type = target_type;
         arr[at].target_index = target_index;
         arr[at].anno = ia;
+        int plen = a->type_path_set ? a->type_path_len : 0;
+        if (plen > (int)sizeof(arr[at].type_path)) plen = (int)sizeof(arr[at].type_path);
+        if (plen > 0) memcpy(arr[at].type_path, a->type_path, (size_t)plen);
+        arr[at].type_path_len = plen;
         at++;
     }
     *out_list = arr;

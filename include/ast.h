@@ -537,6 +537,12 @@ struct AstAnno {
     int visibility; /* sema: 1 visible, 0 invisible, -1 omit */
     int type_use;
     int decl_use;
+    /* P2：TYPE_USE 注解在类型内的位置（JVM type_path 字节串，每步一对
+       (type_path_kind, type_argument_index)）；type_path_set=0 表示声明位置注解，
+       由 sema/lower 按空路径处理。 */
+    int type_path_set;
+    unsigned char type_path[24];
+    int type_path_len;
 };
 struct AstParam {
     char *name;
