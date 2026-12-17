@@ -1,4 +1,5 @@
 #include "classfile.h"
+#include "classpath.h"
 #include "codegen.h"
 #include "codegen.h"
 #include "loader.h"
@@ -9,6 +10,12 @@
 #include <string.h>
 
 #define CP_MAX 2048
+
+static int g_emit_parameters = 0;
+
+void cf_set_emit_parameters(int on) {
+    g_emit_parameters = on ? 1 : 0;
+}
 
 const char *cf_utf8(const ClassFile *cf, uint16_t index) {
     if (!cf || !cf->cp || index == 0 || index >= cf->cp_count) return NULL;
@@ -182,13 +189,16 @@ static void emit_method(Buffer *b, uint16_t access, uint16_t name, uint16_t desc
                         const CgExceptionEntry *exceptions, uint16_t exception_count,
                         uint16_t smt_attr, const uint8_t *smt, uint32_t smt_len,
                         uint16_t exceptions_attr, const uint16_t *throws_cp,
-                        uint16_t throws_count) {
+                        uint16_t throws_count, uint16_t mp_attr,
+                        const uint8_t *mp_data, uint32_t mp_len) {
     uint32_t nested = (smt && smt_len > 0) ? (6u + smt_len) : 0;
     uint32_t exc_bytes = (uint32_t)exception_count * 8u;
+    uint16_t attr_count = (uint16_t)(1 + (throws_count > 0 ? 1 : 0) +
+                                     (mp_len > 0 ? 1 : 0));
     buf_u2(b, access);
     buf_u2(b, name);
     buf_u2(b, desc);
-    buf_u2(b, (uint16_t)(1 + (throws_count > 0 ? 1 : 0)));
+    buf_u2(b, attr_count);
     buf_u2(b, code_attr);
     buf_u4(b, 12u + code_len + exc_bytes + nested);
     buf_u2(b, max_stack);
@@ -216,21 +226,33 @@ static void emit_method(Buffer *b, uint16_t access, uint16_t name, uint16_t desc
         buf_u2(b, throws_count);
         for (uint16_t i = 0; i < throws_count; i++) buf_u2(b, throws_cp[i]);
     }
+    if (mp_len > 0) {
+        buf_u2(b, mp_attr);
+        buf_u4(b, mp_len);
+        buf_bytes(b, mp_data, mp_len);
+    }
 }
 
-/* 抽象方法/接口方法：没有 Code 属性；可带 Exceptions 属性（JVMS 4.6） */
+/* 抽象方法/接口方法：没有 Code 属性；可带 Exceptions / MethodParameters 属性 */
 static void emit_method_no_code(Buffer *b, uint16_t access, uint16_t name,
                                 uint16_t desc, uint16_t exceptions_attr,
-                                const uint16_t *throws_cp, uint16_t throws_count) {
+                                const uint16_t *throws_cp, uint16_t throws_count,
+                                uint16_t mp_attr, const uint8_t *mp_data,
+                                uint32_t mp_len) {
     buf_u2(b, access);
     buf_u2(b, name);
     buf_u2(b, desc);
-    buf_u2(b, (uint16_t)(throws_count > 0 ? 1 : 0));
+    buf_u2(b, (uint16_t)((throws_count > 0 ? 1 : 0) + (mp_len > 0 ? 1 : 0)));
     if (throws_count > 0) {
         buf_u2(b, exceptions_attr);
         buf_u4(b, 2u + (uint32_t)throws_count * 2u);
         buf_u2(b, throws_count);
         for (uint16_t i = 0; i < throws_count; i++) buf_u2(b, throws_cp[i]);
+    }
+    if (mp_len > 0) {
+        buf_u2(b, mp_attr);
+        buf_u4(b, mp_len);
+        buf_bytes(b, mp_data, mp_len);
     }
 }
 
@@ -251,6 +273,9 @@ typedef struct {
     int iface_count;
     int is_interface;
     int found;
+    /* 从 classpath 归档/平台目录临时反读时，名字复制到这里保证生命周期 */
+    char super_buf[256];
+    char iface_buf[SMT_HIER_MAX_IFACES][256];
 } TypeHierarchy;
 
 static const IrTypeDecl *local_type_decl(const IrProgram *p, const char *name) {
@@ -288,9 +313,78 @@ static int type_hierarchy_get(const IrProgram *p, ClassLoader *loader,
         return 0;
     }
 
-    if (!loader) return -1;
+    if (!loader) {
+        /* 未加载到（例如 -cp 上只有 jar/jmod）：直接按编译期 classpath 反读 */
+        if (p && p->classpath && p->classpath[0]) {
+            uint8_t *bytes = NULL;
+            size_t blen = 0;
+            if (cp_read_class(p->classpath, name, &bytes, &blen) == 0) {
+                ClassFile cf;
+                if (cf_read(bytes, blen, &cf) == 0) {
+                    h->found = 1;
+                    h->is_interface = (cf.access_flags & ACC_INTERFACE) != 0;
+                    const char *sup = class_cp_name(&cf, cf.super_class);
+                    if (sup) {
+                        snprintf(h->super_buf, sizeof(h->super_buf), "%s", sup);
+                        h->super_name = h->super_buf;
+                    } else if (strcmp(name, "java/lang/Object") != 0) {
+                        h->super_name = "java/lang/Object";
+                    }
+                    for (uint16_t i = 0; i < cf.interfaces_count &&
+                                         h->iface_count < SMT_HIER_MAX_IFACES; i++) {
+                        const char *iname = class_cp_name(&cf, cf.interfaces[i]);
+                        if (!iname) continue;
+                        snprintf(h->iface_buf[h->iface_count],
+                                 sizeof(h->iface_buf[0]), "%s", iname);
+                        h->iface_names[h->iface_count] =
+                            h->iface_buf[h->iface_count];
+                        h->iface_count++;
+                    }
+                    cf_free(&cf);
+                    free(bytes);
+                    return 0;
+                }
+                free(bytes);
+            }
+        }
+        return -1;
+    }
     LoadedClass *lc = cl_load(loader, name);
-    if (!lc) return -1;
+    if (!lc) {
+        if (p && p->classpath && p->classpath[0]) {
+            uint8_t *bytes = NULL;
+            size_t blen = 0;
+            if (cp_read_class(p->classpath, name, &bytes, &blen) == 0) {
+                ClassFile cf;
+                if (cf_read(bytes, blen, &cf) == 0) {
+                    h->found = 1;
+                    h->is_interface = (cf.access_flags & ACC_INTERFACE) != 0;
+                    const char *sup = class_cp_name(&cf, cf.super_class);
+                    if (sup) {
+                        snprintf(h->super_buf, sizeof(h->super_buf), "%s", sup);
+                        h->super_name = h->super_buf;
+                    } else if (strcmp(name, "java/lang/Object") != 0) {
+                        h->super_name = "java/lang/Object";
+                    }
+                    for (uint16_t i = 0; i < cf.interfaces_count &&
+                                         h->iface_count < SMT_HIER_MAX_IFACES; i++) {
+                        const char *iname = class_cp_name(&cf, cf.interfaces[i]);
+                        if (!iname) continue;
+                        snprintf(h->iface_buf[h->iface_count],
+                                 sizeof(h->iface_buf[0]), "%s", iname);
+                        h->iface_names[h->iface_count] =
+                            h->iface_buf[h->iface_count];
+                        h->iface_count++;
+                    }
+                    cf_free(&cf);
+                    free(bytes);
+                    return 0;
+                }
+                free(bytes);
+            }
+        }
+        return -1;
+    }
 
     h->found = 1;
     h->is_interface = (lc->cf.access_flags & ACC_INTERFACE) != 0;
@@ -1451,6 +1545,33 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
     }
 
+    /* -parameters：每个有参数的方法附带 MethodParameters 属性 */
+    uint8_t **mpdata = NULL;
+    uint32_t *mplen = NULL;
+    uint16_t mp_attr = 0;
+    if (g_emit_parameters) {
+        mpdata = calloc((size_t)p->method_count + 1, sizeof(*mpdata));
+        mplen = calloc((size_t)p->method_count + 1, sizeof(*mplen));
+        mp_attr = cp_utf8(cp, &n, "MethodParameters");
+        if (mpdata && mplen) {
+            for (int i = 0; i < p->method_count; i++) {
+                const IrMethod *m = &p->methods[i];
+                if (m->param_count <= 0 || m->param_count > 255) continue;
+                Buffer mb;
+                buf_init(&mb);
+                buf_u1(&mb, (uint8_t)m->param_count);
+                for (int k = 0; k < m->param_count; k++) {
+                    const char *pn = m->params[k].name ? m->params[k].name : "";
+                    uint16_t ni = cp_utf8(cp, &n, pn);
+                    buf_u2(&mb, ni);
+                    buf_u2(&mb, 0); /* access_flags：final/synthetic/mandated 暂不置位 */
+                }
+                mpdata[i] = mb.data;
+                mplen[i] = (uint32_t)mb.len;
+            }
+        }
+    }
+
     buf_u4(out, 0xCAFEBABEu);
     buf_u2(out, 0);
     buf_u2(out, 52); /* Java 8：带分支的方法已附带 StackMapTable */
@@ -1528,7 +1649,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         emit_method(out, access_bits(IR_ACCESS_PUBLIC), init_name, void_desc,
                     code_attr, 1, 1,
                     init_code, (uint16_t)sizeof(init_code), NULL, 0,
-                    smt_attr, NULL, 0, exceptions_attr, NULL, 0);
+                    smt_attr, NULL, 0, exceptions_attr, NULL, 0,
+                    mp_attr, NULL, 0);
     }
 
     for (int i = 0; i < p->method_count; i++) {
@@ -1551,21 +1673,27 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             /* 抽象方法只写方法头，没有 Code 属性（JVMS 4.6） */
             acc |= ACC_ABSTRACT;
             emit_method_no_code(out, acc, mname[i], mdesc[i], exceptions_attr,
-                                mthrows_cp[i], mthrows_n[i]);
+                                mthrows_cp[i], mthrows_n[i],
+                                mp_attr, mpdata ? mpdata[i] : NULL,
+                                mplen ? mplen[i] : 0);
             continue;
         }
         if (p->methods[i].is_native) {
             /* native 方法同样只有方法头：实现不在 class 文件里（JVMS 4.6、2.6） */
             acc |= ACC_NATIVE;
             emit_method_no_code(out, acc, mname[i], mdesc[i], exceptions_attr,
-                                mthrows_cp[i], mthrows_n[i]);
+                                mthrows_cp[i], mthrows_n[i],
+                                mp_attr, mpdata ? mpdata[i] : NULL,
+                                mplen ? mplen[i] : 0);
             continue;
         }
         emit_method(out, acc, mname[i], mdesc[i], code_attr,
                     mstack[i], mlocals[i], codes[i].data, (uint16_t)codes[i].len,
                     method_exc[i], method_exc_n[i],
                     smt_attr, smts[i], smt_lens[i], exceptions_attr,
-                    mthrows_cp[i], mthrows_n[i]);
+                    mthrows_cp[i], mthrows_n[i],
+                    mp_attr, mpdata ? mpdata[i] : NULL,
+                    mplen ? mplen[i] : 0);
     }
 
     /* 类属性：只在真的用了 invokedynamic 时写 BootstrapMethods */
@@ -1589,6 +1717,11 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         buf_u2(out, 0);
     }
     free_boots(&cctx);
+    if (mpdata) {
+        for (int i = 0; i < p->method_count; i++) free(mpdata[i]);
+        free(mpdata);
+    }
+    free(mplen);
 
     for (int i = 0; i < count; i++) {
         buf_free(&codes[i]);

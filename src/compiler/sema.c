@@ -1,9 +1,11 @@
 #include "sema.h"
 #include "ast.h"
 #include "classfile.h"
+#include "classpath.h"
 #include "csg.h"
 #include "loader.h"
 #include "names.h"
+#include "compiler.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -140,7 +142,10 @@ static int check_resource_close_throws(Sema *S, AstTypeRef rt, int line, int col
 
 static void fail_at(Sema *S, int line, int col, const char *msg) {
     if (S->failed) return;
-    fprintf(stderr, "%s:%d:%d: error: %s\n", S->src_name, line, col, msg);
+    const char *src = (S->cls && S->cls->src_name && S->cls->src_name[0])
+                          ? S->cls->src_name
+                          : S->src_name;
+    fprintf(stderr, "%s:%d:%d: error: %s\n", src, line, col, msg);
     S->failed = 1;
 }
 
@@ -983,36 +988,6 @@ static int class_is_sub(const Sema *S, int src, int dst) {
     return class_is_sub_rec(S, src, dst, 0);
 }
 
-static int read_bytes_file(const char *path, uint8_t **out, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return -1;
-    }
-    long n = ftell(f);
-    if (n < 0) {
-        fclose(f);
-        return -1;
-    }
-    rewind(f);
-    uint8_t *p = malloc((size_t)n + 1);
-    if (!p) {
-        fclose(f);
-        return -1;
-    }
-    if (fread(p, 1, (size_t)n, f) != (size_t)n) {
-        free(p);
-        fclose(f);
-        return -1;
-    }
-    fclose(f);
-    p[n] = 0;
-    if (out_len) *out_len = (size_t)n;
-    *out = p;
-    return 0;
-}
-
 static int classpath_super_name(const Sema *S, const char *name, char *buf, size_t cap) {
     if (!name || !buf || cap == 0) return -1;
     int ci = class_index(S, name);
@@ -1028,11 +1003,9 @@ static int classpath_super_name(const Sema *S, const char *name, char *buf, size
         }
         return -1;
     }
-    char path[512];
-    if (cl_find_class_file(S->classpath, name, path, sizeof(path)) != 0) return -1;
     uint8_t *data = NULL;
     size_t len = 0;
-    if (read_bytes_file(path, &data, &len) != 0) return -1;
+    if (cp_read_class(S->classpath, name, &data, &len) != 0) return -1;
     ClassFile cf;
     memset(&cf, 0, sizeof(cf));
     if (cf_read(data, len, &cf) != 0) {
@@ -1055,12 +1028,9 @@ static int classpath_super_name(const Sema *S, const char *name, char *buf, size
 }
 
 static int classpath_is_interface(Sema *S, const char *name) {
-    char path[512];
-    if (!name || cl_find_class_file(S->classpath, name, path, sizeof(path)) != 0)
-        return -1;
     uint8_t *data = NULL;
     size_t len = 0;
-    if (read_bytes_file(path, &data, &len) != 0) return -1;
+    if (!name || cp_read_class(S->classpath, name, &data, &len) != 0) return -1;
     ClassFile cf;
     memset(&cf, 0, sizeof(cf));
     int rc = cf_read(data, len, &cf);
@@ -1096,12 +1066,9 @@ static int binary_is_subtype_named(const Sema *S, const char *src, const char *d
         return 0;
     }
 
-    char path[512];
-    if (cl_find_class_file(S->classpath, src, path, sizeof(path)) != 0)
-        return 0;
     uint8_t *data = NULL;
     size_t len = 0;
-    if (read_bytes_file(path, &data, &len) != 0) return 0;
+    if (cp_read_class(S->classpath, src, &data, &len) != 0) return 0;
 
     ClassFile cf;
     if (cf_read(data, len, &cf) != 0) {
@@ -1126,10 +1093,7 @@ static int is_ref_type(AstTypeRef t);
 static int type_is_throwable(Sema *S, AstTypeRef t) {
     if (!is_ref_type(t)) return 0;
     if (t.kind != AST_TY_OBJECT || !t.cls) return 0;
-    if (class_index(S, t.cls) < 0) {
-        char path[512];
-        if (cl_find_class_file(S->classpath, t.cls, path, sizeof(path)) != 0) return 0;
-    }
+    if (class_index(S, t.cls) < 0 && !cp_has_class(S->classpath, t.cls)) return 0;
     return binary_is_subtype_named(S, t.cls, "java/lang/Throwable", 0) ||
            binary_is_subtype_named(S, t.cls, "Throwable", 0);
 }
@@ -1390,11 +1354,9 @@ walk_super: {
         return;
     }
 
-    char path[512];
-    if (cl_find_class_file(S->classpath, name, path, sizeof(path)) != 0) return;
     uint8_t *data = NULL;
     size_t len = 0;
-    if (read_bytes_file(path, &data, &len) != 0) return;
+    if (cp_read_class(S->classpath, name, &data, &len) != 0) return;
     ClassFile cf;
     memset(&cf, 0, sizeof(cf));
     if (cf_read(data, len, &cf) != 0) {
@@ -1863,8 +1825,7 @@ static int resolve_binary_type_name(Sema *S, const char *src, int line, int col,
         int ci = class_index(S, src);
         if (ci >= 0) bin = S->classes[ci].decl->name;
         else {
-            char path[512];
-            if (cl_find_class_file(S->classpath, src, path, sizeof(path)) != 0) {
+            if (!cp_has_class(S->classpath, src)) {
                 char msg[160];
                 snprintf(msg, sizeof(msg), "unknown type '%s'", src);
                 fail_at(S, line, col, msg);
@@ -2576,8 +2537,7 @@ static int check_class_table(Sema *S, AstProgram *program) {
             int si = class_index(S, cl->super_name);
             if (si < 0) {
                 /* 允许继承 classpath 上的类（例如后续的 java/lang/Exception） */
-                char path[512];
-                if (cl_find_class_file(S->classpath, cl->super_name, path, sizeof(path)) != 0) {
+                if (!cp_has_class(S->classpath, cl->super_name)) {
                     char msg[192];
                     snprintf(msg, sizeof(msg), "unknown superclass '%s'", cl->super_name);
                     fail_at(S, cl->line, cl->col, msg);
@@ -3106,11 +3066,16 @@ static int normalize_ctors(Sema *S, AstClass *cl) {
 /* JLS 7.6：一个编译单元最多一个 public 顶层类。javac 的完整规则还要求文件名与
    之相同；本工程的用例文件名是 snake_case，因此只检查数量。 */
 static int check_unit_visibility(Sema *S, const AstProgram *p) {
-    const AstClass *seen = NULL;
     for (int i = 0; i < p->class_count; i++) {
         const AstClass *cl = &p->classes[i];
         if (!cl->is_public) continue;
-        if (seen) {
+        /* 模块批编译把多个源文件合并到同一张类型表，按声明的源文件分组检查 */
+        for (int k = 0; k < i; k++) {
+            const AstClass *seen = &p->classes[k];
+            if (!seen->is_public) continue;
+            if (seen->src_name != cl->src_name && seen->src_name && cl->src_name &&
+                strcmp(seen->src_name, cl->src_name) != 0)
+                continue;
             char msg[256];
             snprintf(msg, sizeof(msg),
                      "only one public class per compilation unit: '%s' and '%s'",
@@ -3118,7 +3083,6 @@ static int check_unit_visibility(Sema *S, const AstProgram *p) {
             fail_at(S, cl->line, cl->col, msg);
             return -1;
         }
-        seen = cl;
     }
     return 0;
 }
@@ -3325,13 +3289,9 @@ static int external_lookup_walk(Sema *S, const char *cls_name, const char *metho
                                 ExternalMethodHit *out, int depth,
                                 int inherit, int static_only) {
     if (depth > 32 || !cls_name || !cls_name[0]) return 0;
-    char path[512];
-    if (cl_find_class_file(S->classpath, cls_name, path, sizeof(path)) != 0) {
-        return 0;
-    }
     size_t len = 0;
-    uint8_t *bytes = read_file(path, &len);
-    if (!bytes) return 0;
+    uint8_t *bytes = NULL;
+    if (cp_read_class(S->classpath, cls_name, &bytes, &len) != 0) return 0;
     ClassFile cf;
     memset(&cf, 0, sizeof(cf));
     if (cf_read(bytes, len, &cf) != 0) {
@@ -3517,10 +3477,9 @@ typedef struct {
 static int external_field_walk(Sema *S, const char *cls_name, const char *field_name,
                                ExternalFieldHit *out, int depth) {
     if (depth > 32 || !cls_name || !cls_name[0] || !field_name) return 0;
-    char path[512];
-    if (cl_find_class_file(S->classpath, cls_name, path, sizeof(path)) != 0) return 0;
     size_t len = 0;
-    uint8_t *bytes = read_file(path, &len);
+    uint8_t *bytes = NULL;
+    if (cp_read_class(S->classpath, cls_name, &bytes, &len) != 0) return 0;
     if (!bytes) return 0;
     ClassFile cf;
     memset(&cf, 0, sizeof(cf));
@@ -4784,13 +4743,11 @@ static void ext_iface_req_free(ExtIfaceReq *req) {
 
 static int ext_read_class(Sema *S, const char *name, ClassFile *cf,
                           uint8_t **bytes) {
-    char path[512];
     *bytes = NULL;
     memset(cf, 0, sizeof(*cf));
-    if (!name || cl_find_class_file(S->classpath, name, path, sizeof(path)) != 0)
-        return -1;
+    if (!name) return -1;
     size_t len = 0;
-    *bytes = read_file(path, &len);
+    if (cp_read_class(S->classpath, name, bytes, &len) != 0) return -1;
     if (!*bytes) return -1;
     if (cf_read(*bytes, len, cf) != 0) {
         free(*bytes);
@@ -5400,8 +5357,7 @@ static int try_external_static_call(Sema *S, AstExpr *e) {
         FieldRef fr;
         if (field_lookup(S, S->cls->name, owner, &fr)) return 0;
     }
-    char path[512];
-    if (cl_find_class_file(S->classpath, owner, path, sizeof(path)) != 0) return 0;
+    if (!cp_has_class(S->classpath, owner)) return 0;
     e->u.call.owner = dup_text(owner);
     if (!e->u.call.owner) {
         fail_at(S, e->line, e->col, "out of memory");
@@ -5560,11 +5516,8 @@ static int check_resource_close_throws(Sema *S, AstTypeRef rt, int line, int col
 static int type_is_autocloseable(Sema *S, AstTypeRef t) {
     if (!is_ref_type(t)) return 0;
     if (t.kind != AST_TY_OBJECT || !t.cls) return 0;
-    if (class_index(S, t.cls) < 0) {
-        char path[512];
-        if (cl_find_class_file(S->classpath, t.cls, path, sizeof(path)) != 0)
-            return 0;
-    }
+    if (class_index(S, t.cls) < 0 && !cp_has_class(S->classpath, t.cls))
+        return 0;
     return binary_is_subtype_named(S, t.cls, "java/lang/AutoCloseable", 0) ||
            binary_is_subtype_named(S, t.cls, "AutoCloseable", 0);
 }
@@ -5800,8 +5753,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 return -1;
             }
             if (class_index(S, cls) < 0) {
-                char path[512];
-                if (cl_find_class_file(S->classpath, cls, path, sizeof(path)) != 0) {
+                if (!cp_has_class(S->classpath, cls)) {
                     fail_at(S, e->line, e->col, "unknown class in object creation");
                     return -1;
                 }
@@ -5841,12 +5793,9 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 locals_find(&S->locals, obj->u.name.name) < 0 &&
                 class_index(S, obj->u.name.name) < 0) {
                 FieldRef self_fr;
-                char path[512];
                 int self_field = field_lookup(S, S->cls->name, obj->u.name.name,
                                               &self_fr);
-                if (!self_field &&
-                    cl_find_class_file(S->classpath, obj->u.name.name,
-                                       path, sizeof(path)) == 0) {
+                if (!self_field && cp_has_class(S->classpath, obj->u.name.name)) {
                     ExternalFieldHit fh;
                     if (resolve_external_field(S, obj->u.name.name,
                                                e->u.field.name, &fh) == 0) {
@@ -6194,12 +6143,9 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
                 locals_find(&S->locals, obj->u.name.name) < 0 &&
                 class_index(S, obj->u.name.name) < 0) {
                 FieldRef self_fr;
-                char path[512];
                 int self_field = field_lookup(S, S->cls->name, obj->u.name.name,
                                               &self_fr);
-                if (!self_field &&
-                    cl_find_class_file(S->classpath, obj->u.name.name,
-                                       path, sizeof(path)) == 0) {
+                if (!self_field && cp_has_class(S->classpath, obj->u.name.name)) {
                     ExternalFieldHit fh;
                     if (resolve_external_field(S, obj->u.name.name,
                                                s->name, &fh) == 0) {
@@ -6986,8 +6932,7 @@ static AstTypeRef resolve_iface_super_call(Sema *S, AstExpr *e) {
         return e->ty;
     }
 
-    char path[512];
-    if (cl_find_class_file(S->classpath, iname, path, sizeof(path)) != 0) {
+    if (!cp_has_class(S->classpath, iname)) {
         char msg[192];
         snprintf(msg, sizeof(msg), "not an enclosing class: %s", raw_name);
         fail_at(S, recv->line, recv->col, msg);
@@ -10280,18 +10225,15 @@ int sema_analyze(AstProgram *program, const char *classpath) {
     memset(&S, 0, sizeof(S));
     S.src_name = program->src_name ? program->src_name : "<input>";
     S.program = program;
-    const char *cp = (classpath && classpath[0]) ? classpath : ".";
-    /* 编译期类路径 = Bootstrap 根 + 用户 -cp：javac 同样隐式包含平台类库，
-       否则 java/lang 下的父类与成员查不到。 */
-    const char *boot = getenv("CSG_BOOTSTRAP");
-    if (!boot || !boot[0]) boot = "build/rt/bootstrap";
-    char *cpbuf = malloc(strlen(cp) + strlen(boot) + 2);
+    /* 编译期类路径 = 平台类库（教学 rt 或显式 --platform）+ 用户 -cp：
+       javac 同样隐式包含平台类库，否则 java/lang 下的父类与成员查不到。 */
+    char *cpbuf = compiler_build_classpath(classpath);
     if (!cpbuf) return -1;
-    snprintf(cpbuf, strlen(cp) + strlen(boot) + 2, "%s;%s", boot, cp);
     S.classpath = cpbuf;
 
     /* JLS 6.5.5：先把简单名解析成二进制名，之后全流程只用二进制名 */
-    if (resolve_unit_names(program, S.classpath) != 0) {
+    if (!program->names_resolved &&
+        resolve_unit_names(program, S.classpath) != 0) {
         for (int i = 0; i < S.scratch_count; i++) free(S.scratch[i]);
         free(S.scratch);
         free(cpbuf);

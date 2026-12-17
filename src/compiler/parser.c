@@ -3375,6 +3375,7 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
         AstClass *cl = &p->classes[p->class_count];
         memset(cl, 0, sizeof(*cl));
         cl->name = dup_text(t[i + 1].text);
+        cl->src_name = p->src_name;
         cl->line = t[i].line;
         cl->col = t[i].col;
         cl->is_public = is_public;

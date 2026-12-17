@@ -1974,7 +1974,9 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
 
     Lower L;
     memset(&L, 0, sizeof(L));
-    L.src_name = (prog && prog->src_name) ? prog->src_name : "<input>";
+    L.src_name = (ast && ast->src_name && ast->src_name[0])
+                     ? ast->src_name
+                     : ((prog && prog->src_name) ? prog->src_name : "<input>");
 
     out->src_name = L.src_name;
     out->class_name = dup_text(ast->name);

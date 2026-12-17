@@ -10,9 +10,66 @@
 #include "lower.h"
 #include "parser.h"
 #include "sema.h"
+#include "names.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <windows.h>
+#else
+#include <dirent.h>
+#endif
+
+static char *g_platform_root = NULL;
+
+int compiler_set_platform(const char *spec) {
+    free(g_platform_root);
+    g_platform_root = NULL;
+    if (!spec || !spec[0] || strcmp(spec, "rt") == 0 ||
+        strcmp(spec, "none") == 0)
+        return 0;
+    char buf[1024];
+    if (strcmp(spec, "jdk17") == 0) {
+        const char *home = getenv("CSG_JDK17");
+        if (!home || !home[0]) home = getenv("JAVA_HOME");
+        if (!home || !home[0]) {
+            fprintf(stderr, "csgc: --platform jdk17 requires CSG_JDK17 or JAVA_HOME\n");
+            return -1;
+        }
+        snprintf(buf, sizeof(buf), "%s%c", home, '/');
+        size_t b = strlen(buf);
+        snprintf(buf + b, sizeof(buf) - b, "%s", "jmods");
+        struct stat st;
+        if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            /* 也允许 JAVA_HOME 直接指向 jmods 目录 */
+            snprintf(buf, sizeof(buf), "%s", home);
+        }
+    } else {
+        snprintf(buf, sizeof(buf), "%s", spec);
+    }
+    g_platform_root = malloc(strlen(buf) + 1);
+    if (!g_platform_root) return -1;
+    strcpy(g_platform_root, buf);
+    return 0;
+}
+
+const char *compiler_platform_root(void) {
+    if (g_platform_root && g_platform_root[0]) return g_platform_root;
+    const char *boot = getenv("CSG_BOOTSTRAP");
+    if (boot && boot[0]) return boot;
+    return "build/rt/bootstrap";
+}
+
+char *compiler_build_classpath(const char *user_cp) {
+    const char *plat = compiler_platform_root();
+    const char *cp = (user_cp && user_cp[0]) ? user_cp : ".";
+    size_t need = strlen(plat) + 1 + strlen(cp) + 1;
+    char *out = malloc(need);
+    if (!out) return NULL;
+    snprintf(out, need, "%s;%s", plat, cp);
+    return out;
+}
 #if defined(_WIN32) && !defined(__CYGWIN__)
 #include <direct.h>
 #define CSG_MKDIR(p) _mkdir(p)
@@ -120,6 +177,312 @@ static int dump_sidecars(const char *class_path, const AstProgram *ast,
     return 0;
 }
 
+static int parse_source_file(const char *src_path, AstProgram *ast) {
+    size_t len = 0;
+    uint8_t *text = read_file(src_path, &len);
+    if (!text) {
+        fprintf(stderr, "csgc: cannot read source file: %s\n", src_path);
+        return -1;
+    }
+    TokenList tokens;
+    memset(&tokens, 0, sizeof(tokens));
+    int rc = lex_source((const char *)text, src_path, &tokens);
+    free(text);
+    if (rc != 0) {
+        lex_free(&tokens);
+        return -1;
+    }
+    memset(ast, 0, sizeof(*ast));
+    rc = parse_program(tokens.items, tokens.count, src_path, ast);
+    lex_free(&tokens);
+    if (rc != 0) {
+        ast_free(ast);
+        return -1;
+    }
+    return 0;
+}
+
+int compile_source_parse_only(const char *src_path) {
+    AstProgram ast;
+    if (parse_source_file(src_path, &ast) != 0) return -1;
+    ast_free(&ast);
+    return 0;
+}
+
+typedef struct {
+    char **items;
+    int count;
+    int cap;
+} PathList;
+
+static void path_list_add(PathList *l, const char *path) {
+    if (l->count >= l->cap) {
+        int nc = l->cap ? l->cap * 2 : 64;
+        char **tmp = realloc(l->items, (size_t)nc * sizeof(char *));
+        if (!tmp) return;
+        l->items = tmp;
+        l->cap = nc;
+    }
+    size_t n = strlen(path) + 1;
+    char *p = malloc(n);
+    if (!p) return;
+    memcpy(p, path, n);
+    l->items[l->count++] = p;
+}
+
+static int ends_with_java(const char *s) {
+    size_t n = strlen(s);
+    return n >= 5 && strcmp(s + n - 5, ".java") == 0;
+}
+
+static void walk_java_files(const char *dir, PathList *out) {
+    struct stat st;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    char pat[1024];
+    snprintf(pat, sizeof(pat), "%s\\*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0)
+            continue;
+        char child[1024];
+        int n = snprintf(child, sizeof(child), "%s\\%s", dir, fd.cFileName);
+        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+        struct stat cst;
+        if (stat(child, &cst) != 0) continue;
+        if (S_ISDIR(cst.st_mode)) walk_java_files(child, out);
+        else if (S_ISREG(cst.st_mode) && ends_with_java(child))
+            path_list_add(out, child);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        char child[1024];
+        int n = snprintf(child, sizeof(child), "%s/%s", dir, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+        struct stat cst;
+        if (stat(child, &cst) != 0) continue;
+        if (S_ISDIR(cst.st_mode)) walk_java_files(child, out);
+        else if (S_ISREG(cst.st_mode) && ends_with_java(child))
+            path_list_add(out, child);
+    }
+    closedir(d);
+#endif
+}
+
+static int cmp_path_ptr(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void free_unit_shell(AstProgram *p) {
+    if (!p) return;
+    free(p->pkg);
+    for (int i = 0; i < p->import_count; i++) free(p->imports[i].name);
+    free(p->imports);
+    free(p->classes); /* 类结构已移动到合并后的 program */
+    free(p);
+}
+
+int compile_module(const char *src_root, const char *out_dir,
+                   const char *classpath, int parse_only, int parameters) {
+    if (!src_root) return -1;
+    PathList files;
+    memset(&files, 0, sizeof(files));
+    walk_java_files(src_root, &files);
+    if (files.count > 1) qsort(files.items, (size_t)files.count, sizeof(char *), cmp_path_ptr);
+    if (files.count == 0) {
+        fprintf(stderr, "csgc: no .java files under %s\n", src_root);
+        free(files.items);
+        return -1;
+    }
+    cf_set_emit_parameters(parameters);
+    if (parse_only) {
+        int ok = 0, failed = 0;
+        for (int i = 0; i < files.count; i++) {
+            if (compile_source_parse_only(files.items[i]) == 0) ok++;
+            else failed++;
+        }
+        printf("csgc: module parse summary: total=%d ok=%d failed=%d\n",
+               files.count, ok, failed);
+        for (int i = 0; i < files.count; i++) free(files.items[i]);
+        free(files.items);
+        return failed == 0 ? 0 : -1;
+    }
+    if (!out_dir || !out_dir[0]) {
+        fprintf(stderr, "csgc: --module requires -d <outdir>\n");
+        for (int i = 0; i < files.count; i++) free(files.items[i]);
+        free(files.items);
+        return -1;
+    }
+
+    AstProgram **units = calloc((size_t)files.count, sizeof(*units));
+    if (!units) {
+        for (int i = 0; i < files.count; i++) free(files.items[i]);
+        free(files.items);
+        return -1;
+    }
+    int parsed = 0, parse_failed = 0, total_classes = 0;
+    for (int i = 0; i < files.count; i++) {
+        AstProgram *pr = calloc(1, sizeof(*pr));
+        if (!pr) { parse_failed++; continue; }
+        if (parse_source_file(files.items[i], pr) != 0) {
+            free(pr);
+            parse_failed++;
+            continue;
+        }
+        units[parsed++] = pr;
+        total_classes += pr->class_count;
+    }
+    if (parse_failed > 0) {
+        fprintf(stderr, "csgc: module parse failed for %d/%d files\n",
+                parse_failed, files.count);
+        for (int i = 0; i < parsed; i++) ast_free(units[i]);
+        free(units);
+        for (int i = 0; i < files.count; i++) free(files.items[i]);
+        free(files.items);
+        return -1;
+    }
+
+    /* 建立模块级源符号索引：同模块类在 import/同包/按需导入解析时可见。 */
+    char **mod_names = calloc((size_t)(total_classes ? total_classes : 1),
+                              sizeof(char *));
+    int mod_count = 0;
+    for (int i = 0; i < parsed; i++) {
+        AstProgram *pr = units[i];
+        for (int c = 0; c < pr->class_count; c++) {
+            AstClass *cl = &pr->classes[c];
+            size_t need = (pr->pkg ? strlen(pr->pkg) + 1 : 0) +
+                          strlen(cl->name) + 1;
+            char *bin = malloc(need);
+            if (!bin) continue;
+            if (pr->pkg && pr->pkg[0])
+                snprintf(bin, need, "%s/%s", pr->pkg, cl->name);
+            else
+                snprintf(bin, need, "%s", cl->name);
+            for (int k = 0; k < mod_count; k++) {
+                if (strcmp(mod_names[k], bin) == 0) {
+                    fprintf(stderr, "csgc: duplicate class in module: %s\n", bin);
+                    free(bin);
+                    bin = NULL;
+                    break;
+                }
+            }
+            if (bin) mod_names[mod_count++] = bin;
+        }
+    }
+    names_set_module_classes(mod_names, mod_count);
+
+    const char *user_cp = (classpath && classpath[0]) ? classpath : ".";
+    size_t cp_need = strlen(user_cp) + strlen(out_dir) + 2;
+    char *effective_cp = malloc(cp_need);
+    if (!effective_cp) {
+        names_clear_module_classes();
+        for (int i = 0; i < mod_count; i++) free(mod_names[i]);
+        free(mod_names);
+        for (int i = 0; i < parsed; i++) ast_free(units[i]);
+        free(units);
+        for (int i = 0; i < files.count; i++) free(files.items[i]);
+        free(files.items);
+        return -1;
+    }
+    snprintf(effective_cp, cp_need, "%s;%s", user_cp, out_dir);
+
+    int rc = 0;
+    for (int i = 0; i < parsed && rc == 0; i++) {
+        if (resolve_unit_names(units[i], effective_cp) != 0) rc = -1;
+    }
+    if (rc != 0) {
+        names_clear_module_classes();
+        for (int i = 0; i < mod_count; i++) free(mod_names[i]);
+        free(mod_names);
+        free(effective_cp);
+        for (int i = 0; i < parsed; i++) ast_free(units[i]);
+        free(units);
+        for (int i = 0; i < files.count; i++) free(files.items[i]);
+        free(files.items);
+        return -1;
+    }
+    names_clear_module_classes();
+
+    /* 合并全部编译单元到一张 AST 类型表：sema/lower 天然按多文件符号表工作。 */
+    AstProgram combined;
+    memset(&combined, 0, sizeof(combined));
+    combined.src_name = src_root;
+    combined.names_resolved = 1; /* 各单元已独立完成名称解析，合并后不再重跑 */
+    combined.classes = calloc((size_t)(total_classes ? total_classes : 1),
+                              sizeof(AstClass));
+    if (!combined.classes) rc = -1;
+    if (rc == 0) {
+        for (int i = 0; i < parsed; i++) {
+            AstProgram *pr = units[i];
+            for (int c = 0; c < pr->class_count; c++) {
+                combined.classes[combined.class_count++] = pr->classes[c];
+            }
+            pr->class_count = 0;
+            free(pr->classes);
+            pr->classes = NULL;
+            free_unit_shell(pr);
+            units[i] = NULL;
+        }
+        if (sema_analyze(&combined, effective_cp) != 0) rc = -1;
+    }
+
+    if (rc == 0) {
+        char *combined_cp = compiler_build_classpath(effective_cp);
+        if (!combined_cp) rc = -1;
+        else {
+            for (int ci = 0; ci < combined.class_count && rc == 0; ci++) {
+                const AstClass *cl = &combined.classes[ci];
+                IrProgram program;
+                memset(&program, 0, sizeof(program));
+                rc = lower_program(&combined, cl, &program);
+                if (rc == 0) {
+                    program.classpath = combined_cp;
+                    char path_buf[1024];
+                    snprintf(path_buf, sizeof(path_buf), "%s/%s.class",
+                             out_dir, cl->name);
+                    ensure_parent_dirs(path_buf);
+                    Buffer out;
+                    buf_init(&out);
+                    rc = cf_write_program(&program, &out);
+                    if (rc == 0) {
+                        rc = write_file(path_buf, out.data, out.len);
+                        if (rc == 0)
+                            printf("csgc: wrote %s (%zu bytes)\n", path_buf,
+                                   out.len);
+                    }
+                    buf_free(&out);
+                }
+                ir_free(&program);
+            }
+            free(combined_cp);
+        }
+    }
+
+    if (rc != 0) {
+        /* 解析阶段失败可能还有未合并单元需要释放；已合并的单元已转移。 */
+        for (int i = 0; i < parsed; i++) {
+            if (units[i]) ast_free(units[i]);
+        }
+    }
+    ast_free(&combined);
+    names_clear_module_classes();
+    for (int i = 0; i < mod_count; i++) free(mod_names[i]);
+    free(mod_names);
+    free(effective_cp);
+    free(units);
+    for (int i = 0; i < files.count; i++) free(files.items[i]);
+    free(files.items);
+    return rc;
+}
+
 int compile_source_to_class(const char *src_path, const char *out_path,
                             const char *out_dir, const char *classpath,
                             int dump_ir, int dump_ast, int dump_class) {
@@ -153,6 +516,11 @@ int compile_source_to_class(const char *src_path, const char *out_path,
         ast_free(&ast);
         return -1;
     }
+    char *combined_cp = compiler_build_classpath(classpath);
+    if (!combined_cp) {
+        ast_free(&ast);
+        return -1;
+    }
 
     /* 多类编译单元：-o 只给了文件路径时，其余类写到该文件所在目录 */
     const char *out_root = out_dir;
@@ -179,7 +547,7 @@ int compile_source_to_class(const char *src_path, const char *out_path,
             ir_free(&program);
             break;
         }
-        program.classpath = classpath;
+        program.classpath = combined_cp;
 
         char path_buf[512];
         const char *path = path_buf;
@@ -214,6 +582,7 @@ int compile_source_to_class(const char *src_path, const char *out_path,
         ir_free(&program);
     }
 
+    free(combined_cp);
     ast_free(&ast);
     return rc;
 }

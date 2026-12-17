@@ -1,0 +1,26 @@
+// P0.1：为指定 Spring Boot 模块导出 compileClasspath 的解析结果（不触发编译）。
+// 用法：
+//   gradlew -I <this> :spring-boot-project:spring-boot:dumpCompileClasspath -PsbDepsOut=<file>
+allprojects { proj ->
+    proj.afterEvaluate {
+        if (!proj.configurations.findByName('compileClasspath')) return
+        proj.tasks.register('dumpCompileClasspath') {
+            doLast {
+                def outDir = proj.findProperty('sbDepsDir')
+                def outPath = proj.findProperty('sbDepsOut')
+                if (!outPath) {
+                    if (!outDir) throw new GradleException('missing -PsbDepsDir or -PsbDepsOut')
+                    outPath = new File(outDir.toString(), "${proj.name}.txt")
+                }
+                def files = proj.configurations.compileClasspath
+                    .incoming.artifactView { lenient = true }.files.files
+                def lines = []
+                files.sort { it.absolutePath }.each { f ->
+                    def kind = f.absolutePath.contains('spring-boot-3.0.13') ? 'project' : 'jar'
+                    lines << "${kind}\t${f.name}\t${f.absolutePath}"
+                }
+                new File(outPath.toString()).setText(lines.join('\n') + (lines ? '\n' : ''), 'UTF-8')
+            }
+        }
+    }
+}

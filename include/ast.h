@@ -496,6 +496,7 @@ typedef struct {
    CompilationUnit 语义），其中最多一个 public。 */
 typedef struct {
     char *name;           /* 二进制名（本工程没有包，等同于简单名） */
+    const char *src_name; /* 声明所在源文件（模块批编译时用于诊断定位，借用） */
     char *super_name;     /* class 的 extends；NULL 表示 java/lang/Object */
     char **ifaces;        /* class 的 implements / interface 的 extends 列表 */
     int iface_count;
@@ -531,6 +532,7 @@ typedef struct {
     char **sema_strings;
     int sema_string_count;
     int sema_string_cap;
+    int names_resolved;   /* 1=名称解析已完成（模块批编译合并多单元后跳过二次解析） */
 } AstProgram;
 
 AstExpr *ast_alloc_expr(void);

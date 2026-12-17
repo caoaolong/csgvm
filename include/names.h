@@ -12,4 +12,9 @@
    解析失败（非法 import、名字歧义、内存不足）返回 -1，AST 可能已被部分改写。 */
 int resolve_unit_names(AstProgram *program, const char *classpath);
 
+/* 模块批编译的共享源符号索引：解析 import/同包/按需导入时，除 classpath 外
+   也把这些同模块声明的二进制类名当作可见类型。names 仅借用数组与字符串。 */
+void names_set_module_classes(char **binary_names, int count);
+void names_clear_module_classes(void);
+
 #endif

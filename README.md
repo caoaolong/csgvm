@@ -5,6 +5,13 @@
 - 指令与实现范围以 [`docs/opcodes.md`](docs/opcodes.md) 为唯一清单。
 - 回归：`make test`（`tests/cases/`）。
 - 互通 smoke：`make smoke`（`tests/smoke/`；缺 JDK 时跳过对应轨）。
+- Spring Boot 3 基座（P0，详见 [`docs/springboot3-plan.md`](docs/springboot3-plan.md)）：
+  - 依赖缓存（不入库）：`powershell -File scripts\p0-deps.ps1` → `build/deps/jars`（493 个 jar）与各模块 `.cp`；
+  - 裁剪 JDK17 编译视图：`$env:CSG_JDK17='C:\Program Files\Amazon Corretto\jdk17.0.20_10'; python scripts\p0-jdk-scan.py --jdk $env:CSG_JDK17` → `build/deps/jdk17-used`（4648 个闭包类，仅作编译期平台元数据，不进教学 `rt`/产物）；
+  - 真实 JDK17 平台与外部分析：`csgc --platform jdk17 <src>`（或 `--platform build\deps\jdk17-used`、`--platform <jmods目录>`）；`-cp`/`--classpath` 支持目录、`.jar`/`.zip`、`.jmod`；
+  - 模块批编译：`csgc --module <srcroot> -d <out> --platform ... -cp ... [--parameters]`（UTF-8、跨包循环引用、按包目录输出、`--parse-only` 探测语法）；
+  - 解析基线：`powershell -File scripts\p0-baseline.ps1` → `build/reports/sb-baseline.md`（当前 2170 文件，452 通过，20.83%）；
+  - 基座冒烟：`powershell -File scripts\p0-smoke.ps1`（裁剪视图/jmods、Spring jar、循环跨包模块与 `MethodParameters`）。
 
 ## 嵌入接口
 

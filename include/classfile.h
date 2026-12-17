@@ -86,6 +86,8 @@ typedef struct {
 } ClassFile;
 
 int cf_write_program(const IrProgram *program, Buffer *out);
+/* 全局开关：写 class 时为方法附加 MethodParameters 属性（-parameters）。 */
+void cf_set_emit_parameters(int on);
 int cf_read(const uint8_t *data, size_t len, ClassFile *out);
 void cf_free(ClassFile *cf);
 const char *cf_utf8(const ClassFile *cf, uint16_t index);

@@ -1,4 +1,6 @@
 #include "names.h"
+#include "classpath.h"
+#include "compiler.h"
 #include "loader.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -53,9 +55,47 @@ static int replace_name(Names *n, char **slot, char *new_name) {
     return 0;
 }
 
+static char **g_module_classes;
+static int g_module_class_count;
+
+void names_set_module_classes(char **binary_names, int count) {
+    g_module_classes = binary_names;
+    g_module_class_count = count;
+}
+
+void names_clear_module_classes(void) {
+    g_module_classes = NULL;
+    g_module_class_count = 0;
+}
+
+static int module_has_class(const char *binary_name) {
+    if (!binary_name) return 0;
+    for (int i = 0; i < g_module_class_count; i++) {
+        if (g_module_classes[i] && strcmp(g_module_classes[i], binary_name) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int module_has_package(const char *pkg) {
+    if (!pkg) return 0;
+    size_t n = strlen(pkg);
+    for (int i = 0; i < g_module_class_count; i++) {
+        const char *c = g_module_classes[i];
+        if (!c) continue;
+        if (strncmp(c, pkg, n) == 0 && c[n] == '/') return 1;
+    }
+    return 0;
+}
+
 static int file_exists(const char *classpath, const char *binary_name) {
-    char path[1024];
-    return cl_find_class_file(classpath, binary_name, path, sizeof(path)) == 0;
+    return cp_has_class(classpath, binary_name) ||
+           module_has_class(binary_name);
+}
+
+static int package_exists(const Names *n, const char *pkg) {
+    return cp_has_package(n->boot, pkg) || cp_has_package(n->cp, pkg) ||
+           module_has_package(pkg);
 }
 
 static int is_declared(const Names *n, const char *name) {
@@ -130,9 +170,7 @@ static int build_import_tables(Names *n, const AstProgram *program) {
             return -1;
         }
         if (im->is_wildcard) {
-            char dir[1024];
-            if (cl_find_package_dir(n->boot, bin, dir, sizeof(dir)) != 0 &&
-                cl_find_package_dir(n->cp, bin, dir, sizeof(dir)) != 0) {
+            if (!package_exists(n, bin)) {
                 names_error(n, im->line, im->col, "package %s does not exist",
                             im->name ? im->name : "");
                 free(bin);
@@ -528,8 +566,7 @@ int resolve_unit_names(AstProgram *program, const char *classpath) {
     n.prog = program;
     n.pkg = program->pkg ? program->pkg : "";
     n.cp = (classpath && classpath[0]) ? classpath : ".";
-    const char *boot = getenv("CSG_BOOTSTRAP");
-    snprintf(n.boot, sizeof(n.boot), "%s", (boot && boot[0]) ? boot : "build/rt/bootstrap");
+    snprintf(n.boot, sizeof(n.boot), "%s", compiler_platform_root());
 
     if (program->class_count > 0) {
         n.decl = calloc((size_t)program->class_count, sizeof(*n.decl));
@@ -570,5 +607,7 @@ int resolve_unit_names(AstProgram *program, const char *classpath) {
     for (int i = 0; i < n.decl_count; i++) free(n.decl[i]);
     free(n.decl);
     free_import_tables(&n);
-    return n.failed ? -1 : 0;
+    if (n.failed) return -1;
+    program->names_resolved = 1;
+    return 0;
 }
