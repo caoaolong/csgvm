@@ -4559,5 +4559,58 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
     }
     free(body_start);
     free(body_end);
-    return ps.failed ? -1 : 0;
+    if (ps.failed) return -1;
+
+    /* 把成员/局部/匿名嵌套类型从 AstClass.nested 提升为编译单元类表中的独立
+       二进制类：Outer$Inner / Outer$Local / Outer$$anonN。子类递归处理。 */
+    for (int i = 0; i < p->class_count; i++) {
+        int nkids = p->classes[i].nested_count;
+        AstClass *kids = p->classes[i].nested;
+        if (nkids <= 0 || !kids) continue;
+        p->classes[i].nested = NULL;
+        p->classes[i].nested_count = 0;
+        char *outer = dup_text(p->classes[i].name);
+        if (!outer) { free(kids); return -1; }
+        for (int k = 0; k < nkids; k++) {
+            char full[512];
+            snprintf(full, sizeof(full), "%s$%s", outer,
+                     kids[k].name ? kids[k].name : "Anon");
+            free(kids[k].name);
+            kids[k].name = dup_text(full);
+            if (!kids[k].name) { free(outer); free(kids); return -1; }
+            /* 同名局部类冲突时追加编号，保证二进制类名唯一 */
+            int dup = 0;
+            for (int j = 0; j < p->class_count; j++) {
+                if (p->classes[j].name && strcmp(p->classes[j].name, kids[k].name) == 0) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup) {
+                for (int seq = 2;; seq++) {
+                    char alt[540];
+                    snprintf(alt, sizeof(alt), "%s$%d", full, seq);
+                    free(kids[k].name);
+                    kids[k].name = dup_text(alt);
+                    if (!kids[k].name) { free(outer); free(kids); return -1; }
+                    int clash = 0;
+                    for (int j = 0; j < p->class_count; j++) {
+                        if (p->classes[j].name && strcmp(p->classes[j].name, kids[k].name) == 0) {
+                            clash = 1;
+                            break;
+                        }
+                    }
+                    if (!clash) break;
+                }
+            }
+            AstClass *nc = realloc(p->classes,
+                                   (size_t)(p->class_count + 1) * sizeof(*nc));
+            if (!nc) { free(outer); free(kids); return -1; }
+            p->classes = nc;
+            p->classes[p->class_count++] = kids[k];
+        }
+        free(kids);
+        free(outer);
+    }
+    return 0;
 }

@@ -5331,11 +5331,22 @@ static int try_unit_static_call(Sema *S, AstExpr *e) {
     AstExpr *recv = e->u.call.receiver;
     if (recv->kind != AST_EX_NAME || !recv->u.name.name) return 0;
     const char *owner = recv->u.name.name;
-    if (class_index(S, owner) < 0) return 0;               /* 不是本单元的类 */
+    const char *matched = NULL;
+    for (int i = 0; i < S->class_count; i++) {
+        const char *cn = S->classes[i].decl ? S->classes[i].decl->name : NULL;
+        if (!cn) continue;
+        if (strcmp(cn, owner) == 0) { matched = cn; break; }
+        const char *dollar = strrchr(cn, '$');
+        if (dollar && strcmp(dollar + 1, owner) == 0) {
+            if (matched && strcmp(matched, cn) != 0) { matched = NULL; break; }
+            matched = cn;
+        }
+    }
+    if (!matched) return 0;                                /* 不是本单元的类 */
     if (locals_find(&S->locals, owner) >= 0) return 0;     /* 被局部变量遮蔽 */
     FieldRef fr;
     if (field_lookup(S, S->cls->name, owner, &fr)) return 0; /* 被字段遮蔽 */
-    e->u.call.owner = dup_text(owner);
+    e->u.call.owner = dup_text(matched);
     if (!e->u.call.owner) {
         fail_at(S, e->line, e->col, "out of memory");
         return -1;
@@ -6388,9 +6399,9 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             return rc;
         }
         case AST_ST_LOCAL_CLASS:
-            fail_at(S, s->line, s->col,
-                    "local/nested class compilation is not yet supported");
-            return -1;
+            /* 类体已由 parser 提升为独立 AstClass 并进入编译单元类表，
+               这里只是声明位置的占位语句，运行期无动作。 */
+            return 0;
         case AST_ST_IF:
             if (resolve_expr(S, s->expr) != 0) return -1;
             if (resolve_block(S, &s->then_block, 1) != 0) return -1;
@@ -10110,9 +10121,9 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             return rc;
         }
         case AST_ST_LOCAL_CLASS:
-            fail_at(S, s->line, s->col,
-                    "local/nested class compilation is not yet supported");
-            return -1;
+            /* 类体已由 parser 提升为独立 AstClass 并进入编译单元类表，
+               这里只是声明位置的占位语句，运行期无动作。 */
+            return 0;
         case AST_ST_SWITCH: {
             AstTypeRef st = type_of(S, s->expr);
             if (S->failed) return -1;

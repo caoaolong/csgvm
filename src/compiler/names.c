@@ -251,6 +251,25 @@ static char *resolve_simple(Names *n, const char *name) {
 
     if (is_declared(n, name)) return with_pkg(n, name);
 
+    /* 嵌套/局部类型：在编译单元的扁平类表里按 $ 后缀匹配简单名 */
+    if (!strchr(name, '/') && !strchr(name, '$')) {
+        char *hit = NULL;
+        for (int i = 0; i < n->decl_count; i++) {
+            const char *d = n->decl[i];
+            if (!d) continue;
+            const char *dollar = strrchr(d, '$');
+            if (dollar && strcmp(dollar + 1, name) == 0) {
+                if (hit && strcmp(hit, d) != 0) { free(hit); return NULL; }
+                if (!hit) hit = dup_text(d);
+            }
+        }
+        if (hit) {
+            char *bin = with_pkg(n, hit);
+            free(hit);
+            return bin;
+        }
+    }
+
     /* 1) 单类型导入：直接给出二进制名 */
     for (int i = 0; i < n->single_count; i++) {
         if (strcmp(import_simple(n->singles[i].decl), name) == 0)
@@ -354,6 +373,13 @@ static char *resolve_any(Names *n, const char *name) {
         }
         buf[k] = 0;
         if (file_exists(n->boot, buf) || file_exists(n->cp, buf)) return dup_text(buf);
+        /* 嵌套类型限定名 Outer.Inner → Outer$Inner（或已是 Outer/Inner） */
+        k = 0;
+        for (const char *q = name; *q && k + 1 < sizeof(buf); q++) {
+            buf[k++] = (*q == '.') ? '$' : *q;
+        }
+        buf[k] = 0;
+        if (is_declared(n, buf)) return with_pkg(n, buf);
         return NULL;
     }
     return resolve_simple(n, name);

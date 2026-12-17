@@ -2011,9 +2011,13 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
         case AST_ST_FOREACH:
             return lower_foreach(L, s, out);
         case AST_ST_LOCAL_CLASS:
-            fail_at(L, s->line, s->col,
-                    "local/nested class compilation is not yet supported");
-            return -1;
+            out->kind = ST_BLOCK;
+            out->slot = -1;
+            out->compound_op = -1;
+            out->compound_type = TY_VOID;
+            out->line = s->line;
+            out->col = s->col;
+            return 0;
     }
     fail_at(L, s->line, s->col, "unsupported statement");
     return -1;
