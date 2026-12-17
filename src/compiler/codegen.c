@@ -2168,7 +2168,27 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
         case EX_INSTANCEOF:
             emit_expr(e->u.typeop.operand, code, env, method);
             if (env->instanceof_cls && e->u.typeop.type_name) {
-                env->instanceof_cls(env->opaque, code, e->u.typeop.type_name);
+                if (e->u.typeop.slot >= 0) {
+                    /* 模式绑定：栈顶保留被检查值；匹配时强转后存入绑定槽，
+                       表达式结果仍为 int（1/0）。 */
+                    buf_u1(code, 0x59); /* dup */
+                    env->instanceof_cls(env->opaque, code, e->u.typeop.type_name);
+                    size_t false_at = emit_cond(code, 0x99); /* ifeq false */
+                    if (env->checkcast) {
+                        env->checkcast(env->opaque, code, e->u.typeop.type_name);
+                    }
+                    emit_store(code, e->u.typeop.slot, TY_OBJECT);
+                    buf_u1(code, 0x04); /* iconst_1 */
+                    size_t end_at = emit_cond(code, 0xa7); /* goto end */
+                    patch(code, false_at, code->len);
+                    buf_u1(code, 0x57); /* pop */
+                    buf_u1(code, 0x01); /* aconst_null：确保合流点绑定槽类型稳定 */
+                    emit_store(code, e->u.typeop.slot, TY_OBJECT);
+                    buf_u1(code, 0x03); /* iconst_0 */
+                    patch(code, end_at, code->len);
+                } else {
+                    env->instanceof_cls(env->opaque, code, e->u.typeop.type_name);
+                }
             }
             break;
         case EX_CAST: {
@@ -3106,11 +3126,31 @@ static void emit_stmts(const IrStmt *stmts, int count, Buffer *code,
     }
 }
 
+static void emit_pattern_inits(const IrMethod *method, Buffer *code) {
+    for (int i = 0; i < method->pattern_slot_count; i++) {
+        buf_u1(code, 0x01); /* aconst_null */
+        emit_store(code, method->pattern_slots[i], TY_OBJECT);
+    }
+}
+
 void cg_emit_stmts(const IrMethod *method, Buffer *code, const CgEnv *env) {
     if (!method) return;
     cg_frame_depth = 0;
     cg_cleanup_depth = 0;
     /* 构造器链（super()/this(...)）已经是 IR 里的第一条语句，这里不再插 prologue；
        这正是 javac 的做法：<init> 的字节码由 Lower 完整给出。 */
+    if (method->name && strcmp(method->name, "<init>") == 0 &&
+        method->stmt_count > 0 && method->stmts[0].kind == ST_CTOR_CALL) {
+        emit_stmt(&method->stmts[0], code, env, method);
+        emit_pattern_inits(method, code);
+        if (!stmt_always_returns(&method->stmts[0])) {
+            for (int i = 1; i < method->stmt_count; i++) {
+                emit_stmt(&method->stmts[i], code, env, method);
+                if (stmt_always_returns(&method->stmts[i])) break;
+            }
+        }
+        return;
+    }
+    emit_pattern_inits(method, code);
     emit_stmts(method->stmts, method->stmt_count, code, env, method);
 }

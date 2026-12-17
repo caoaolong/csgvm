@@ -235,7 +235,7 @@ struct IrExpr {
             IrExpr *init;  /* 非空：`new T[]{...}` 的初始化器表达式 */
         } new_array;
         struct { IrExpr *array; IrExpr *index; } at;
-        struct { IrExpr *operand; char *type_name; } typeop; /* INSTANCEOF / CAST */
+        struct { IrExpr *operand; char *type_name; int slot; } typeop; /* INSTANCEOF / CAST；slot>=0 表示模式绑定目标 */
         struct { IrExpr **parts; int count; } concat;
         struct {
             char *iface;       /* 目标函数式接口二进制名 */
@@ -429,6 +429,11 @@ typedef struct {
     IrLocals locals;
     IrStmt *stmts;
     int stmt_count;
+    /* 模式 instanceof 绑定槽：方法入口（构造器在 super()/this() 之后）
+       统一置 null，保证各汇合点的局部类型稳定。 */
+    int *pattern_slots;
+    int pattern_slot_count;
+    int pattern_slot_cap;
 } IrMethod;
 
 typedef struct {

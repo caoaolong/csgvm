@@ -443,8 +443,22 @@ int compile_module(const char *src_root, const char *out_dir,
                               sizeof(AstClass));
     if (!combined.classes) rc = -1;
     if (rc == 0) {
+        int total_imports = 0;
+        for (int i = 0; i < parsed; i++) total_imports += units[i]->import_count;
+        if (total_imports > 0) {
+            combined.imports = calloc((size_t)total_imports,
+                                      sizeof(*combined.imports));
+            if (!combined.imports) rc = -1;
+        }
+    }
+    if (rc == 0) {
         for (int i = 0; i < parsed; i++) {
             AstProgram *pr = units[i];
+            for (int k = 0; k < pr->import_count; k++)
+                combined.imports[combined.import_count++] = pr->imports[k];
+            pr->import_count = 0;
+            free(pr->imports);
+            pr->imports = NULL;
             for (int c = 0; c < pr->class_count; c++) {
                 combined.classes[combined.class_count++] = pr->classes[c];
             }

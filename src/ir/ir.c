@@ -220,6 +220,8 @@ static void free_method(IrMethod *m) {
         }
     }
     free(m->stmts);
+    free(m->pattern_slots);
+    m->pattern_slots = NULL;
 }
 
 void ir_free(IrProgram *program) {

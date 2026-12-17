@@ -1264,6 +1264,25 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->u.typeop.operand = op;
             n->u.typeop.type_name = e->u.typeop.type_name
                                         ? dup_text(e->u.typeop.type_name) : NULL;
+            n->u.typeop.slot = -1;
+            if (e->kind == AST_EX_INSTANCEOF && e->u.typeop.pattern_name &&
+                e->u.typeop.type_name) {
+                int pslot = locals_add_cls(L, e->u.typeop.pattern_name,
+                                           TY_OBJECT, e->u.typeop.type_name,
+                                           e->line, e->col);
+                if (pslot < 0) return NULL;
+                n->u.typeop.slot = pslot;
+                IrMethod *pm = L->method;
+                if (pm->pattern_slot_count >= pm->pattern_slot_cap) {
+                    int cap = pm->pattern_slot_cap ? pm->pattern_slot_cap * 2 : 4;
+                    int *tmp = realloc(pm->pattern_slots,
+                                       (size_t)cap * sizeof(*tmp));
+                    if (!tmp) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+                    pm->pattern_slots = tmp;
+                    pm->pattern_slot_cap = cap;
+                }
+                pm->pattern_slots[pm->pattern_slot_count++] = pslot;
+            }
             if (e->u.typeop.type_name && !n->u.typeop.type_name) {
                 fail_at(L, e->line, e->col, "out of memory");
                 return NULL;

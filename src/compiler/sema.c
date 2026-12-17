@@ -5904,6 +5904,13 @@ static int try_unit_static_call(Sema *S, AstExpr *e) {
         const char *cn = S->classes[i].decl ? S->classes[i].decl->name : NULL;
         if (!cn) continue;
         if (strcmp(cn, owner) == 0) { matched = cn; break; }
+        const char *slash = strrchr(cn, '/');
+        const char *simple = slash ? slash + 1 : cn;
+        if (strcmp(simple, owner) == 0) {
+            if (matched && strcmp(matched, cn) != 0) { matched = NULL; break; }
+            matched = cn;
+            continue;
+        }
         const char *dollar = strrchr(cn, '$');
         if (dollar && strcmp(dollar + 1, owner) == 0) {
             if (matched && strcmp(matched, cn) != 0) { matched = NULL; break; }
@@ -5923,6 +5930,42 @@ static int try_unit_static_call(Sema *S, AstExpr *e) {
     return 1;
 }
 
+/* 简单名 → 导入表中的二进制类名（单类型导入 / 按需导入 / 隐式 java.lang）。 */
+static const char *sema_lookup_imported_type(Sema *S, const char *simple,
+                                             char *buf, size_t cap) {
+    if (!S || !S->program || !simple || !simple[0]) return NULL;
+    if (strchr(simple, '/') || strchr(simple, '.')) return NULL;
+    const AstProgram *p = S->program;
+    for (int i = 0; i < p->import_count; i++) {
+        const AstImport *im = &p->imports[i];
+        if (!im || !im->name || im->is_static || im->is_wildcard) continue;
+        const char *dot = strrchr(im->name, '.');
+        const char *last = dot ? dot + 1 : im->name;
+        if (strcmp(last, simple) != 0) continue;
+        size_t k = 0;
+        for (const char *q = im->name; *q && k + 1 < cap; q++)
+            buf[k++] = (*q == '.') ? '/' : *q;
+        buf[k] = 0;
+        if (cp_has_class(S->classpath, buf)) return buf;
+    }
+    for (int i = 0; i < p->import_count; i++) {
+        const AstImport *im = &p->imports[i];
+        if (!im || !im->name || im->is_static || !im->is_wildcard) continue;
+        size_t k = 0;
+        for (const char *q = im->name; *q && k + 1 < cap; q++)
+            buf[k++] = (*q == '.') ? '/' : *q;
+        if (k + strlen(simple) + 2 >= cap) continue;
+        buf[k++] = '/';
+        strcpy(buf + k, simple);
+        if (cp_has_class(S->classpath, buf)) return buf;
+    }
+    if (strlen(simple) + 12 < cap) {
+        snprintf(buf, cap, "java/lang/%s", simple);
+        if (cp_has_class(S->classpath, buf)) return buf;
+    }
+    return NULL;
+}
+
 /* 简单名是否可当作他类静态调用的限定名（Util.foo） */
 static int try_external_static_call(Sema *S, AstExpr *e) {
     if (!e || e->kind != AST_EX_CALL || !e->u.call.receiver ||
@@ -5937,6 +5980,12 @@ static int try_external_static_call(Sema *S, AstExpr *e) {
     {
         FieldRef fr;
         if (field_lookup(S, S->cls->name, owner, &fr)) return 0;
+    }
+    char resolved[512];
+    if (!cp_has_class(S->classpath, owner)) {
+        const char *b = sema_lookup_imported_type(S, owner, resolved,
+                                                  sizeof(resolved));
+        if (b) owner = b;
     }
     if (!cp_has_class(S->classpath, owner)) return 0;
     e->u.call.owner = dup_text(owner);
@@ -6266,6 +6315,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             }
             free(e->u.typeop.type_name);
             e->u.typeop.type_name = bin;
+            e->ty = ast_ty_object(e->u.typeop.type_name);
             return 0;
         }
         case AST_EX_INSTANCEOF: {
@@ -6809,6 +6859,34 @@ static int resolve_expr(Sema *S, AstExpr *e) {
     }
 }
 
+/* 模式 instanceof：收集条件为真/假时必定绑定的模式变量并登记到当前作用域。 */
+static int declare_pattern_local(Sema *S, AstExpr *e) {
+    if (!e || !e->u.typeop.pattern_name || !e->u.typeop.type_name) return 0;
+    AstTypeRef t = ast_ty_object(e->u.typeop.type_name);
+    if (locals_add(S, e->u.typeop.pattern_name, t, e->line, e->col) < 0)
+        return -1;
+    S->locals.finals[S->locals.count - 1] = 1;
+    return 0;
+}
+
+static int declare_true_patterns(Sema *S, AstExpr *e) {
+    if (!e) return 0;
+    if (e->kind == AST_EX_LOGIC && e->u.logic.op == AST_LOGI_AND) {
+        if (declare_true_patterns(S, e->u.logic.lhs) != 0) return -1;
+        return declare_true_patterns(S, e->u.logic.rhs);
+    }
+    if (e->kind == AST_EX_INSTANCEOF)
+        return declare_pattern_local(S, e);
+    return 0;
+}
+
+static int declare_false_patterns(Sema *S, AstExpr *e) {
+    if (!e) return 0;
+    if (e->kind == AST_EX_NOT)
+        return declare_true_patterns(S, e->u.operand);
+    return 0;
+}
+
 static int resolve_stmt(Sema *S, AstStmt *s) {
     if (!s || S->failed) return S->failed ? -1 : 0;
     switch (s->kind) {
@@ -7073,14 +7151,39 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             /* 类体已由 parser 提升为独立 AstClass 并进入编译单元类表，
                这里只是声明位置的占位语句，运行期无动作。 */
             return 0;
-        case AST_ST_IF:
+        case AST_ST_IF: {
             if (resolve_expr(S, s->expr) != 0) return -1;
-            if (resolve_block(S, &s->then_block, 1) != 0) return -1;
-            if (s->else_block.count > 0 &&
-                resolve_block(S, &s->else_block, 1) != 0) {
+            int if_mark = S->locals.count;
+            if (scope_push(S, if_mark) != 0) {
+                fail_at(S, s->line, s->col, "out of memory");
                 return -1;
             }
+            if (declare_true_patterns(S, s->expr) != 0) {
+                scope_pop(S);
+                return -1;
+            }
+            if (resolve_block(S, &s->then_block, 1) != 0) {
+                scope_pop(S);
+                return -1;
+            }
+            scope_pop(S);
+            if (s->else_block.count > 0) {
+                if (scope_push(S, if_mark) != 0) {
+                    fail_at(S, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                if (declare_false_patterns(S, s->expr) != 0) {
+                    scope_pop(S);
+                    return -1;
+                }
+                if (resolve_block(S, &s->else_block, 1) != 0) {
+                    scope_pop(S);
+                    return -1;
+                }
+                scope_pop(S);
+            }
             return 0;
+        }
         case AST_ST_WHILE: {
             if (resolve_expr(S, s->expr) != 0) return -1;
             S->loop_depth++;
@@ -7412,6 +7515,8 @@ static const char *local_external_super_name(Sema *S, const char *cls_name) {
         const char *super_name = decl ? decl->super_name : NULL;
         if (super_name && super_name[0] && class_index(S, super_name) < 0)
             return super_name;
+        /* 未显式写 extends 的类/接口，继承链根是 java.lang.Object。 */
+        if (!super_name || !super_name[0]) return "java/lang/Object";
         return NULL;
     }
     return NULL;
@@ -10970,15 +11075,34 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             }
             return 0;
         }
-        case AST_ST_IF:
+        case AST_ST_IF: {
             type_of(S, s->expr);
             if (S->failed) return -1;
-            if (typecheck_block(S, &s->then_block, 1) != 0) return -1;
-            if (s->else_block.count > 0 &&
-                typecheck_block(S, &s->else_block, 1) != 0) {
+            int tc_mark = S->locals.count;
+            if (scope_push(S, tc_mark) != 0) {
+                fail_at(S, s->line, s->col, "out of memory");
                 return -1;
             }
+            if (declare_true_patterns(S, s->expr) != 0 ||
+                typecheck_block(S, &s->then_block, 1) != 0) {
+                scope_pop(S);
+                return -1;
+            }
+            scope_pop(S);
+            if (s->else_block.count > 0) {
+                if (scope_push(S, tc_mark) != 0) {
+                    fail_at(S, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                if (declare_false_patterns(S, s->expr) != 0 ||
+                    typecheck_block(S, &s->else_block, 1) != 0) {
+                    scope_pop(S);
+                    return -1;
+                }
+                scope_pop(S);
+            }
             return 0;
+        }
         case AST_ST_WHILE: {
             type_of(S, s->expr);
             if (S->failed) return -1;
@@ -11294,6 +11418,261 @@ static int pass_returns(Sema *S, AstClass *cl) {
     return 0;
 }
 
+typedef struct {
+    char name[64];
+    const char *erasure;
+} SemTypeVar;
+
+static int sema_is_ident_char(unsigned char c, int first) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           c == '_' || c == '$' || (!first && c >= '0' && c <= '9');
+}
+
+/* 从 P1 保留的类型参数源码摘要（如 "< K , V extends Number >"）中提取
+   类型变量名及擦除上界，用于声明侧泛型的擦除语义。 */
+static int sema_parse_type_vars(Sema *S, const char *text, SemTypeVar *out,
+                                int max) {
+    int n = 0;
+    if (!text) return 0;
+    const char *p = strchr(text, '<');
+    if (!p) return 0;
+    p++;
+    while (*p && *p != '>' && n < max) {
+        while (*p == ' ' || *p == ',' || *p == '\t') p++;
+        if (*p == '>' || !*p) break;
+        int k = 0;
+        while (*p && sema_is_ident_char((unsigned char)*p, k == 0)) {
+            if (k < (int)sizeof(out[n].name) - 1) out[n].name[k] = *p;
+            k++;
+            p++;
+        }
+        if (k == 0) { p++; continue; }
+        if (k >= (int)sizeof(out[n].name)) k = (int)sizeof(out[n].name) - 1;
+        out[n].name[k] = 0;
+        out[n].erasure = "java/lang/Object";
+        int depth = 0;
+        const char *q = p;
+        while (*q && !(depth == 0 && (*q == ',' || *q == '>'))) {
+            if (*q == '<') depth++;
+            else if (*q == '>' && depth > 0) depth--;
+            else if (depth == 0 &&
+                     (q == p || q[-1] == ' ' || q[-1] == '\t') &&
+                     strncmp(q, "extends", 7) == 0 &&
+                     !sema_is_ident_char((unsigned char)q[7], 1)) {
+                q += 7;
+                while (*q == ' ' || *q == '\t') q++;
+                char b[128];
+                int bk = 0;
+                while (*q && *q != ' ' && *q != '\t' && *q != ',' &&
+                       *q != '<' && *q != '>') {
+                    if (bk < (int)sizeof(b) - 1)
+                        b[bk++] = (*q == '.') ? '/' : *q;
+                    q++;
+                }
+                b[bk] = 0;
+                if (bk > 0) {
+                    int ci = class_index(S, b);
+                    if (ci >= 0) {
+                        out[n].erasure = S->classes[ci].decl->name;
+                    } else if (cp_has_class(S->classpath, b)) {
+                        out[n].erasure = sema_intern(S, b);
+                    } else {
+                        char jb[160];
+                        snprintf(jb, sizeof(jb), "java/lang/%s", b);
+                        if (cp_has_class(S->classpath, jb))
+                            out[n].erasure = sema_intern(S, jb);
+                    }
+                }
+                continue;
+            }
+            q++;
+        }
+        n++;
+        p = q;
+        if (*p == ',') p++;
+    }
+    return n;
+}
+
+static int sema_type_var_erasure(const SemTypeVar *vars, int n,
+                                 const char *name, const char **out) {
+    if (!name) return 0;
+    for (int i = 0; i < n; i++) {
+        if (strcmp(vars[i].name, name) == 0) {
+            *out = vars[i].erasure;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void norm_ast_type(Sema *S, AstTypeRef *t, const SemTypeVar *vars,
+                          int n) {
+    (void)S;
+    if (!t || !t->cls) return;
+    const char *er = NULL;
+    if (sema_type_var_erasure(vars, n, t->cls, &er)) t->cls = er;
+}
+
+static void norm_ast_block(Sema *S, AstBlock *b, const SemTypeVar *vars, int n);
+static void norm_ast_stmt(Sema *S, AstStmt *s, const SemTypeVar *vars, int n);
+
+static void norm_ast_expr(Sema *S, AstExpr *e, const SemTypeVar *vars, int n) {
+    if (!e) return;
+    switch (e->kind) {
+        case AST_EX_BIN:
+            norm_ast_expr(S, e->u.bin.lhs, vars, n);
+            norm_ast_expr(S, e->u.bin.rhs, vars, n);
+            break;
+        case AST_EX_CMP:
+            norm_ast_expr(S, e->u.cmp.lhs, vars, n);
+            norm_ast_expr(S, e->u.cmp.rhs, vars, n);
+            break;
+        case AST_EX_LOGIC:
+            norm_ast_expr(S, e->u.logic.lhs, vars, n);
+            norm_ast_expr(S, e->u.logic.rhs, vars, n);
+            break;
+        case AST_EX_COND:
+            norm_ast_expr(S, e->u.cond.cond, vars, n);
+            norm_ast_expr(S, e->u.cond.then_expr, vars, n);
+            norm_ast_expr(S, e->u.cond.else_expr, vars, n);
+            break;
+        case AST_EX_INCDEC:
+            norm_ast_expr(S, e->u.incdec.operand, vars, n);
+            break;
+        case AST_EX_NEG:
+        case AST_EX_BITNOT:
+        case AST_EX_NOT:
+        case AST_EX_ARRAY_LENGTH:
+            norm_ast_expr(S, e->u.operand, vars, n);
+            break;
+        case AST_EX_CALL:
+            norm_ast_expr(S, e->u.call.receiver, vars, n);
+            for (int i = 0; i < e->u.call.arg_count; i++)
+                norm_ast_expr(S, e->u.call.args[i], vars, n);
+            norm_ast_type(S, &e->u.call.varargs_elem, vars, n);
+            break;
+        case AST_EX_FIELD:
+            norm_ast_expr(S, e->u.field.object, vars, n);
+            break;
+        case AST_EX_NEW_OBJECT:
+            norm_ast_expr(S, e->u.new_object.qualifier, vars, n);
+            for (int i = 0; i < e->u.new_object.arg_count; i++)
+                norm_ast_expr(S, e->u.new_object.args[i], vars, n);
+            norm_ast_type(S, &e->u.new_object.varargs_elem, vars, n);
+            break;
+        case AST_EX_NEW_ARRAY:
+            norm_ast_type(S, &e->u.new_array.elem_type, vars, n);
+            norm_ast_expr(S, e->u.new_array.size, vars, n);
+            norm_ast_expr(S, e->u.new_array.size2, vars, n);
+            norm_ast_expr(S, e->u.new_array.size3, vars, n);
+            norm_ast_expr(S, e->u.new_array.init, vars, n);
+            break;
+        case AST_EX_ARRAY_LOAD:
+            norm_ast_expr(S, e->u.at.array, vars, n);
+            norm_ast_expr(S, e->u.at.index, vars, n);
+            break;
+        case AST_EX_INSTANCEOF:
+        case AST_EX_CAST: {
+            norm_ast_expr(S, e->u.typeop.operand, vars, n);
+            const char *er = NULL;
+            if (e->u.typeop.type_name &&
+                sema_type_var_erasure(vars, n, e->u.typeop.type_name, &er)) {
+                char *nw = dup_text(er);
+                if (nw) {
+                    free(e->u.typeop.type_name);
+                    e->u.typeop.type_name = nw;
+                }
+            }
+            break;
+        }
+        case AST_EX_LAMBDA:
+            for (int i = 0; i < e->u.lambda.param_count; i++)
+                norm_ast_type(S, &e->u.lambda.param_types[i], vars, n);
+            norm_ast_type(S, &e->u.lambda.iface, vars, n);
+            norm_ast_type(S, &e->u.lambda.ret_type, vars, n);
+            for (int i = 0; i < e->u.lambda.cap_count; i++)
+                norm_ast_type(S, &e->u.lambda.cap_types[i], vars, n);
+            for (int i = 0; i < e->u.lambda.body_count; i++)
+                norm_ast_stmt(S, &e->u.lambda.body_items[i], vars, n);
+            break;
+        case AST_EX_METHOD_REF:
+            norm_ast_expr(S, e->u.method_ref.receiver, vars, n);
+            norm_ast_type(S, &e->u.method_ref.iface, vars, n);
+            norm_ast_type(S, &e->u.method_ref.sam_ret, vars, n);
+            break;
+        case AST_EX_ARRAY_INIT:
+            for (int i = 0; i < e->u.array_init.count; i++)
+                norm_ast_expr(S, e->u.array_init.items[i], vars, n);
+            break;
+        case AST_EX_ASSIGN:
+            norm_ast_expr(S, e->u.assign.lhs, vars, n);
+            norm_ast_expr(S, e->u.assign.rhs, vars, n);
+            break;
+        default:
+            break;
+    }
+}
+
+static void norm_ast_stmt(Sema *S, AstStmt *s, const SemTypeVar *vars, int n) {
+    if (!s) return;
+    norm_ast_type(S, &s->type, vars, n);
+    norm_ast_expr(S, s->expr, vars, n);
+    norm_ast_expr(S, s->index, vars, n);
+    norm_ast_expr(S, s->index2, vars, n);
+    norm_ast_expr(S, s->index3, vars, n);
+    norm_ast_expr(S, s->object, vars, n);
+    for (int i = 0; i < s->arg_count; i++)
+        norm_ast_expr(S, s->args[i], vars, n);
+    norm_ast_block(S, &s->then_block, vars, n);
+    norm_ast_block(S, &s->else_block, vars, n);
+    if (s->for_init) norm_ast_stmt(S, s->for_init, vars, n);
+    norm_ast_expr(S, s->for_cond, vars, n);
+    if (s->for_update) norm_ast_stmt(S, s->for_update, vars, n);
+    norm_ast_block(S, &s->for_body, vars, n);
+    for (int i = 0; i < s->case_count; i++)
+        norm_ast_block(S, &s->cases[i].body, vars, n);
+    for (int i = 0; i < s->resource_count; i++) {
+        if (!s->resources[i].is_var_ref)
+            norm_ast_type(S, &s->resources[i].type, vars, n);
+        norm_ast_expr(S, s->resources[i].init, vars, n);
+    }
+    norm_ast_block(S, &s->try_block, vars, n);
+    for (int i = 0; i < s->catch_count; i++)
+        norm_ast_block(S, &s->catches[i].body, vars, n);
+    if (s->has_finally) norm_ast_block(S, &s->finally_block, vars, n);
+    if (s->labeled_stmt) norm_ast_stmt(S, s->labeled_stmt, vars, n);
+}
+
+static void norm_ast_block(Sema *S, AstBlock *b, const SemTypeVar *vars, int n) {
+    if (!b) return;
+    for (int i = 0; i < b->count; i++)
+        norm_ast_stmt(S, &b->items[i], vars, n);
+}
+
+/* 声明侧泛型第一步：把类/方法类型变量擦除成上界（默认 Object），
+   保证签名/描述符/局部变量与调用兼容性检查可用。 */
+static void normalize_decl_generics(Sema *S, AstProgram *program) {
+    SemTypeVar cvars[64];
+    SemTypeVar mvars[128];
+    for (int ci = 0; ci < program->class_count; ci++) {
+        AstClass *cl = &program->classes[ci];
+        int cn = sema_parse_type_vars(S, cl->type_params, cvars, 64);
+        for (int i = 0; i < cl->field_count; i++)
+            norm_ast_type(S, &cl->fields[i].type, cvars, cn);
+        for (int i = 0; i < cl->method_count; i++) {
+            AstMethod *m = &cl->methods[i];
+            int mn = cn;
+            memcpy(mvars, cvars, (size_t)cn * sizeof(mvars[0]));
+            mn += sema_parse_type_vars(S, m->type_params, mvars + mn, 128 - mn);
+            norm_ast_type(S, &m->return_type, mvars, mn);
+            for (int k = 0; k < m->param_count; k++)
+                norm_ast_type(S, &m->params[k].type, mvars, mn);
+            norm_ast_block(S, &m->body, mvars, mn);
+        }
+    }
+}
+
 int sema_analyze(AstProgram *program, const char *classpath) {
     if (!program) return -1;
     Sema S;
@@ -11329,6 +11708,9 @@ int sema_analyze(AstProgram *program, const char *classpath) {
             S.classes[i].super = -1;
         }
     }
+
+    /* 声明侧泛型：类型变量先按擦除上界归一化，后续检查与描述符才有一致类型。 */
+    normalize_decl_generics(&S, program);
 
     int rc = -1;
     if (check_class_table(&S, program) != 0) goto done;
