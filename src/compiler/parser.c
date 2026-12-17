@@ -3200,6 +3200,362 @@ static AstBlock parse_switch_body(Parser *ps) {
     return b;
 }
 
+/* ---------- P2.6 模式 switch / 记录模式解析与语句降级 ---------- */
+static int pat_reserved_word(const char *s) {
+    if (!s) return 1;
+    static const char *const reserved[] = {
+        "null", "true", "false", "new", "this", "super", "default",
+        "case", "switch", "if", "else", "while", "for", "do", "return",
+        "throw", "try", "catch", "finally", "break", "continue", "yield",
+        "instanceof", "class", "interface", "enum", "record", "public",
+        "private", "protected", "static", "final", "abstract", "void",
+        NULL
+    };
+    for (int i = 0; reserved[i]; i++)
+        if (!strcmp(s, reserved[i])) return 1;
+    return 0;
+}
+
+static char *pat_parse_dotted(Parser *ps) {
+    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) return NULL;
+    size_t cap = 64, len = 0;
+    char *out = calloc(cap, 1);
+    if (!out) return NULL;
+    for (;;) {
+        if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) break;
+        const char *seg = ps->t[ps->pos].text;
+        size_t n = strlen(seg);
+        if (len + n + 2 > cap) {
+            cap = (len + n + 2) * 2;
+            char *nb = realloc(out, cap);
+            if (!nb) { free(out); return NULL; }
+            out = nb;
+        }
+        if (len > 0) out[len++] = '.';
+        memcpy(out + len, seg, n);
+        len += n;
+        out[len] = 0;
+        ps->pos++;
+        if (cur_is(ps, ".") && ps->pos + 1 < ps->n &&
+            ps->t[ps->pos + 1].kind == TK_IDENT) {
+            ps->pos++;
+            continue;
+        }
+        break;
+    }
+    if (len == 0) { free(out); return NULL; }
+    return out;
+}
+
+static void pat_comp_add(AstSwitchCase *c, char *ty, char *nm) {
+    char **nt = realloc(c->pat_comp_types,
+                        (size_t)(c->pat_comp_count + 1) * sizeof(char *));
+    if (!nt) { free(ty); free(nm); return; }
+    c->pat_comp_types = nt;
+    char **nn = realloc(c->pat_comp_names,
+                        (size_t)(c->pat_comp_count + 1) * sizeof(char *));
+    if (!nn) { free(ty); free(nm); return; }
+    c->pat_comp_names = nn;
+    c->pat_comp_types[c->pat_comp_count] = ty;
+    c->pat_comp_names[c->pat_comp_count] = nm;
+    c->pat_comp_count++;
+}
+
+/* 尝试把当前位置解析成一个 switch 模式标签；失败时回退并返回 0。 */
+static int try_parse_case_pattern(Parser *ps, AstSwitchCase *c) {
+    int save = ps->pos;
+    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) return 0;
+    const char *first = ps->t[ps->pos].text;
+    if (pat_reserved_word(first)) return 0;
+    char *ty = pat_parse_dotted(ps);
+    if (!ty) { ps->pos = save; return 0; }
+    if (cur_is(ps, "(")) {
+        ps->pos++;
+        if (accept(ps, ")")) {
+            c->is_pattern = 1;
+            c->is_record_pattern = 1;
+            c->pat_type = ty;
+            return 1;
+        }
+        for (;;) {
+            char *ct = pat_parse_dotted(ps);
+            if (!ct) { free(ty); ps->pos = save; return 0; }
+            if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT ||
+                pat_reserved_word(ps->t[ps->pos].text)) {
+                free(ct);
+                free(ty);
+                ps->pos = save;
+                return 0;
+            }
+            char *cn = dup_text(ps->t[ps->pos].text);
+            ps->pos++;
+            pat_comp_add(c, ct, cn);
+            if (accept(ps, ",")) continue;
+            if (accept(ps, ")")) break;
+            free(ty);
+            ps->pos = save;
+            return 0;
+        }
+        c->is_pattern = 1;
+        c->is_record_pattern = 1;
+        c->pat_type = ty;
+        return 1;
+    }
+    if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+        !pat_reserved_word(ps->t[ps->pos].text)) {
+        int np = ps->pos;
+        ps->pos++;
+        if (cur_is(ps, ":") || cur_is(ps, "->") || cur_is(ps, ",") ||
+            (cur_is(ps, "-") && tok_is(ps, ps->pos + 1, ">"))) {
+            c->is_pattern = 1;
+            c->pat_type = ty;
+            c->pat_name = dup_text(ps->t[np].text);
+            return 1;
+        }
+    }
+    free(ty);
+    ps->pos = save;
+    return 0;
+}
+
+static AstTypeRef pat_type_from_name(const char *name) {
+    if (!name) return ast_ty_object("java/lang/Object");
+    if (!strcmp(name, "int")) return ast_ty_builtin(AST_TY_INT);
+    if (!strcmp(name, "long")) return ast_ty_builtin(AST_TY_LONG);
+    if (!strcmp(name, "boolean")) return ast_ty_builtin(AST_TY_BOOL);
+    if (!strcmp(name, "byte")) return ast_ty_builtin(AST_TY_BYTE);
+    if (!strcmp(name, "short")) return ast_ty_builtin(AST_TY_SHORT);
+    if (!strcmp(name, "char")) return ast_ty_builtin(AST_TY_CHAR);
+    if (!strcmp(name, "float")) return ast_ty_builtin(AST_TY_FLOAT);
+    if (!strcmp(name, "double")) return ast_ty_builtin(AST_TY_DOUBLE);
+    if (!strcmp(name, "var")) return ast_ty_object("java/lang/Object");
+    if (!strcmp(name, "String")) return ast_ty_builtin(AST_TY_STRING);
+    return ast_ty_object(name);
+}
+
+static AstExpr *pat_mk_name(const char *name, int line, int col) {
+    AstExpr *e = new_node(AST_EX_NAME);
+    if (!e) return NULL;
+    e->line = line; e->col = col;
+    e->u.name.name = dup_text(name);
+    if (!e->u.name.name) { free(e); return NULL; }
+    return e;
+}
+
+static AstExpr *pat_mk_cast(AstExpr *op, const char *type_name,
+                            int line, int col) {
+    AstExpr *e = new_node(AST_EX_CAST);
+    if (!e) return NULL;
+    e->line = line; e->col = col;
+    e->u.typeop.operand = op;
+    e->u.typeop.type_name = dup_text(type_name ? type_name : "Object");
+    if (!e->u.typeop.type_name) { free(e); return NULL; }
+    return e;
+}
+
+static AstExpr *pat_mk_instanceof(AstExpr *op, const char *type_name,
+                                  int line, int col) {
+    AstExpr *e = new_node(AST_EX_INSTANCEOF);
+    if (!e) return NULL;
+    e->line = line; e->col = col;
+    e->u.typeop.operand = op;
+    e->u.typeop.type_name = dup_text(type_name);
+    if (!e->u.typeop.type_name) { free(e); return NULL; }
+    return e;
+}
+
+static AstStmt *pat_mk_decl(AstTypeRef ty, const char *name, AstExpr *init,
+                            int line, int col) {
+    AstStmt *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->kind = AST_ST_DECL;
+    s->line = line; s->col = col;
+    s->type = ty;
+    s->name = dup_text(name);
+    s->expr = init;
+    if (!s->name) { free(s); return NULL; }
+    return s;
+}
+
+static AstStmt *pat_mk_block(int line, int col) {
+    AstStmt *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->kind = AST_ST_BLOCK;
+    s->line = line; s->col = col;
+    return s;
+}
+
+static int pat_block_add(AstBlock *b, AstStmt *s) {
+    if (!s) return -1;
+    AstStmt *items = realloc(b->items, (size_t)(b->count + 1) * sizeof(*items));
+    if (!items) { free(s); return -1; }
+    b->items = items;
+    b->items[b->count++] = *s;
+    free(s);
+    return 0;
+}
+
+static int pat_append_body(AstBlock *dst, const AstBlock *src) {
+    for (int i = 0; i < src->count; i++) {
+        const AstStmt *s = &src->items[i];
+        if (s->kind == AST_ST_BREAK && !s->label) continue;
+        AstStmt *cp = calloc(1, sizeof(*cp));
+        if (!cp) return -1;
+        *cp = *s;
+        if (pat_block_add(dst, cp) != 0) return -1;
+    }
+    return 0;
+}
+
+static AstExpr *pat_equality_cond(const char *sel_name, const AstExpr *lab,
+                                  int line, int col) {
+    AstExpr *sel = pat_mk_name(sel_name, line, col);
+    if (!sel) return NULL;
+    if (lab->kind == AST_EX_NULL) {
+        AstExpr *e = new_node(AST_EX_CMP);
+        if (!e) { free(sel); return NULL; }
+        e->line = line; e->col = col;
+        e->u.cmp.op = AST_CMP_EQ;
+        e->u.cmp.lhs = sel;
+        e->u.cmp.rhs = new_node(AST_EX_NULL);
+        return e;
+    }
+    /* 常量标签：共享只读标签节点，与降级后的比较条件共用。 */
+    AstExpr *e = new_node(AST_EX_CMP);
+    if (!e) { free(sel); return NULL; }
+    e->line = line; e->col = col;
+    e->u.cmp.op = AST_CMP_EQ;
+    e->u.cmp.lhs = sel;
+    e->u.cmp.rhs = (AstExpr *)lab;
+    return e;
+}
+
+static int parse_desugar_pattern_switch(Parser *ps, AstStmt *out,
+                                         const AstBlock *bodies) {
+    int line = out->line, col = out->col;
+    int pattern_idx = -1;
+    for (int i = 0; i < out->case_count; i++) {
+        if (out->cases[i].is_pattern) { pattern_idx = i; break; }
+    }
+    if (pattern_idx < 0) return 0;
+    static int pat_switch_counter = 0;
+    char sel_name[48];
+    snprintf(sel_name, sizeof(sel_name), "$patSel%d", pat_switch_counter++);
+    AstExpr *sel_init = out->expr;
+    AstStmt *decl = pat_mk_decl(ast_ty_object("Object"), sel_name, sel_init,
+                                line, col);
+    if (!decl) { fail(ps, "out of memory"); return -1; }
+
+    AstStmt *chain = NULL;
+    for (int i = out->case_count - 1; i >= 0; i--) {
+        AstSwitchCase *c = &out->cases[i];
+        if (c->is_default) {
+            AstStmt *blk = pat_mk_block(c->line, c->col);
+            if (!blk) { fail(ps, "out of memory"); return -1; }
+            if (pat_append_body(&blk->then_block, &bodies[i]) != 0) {
+                fail(ps, "out of memory"); return -1;
+            }
+            chain = blk;
+            continue;
+        }
+        AstExpr *cond = NULL;
+        if (c->is_pattern) {
+            AstExpr *sel = pat_mk_name(sel_name, c->line, c->col);
+            if (!sel) { fail(ps, "out of memory"); return -1; }
+            cond = pat_mk_instanceof(sel, c->pat_type, c->line, c->col);
+        } else if (c->label_count > 0) {
+            for (int k = 0; k < c->label_count; k++) {
+                AstExpr *ec = pat_equality_cond(sel_name, c->labels[k],
+                                                c->line, c->col);
+                if (!ec) { fail(ps, "out of memory"); return -1; }
+                if (!cond) cond = ec;
+                else {
+                    AstExpr *or = new_node(AST_EX_LOGIC);
+                    if (!or) { fail(ps, "out of memory"); return -1; }
+                    or->line = c->line; or->col = c->col;
+                    or->u.logic.op = AST_LOGI_OR;
+                    or->u.logic.lhs = cond;
+                    or->u.logic.rhs = ec;
+                    cond = or;
+                }
+            }
+        } else {
+            continue;
+        }
+        if (!cond) { fail(ps, "out of memory"); return -1; }
+        AstStmt *blk = pat_mk_block(c->line, c->col);
+        if (!blk) { fail(ps, "out of memory"); return -1; }
+        if (c->is_pattern) {
+            if (c->is_record_pattern) {
+                AstExpr *sel = pat_mk_name(sel_name, c->line, c->col);
+                AstExpr *cast = pat_mk_cast(sel, c->pat_type, c->line, c->col);
+                AstStmt *rd = pat_mk_decl(pat_type_from_name(c->pat_type),
+                                          "$recPat", cast, c->line, c->col);
+                if (!rd || pat_block_add(&blk->then_block, rd) != 0) {
+                    fail(ps, "out of memory"); return -1;
+                }
+                for (int k = 0; k < c->pat_comp_count; k++) {
+                    AstExpr *recv = pat_mk_name("$recPat", c->line, c->col);
+                    AstExpr *call = new_node(AST_EX_CALL);
+                    AstExpr *cst = NULL;
+                    if (!recv || !call) { fail(ps, "out of memory"); return -1; }
+                    call->line = c->line; call->col = c->col;
+                    call->u.call.receiver = recv;
+                    call->u.call.name = dup_text(c->pat_comp_names[k]);
+                    cst = pat_mk_cast(call, c->pat_comp_types[k],
+                                      c->line, c->col);
+                    AstStmt *cd = pat_mk_decl(
+                        pat_type_from_name(c->pat_comp_types[k]),
+                        c->pat_comp_names[k], cst, c->line, c->col);
+                    if (!call->u.call.name || !cst || !cd ||
+                        pat_block_add(&blk->then_block, cd) != 0) {
+                        fail(ps, "out of memory"); return -1;
+                    }
+                }
+            } else if (c->pat_name) {
+                AstExpr *sel = pat_mk_name(sel_name, c->line, c->col);
+                AstExpr *cast = pat_mk_cast(sel, c->pat_type, c->line, c->col);
+                AstStmt *vd = pat_mk_decl(pat_type_from_name(c->pat_type),
+                                          c->pat_name, cast, c->line, c->col);
+                if (!vd || pat_block_add(&blk->then_block, vd) != 0) {
+                    fail(ps, "out of memory"); return -1;
+                }
+            }
+        }
+        if (pat_append_body(&blk->then_block, &bodies[i]) != 0) {
+            fail(ps, "out of memory"); return -1;
+        }
+        AstStmt *iff = calloc(1, sizeof(*iff));
+        if (!iff) { fail(ps, "out of memory"); return -1; }
+        iff->kind = AST_ST_IF;
+        iff->line = c->line; iff->col = c->col;
+        iff->expr = cond;
+        iff->then_block = blk->then_block;
+        free(blk);
+        if (chain) {
+            AstStmt *wrap = pat_mk_block(c->line, c->col);
+            if (!wrap) { fail(ps, "out of memory"); return -1; }
+            if (pat_block_add(&wrap->then_block, chain) != 0) {
+                fail(ps, "out of memory"); return -1;
+            }
+            iff->else_block = wrap->then_block;
+            free(wrap);
+        }
+        chain = iff;
+    }
+    AstStmt *root = pat_mk_block(line, col);
+    if (!root) { fail(ps, "out of memory"); return -1; }
+    if (pat_block_add(&root->then_block, decl) != 0) {
+        fail(ps, "out of memory"); return -1;
+    }
+    if (chain && pat_block_add(&root->then_block, chain) != 0) {
+        fail(ps, "out of memory"); return -1;
+    }
+    *out = *root;
+    free(root);
+    return 1;
+}
+
 static void parse_switch_common(Parser *ps, AstStmt *out, int as_expr) {
     ps->pos++; /* switch */
     expect(ps, "(");
@@ -3245,6 +3601,9 @@ static void parse_switch_common(Parser *ps, AstStmt *out, int as_expr) {
         } else {
             ps->pos++; /* case */
             int lcap = 0;
+            if (try_parse_case_pattern(ps, c)) {
+                lcap = 0;
+            } else {
             for (;;) {
                 ps->stop_at_arrow = 1;
                 AstExpr *lab = parse_expr(ps);
@@ -3260,6 +3619,7 @@ static void parse_switch_common(Parser *ps, AstStmt *out, int as_expr) {
                 if (!accept(ps, ",")) break;
             }
             c->label = c->labels[0];
+            }
         }
 
         int is_arrow = 0;
@@ -3303,6 +3663,23 @@ static void parse_switch_common(Parser *ps, AstStmt *out, int as_expr) {
         out->case_count++;
     }
     expect(ps, "}");
+    int has_pat = 0;
+    for (int i = 0; i < out->case_count; i++)
+        if (out->cases[i].is_pattern) has_pat = 1;
+    if (has_pat && !ps->failed) {
+        if (as_expr) {
+            fail(ps, "pattern switch expression not supported");
+            return;
+        }
+        AstBlock *bodies = calloc((size_t)out->case_count, sizeof(AstBlock));
+        if (!bodies) { fail(ps, "out of memory"); return; }
+        for (int i = 0; i < out->case_count; i++)
+            bodies[i] = out->cases[i].body;
+        if (parse_desugar_pattern_switch(ps, out, bodies) < 0)
+            fail(ps, "out of memory");
+        free(bodies);
+        if (ps->failed) return;
+    }
     (void)as_expr;
 }
 
@@ -4016,6 +4393,7 @@ static int parse_type_header(Parser *ps, AstClass *cl, int kind,
     cl->is_interface = kind == DECL_INTERFACE || kind == DECL_ANNOTATION;
     cl->is_enum = kind == DECL_ENUM;
     cl->is_record = kind == DECL_RECORD;
+    if (cl->is_record) cl->is_final = 1;
     cl->is_annotation = kind == DECL_ANNOTATION;
     if (kind == DECL_INTERFACE || kind == DECL_ANNOTATION) cl->is_abstract = 1;
     if (kind == DECL_ANNOTATION &&
@@ -4102,7 +4480,7 @@ static int parse_type_header(Parser *ps, AstClass *cl, int kind,
 
 /* 成员位置出现的嵌套类型声明：当前位置在 class/interface/enum/record/@interface */
 static void parse_nested_type_decl(Parser *ps, int kind, int is_static,
-                                   AstAnno **alist, int acount) {
+                                   int is_final, AstAnno **alist, int acount) {
     ps->pos++; /* class/interface/enum/record 或 '@'（@interface 时先吃 @） */
     if (kind == DECL_ANNOTATION) {
         if (!cur_is(ps, "interface")) {
@@ -4124,6 +4502,7 @@ static void parse_nested_type_decl(Parser *ps, int kind, int is_static,
     if (!child) { fail(ps, "out of memory"); return; }
     child->is_nested = 1;
     child->is_static_nested = is_static;
+    child->is_final = is_final || kind == DECL_RECORD;
     if (!parse_type_header(ps, child, kind, child->name, child->line, child->col)) return;
     child->anno_list = alist;
     child->anno_count = acount;
@@ -4182,7 +4561,7 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
         /* 成员嵌套类型 */
         if (cur_is(ps, "@") && tok_is(ps, ps->pos + 1, "interface")) {
             free(anns);
-            parse_nested_type_decl(ps, DECL_ANNOTATION, 1, alist, acount);
+            parse_nested_type_decl(ps, DECL_ANNOTATION, 1, 0, alist, acount);
             continue;
         }
         if (cur_is(ps, "class") || cur_is(ps, "interface") ||
@@ -4192,7 +4571,7 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             else if (cur_is(ps, "enum")) kind = DECL_ENUM;
             else if (cur_is(ps, "record")) kind = DECL_RECORD;
             free(anns);
-            parse_nested_type_decl(ps, kind, is_static, alist, acount);
+            parse_nested_type_decl(ps, kind, is_static, is_final, alist, acount);
             continue;
         }
 
@@ -4776,6 +5155,7 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
         cl->is_public = is_public;
         cl->is_abstract = cl->is_abstract || is_abstract;
         cl->is_sealed = is_sealed;
+        cl->is_final = is_final || kind == DECL_RECORD;
         cl->annotations = anns;
         cl->anno_list = clist;
         cl->anno_count = ccount;

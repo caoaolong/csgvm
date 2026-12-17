@@ -2935,6 +2935,7 @@ static int check_field_table(Sema *S, AstClass *cl) {
                 return -1;
             }
         }
+        if (cl->is_record) continue;
         for (int j = 0; j < cl->method_count; j++) {
             if (strcmp(cl->methods[j].name, f->name) == 0) {
                 fail_at(S, f->line, f->col, "field conflicts with method name");
@@ -2943,6 +2944,7 @@ static int check_field_table(Sema *S, AstClass *cl) {
         }
     }
     for (int i = 0; i < cl->method_count; i++) {
+        if (cl->is_record) break;
         for (int j = 0; j < cl->field_count; j++) {
             if (strcmp(cl->fields[j].name, cl->methods[i].name) == 0) {
                 fail_at(S, cl->methods[i].line, cl->methods[i].col,
@@ -12337,12 +12339,629 @@ static int sema_eval_anno_value_ex(Sema *S, AstAnnoValue *v, int expected) {
     return ok;
 }
 
+/* ---------- P2.6 record 语义：字段 / 访问器 / 规范构造器 / equals/hashCode/toString ---------- */
+
+static AstExpr *rec_expr(AstExprKind k, int line, int col) {
+    AstExpr *e = ast_alloc_expr();
+    if (!e) return NULL;
+    e->kind = k;
+    e->line = line;
+    e->col = col;
+    e->ty = ast_ty_builtin(AST_TY_VOID);
+    return e;
+}
+
+static AstExpr *rec_name_expr(const char *name, int line, int col) {
+    AstExpr *e = rec_expr(AST_EX_NAME, line, col);
+    if (!e) return NULL;
+    e->u.name.name = dup_text(name);
+    if (!e->u.name.name) { free(e); return NULL; }
+    return e;
+}
+
+static AstExpr *rec_int_expr(int32_t v, int line, int col) {
+    AstExpr *e = rec_expr(AST_EX_INT, line, col);
+    if (e) e->u.int_value = v;
+    return e;
+}
+
+static AstExpr *rec_bool_expr(int v, int line, int col) {
+    AstExpr *e = rec_expr(AST_EX_BOOL, line, col);
+    if (e) e->u.int_value = v ? 1 : 0;
+    return e;
+}
+
+static AstExpr *rec_str_expr(const char *s, int line, int col) {
+    AstExpr *e = rec_expr(AST_EX_STRING, line, col);
+    if (!e) return NULL;
+    e->u.string = dup_text(s ? s : "");
+    if (!e->u.string) { free(e); return NULL; }
+    return e;
+}
+
+static AstExpr *rec_null_expr(int line, int col) {
+    return rec_expr(AST_EX_NULL, line, col);
+}
+
+static AstExpr *rec_field_expr(AstExpr *obj, const char *name,
+                               AstTypeRef ty, int line, int col) {
+    AstExpr *e = rec_expr(AST_EX_FIELD, line, col);
+    if (!e) return NULL;
+    e->u.field.object = obj;
+    e->u.field.name = dup_text(name);
+    e->ty = ty;
+    if (!e->u.field.name) { free(e); return NULL; }
+    return e;
+}
+
+static AstExpr *rec_this_field(const char *name, AstTypeRef ty,
+                               int line, int col) {
+    AstExpr *th = rec_name_expr("this", line, col);
+    if (!th) return NULL;
+    return rec_field_expr(th, name, ty, line, col);
+}
+
+static AstExpr *rec_bin_expr(AstBinOp op, AstExpr *l, AstExpr *r,
+                             int line, int col) {
+    AstExpr *e = rec_expr(AST_EX_BIN, line, col);
+    if (!e) return NULL;
+    e->u.bin.op = op;
+    e->u.bin.lhs = l;
+    e->u.bin.rhs = r;
+    return e;
+}
+
+static AstExpr *rec_cmp_expr(AstCmpOp op, AstExpr *l, AstExpr *r,
+                             int line, int col) {
+    AstExpr *e = rec_expr(AST_EX_CMP, line, col);
+    if (!e) return NULL;
+    e->u.cmp.op = op;
+    e->u.cmp.lhs = l;
+    e->u.cmp.rhs = r;
+    return e;
+}
+
+static AstExpr *rec_logic_expr(AstLogicOp op, AstExpr *l, AstExpr *r,
+                               int line, int col) {
+    AstExpr *e = rec_expr(AST_EX_LOGIC, line, col);
+    if (!e) return NULL;
+    e->u.logic.op = op;
+    e->u.logic.lhs = l;
+    e->u.logic.rhs = r;
+    return e;
+}
+
+static AstExpr *rec_cond_expr(AstExpr *c, AstExpr *a, AstExpr *b,
+                              int line, int col) {
+    AstExpr *e = rec_expr(AST_EX_COND, line, col);
+    if (!e) return NULL;
+    e->u.cond.cond = c;
+    e->u.cond.then_expr = a;
+    e->u.cond.else_expr = b;
+    return e;
+}
+
+static AstExpr *rec_call_expr(AstExpr *recv, const char *name,
+                              AstExpr **args, int arg_count,
+                              int line, int col) {
+    AstExpr *e = rec_expr(AST_EX_CALL, line, col);
+    if (!e) return NULL;
+    e->u.call.receiver = recv;
+    e->u.call.name = dup_text(name);
+    e->u.call.args = args;
+    e->u.call.arg_count = arg_count;
+    if (!e->u.call.name) { free(e); return NULL; }
+    return e;
+}
+
+static AstExpr *rec_cast_expr(AstExpr *op, const char *type_name, AstTypeRef ty,
+                              int line, int col) {
+    AstExpr *e = rec_expr(AST_EX_CAST, line, col);
+    if (!e) return NULL;
+    e->u.typeop.operand = op;
+    e->u.typeop.type_name = dup_text(type_name ? type_name : "int");
+    e->ty = ty;
+    if (!e->u.typeop.type_name) { free(e); return NULL; }
+    return e;
+}
+
+static AstExpr *rec_instanceof_expr(AstExpr *op, const char *type_name,
+                                    int line, int col) {
+    AstExpr *e = rec_expr(AST_EX_INSTANCEOF, line, col);
+    if (!e) return NULL;
+    e->u.typeop.operand = op;
+    e->u.typeop.type_name = dup_text(type_name);
+    e->ty = ast_ty_builtin(AST_TY_BOOL);
+    if (!e->u.typeop.type_name) { free(e); return NULL; }
+    return e;
+}
+
+static AstStmt *rec_stmt_new(AstStmtKind kind, int line, int col) {
+    AstStmt *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->kind = kind;
+    s->line = line;
+    s->col = col;
+    return s;
+}
+
+static int rec_method_append(AstClass *cl, AstMethod **out) {
+    AstMethod *ms = realloc(cl->methods,
+                            (size_t)(cl->method_count + 1) * sizeof(*ms));
+    if (!ms) return -1;
+    cl->methods = ms;
+    AstMethod *m = &cl->methods[cl->method_count++];
+    memset(m, 0, sizeof(*m));
+    m->line = cl->line;
+    m->col = cl->col;
+    *out = m;
+    return 0;
+}
+
+static int rec_method_has_params(const AstClass *cl, const char *name,
+                                 int is_ctor, int param_count) {
+    for (int i = 0; i < cl->method_count; i++) {
+        const AstMethod *m = &cl->methods[i];
+        if (m->is_ctor != is_ctor) continue;
+        if (!m->name || !name) continue;
+        if (strcmp(m->name, name) != 0) continue;
+        if (param_count >= 0 && m->param_count != param_count) continue;
+        return 1;
+    }
+    return 0;
+}
+
+static int rec_type_same(AstTypeRef a, AstTypeRef b) {
+    if (a.kind != b.kind) return 0;
+    if (a.kind == AST_TY_OBJECT || a.kind == AST_TY_REF_ARRAY ||
+        a.kind == AST_TY_REF_ARRAY2 || a.kind == AST_TY_REF_ARRAY3) {
+        if (!a.cls || !b.cls) return a.cls == b.cls;
+        return strcmp(a.cls, b.cls) == 0;
+    }
+    return 1;
+}
+
+static int rec_is_primitive(AstType t) {
+    switch (t) {
+        case AST_TY_BYTE: case AST_TY_SHORT: case AST_TY_CHAR:
+        case AST_TY_INT: case AST_TY_LONG: case AST_TY_FLOAT:
+        case AST_TY_DOUBLE: case AST_TY_BOOL:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+
+static AstExpr *rec_hash_component(AstExpr *thisf, AstExpr *otherf,
+                                   AstTypeRef ty, int line, int col) {
+    (void)otherf;
+    if (ty.kind == AST_TY_BOOL) {
+        AstExpr *c = rec_cond_expr(thisf,
+                                   rec_int_expr(1231, line, col),
+                                   rec_int_expr(1237, line, col), line, col);
+        return c;
+    }
+    if (rec_is_primitive(ty.kind)) {
+        if (ty.kind == AST_TY_INT || ty.kind == AST_TY_BYTE ||
+            ty.kind == AST_TY_SHORT || ty.kind == AST_TY_CHAR)
+            return thisf;
+        AstTypeRef it = ast_ty_builtin(AST_TY_INT);
+        return rec_cast_expr(thisf, "int", it, line, col);
+    }
+    AstExpr *nul = rec_cmp_expr(AST_CMP_EQ, thisf, rec_null_expr(line, col),
+                                line, col);
+    AstExpr *call = rec_call_expr(thisf, "hashCode", NULL, 0, line, col);
+    return rec_cond_expr(nul, rec_int_expr(0, line, col), call, line, col);
+}
+
+static int rec_add_stmt(AstBlock *b, AstStmt *s) {
+    if (!s) return -1;
+    AstStmt *items = realloc(b->items, (size_t)(b->count + 1) * sizeof(*items));
+    if (!items) { free(s); return -1; }
+    b->items = items;
+    b->items[b->count++] = *s;
+    free(s);
+    return 0;
+}
+
+static int setup_record_class(Sema *S, AstClass *cl) {
+    if (!cl || !cl->is_record) return 0;
+    (void)S;
+    int line = cl->line, col = cl->col;
+    cl->is_final = 1;
+    if (cl->is_nested) cl->is_static_nested = 1;
+    free(cl->super_name);
+    cl->super_name = dup_text("java/lang/Record");
+    if (!cl->super_name) { fail_at(S, line, col, "out of memory"); return -1; }
+    int rn = cl->record_param_count;
+    AstParam *rps = cl->record_params;
+
+    /* 1. 组件字段：private final */
+    for (int i = 0; i < rn; i++) {
+        int exists = 0;
+        for (int k = 0; k < cl->field_count; k++) {
+            if (!strcmp(cl->fields[k].name, rps[i].name)) exists = 1;
+        }
+        if (exists) continue;
+        AstField *fs = realloc(cl->fields,
+                               (size_t)(cl->field_count + 1) * sizeof(*fs));
+        if (!fs) { fail_at(S, line, col, "out of memory"); return -1; }
+        cl->fields = fs;
+        AstField *f = &cl->fields[cl->field_count++];
+        memset(f, 0, sizeof(*f));
+        f->name = dup_text(rps[i].name);
+        f->type = rps[i].type;
+        f->is_static = 0;
+        f->is_final = 1;
+        f->access = AST_ACCESS_PRIVATE;
+        f->line = line;
+        f->col = col;
+        if (!f->name) { fail_at(S, line, col, "out of memory"); return -1; }
+    }
+
+    /* 2. 组件访问器：public T name() { return this.name; } */
+    for (int i = 0; i < rn; i++) {
+        if (rec_method_has_params(cl, rps[i].name, 0, 0)) continue;
+        AstMethod *m = NULL;
+        if (rec_method_append(cl, &m) != 0) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        m->name = dup_text(rps[i].name);
+        m->return_type = rps[i].type;
+        m->access = AST_ACCESS_PUBLIC;
+        AstExpr *fld = rec_this_field(rps[i].name, rps[i].type, line, col);
+        AstStmt *ret = rec_stmt_new(AST_ST_RETURN, line, col);
+        if (!m->name || !fld || !ret) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        ret->expr = fld;
+        if (rec_add_stmt(&m->body, ret) != 0) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+    }
+
+    /* 3. 规范构造器（或展开紧凑构造器） */
+    int compact_idx = -1, canonical_idx = -1;
+    for (int i = 0; i < cl->method_count; i++) {
+        AstMethod *m = &cl->methods[i];
+        if (!m->is_ctor) continue;
+        if (m->is_compact_ctor) { compact_idx = i; break; }
+        if (m->param_count == rn) {
+            int same = 1;
+            for (int k = 0; k < rn; k++) {
+                if (!rec_type_same(m->params[k].type, rps[k].type)) {
+                    same = 0;
+                    break;
+                }
+            }
+            if (same) { canonical_idx = i; break; }
+        }
+    }
+    if (compact_idx >= 0) {
+        AstMethod *m = &cl->methods[compact_idx];
+        m->is_compact_ctor = 0;
+        if (rn > 0) {
+            AstParam *ps = calloc((size_t)rn, sizeof(*ps));
+            if (!ps) { fail_at(S, line, col, "out of memory"); return -1; }
+            for (int k = 0; k < rn; k++) {
+                ps[k].name = dup_text(rps[k].name);
+                ps[k].type = rps[k].type;
+                ps[k].annotations = rps[k].annotations;
+                ps[k].anno_list = rps[k].anno_list;
+                ps[k].anno_count = rps[k].anno_count;
+            }
+            m->params = ps;
+            m->param_count = rn;
+        }
+        for (int k = 0; k < rn; k++) {
+            AstExpr *rhs = rec_name_expr(rps[k].name, line, col);
+            AstStmt *st = rec_stmt_new(AST_ST_FIELD_STORE, line, col);
+            if (!rhs || !st) {
+                fail_at(S, line, col, "out of memory");
+                return -1;
+            }
+            st->name = dup_text(rps[k].name);
+            st->object = rec_name_expr("this", line, col);
+            st->expr = rhs;
+            if (!st->name || !st->object ||
+                rec_add_stmt(&m->body, st) != 0) {
+                fail_at(S, line, col, "out of memory");
+                return -1;
+            }
+        }
+    } else if (canonical_idx < 0) {
+        AstMethod *m = NULL;
+        if (rec_method_append(cl, &m) != 0) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        m->name = dup_text("<init>");
+        m->is_ctor = 1;
+        m->return_type = ast_ty_builtin(AST_TY_VOID);
+        m->access = cl->is_public ? AST_ACCESS_PUBLIC : AST_ACCESS_PACKAGE;
+        if (!m->name) { fail_at(S, line, col, "out of memory"); return -1; }
+        if (rn > 0) {
+            m->params = calloc((size_t)rn, sizeof(*m->params));
+            if (!m->params) {
+                fail_at(S, line, col, "out of memory");
+                return -1;
+            }
+            for (int k = 0; k < rn; k++) {
+                m->params[k].name = dup_text(rps[k].name);
+                m->params[k].type = rps[k].type;
+                m->params[k].annotations = rps[k].annotations;
+                m->params[k].anno_list = rps[k].anno_list;
+                m->params[k].anno_count = rps[k].anno_count;
+                if (!m->params[k].name) {
+                    fail_at(S, line, col, "out of memory");
+                    return -1;
+                }
+            }
+            m->param_count = rn;
+        }
+        for (int k = 0; k < rn; k++) {
+            AstExpr *rhs = rec_name_expr(rps[k].name, line, col);
+            AstStmt *st = rec_stmt_new(AST_ST_FIELD_STORE, line, col);
+            if (!rhs || !st) {
+                fail_at(S, line, col, "out of memory");
+                return -1;
+            }
+            st->name = dup_text(rps[k].name);
+            st->object = rec_name_expr("this", line, col);
+            st->expr = rhs;
+            if (!st->name || !st->object ||
+                rec_add_stmt(&m->body, st) != 0) {
+                fail_at(S, line, col, "out of memory");
+                return -1;
+            }
+        }
+    }
+
+    /* 4. equals(Object) */
+    if (!rec_method_has_params(cl, "equals", 0, 1)) {
+        AstMethod *m = NULL;
+        if (rec_method_append(cl, &m) != 0) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        m->name = dup_text("equals");
+        m->return_type = ast_ty_builtin(AST_TY_BOOL);
+        m->access = AST_ACCESS_PUBLIC;
+        m->params = calloc(1, sizeof(*m->params));
+        if (!m->name || !m->params) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        m->param_count = 1;
+        m->params[0].name = dup_text("o");
+        m->params[0].type = ast_ty_object("java/lang/Object");
+        if (!m->params[0].name) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        AstExpr *th = rec_name_expr("this", line, col);
+        AstExpr *ov = rec_name_expr("o", line, col);
+        AstStmt *s1 = rec_stmt_new(AST_ST_IF, line, col);
+        AstStmt *s1ret = rec_stmt_new(AST_ST_RETURN, line, col);
+        if (!th || !ov || !s1 || !s1ret) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        s1->expr = rec_cmp_expr(AST_CMP_EQ, th, ov, line, col);
+        s1ret->expr = rec_bool_expr(1, line, col);
+        rec_add_stmt(&s1->then_block, s1ret);
+        if (rec_add_stmt(&m->body, s1) != 0) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        AstExpr *ov2 = rec_name_expr("o", line, col);
+        AstExpr *inst = rec_instanceof_expr(ov2, cl->name, line, col);
+        AstExpr *notinst = rec_expr(AST_EX_NOT, line, col);
+        AstStmt *s2 = rec_stmt_new(AST_ST_IF, line, col);
+        AstStmt *s2ret = rec_stmt_new(AST_ST_RETURN, line, col);
+        if (!ov2 || !inst || !notinst || !s2 || !s2ret) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        notinst->u.operand = inst;
+        notinst->ty = ast_ty_builtin(AST_TY_BOOL);
+        s2->expr = notinst;
+        s2ret->expr = rec_bool_expr(0, line, col);
+        rec_add_stmt(&s2->then_block, s2ret);
+        if (rec_add_stmt(&m->body, s2) != 0) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        AstTypeRef rty = ast_ty_object(cl->name);
+        AstExpr *cast = rec_cast_expr(rec_name_expr("o", line, col),
+                                      cl->name, rty, line, col);
+        AstStmt *decl = rec_stmt_new(AST_ST_DECL, line, col);
+        if (!cast || !decl) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        decl->type = rty;
+        decl->name = dup_text("other");
+        decl->expr = cast;
+        if (!decl->name || rec_add_stmt(&m->body, decl) != 0) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        AstExpr *all = NULL;
+        for (int k = 0; k < rn; k++) {
+            AstExpr *a = rec_this_field(rps[k].name, rps[k].type, line, col);
+            AstExpr *b = rec_field_expr(rec_name_expr("other", line, col),
+                                        rps[k].name, rps[k].type, line, col);
+            AstExpr *eq = NULL;
+            if (!a || !b) {
+                fail_at(S, line, col, "out of memory");
+                return -1;
+            }
+            if (rec_is_primitive(rps[k].type.kind)) {
+                eq = rec_cmp_expr(AST_CMP_EQ, a, b, line, col);
+            } else if (rps[k].type.kind == AST_TY_REF_ARRAY ||
+                       rps[k].type.kind == AST_TY_REF_ARRAY2 ||
+                       rps[k].type.kind == AST_TY_REF_ARRAY3 ||
+                       rps[k].type.kind == AST_TY_INT_ARRAY ||
+                       rps[k].type.kind == AST_TY_STRING_ARRAY ||
+                       rps[k].type.kind == AST_TY_BOOL_ARRAY) {
+                eq = rec_cmp_expr(AST_CMP_EQ, a, b, line, col);
+            } else {
+                AstExpr *refeq = rec_cmp_expr(AST_CMP_EQ, a, b, line, col);
+                AstExpr *nn = rec_cmp_expr(AST_CMP_NE, a,
+                                           rec_null_expr(line, col), line, col);
+                AstExpr **args = calloc(1, sizeof(*args));
+                if (!args) {
+                    fail_at(S, line, col, "out of memory");
+                    return -1;
+                }
+                args[0] = b;
+                AstExpr *call = rec_call_expr(a, "equals", args, 1, line, col);
+                if (!refeq || !nn || !call) {
+                    fail_at(S, line, col, "out of memory");
+                    return -1;
+                }
+                eq = rec_logic_expr(AST_LOGI_OR, refeq,
+                                    rec_logic_expr(AST_LOGI_AND, nn, call,
+                                                   line, col),
+                                    line, col);
+            }
+            all = all ? rec_logic_expr(AST_LOGI_AND, all, eq, line, col) : eq;
+        }
+        if (!all) all = rec_bool_expr(1, line, col);
+        AstStmt *ret = rec_stmt_new(AST_ST_RETURN, line, col);
+        if (!all || !ret) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        ret->expr = all;
+        if (rec_add_stmt(&m->body, ret) != 0) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+    }
+
+    /* 5. hashCode() */
+    if (!rec_method_has_params(cl, "hashCode", 0, 0)) {
+        AstMethod *m = NULL;
+        if (rec_method_append(cl, &m) != 0) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        m->name = dup_text("hashCode");
+        m->return_type = ast_ty_builtin(AST_TY_INT);
+        m->access = AST_ACCESS_PUBLIC;
+        if (!m->name) { fail_at(S, line, col, "out of memory"); return -1; }
+        AstStmt *decl = rec_stmt_new(AST_ST_DECL, line, col);
+        if (!decl) { fail_at(S, line, col, "out of memory"); return -1; }
+        decl->type = ast_ty_builtin(AST_TY_INT);
+        decl->name = dup_text("result");
+        decl->expr = rec_int_expr(1, line, col);
+        if (!decl->name || rec_add_stmt(&m->body, decl) != 0) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        for (int k = 0; k < rn; k++) {
+            AstExpr *fld = rec_this_field(rps[k].name, rps[k].type,
+                                          line, col);
+            AstExpr *h = rec_hash_component(fld, NULL, rps[k].type,
+                                            line, col);
+            AstExpr *res = rec_name_expr("result", line, col);
+            AstExpr *m31 = rec_bin_expr(AST_OP_MUL, rec_int_expr(31, line, col),
+                                        res, line, col);
+            AstExpr *add = rec_bin_expr(AST_OP_ADD, m31, h, line, col);
+            AstStmt *st = rec_stmt_new(AST_ST_ASSIGN, line, col);
+            if (!fld || !h || !res || !m31 || !add || !st) {
+                fail_at(S, line, col, "out of memory");
+                return -1;
+            }
+            st->name = dup_text("result");
+            st->expr = add;
+            st->type = ast_ty_builtin(AST_TY_INT);
+            if (!st->name || rec_add_stmt(&m->body, st) != 0) {
+                fail_at(S, line, col, "out of memory");
+                return -1;
+            }
+        }
+        AstStmt *ret = rec_stmt_new(AST_ST_RETURN, line, col);
+        if (!ret) { fail_at(S, line, col, "out of memory"); return -1; }
+        ret->expr = rec_name_expr("result", line, col);
+        if (!ret->expr || rec_add_stmt(&m->body, ret) != 0) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+    }
+
+    /* 6. toString() */
+    if (!rec_method_has_params(cl, "toString", 0, 0)) {
+        AstMethod *m = NULL;
+        if (rec_method_append(cl, &m) != 0) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        m->name = dup_text("toString");
+        m->return_type = ast_ty_object("java/lang/String");
+        m->access = AST_ACCESS_PUBLIC;
+        if (!m->name) { fail_at(S, line, col, "out of memory"); return -1; }
+        const char *last = cl->name;
+        for (const char *q = cl->name; *q; q++)
+            if (*q == '/' || *q == '$') last = q + 1;
+        char head[256];
+        snprintf(head, sizeof(head), "%s[", last);
+        AstExpr *acc = rec_str_expr(head, line, col);
+        if (!acc) { fail_at(S, line, col, "out of memory"); return -1; }
+        for (int k = 0; k < rn; k++) {
+            char pre[192];
+            snprintf(pre, sizeof(pre), "%s%s=", k > 0 ? ", " : "",
+                     rps[k].name);
+            acc = rec_bin_expr(AST_OP_ADD, acc,
+                               rec_str_expr(pre, line, col), line, col);
+            AstExpr *fld = rec_this_field(rps[k].name, rps[k].type,
+                                          line, col);
+            AstExpr *sv = fld;
+            int is_string_ty = rps[k].type.kind == AST_TY_STRING ||
+                (rps[k].type.kind == AST_TY_OBJECT && rps[k].type.cls &&
+                 strcmp(rps[k].type.cls, "java/lang/String") == 0);
+            if (!rec_is_primitive(rps[k].type.kind) && !is_string_ty) {
+                AstExpr *nul = rec_cmp_expr(AST_CMP_EQ, fld,
+                                            rec_null_expr(line, col),
+                                            line, col);
+                AstExpr *call = rec_call_expr(fld, "toString", NULL, 0,
+                                              line, col);
+                sv = rec_cond_expr(nul, rec_str_expr("null", line, col),
+                                   call, line, col);
+            }
+            acc = rec_bin_expr(AST_OP_ADD, acc, sv, line, col);
+        }
+        acc = rec_bin_expr(AST_OP_ADD, acc,
+                           rec_str_expr("]", line, col), line, col);
+        AstStmt *ret = rec_stmt_new(AST_ST_RETURN, line, col);
+        if (!acc || !ret) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+        ret->expr = acc;
+        if (rec_add_stmt(&m->body, ret) != 0) {
+            fail_at(S, line, col, "out of memory");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int normalize_class_annos(Sema *S, AstClass *cl) {
     if (!cl) return 0;
     sema_eval_anno_list(S, cl->anno_list, cl->anno_count);
     for (int i = 0; i < cl->field_count; i++)
         sema_eval_anno_list(S, cl->fields[i].anno_list,
                             cl->fields[i].anno_count);
+    for (int i = 0; i < cl->record_param_count; i++)
+        sema_eval_anno_list(S, cl->record_params[i].anno_list,
+                            cl->record_params[i].anno_count);
     for (int i = 0; i < cl->method_count; i++) {
         AstMethod *m = &cl->methods[i];
         sema_eval_anno_list(S, m->anno_list, m->anno_count);
@@ -12364,6 +12983,8 @@ static void normalize_decl_generics(Sema *S, AstProgram *program) {
         int cn = sema_parse_type_vars(S, cl->type_params, cvars, 64);
         for (int i = 0; i < cl->field_count; i++)
             norm_ast_type(S, &cl->fields[i].type, cvars, cn);
+        for (int i = 0; i < cl->record_param_count; i++)
+            norm_ast_type(S, &cl->record_params[i].type, cvars, cn);
         for (int i = 0; i < cl->method_count; i++) {
             AstMethod *m = &cl->methods[i];
             int mn = cn;
@@ -12414,6 +13035,15 @@ int sema_analyze(AstProgram *program, const char *classpath) {
 
     /* 澹版槑渚ф硾鍨嬶細绫诲瀷鍙橀噺鍏堟寜鎿﹂櫎涓婄晫褰掍竴鍖栵紝鍚庣画妫€鏌ヤ笌鎻忚堪绗︽墠鏈変竴鑷寸被鍨嬨€?*/
     normalize_decl_generics(&S, program);
+    for (int i = 0; i < program->class_count; i++) {
+        if (setup_record_class(&S, &program->classes[i]) != 0) {
+            locals_free(&S);
+            for (int k = 0; k < S.class_count; k++) free(S.classes[k].ifaces);
+            free(S.classes);
+            free(cpbuf);
+            return -1;
+        }
+    }
     setup_anonymous_bases(&S, program);
 
     int rc = -1;

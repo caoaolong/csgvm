@@ -1795,6 +1795,43 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
     }
 
+    /* record 组件与 sealed permits：同样在常量池落盘前准备索引 */
+    uint16_t *rec_name_idx = NULL, *rec_desc_idx = NULL;
+    AnnAttrPack *rec_comp_packs = NULL;
+    uint16_t record_attr = 0;
+    if (p->is_record) {
+        record_attr = cp_utf8(cp, &n, "Record");
+        int rcn = p->record_component_count;
+        if (rcn > 0) {
+            rec_name_idx = calloc((size_t)rcn, sizeof(uint16_t));
+            rec_desc_idx = calloc((size_t)rcn, sizeof(uint16_t));
+            rec_comp_packs = calloc((size_t)rcn, sizeof(AnnAttrPack));
+            if (rec_name_idx && rec_desc_idx && rec_comp_packs) {
+                for (int i = 0; i < rcn; i++) {
+                    rec_name_idx[i] = cp_utf8(cp, &n,
+                        p->record_components[i].name ? p->record_components[i].name : "");
+                    rec_desc_idx[i] = cp_utf8(cp, &n,
+                        p->record_components[i].desc ? p->record_components[i].desc : "Ljava/lang/Object;");
+                    annpack_init(&rec_comp_packs[i]);
+                    anno_add_attrs(&rec_comp_packs[i],
+                                   p->record_components[i].annos,
+                                   p->record_components[i].anno_count, cp, &n);
+                }
+            }
+        }
+    }
+    uint16_t permitted_attr = 0;
+    uint16_t *permit_idx = NULL;
+    if (p->permit_count > 0 && p->permit_names) {
+        permitted_attr = cp_utf8(cp, &n, "PermittedSubclasses");
+        permit_idx = calloc((size_t)p->permit_count, sizeof(uint16_t));
+        if (permit_idx) {
+            for (int i = 0; i < p->permit_count; i++)
+                permit_idx[i] = cp_class(cp, &n,
+                    p->permit_names[i] ? p->permit_names[i] : "java/lang/Object");
+        }
+    }
+
     /* -parameters：每个有参数的方法附带 MethodParameters 属性 */
     uint8_t **mpdata = NULL;
     uint32_t *mplen = NULL;
@@ -1861,6 +1898,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     /* JVMS 4.1：接口必须同时带 ACC_INTERFACE 与 ACC_ABSTRACT，且不置 ACC_SUPER；
        抽象类保留 ACC_SUPER（与 javac 一致） */
     uint16_t class_flags = (uint16_t)(p->is_public ? ACC_PUBLIC : 0);
+    if (p->is_final) class_flags |= ACC_FINAL;
     if (p->is_interface) {
         class_flags |= ACC_INTERFACE | ACC_ABSTRACT;
         if (p->is_annotation) class_flags |= ACC_ANNOTATION;
@@ -1967,7 +2005,10 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     int class_attr_count = (cctx.boot_count > 0 ? 1 : 0) +
                            (nest_host_attr ? 1 : 0) +
                            (nest_members_attr ? 1 : 0) +
-                           (enclosing_attr ? 1 : 0) + class_pack.count;
+                           (enclosing_attr ? 1 : 0) +
+                           (p->is_record ? 1 : 0) +
+                           (p->permit_count > 0 && permit_idx ? 1 : 0) +
+                           class_pack.count;
     buf_u2(out, (uint16_t)class_attr_count);
     if (cctx.boot_count > 0) {
         uint32_t body = 2;
@@ -2002,8 +2043,44 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         buf_u2(out, enclosing_class_idx);
         buf_u2(out, enclosing_nat_idx);
     }
+    if (p->is_record) {
+        int rcn = p->record_component_count;
+        uint32_t body = 2;
+        for (int i = 0; i < rcn; i++) {
+            body += 6;
+            if (rec_comp_packs) body += (uint32_t)rec_comp_packs[i].data.len;
+        }
+        buf_u2(out, record_attr);
+        buf_u4(out, body);
+        buf_u2(out, (uint16_t)rcn);
+        for (int i = 0; i < rcn; i++) {
+            buf_u2(out, rec_name_idx ? rec_name_idx[i] : 0);
+            buf_u2(out, rec_desc_idx ? rec_desc_idx[i] : 0);
+            if (rec_comp_packs && rec_comp_packs[i].count > 0) {
+                buf_u2(out, (uint16_t)rec_comp_packs[i].count);
+                buf_bytes(out, rec_comp_packs[i].data.data,
+                          rec_comp_packs[i].data.len);
+            } else {
+                buf_u2(out, 0);
+            }
+        }
+    }
+    if (p->permit_count > 0 && permit_idx) {
+        buf_u2(out, permitted_attr);
+        buf_u4(out, 2u + (uint32_t)p->permit_count * 2u);
+        buf_u2(out, (uint16_t)p->permit_count);
+        for (int i = 0; i < p->permit_count; i++) buf_u2(out, permit_idx[i]);
+    }
     if (class_pack.count > 0 && class_pack.data.len > 0)
         buf_bytes(out, class_pack.data.data, class_pack.data.len);
+    if (rec_comp_packs) {
+        for (int i = 0; i < p->record_component_count; i++)
+            annpack_free(&rec_comp_packs[i]);
+        free(rec_comp_packs);
+    }
+    free(rec_name_idx);
+    free(rec_desc_idx);
+    free(permit_idx);
     if (field_packs) {
         for (int i = 0; i < p->field_count; i++) annpack_free(&field_packs[i]);
         free(field_packs);

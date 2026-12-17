@@ -544,7 +544,16 @@ static void walk_stmt(Names *n, AstStmt *s) {
     walk_expr(n, s->for_cond);
     if (s->for_update) walk_stmt(n, s->for_update);
     walk_block(n, &s->for_body);
-    for (int i = 0; i < s->case_count; i++) walk_block(n, &s->cases[i].body);
+    for (int i = 0; i < s->case_count; i++) {
+        if (s->cases[i].pat_type)
+            resolve_slot(n, &s->cases[i].pat_type);
+        for (int k = 0; k < s->cases[i].pat_comp_count; k++) {
+            if (s->cases[i].pat_comp_types &&
+                s->cases[i].pat_comp_types[k])
+                resolve_slot(n, &s->cases[i].pat_comp_types[k]);
+        }
+        walk_block(n, &s->cases[i].body);
+    }
     for (int i = 0; i < s->resource_count; i++) {
         if (!s->resources[i].is_var_ref) walk_type(n, &s->resources[i].type);
         walk_expr(n, s->resources[i].init);
@@ -597,7 +606,15 @@ static void walk_class(Names *n, AstClass *cl) {
     for (int i = 0; i < cl->iface_count; i++) {
         if (cl->ifaces[i]) resolve_slot(n, &cl->ifaces[i]);
     }
+    for (int i = 0; i < cl->permit_count; i++) {
+        if (cl->permit_names[i]) resolve_slot(n, &cl->permit_names[i]);
+    }
     walk_anno_list(n, cl->anno_list, cl->anno_count);
+    for (int i = 0; i < cl->record_param_count; i++) {
+        walk_type(n, &cl->record_params[i].type);
+        walk_anno_list(n, cl->record_params[i].anno_list,
+                       cl->record_params[i].anno_count);
+    }
     for (int i = 0; i < cl->field_count; i++) {
         walk_type(n, &cl->fields[i].type);
         walk_expr(n, cl->fields[i].init);

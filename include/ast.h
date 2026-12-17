@@ -429,6 +429,13 @@ struct AstSwitchCase {
     int32_t value;       /* sema 求值后的 int case 标签；default 不用 */
     int32_t *label_values; /* 多标签 case 逐个求值后的值（与 labels 平行） */
     int is_default;      /* 1=default 臂 */
+    int is_pattern;      /* 1=类型模式 case T v */
+    char *pat_type;      /* 类型模式/记录模式的类型名（源码点分名，names 解析成二进制名） */
+    char *pat_name;      /* 类型模式绑定变量名（可空） */
+    int is_record_pattern; /* 1=record 解构模式 T(comp...) */
+    char **pat_comp_types; /* 记录模式组件类型名 */
+    char **pat_comp_names; /* 记录模式组件绑定名 */
+    int pat_comp_count;
     AstBlock body;       /* 该标签后的语句，直到下一个 case/default/} */
     int line;
     int col;
@@ -590,6 +597,7 @@ struct AstClass {
     AstAnno **anno_list;
     int anno_count;
     int is_public;
+    int is_final;         /* 1=final class（record 恒为 final） */
     int is_interface;     /* 1=interface 声明 */
     int is_abstract;      /* 1=abstract class 声明（接口本身天然抽象） */
     int is_enum;          /* 1=enum：自包含 final 风格类，非 java.lang.Enum */

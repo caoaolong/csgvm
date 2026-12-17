@@ -2414,11 +2414,36 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
     out->class_name = dup_text(ast->name);
     out->super_name = ast->super_name ? dup_text(ast->super_name) : NULL;
     out->is_public = ast->is_public;
+    out->is_final = ast->is_final || ast->is_record;
     out->is_interface = ast->is_interface;
     /* 接口天然是抽象的（JVMS 4.1：ACC_INTERFACE 必须同时带 ACC_ABSTRACT） */
     out->is_abstract = ast->is_interface || ast->is_abstract;
     out->is_enum = ast->is_enum;
     out->is_annotation = ast->is_annotation;
+    out->is_record = ast->is_record;
+    out->is_sealed = ast->is_sealed;
+    if (ast->is_record && ast->record_param_count > 0) {
+        out->record_components = calloc((size_t)ast->record_param_count,
+                                        sizeof(*out->record_components));
+        if (!out->record_components) return -1;
+        for (int i = 0; i < ast->record_param_count; i++) {
+            IrRecordComponent *rc = &out->record_components[i];
+            rc->name = dup_text(ast->record_params[i].name);
+            rc->desc = dup_desc(ast->record_params[i].type);
+            lower_anno_list(ast->record_params[i].anno_list,
+                            ast->record_params[i].anno_count,
+                            &rc->annos, &rc->anno_count);
+            if (!rc->name || !rc->desc) return -1;
+            out->record_component_count++;
+        }
+    }
+    if (ast->permit_count > 0) {
+        out->permit_names = calloc((size_t)ast->permit_count, sizeof(char *));
+        if (!out->permit_names) return -1;
+        for (int i = 0; i < ast->permit_count; i++)
+            out->permit_names[out->permit_count++] =
+                dup_text(ast->permit_names[i]);
+    }
     lower_anno_list(ast->anno_list, ast->anno_count, &out->annos,
                     &out->anno_count);
     if (ast->outer_name && ast->enclosing_method) {

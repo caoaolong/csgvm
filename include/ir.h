@@ -488,6 +488,13 @@ typedef struct {
 } IrTypeDecl;
 
 typedef struct {
+    char *name;
+    char *desc;
+    IrAnno **annos;
+    int anno_count;
+} IrRecordComponent;
+
+typedef struct {
     char *class_name;
     char *super_name; /* NULL 表示 java/lang/Object */
     char **ifaces;    /* 直接父接口（类的 implements / 接口的 extends） */
@@ -509,6 +516,13 @@ typedef struct {
     char *enclosing_method;
     char *enclosing_desc;
     int is_annotation; /* 1=@interface：ACC_ANNOTATION */
+    int is_final;      /* ACC_FINAL */
+    int is_record;     /* 1=record：输出 Record 属性 */
+    IrRecordComponent *record_components;
+    int record_component_count;
+    int is_sealed;     /* 1=sealed：输出 PermittedSubclasses */
+    char **permit_names;
+    int permit_count;
     IrAnno **annos;
     int anno_count;
 } IrProgram;
