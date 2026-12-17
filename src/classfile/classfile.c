@@ -1277,6 +1277,43 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     /* 类级属性名要在写常量池之前进池 */
     uint16_t bsm_attr = cp_utf8(cp, &n, "BootstrapMethods");
 
+    /* Java 11+ nestmates：嵌套类私有成员访问的一条类属性 */
+    uint16_t nest_host_attr = 0, nest_members_attr = 0;
+    uint16_t nest_host_idx = 0;
+    uint16_t *nest_member_idx = NULL;
+    int nest_member_n = 0;
+    {
+        const char *first_dollar = p->class_name ? strchr(p->class_name, '$') : NULL;
+        if (first_dollar) {
+            char host[512];
+            size_t hl = (size_t)(first_dollar - p->class_name);
+            if (hl >= sizeof(host)) hl = sizeof(host) - 1;
+            memcpy(host, p->class_name, hl);
+            host[hl] = 0;
+            nest_host_attr = cp_utf8(cp, &n, "NestHost");
+            nest_host_idx = cp_class(cp, &n, host);
+        } else if (p->class_name) {
+            size_t plen = strlen(p->class_name);
+            for (int i = 0; i < p->type_decl_count; i++) {
+                const char *tn = p->type_decls[i].name;
+                if (tn && strlen(tn) > plen + 1 && strncmp(tn, p->class_name, plen) == 0 &&
+                    tn[plen] == '$')
+                    nest_member_n++;
+            }
+            if (nest_member_n > 0) {
+                nest_members_attr = cp_utf8(cp, &n, "NestMembers");
+                nest_member_idx = calloc((size_t)nest_member_n, sizeof(uint16_t));
+                int k = 0;
+                for (int i = 0; i < p->type_decl_count && k < nest_member_n; i++) {
+                    const char *tn = p->type_decls[i].name;
+                    if (tn && strlen(tn) > plen + 1 &&
+                        strncmp(tn, p->class_name, plen) == 0 && tn[plen] == '$')
+                        nest_member_idx[k++] = cp_class(cp, &n, tn);
+                }
+            }
+        }
+    }
+
     int count = p->method_count;
     uint16_t *mname = calloc((size_t)count + 1, sizeof(*mname));
     uint16_t *mdesc = calloc((size_t)count + 1, sizeof(*mdesc));
@@ -1574,7 +1611,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
 
     buf_u4(out, 0xCAFEBABEu);
     buf_u2(out, 0);
-    buf_u2(out, 52); /* Java 8：带分支的方法已附带 StackMapTable */
+    buf_u2(out, (nest_host_attr || nest_members_attr) ? 61 : 52);
     buf_u2(out, (uint16_t)n);
     for (int i = 1; i < n; i++) {
         CpItem *e = &cp[i];
@@ -1696,13 +1733,16 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                     mplen ? mplen[i] : 0);
     }
 
-    /* 类属性：只在真的用了 invokedynamic 时写 BootstrapMethods */
+    /* 类属性：BootstrapMethods + nestmates（NestHost / NestMembers） */
+    int class_attr_count = (cctx.boot_count > 0 ? 1 : 0) +
+                           (nest_host_attr ? 1 : 0) +
+                           (nest_members_attr ? 1 : 0);
+    buf_u2(out, (uint16_t)class_attr_count);
     if (cctx.boot_count > 0) {
         uint32_t body = 2;
         for (int i = 0; i < cctx.boot_count; i++) {
             body += 4u + (uint32_t)cctx.boots[i].arg_count * 2u;
         }
-        buf_u2(out, 1);
         buf_u2(out, bsm_attr);
         buf_u4(out, body);
         buf_u2(out, (uint16_t)cctx.boot_count);
@@ -1713,9 +1753,19 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                 buf_u2(out, cctx.boots[i].args[a]);
             }
         }
-    } else {
-        buf_u2(out, 0);
     }
+    if (nest_host_attr) {
+        buf_u2(out, nest_host_attr);
+        buf_u4(out, 2);
+        buf_u2(out, nest_host_idx);
+    }
+    if (nest_members_attr) {
+        buf_u2(out, nest_members_attr);
+        buf_u4(out, (uint32_t)(2 + nest_member_n * 2));
+        buf_u2(out, (uint16_t)nest_member_n);
+        for (int i = 0; i < nest_member_n; i++) buf_u2(out, nest_member_idx[i]);
+    }
+    free(nest_member_idx);
     free_boots(&cctx);
     if (mpdata) {
         for (int i = 0; i < p->method_count; i++) free(mpdata[i]);

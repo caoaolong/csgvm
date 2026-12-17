@@ -569,6 +569,7 @@ static void walk_block(Names *n, AstBlock *b) {
 static void walk_class(Names *n, AstClass *cl) {
     if (!cl) return;
     if (cl->super_name) resolve_slot(n, &cl->super_name);
+    if (cl->outer_name) resolve_slot(n, &cl->outer_name);
     for (int i = 0; i < cl->iface_count; i++) {
         if (cl->ifaces[i]) resolve_slot(n, &cl->ifaces[i]);
     }

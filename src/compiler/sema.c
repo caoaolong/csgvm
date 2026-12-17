@@ -1114,13 +1114,24 @@ static int same_package(const char *a, const char *b) {
 /* JLS 6.6 的访问判定：当前类（S->cls）能否访问 decl_cls 里声明的成员。
    private 只对本类开放；protected 在同包内等同 public，跨包还要求使用方是
    声明方的子类；包可见只在同包内成立。 */
+static int same_nest_host(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    const char *da = strchr(a, '$');
+    const char *db = strchr(b, '$');
+    size_t la = da ? (size_t)(da - a) : strlen(a);
+    size_t lb = db ? (size_t)(db - b) : strlen(b);
+    return la == lb && strncmp(a, b, la) == 0;
+}
+
 static int access_allowed(const Sema *S, int access, const char *decl_cls) {
     const char *use_cls = S->cls ? S->cls->name : NULL;
     switch (access) {
         case AST_ACCESS_PUBLIC:
             return 1;
         case AST_ACCESS_PRIVATE:
-            return use_cls && decl_cls && strcmp(use_cls, decl_cls) == 0;
+            return use_cls && decl_cls &&
+                   (strcmp(use_cls, decl_cls) == 0 ||
+                    same_nest_host(use_cls, decl_cls));
         case AST_ACCESS_PROTECTED:
             return same_package(use_cls, decl_cls) ||
                    class_is_sub(S, class_index(S, use_cls), class_index(S, decl_cls));
@@ -3034,6 +3045,100 @@ static int block_insert_front(Sema *S, AstBlock *b, const AstStmt *s,
     }
     b->items[0] = *s;
     b->count++;
+    return 0;
+}
+
+/* 非 static 成员内部类：合成 this$0 字段，并给每个构造器前置外层实例参数，
+   在构造器调用 super/this 之后写入 this$0。调用点参数由 AST_EX_NEW_OBJECT
+   解析时自动前置。 */
+static int setup_inner_class(Sema *S, AstClass *cl) {
+    if (!cl || !cl->outer_name || cl->is_local || cl->is_anonymous ||
+        cl->is_static_nested)
+        return 0;
+    int has = 0;
+    for (int i = 0; i < cl->field_count; i++) {
+        if (cl->fields[i].name && strcmp(cl->fields[i].name, "this$0") == 0)
+            has = 1;
+    }
+    if (!has) {
+        AstField *nf = realloc(cl->fields,
+                               (size_t)(cl->field_count + 1) * sizeof(*nf));
+        if (!nf) {
+            fail_at(S, cl->line, cl->col, "out of memory");
+            return -1;
+        }
+        cl->fields = nf;
+        AstField *f = &cl->fields[cl->field_count++];
+        memset(f, 0, sizeof(*f));
+        f->name = dup_text("this$0");
+        f->type = ast_ty_object(cl->outer_name);
+        f->access = AST_ACCESS_PRIVATE;
+        f->line = cl->line;
+        f->col = cl->col;
+        if (!f->name) {
+            fail_at(S, cl->line, cl->col, "out of memory");
+            return -1;
+        }
+    }
+    for (int i = 0; i < cl->method_count; i++) {
+        AstMethod *m = &cl->methods[i];
+        if (!m->is_ctor) continue;
+        AstParam *np = realloc(m->params,
+                               (size_t)(m->param_count + 1) * sizeof(*np));
+        if (!np) {
+            fail_at(S, m->line, m->col, "out of memory");
+            return -1;
+        }
+        m->params = np;
+        if (m->param_count > 0) {
+            memmove(&m->params[1], &m->params[0],
+                    (size_t)m->param_count * sizeof(*np));
+        }
+        memset(&m->params[0], 0, sizeof(*np));
+        m->params[0].name = dup_text("this$0");
+        m->params[0].type = ast_ty_object(cl->outer_name);
+        m->param_count++;
+        if (!m->params[0].name) {
+            fail_at(S, m->line, m->col, "out of memory");
+            return -1;
+        }
+        /* 插入 this.this$0 = this$0; 位于显式/隐式 super 调用之后 */
+        AstStmt st;
+        memset(&st, 0, sizeof(st));
+        st.kind = AST_ST_FIELD_STORE;
+        st.line = m->line;
+        st.col = m->col;
+        st.name = dup_text("this$0");
+        st.expr = ast_alloc_expr();
+        st.object = ast_alloc_expr();
+        if (!st.name || !st.expr || !st.object) {
+            fail_at(S, m->line, m->col, "out of memory");
+            return -1;
+        }
+        st.object->kind = AST_EX_NAME;
+        st.object->line = m->line;
+        st.object->col = m->col;
+        st.object->u.name.name = dup_text("this");
+        st.expr->kind = AST_EX_NAME;
+        st.expr->line = m->line;
+        st.expr->col = m->col;
+        st.expr->u.name.name = dup_text("this$0");
+        int at = (m->body.count > 0 &&
+                  m->body.items[0].kind == AST_ST_CTOR_CALL) ? 1 : 0;
+        AstStmt *items = realloc(m->body.items,
+                                 (size_t)(m->body.count + 1) * sizeof(*items));
+        if (!items) {
+            fail_at(S, m->line, m->col, "out of memory");
+            return -1;
+        }
+        m->body.items = items;
+        if (m->body.count > at) {
+            memmove(&m->body.items[at + 1], &m->body.items[at],
+                    (size_t)(m->body.count - at) * sizeof(*items));
+        }
+        m->body.items[at] = st;
+        m->body.count++;
+    }
     return 0;
 }
 
@@ -5721,6 +5826,40 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             }
             FieldRef fr;
             if (!field_lookup(S, S->cls->name, e->u.name.name, &fr)) {
+                /* 非 static 成员内部类：按词法外层类查找字段，改写为
+                   this.this$0.<field>。 */
+                const AstClass *ac = S->cls;
+                if (ac && ac->outer_name && !ac->is_local &&
+                    !ac->is_static_nested) {
+                    FieldRef ofr;
+                    if (field_lookup(S, ac->outer_name, e->u.name.name, &ofr)) {
+                        char *fname = e->u.name.name; /* 转移给外层字段访问 */
+                        AstExpr *th = ast_alloc_expr();
+                        AstExpr *o = ast_alloc_expr();
+                        if (!th || !o) {
+                            fail_at(S, e->line, e->col, "out of memory");
+                            return -1;
+                        }
+                        th->kind = AST_EX_NAME;
+                        th->line = e->line;
+                        th->col = e->col;
+                        th->u.name.name = dup_text("this");
+                        o->kind = AST_EX_FIELD;
+                        o->line = e->line;
+                        o->col = e->col;
+                        o->u.field.object = th;
+                        o->u.field.name = dup_text("this$0");
+                        e->kind = AST_EX_FIELD;
+                        e->u.field.object = o;
+                        e->u.field.name = fname;
+                        if (!th->u.name.name || !o->u.field.name) {
+                            fail_at(S, e->line, e->col, "out of memory");
+                            return -1;
+                        }
+                        if (resolve_expr(S, e) != 0) return -1;
+                        return 0;
+                    }
+                }
                 fail_at(S, e->line, e->col, "undeclared variable");
                 return -1;
             }
@@ -5775,6 +5914,42 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             }
             for (int i = 0; i < e->u.new_object.arg_count; i++) {
                 if (resolve_expr(S, e->u.new_object.args[i]) != 0) return -1;
+            }
+            int ci = class_index(S, cls);
+            if (ci >= 0 && S->classes[ci].decl &&
+                S->classes[ci].decl->outer_name &&
+                !S->classes[ci].decl->is_local &&
+                !S->classes[ci].decl->is_static_nested) {
+                /* 成员内部类构造器隐式首参是外层实例：qualifier 优先，否则 this */
+                AstExpr *outer = e->u.new_object.qualifier;
+                e->u.new_object.qualifier = NULL;
+                if (!outer) {
+                    outer = ast_alloc_expr();
+                    if (!outer) {
+                        fail_at(S, e->line, e->col, "out of memory");
+                        return -1;
+                    }
+                    outer->kind = AST_EX_NAME;
+                    outer->line = e->line;
+                    outer->col = e->col;
+                    outer->u.name.name = dup_text("this");
+                    if (!outer->u.name.name) {
+                        fail_at(S, e->line, e->col, "out of memory");
+                        return -1;
+                    }
+                }
+                int n = e->u.new_object.arg_count;
+                AstExpr **na = realloc(e->u.new_object.args,
+                                       (size_t)(n + 1) * sizeof(*na));
+                if (!na) {
+                    fail_at(S, e->line, e->col, "out of memory");
+                    return -1;
+                }
+                e->u.new_object.args = na;
+                memmove(&na[1], &na[0], (size_t)n * sizeof(*na));
+                na[0] = outer;
+                e->u.new_object.arg_count = n + 1;
+                if (resolve_expr(S, outer) != 0) return -1;
             }
             return 0;
         }
@@ -10673,6 +10848,9 @@ int sema_analyze(AstProgram *program, const char *classpath) {
        之后 resolve/typecheck 就能把构造器调用当普通语句处理 */
     for (int i = 0; i < program->class_count; i++) {
         if (normalize_ctors(&S, &program->classes[i]) != 0) goto done;
+    }
+    for (int i = 0; i < program->class_count; i++) {
+        if (setup_inner_class(&S, &program->classes[i]) != 0) goto done;
     }
     for (int i = 0; i < program->class_count; i++) {
         if (pass_resolve(&S, &program->classes[i]) != 0) goto done;

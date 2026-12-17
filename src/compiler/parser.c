@@ -3834,7 +3834,7 @@ static int parse_type_header(Parser *ps, AstClass *cl, int kind,
 }
 
 /* 成员位置出现的嵌套类型声明：当前位置在 class/interface/enum/record/@interface */
-static void parse_nested_type_decl(Parser *ps, int kind) {
+static void parse_nested_type_decl(Parser *ps, int kind, int is_static) {
     ps->pos++; /* class/interface/enum/record 或 '@'（@interface 时先吃 @） */
     if (kind == DECL_ANNOTATION) {
         if (!cur_is(ps, "interface")) {
@@ -3855,6 +3855,7 @@ static void parse_nested_type_decl(Parser *ps, int kind) {
     free(name);
     if (!child) { fail(ps, "out of memory"); return; }
     child->is_nested = 1;
+    child->is_static_nested = is_static;
     if (!parse_type_header(ps, child, kind, child->name, child->line, child->col)) return;
     AstClass *outer = ps->current_class;
     ps->pos++; /* '{' */
@@ -3907,7 +3908,7 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
         /* 成员嵌套类型 */
         if (cur_is(ps, "@") && tok_is(ps, ps->pos + 1, "interface")) {
             free(anns);
-            parse_nested_type_decl(ps, DECL_ANNOTATION);
+            parse_nested_type_decl(ps, DECL_ANNOTATION, 1);
             continue;
         }
         if (cur_is(ps, "class") || cur_is(ps, "interface") ||
@@ -3917,7 +3918,7 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             else if (cur_is(ps, "enum")) kind = DECL_ENUM;
             else if (cur_is(ps, "record")) kind = DECL_RECORD;
             free(anns);
-            parse_nested_type_decl(ps, kind);
+            parse_nested_type_decl(ps, kind, is_static);
             continue;
         }
 
@@ -4578,6 +4579,11 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
             free(kids[k].name);
             kids[k].name = dup_text(full);
             if (!kids[k].name) { free(outer); free(kids); return -1; }
+            if (!kids[k].is_local && !kids[k].is_anonymous) {
+                free(kids[k].outer_name);
+                kids[k].outer_name = dup_text(outer);
+                if (!kids[k].outer_name) { free(outer); free(kids); return -1; }
+            }
             /* 同名局部类冲突时追加编号，保证二进制类名唯一 */
             int dup = 0;
             for (int j = 0; j < p->class_count; j++) {

@@ -1,7 +1,9 @@
 class P3Nested {
+    private int outerBase = 5;
+
     int call() {
         Inner in = new Inner(10);
-        return in.add(3, 4);
+        return in.add(3, 4) + outerBase;
     }
 
     class Inner {
