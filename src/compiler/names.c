@@ -140,6 +140,23 @@ static char *dotted_to_binary(const char *s) {
     return out;
 }
 
+/* 限定类型名可能是 a.b.Outer.Inner；包分隔符保持 '/'，嵌套类分隔符按 JVMS 为 '$'。
+   从右向左尝试每一个“包/外层类”边界，命中外部 class 或模块内类即返回。 */
+static char *resolve_dotted_class(Names *n, const char *dotted) {
+    char *bin = dotted_to_binary(dotted);
+    if (!bin) return NULL;
+    if (file_exists(n->boot, bin) || file_exists(n->cp, bin)) return bin;
+
+    size_t len = strlen(bin);
+    for (size_t i = len; i-- > 0;) {
+        if (bin[i] != '/') continue;
+        bin[i] = '$';
+        if (file_exists(n->boot, bin) || file_exists(n->cp, bin)) return bin;
+    }
+    free(bin);
+    return NULL;
+}
+
 static void free_import_tables(Names *n) {
     for (int i = 0; i < n->single_count; i++) free(n->singles[i].bin);
     free(n->singles);
@@ -206,6 +223,13 @@ static int build_import_tables(Names *n, const AstProgram *program) {
             free(bin);
             n->failed = 1;
             return -1;
+        }
+        if (!file_exists(n->boot, bin) && !file_exists(n->cp, bin)) {
+            char *nested = resolve_dotted_class(n, im->name ? im->name : "");
+            if (nested) {
+                free(bin);
+                bin = nested;
+            }
         }
         if (!file_exists(n->boot, bin) && !file_exists(n->cp, bin)) {
             names_error(n, im->line, im->col, "cannot find class %s",
@@ -374,7 +398,9 @@ static char *resolve_any(Names *n, const char *name) {
         }
         buf[k] = 0;
         if (file_exists(n->boot, buf) || file_exists(n->cp, buf)) return dup_text(buf);
-        /* 嵌套类型限定名 Outer.Inner → Outer$Inner（或已是 Outer/Inner） */
+        char *mixed = resolve_dotted_class(n, name);
+        if (mixed) return mixed;
+        /* 源码嵌套类型在符号表中可能整体使用 '$' 连接限定名。 */
         k = 0;
         for (const char *q = name; *q && k + 1 < sizeof(buf); q++) {
             buf[k++] = (*q == '.') ? '$' : *q;

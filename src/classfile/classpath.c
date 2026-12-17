@@ -156,7 +156,54 @@ static int is_cp_sep(const char *entry, const char *p) {
     return 1;
 }
 
+static void cp_add_jar_glob(CpCache *c, const char *wildcard) {
+    size_t n = strlen(wildcard);
+    if (n < 2 || wildcard[n - 1] != '*') return;
+    if (wildcard[n - 2] != '/' && wildcard[n - 2] != '\\') return;
+
+    char dir[1024];
+    size_t dn = n - 2;
+    if (dn >= sizeof(dir)) return;
+    memcpy(dir, wildcard, dn);
+    dir[dn] = 0;
+
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    char pat[1024];
+    if (snprintf(pat, sizeof(pat), "%s\\*.jar", dir) >= (int)sizeof(pat)) return;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        char full[1024];
+        if (snprintf(full, sizeof(full), "%s\\%s", dir, fd.cFileName) <
+            (int)sizeof(full))
+            cp_root_add_archive(c, full);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t l = strlen(de->d_name);
+        if (l < 4 || strcmp(de->d_name + l - 4, ".jar") != 0) continue;
+        char full[1024];
+        if (snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) <
+            (int)sizeof(full))
+            cp_root_add_archive(c, full);
+    }
+    closedir(d);
+#endif
+}
+
 static void cp_root_add_path(CpCache *c, const char *path) {
+    size_t plen = strlen(path);
+    if (plen > 0 && path[plen - 1] == '*' &&
+        (plen == 1 || path[plen - 2] == '/' || path[plen - 2] == '\\')) {
+        cp_add_jar_glob(c, path);
+        return;
+    }
     struct stat st;
     if (stat(path, &st) != 0) return;
     if (S_ISDIR(st.st_mode)) {
