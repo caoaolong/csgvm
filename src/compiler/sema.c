@@ -127,6 +127,14 @@ typedef struct {
     int64_t *const_field_long_values;
     int const_field_count;
     int const_field_cap;
+    /* 外部注解类元数据缓存（@Retention / @Repeatable） */
+    struct {
+        char name[192];
+        int found;
+        int retention;
+        char repeatable[192];
+    } anno_meta_cache[64];
+    int anno_meta_count;
 } Sema;
 
 static int locals_find(const SemaLocals *l, const char *name);
@@ -13208,36 +13216,92 @@ static int sema_anno_expr_enum_name(const AstExpr *e, char **out_name) {
     return 0;
 }
 
-static int sema_anno_visibility(Sema *S, AstAnno *a) {
-    const char *last = sema_anno_last_seg(a->type_name);
-    if (!strcmp(last, "Override") || !strcmp(last, "SuppressWarnings") ||
-        !strcmp(last, "FunctionalInterface") || !strcmp(last, "SafeVarargs")) {
-        return -1;
-    }
-    AstClass *tc = (AstClass *)ast_find_class(S->program, a->type_name);
-    if (!tc) return 1; /* 外部注解未知保留策略，按运行时可见输出 */
-    for (int i = 0; i < tc->anno_count; i++) {
-        AstAnno *meta = tc->anno_list[i];
-        if (!meta || strcmp(sema_anno_last_seg(meta->type_name), "Retention"))
-            continue;
-        for (int k = 0; k < meta->elem_count; k++) {
-            if (strcmp(meta->elems[k].name, "value") != 0) continue;
-            AstAnnoValue *v = meta->elems[k].value;
-            if (!v) continue;
-            char *nm = NULL;
-            if (v->kind == 11 && v->name) {
-                nm = v->name;
-            } else if (v->kind == 0) {
-                if (!sema_anno_expr_enum_name(v->expr, &nm)) continue;
-            } else {
-                continue;
+static int sema_anno_meta_external(Sema *S, const char *type_name,
+                                   int *retention, char *rep, size_t repcap) {
+    if (!S || !type_name || !type_name[0]) return 0;
+    for (int i = 0; i < S->anno_meta_count; i++) {
+        if (strcmp(S->anno_meta_cache[i].name, type_name) == 0) {
+            if (!S->anno_meta_cache[i].found) return 0;
+            if (retention) *retention = S->anno_meta_cache[i].retention;
+            if (rep && repcap) {
+                strncpy(rep, S->anno_meta_cache[i].repeatable, repcap - 1);
+                rep[repcap - 1] = 0;
             }
-            if (!strcmp(nm, "SOURCE")) return -1;
-            if (!strcmp(nm, "CLASS")) return 0;
-            if (!strcmp(nm, "RUNTIME")) return 1;
+            return 1;
         }
     }
-    return 0; /* 本地 @interface 默认 CLASS 保留 */
+    char bin[256];
+    size_t n = strlen(type_name);
+    if (n >= sizeof(bin)) return 0;
+    for (size_t i = 0; i <= n; i++)
+        bin[i] = type_name[i] == '.' ? '/' : type_name[i];
+    size_t len = 0;
+    uint8_t *bytes = NULL;
+    if (cp_read_class(S->classpath, bin, &bytes, &len) != 0 || !bytes) return 0;
+    CfAnnoMeta meta;
+    int ok = (cf_read_annotation_meta(bytes, len, &meta) == 0);
+    free(bytes);
+    int slot = -1;
+    if (S->anno_meta_count < (int)(sizeof(S->anno_meta_cache) /
+                                   sizeof(S->anno_meta_cache[0])))
+        slot = S->anno_meta_count++;
+    if (slot >= 0) {
+        strncpy(S->anno_meta_cache[slot].name, type_name,
+                sizeof(S->anno_meta_cache[slot].name) - 1);
+        S->anno_meta_cache[slot].name[sizeof(S->anno_meta_cache[slot].name) - 1] = 0;
+        S->anno_meta_cache[slot].found = ok ? 1 : 0;
+        S->anno_meta_cache[slot].retention = ok ? meta.retention : -2;
+        strncpy(S->anno_meta_cache[slot].repeatable, ok ? meta.repeatable : "",
+                sizeof(S->anno_meta_cache[slot].repeatable) - 1);
+        S->anno_meta_cache[slot].repeatable[sizeof(S->anno_meta_cache[slot].repeatable) - 1] = 0;
+    }
+    if (!ok) return 0;
+    if (retention) *retention = meta.retention;
+    if (rep && repcap) {
+        strncpy(rep, meta.repeatable, repcap - 1);
+        rep[repcap - 1] = 0;
+    }
+    return 1;
+}
+
+static int sema_anno_visibility(Sema *S, AstAnno *a) {
+    const char *last = sema_anno_last_seg(a->type_name);
+    AstClass *tc = (AstClass *)ast_find_class(S->program, a->type_name);
+    if (tc) {
+        for (int i = 0; i < tc->anno_count; i++) {
+            AstAnno *meta = tc->anno_list[i];
+            if (!meta || strcmp(sema_anno_last_seg(meta->type_name), "Retention"))
+                continue;
+            for (int k = 0; k < meta->elem_count; k++) {
+                if (strcmp(meta->elems[k].name, "value") != 0) continue;
+                AstAnnoValue *v = meta->elems[k].value;
+                if (!v) continue;
+                char *nm = NULL;
+                if (v->kind == 11 && v->name) {
+                    nm = v->name;
+                } else if (v->kind == 0) {
+                    if (!sema_anno_expr_enum_name(v->expr, &nm)) continue;
+                } else {
+                    continue;
+                }
+                if (!strcmp(nm, "SOURCE")) return -1;
+                if (!strcmp(nm, "CLASS")) return 0;
+                if (!strcmp(nm, "RUNTIME")) return 1;
+            }
+        }
+        return 0; /* 本地 @interface 默认 CLASS 保留 */
+    }
+    int retention = -2;
+    if (sema_anno_meta_external(S, a->type_name, &retention, NULL, 0) &&
+        retention != -2) {
+        return retention;
+    }
+    if (!strcmp(last, "Override") || !strcmp(last, "SuppressWarnings"))
+        return -1;
+    if (!strcmp(last, "Deprecated") || !strcmp(last, "FunctionalInterface") ||
+        !strcmp(last, "SafeVarargs"))
+        return 1;
+    return 1; /* 外部注解未知保留策略，按运行时可见输出 */
 }
 
 static int sema_eval_anno_value_ex(Sema *S, AstAnnoValue *v, int expected);
@@ -13364,15 +13428,24 @@ static void sema_anno_apply_targets(Sema *S, AstAnno *a) {
 
 static const char *sema_repeatable_container(Sema *S, const AstAnno *a) {
     AstClass *tc = (AstClass *)ast_find_class(S->program, a->type_name);
-    if (!tc) return NULL;
-    for (int i = 0; i < tc->anno_count; i++) {
-        AstAnno *meta = tc->anno_list[i];
-        if (!meta || strcmp(sema_anno_last_seg(meta->type_name), "Repeatable"))
-            continue;
-        for (int k = 0; k < meta->elem_count; k++) {
-            AstAnnoValue *v = meta->elems[k].value;
-            if (v && v->kind == 10 && v->str) return v->str;
+    if (tc) {
+        for (int i = 0; i < tc->anno_count; i++) {
+            AstAnno *meta = tc->anno_list[i];
+            if (!meta || strcmp(sema_anno_last_seg(meta->type_name), "Repeatable"))
+                continue;
+            for (int k = 0; k < meta->elem_count; k++) {
+                AstAnnoValue *v = meta->elems[k].value;
+                if (v && v->kind == 10 && v->str) return v->str;
+            }
         }
+        return NULL;
+    }
+    int retention = -2;
+    char rep[192];
+    rep[0] = 0;
+    if (sema_anno_meta_external(S, a->type_name, &retention, rep, sizeof(rep)) &&
+        rep[0]) {
+        return sema_intern(S, rep);
     }
     return NULL;
 }

@@ -2507,6 +2507,268 @@ int cf_method_handle(const ClassFile *cf, uint16_t index, uint8_t *ref_kind,
     return 0;
 }
 
+/* ---------- 类级注解元数据读取（@Retention / @Repeatable） ----------
+   用于语义分析查询外部注解类的保留策略与可重复容器，不构建完整 AstAnno。 */
+
+typedef struct {
+    uint8_t tag;
+    uint16_t name_index;     /* tag 7: CONSTANT_Class.name_index */
+    const uint8_t *bytes;    /* tag 1: UTF8 载荷 */
+    uint16_t blen;
+} AcpEntry;
+
+static int acp_copy_utf8(const AcpEntry *cp, uint16_t cp_count, uint16_t idx,
+                         char *out, size_t cap) {
+    if (!cp || !out || cap == 0 || idx == 0 || idx >= cp_count) return 0;
+    const AcpEntry *e = &cp[idx];
+    if (e->tag != 1 || !e->bytes) return 0;
+    uint16_t n = e->blen;
+    if (n >= cap) n = (uint16_t)(cap - 1);
+    memcpy(out, e->bytes, n);
+    out[n] = 0;
+    return 1;
+}
+
+static void acp_desc_to_dotted(const char *desc, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!desc) return;
+    const char *s = desc;
+    size_t n = strlen(desc);
+    if (n >= 2 && s[0] == 'L' && s[n - 1] == ';') {
+        s++;
+        n -= 2;
+    }
+    if (n >= cap) n = cap - 1;
+    for (size_t i = 0; i < n; i++) {
+        out[i] = s[i] == '/' ? '.' : s[i];
+    }
+    out[n] = 0;
+}
+
+static int acp_skip_nested_anno(const uint8_t *d, size_t len, size_t *p,
+                                const AcpEntry *cp, uint16_t cp_count, int depth);
+
+static int acp_elem_value(const uint8_t *d, size_t len, size_t *p,
+                          const AcpEntry *cp, uint16_t cp_count, int depth,
+                          char *enum_out, size_t enum_cap,
+                          char *cls_out, size_t cls_cap) {
+    if (depth > 16 || *p >= len) return -1;
+    uint8_t tag = d[(*p)++];
+    switch (tag) {
+        case 'B': case 'C': case 'D': case 'F': case 'I': case 'J':
+        case 'S': case 'Z': case 's':
+            if (*p + 2 > len) return -1;
+            *p += 2;
+            return 0;
+        case 'e': {
+            if (*p + 4 > len) return -1;
+            uint16_t const_idx = rd_u2(d + *p + 2);
+            *p += 4;
+            if (enum_out && enum_cap) {
+                acp_copy_utf8(cp, cp_count, const_idx, enum_out, enum_cap);
+            }
+            return 0;
+        }
+        case 'c': {
+            if (*p + 2 > len) return -1;
+            uint16_t cls_idx = rd_u2(d + *p);
+            *p += 2;
+            if (cls_out && cls_cap) {
+                char tmp[256];
+                tmp[0] = 0;
+                if (cls_idx < cp_count && cp[cls_idx].tag == 7) {
+                    acp_copy_utf8(cp, cp_count, cp[cls_idx].name_index,
+                                  tmp, sizeof(tmp));
+                } else {
+                    acp_copy_utf8(cp, cp_count, cls_idx, tmp, sizeof(tmp));
+                }
+                acp_desc_to_dotted(tmp, cls_out, cls_cap);
+            }
+            return 0;
+        }
+        case '@':
+            return acp_skip_nested_anno(d, len, p, cp, cp_count, depth + 1);
+        case '[': {
+            if (*p + 2 > len) return -1;
+            uint16_t n = rd_u2(d + *p);
+            *p += 2;
+            for (uint16_t i = 0; i < n; i++) {
+                if (acp_elem_value(d, len, p, cp, cp_count, depth + 1,
+                                   enum_out, enum_cap, cls_out, cls_cap) != 0)
+                    return -1;
+            }
+            return 0;
+        }
+        default:
+            return -1;
+    }
+}
+
+static int acp_skip_nested_anno(const uint8_t *d, size_t len, size_t *p,
+                                const AcpEntry *cp, uint16_t cp_count, int depth) {
+    if (depth > 16 || *p + 4 > len) return -1;
+    uint16_t n = rd_u2(d + *p + 2);
+    *p += 4;
+    for (uint16_t i = 0; i < n; i++) {
+        if (*p + 2 > len) return -1;
+        *p += 2; /* element_name_index */
+        if (acp_elem_value(d, len, p, cp, cp_count, depth + 1,
+                           NULL, 0, NULL, 0) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int acp_parse_annotations(const uint8_t *d, size_t len, size_t start,
+                                 uint32_t alen, const AcpEntry *cp,
+                                 uint16_t cp_count, CfAnnoMeta *out) {
+    if (alen < 2 || start > len || alen > len - start) return -1;
+    size_t p = start;
+    size_t end = start + alen;
+    uint16_t count = rd_u2(d + p);
+    p += 2;
+    for (uint16_t i = 0; i < count; i++) {
+        if (p + 4 > end) return -1;
+        uint16_t type_idx = rd_u2(d + p);
+        uint16_t pairs = rd_u2(d + p + 2);
+        p += 4;
+        char tdesc[256], tname[256];
+        tdesc[0] = tname[0] = 0;
+        acp_copy_utf8(cp, cp_count, type_idx, tdesc, sizeof(tdesc));
+        acp_desc_to_dotted(tdesc, tname, sizeof(tname));
+        for (uint16_t k = 0; k < pairs; k++) {
+            if (p + 2 > end) return -1;
+            uint16_t ename_idx = rd_u2(d + p);
+            p += 2;
+            char ename[128], enumbuf[64], eclsbuf[256];
+            ename[0] = enumbuf[0] = eclsbuf[0] = 0;
+            acp_copy_utf8(cp, cp_count, ename_idx, ename, sizeof(ename));
+            if (acp_elem_value(d, end, &p, cp, cp_count, 0,
+                               enumbuf, sizeof(enumbuf),
+                               eclsbuf, sizeof(eclsbuf)) != 0)
+                return -1;
+            if (strcmp(ename, "value") != 0) continue;
+            if (strcmp(tname, "java.lang.annotation.Retention") == 0) {
+                if (strcmp(enumbuf, "SOURCE") == 0) out->retention = -1;
+                else if (strcmp(enumbuf, "CLASS") == 0) out->retention = 0;
+                else if (strcmp(enumbuf, "RUNTIME") == 0) out->retention = 1;
+            } else if (strcmp(tname, "java.lang.annotation.Repeatable") == 0) {
+                if (eclsbuf[0] && strlen(eclsbuf) < sizeof(out->repeatable)) {
+                    strcpy(out->repeatable, eclsbuf);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int acp_skip_members(const uint8_t *d, size_t len, size_t *p,
+                            uint16_t count) {
+    for (uint16_t i = 0; i < count; i++) {
+        if (*p + 8 > len) return -1;
+        uint16_t attrs = rd_u2(d + *p + 6);
+        *p += 8;
+        for (uint16_t a = 0; a < attrs; a++) {
+            if (*p + 6 > len) return -1;
+            uint32_t alen = rd_u4(d + *p + 2);
+            *p += 6;
+            if (alen > len - *p) return -1;
+            *p += alen;
+        }
+    }
+    return 0;
+}
+
+int cf_read_annotation_meta(const uint8_t *d, size_t len, CfAnnoMeta *out) {
+    if (!d || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->retention = -2;
+    out->repeatable[0] = 0;
+    if (len < 10 || rd_u4(d) != 0xCAFEBABEu) return -1;
+    size_t p = 8;
+    uint16_t cp_count = rd_u2(d + p);
+    p += 2;
+    if (cp_count == 0) return -1;
+    AcpEntry *cp = calloc(cp_count, sizeof(*cp));
+    if (!cp) return -1;
+    int rc = -1;
+    for (uint16_t i = 1; i < cp_count; i++) {
+        if (p >= len) goto done;
+        uint8_t tag = d[p++];
+        cp[i].tag = tag;
+        switch (tag) {
+            case 1: {
+                if (p + 2 > len) goto done;
+                uint16_t n = rd_u2(d + p);
+                p += 2;
+                if (n > len - p) goto done;
+                cp[i].bytes = d + p;
+                cp[i].blen = n;
+                p += n;
+                break;
+            }
+            case 7: case 8: case 16: case 19: case 20:
+                if (p + 2 > len) goto done;
+                cp[i].name_index = rd_u2(d + p);
+                p += 2;
+                break;
+            case 3: case 4: case 9: case 10: case 11: case 12:
+            case 17: case 18:
+                if (p + 4 > len) goto done;
+                p += 4;
+                break;
+            case 5: case 6:
+                if (p + 8 > len) goto done;
+                p += 8;
+                i++;
+                break;
+            case 15:
+                if (p + 3 > len) goto done;
+                p += 3;
+                break;
+            default:
+                goto done;
+        }
+    }
+    if (p + 8 > len) goto done;
+    uint16_t interfaces_count = rd_u2(d + p + 6);
+    p += 8;
+    if ((size_t)interfaces_count * 2 > len - p) goto done;
+    p += (size_t)interfaces_count * 2;
+    if (p + 2 > len) goto done;
+    uint16_t fields_count = rd_u2(d + p);
+    p += 2;
+    if (acp_skip_members(d, len, &p, fields_count) != 0) goto done;
+    if (p + 2 > len) goto done;
+    uint16_t methods_count = rd_u2(d + p);
+    p += 2;
+    if (acp_skip_members(d, len, &p, methods_count) != 0) goto done;
+    if (p + 2 > len) goto done;
+    uint16_t attrs = rd_u2(d + p);
+    p += 2;
+    for (uint16_t a = 0; a < attrs; a++) {
+        if (p + 6 > len) goto done;
+        uint16_t aname = rd_u2(d + p);
+        uint32_t alen = rd_u4(d + p + 2);
+        p += 6;
+        if (alen > len - p) goto done;
+        char an[64];
+        an[0] = 0;
+        acp_copy_utf8(cp, cp_count, aname, an, sizeof(an));
+        if (strcmp(an, "RuntimeVisibleAnnotations") == 0 ||
+            strcmp(an, "RuntimeInvisibleAnnotations") == 0) {
+            if (acp_parse_annotations(d, len, p, alen, cp, cp_count, out) != 0)
+                goto done;
+        }
+        p += alen;
+    }
+    rc = 0;
+done:
+    free(cp);
+    return rc;
+}
+
 void cf_free(ClassFile *cf) {
     if (!cf) return;
     free(cf->interfaces);
