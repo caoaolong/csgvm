@@ -1,4 +1,4 @@
-#include "sema.h"
+﻿#include "sema.h"
 #include "ast.h"
 #include "classfile.h"
 #include "classpath.h"
@@ -14,9 +14,9 @@
 typedef struct {
     char **names;
     AstTypeRef *types;
-    int *uids;              /* 局部声明唯一编号，用于 effectively final */
-    int *finals;            /* 1=final 局部变量（声明后不可再赋值） */
-    int *const_kind;        /* ConstKind；0=非常量 */
+    int *uids;              /* 灞€閮ㄥ０鏄庡敮涓€缂栧彿锛岀敤浜?effectively final */
+    int *finals;            /* 1=final 灞€閮ㄥ彉閲忥紙澹版槑鍚庝笉鍙啀璧嬪€硷級 */
+    int *const_kind;        /* ConstKind锛?=闈炲父閲?*/
     int32_t *const_values;
     int64_t *const_long_values;
     int count;
@@ -36,19 +36,17 @@ typedef struct {
     int64_t l;
 } ConstValue;
 
-/* resolve 期记下的捕获点：方法结束时对照 mutated_uids 做 effectively final 检查 */
+/* resolve 鏈熻涓嬬殑鎹曡幏鐐癸細鏂规硶缁撴潫鏃跺鐓?mutated_uids 鍋?effectively final 妫€鏌?*/
 typedef struct {
-    AstExpr *site;          /* lambda 或方法引用节点（定位诊断） */
+    AstExpr *site;          /* lambda 鎴栨柟娉曞紩鐢ㄨ妭鐐癸紙瀹氫綅璇婃柇锛?*/
     int uid;
 } EfinalCap;
 
-/* 类型表的一项：一个已声明的类型（类或接口）。
-   类的 super 指父类，接口的 super 恒为 -1（父接口都记在 ifaces 里），
-   这样「类继承链」与「接口扩展图」两种关系不会混在一起。 */
+/* 绫诲瀷琛ㄧ殑涓€椤癸細涓€涓凡澹版槑鐨勭被鍨嬶紙绫绘垨鎺ュ彛锛夈€?   绫荤殑 super 鎸囩埗绫伙紝鎺ュ彛鐨?super 鎭掍负 -1锛堢埗鎺ュ彛閮借鍦?ifaces 閲岋級锛?   杩欐牱銆岀被缁ф壙閾俱€嶄笌銆屾帴鍙ｆ墿灞曞浘銆嶄袱绉嶅叧绯讳笉浼氭贩鍦ㄤ竴璧枫€?*/
 typedef struct {
     const AstClass *decl;
-    int super;          /* 父类在表里的下标；-1 表示 java/lang/Object 或接口 */
-    int *ifaces;        /* 直接父接口下标，长度 iface_count */
+    int super;          /* 鐖剁被鍦ㄨ〃閲岀殑涓嬫爣锛?1 琛ㄧず java/lang/Object 鎴栨帴鍙?*/
+    int *ifaces;        /* 鐩存帴鐖舵帴鍙ｄ笅鏍囷紝闀垮害 iface_count */
     int iface_count;
     int ifaces_cap;
 } ClassInfo;
@@ -66,17 +64,17 @@ typedef struct {
 typedef struct {
     const char *src_name;
     const AstProgram *program;
-    const AstClass *cls;        /* 当前正在分析的类 */
+    const AstClass *cls;        /* 褰撳墠姝ｅ湪鍒嗘瀽鐨勭被 */
     const AstMethod *method;
     const char *classpath;
-    int in_instance_field_init; /* 正在检查非 static 字段初始化式 */
+    int in_instance_field_init; /* 姝ｅ湪妫€鏌ラ潪 static 瀛楁鍒濆鍖栧紡 */
     ClassInfo *classes;
     int class_count;
     SemaLocals locals;
     int *marks;
     int mark_count;
     int mark_cap;
-    char **scratch;             /* 外部描述符解析出的类名，分析结束时统一释放 */
+    char **scratch;             /* 澶栭儴鎻忚堪绗﹁В鏋愬嚭鐨勭被鍚嶏紝鍒嗘瀽缁撴潫鏃剁粺涓€閲婃斁 */
     int scratch_count;
     int scratch_cap;
     int switch_depth;
@@ -88,27 +86,27 @@ typedef struct {
         int is_loop;
     } labels[64];
     int label_count;
-    /* 当前所在的 try 块 catch 上下文（仅 try 体与资源初始化期间压栈） */
+    /* 褰撳墠鎵€鍦ㄧ殑 try 鍧?catch 涓婁笅鏂囷紙浠?try 浣撲笌璧勬簮鍒濆鍖栨湡闂村帇鏍堬級 */
     struct {
         const AstCatch *catches;
         int count;
     } try_ctx[32];
     int try_depth;
     int failed;
-    /* lambda 捕获分析：body resolve 时记录每一层 lambda 的外围局部变量 */
+    /* lambda 鎹曡幏鍒嗘瀽锛歜ody resolve 鏃惰褰曟瘡涓€灞?lambda 鐨勫鍥村眬閮ㄥ彉閲?*/
     struct {
         AstExpr *node;
         int base_count;
     } lambdas[32];
     int lambda_depth;
-    /* lambda 体的 return 目标类型（覆盖当前方法返回类型） */
+    /* lambda 浣撶殑 return 鐩爣绫诲瀷锛堣鐩栧綋鍓嶆柟娉曡繑鍥炵被鍨嬶級 */
     AstTypeRef ret_override;
     int has_ret_override;
-    /* 泛型方法返回变量推断：lambda 首轮按擦除上界检查时收集实际 return 类型。 */
+    /* 娉涘瀷鏂规硶杩斿洖鍙橀噺鎺ㄦ柇锛歭ambda 棣栬疆鎸夋摝闄や笂鐣屾鏌ユ椂鏀堕泦瀹為檯 return 绫诲瀷銆?*/
     AstTypeRef lambda_join_ret;
     int lambda_has_return;
     int lambda_return_collect;
-    /* effectively final：当前方法内局部赋值与捕获登记 */
+    /* effectively final锛氬綋鍓嶆柟娉曞唴灞€閮ㄨ祴鍊间笌鎹曡幏鐧昏 */
     int next_local_uid;
     int *mutated_uids;
     int mutated_count;
@@ -116,12 +114,11 @@ typedef struct {
     EfinalCap *efinal_caps;
     int efinal_count;
     int efinal_cap;
-    /* final 字段在当前方法内已赋值过的声明指针（每方法重置），
-       用来拦构造器/<clinit> 里的二次赋值。 */
+    /* final 瀛楁鍦ㄥ綋鍓嶆柟娉曞唴宸茶祴鍊艰繃鐨勫０鏄庢寚閽堬紙姣忔柟娉曢噸缃級锛?       鐢ㄦ潵鎷︽瀯閫犲櫒/<clinit> 閲岀殑浜屾璧嬪€笺€?*/
     const AstField **final_written;
     int final_written_count;
     int final_written_cap;
-    /* static final 常量字段的按需求值缓存；status: 1=求值中,2=常量,3=非常量 */
+    /* static final 甯搁噺瀛楁鐨勬寜闇€姹傚€肩紦瀛橈紱status: 1=姹傚€间腑,2=甯搁噺,3=闈炲父閲?*/
     const AstField **const_fields;
     unsigned char *const_field_status;
     unsigned char *const_field_kind;
@@ -152,7 +149,7 @@ static void fail_at(Sema *S, int line, int col, const char *msg) {
     S->failed = 1;
 }
 
-/* 标签目标语句的循环属性：嵌套标签展开到最终语句判断。 */
+/* 鏍囩鐩爣璇彞鐨勫惊鐜睘鎬э細宓屽鏍囩灞曞紑鍒版渶缁堣鍙ュ垽鏂€?*/
 static const AstStmt *label_target_stmt(const AstStmt *s) {
     while (s && s->kind == AST_ST_LABEL) s = s->labeled_stmt;
     return s;
@@ -226,14 +223,14 @@ static int check_break_continue(Sema *S, const AstStmt *s, int is_continue) {
 }
 
 static int is_int_type(AstTypeRef t) {
-    /* byte/short/char/boolean 在 JVM 操作数栈上都使用 int 槽；
-       源码类型兼容性由 ty_assignable / invocation_arg_compatible 单独约束。 */
+    /* byte/short/char/boolean 鍦?JVM 鎿嶄綔鏁版爤涓婇兘浣跨敤 int 妲斤紱
+       婧愮爜绫诲瀷鍏煎鎬х敱 ty_assignable / invocation_arg_compatible 鍗曠嫭绾︽潫銆?*/
     return t.kind == AST_TY_INT || t.kind == AST_TY_BOOL ||
            t.kind == AST_TY_BYTE || t.kind == AST_TY_SHORT ||
            t.kind == AST_TY_CHAR;
 }
 
-/* 需要数值提升的整数运算操作数；不包含 boolean。 */
+/* 闇€瑕佹暟鍊兼彁鍗囩殑鏁存暟杩愮畻鎿嶄綔鏁帮紱涓嶅寘鍚?boolean銆?*/
 static int is_integral_type(AstTypeRef t) {
     return t.kind == AST_TY_INT || t.kind == AST_TY_BYTE ||
            t.kind == AST_TY_SHORT || t.kind == AST_TY_CHAR;
@@ -251,7 +248,7 @@ static int is_double_type(AstTypeRef t) {
     return t.kind == AST_TY_DOUBLE;
 }
 
-/* 数值类型的 JVM 分类等级；boolean 不参与数值宽化。 */
+/* 鏁板€肩被鍨嬬殑 JVM 鍒嗙被绛夌骇锛沚oolean 涓嶅弬涓庢暟鍊煎鍖栥€?*/
 static int numeric_category(AstTypeRef t) {
     switch (t.kind) {
         case AST_TY_BYTE:
@@ -306,7 +303,7 @@ static int is_bit_op(AstBinOp op) {
     return op == AST_OP_AND || op == AST_OP_OR || op == AST_OP_XOR || is_shift_op(op);
 }
 
-/* ---------- 字符串与类型表 ---------- */
+/* ---------- 瀛楃涓蹭笌绫诲瀷琛?---------- */
 
 static char *dup_text(const char *s) {
     if (!s) return NULL;
@@ -400,8 +397,7 @@ static int const_op_int(const ConstValue *a, const ConstValue *b,
     return 1;
 }
 
-/* 只求值赋值转换/switch 标签/三元条件需要的编译期常量表达式；
-   非常量、浮点、String、方法调用等返回 0。 */
+/* 鍙眰鍊艰祴鍊艰浆鎹?switch 鏍囩/涓夊厓鏉′欢闇€瑕佺殑缂栬瘧鏈熷父閲忚〃杈惧紡锛?   闈炲父閲忋€佹诞鐐广€丼tring銆佹柟娉曡皟鐢ㄧ瓑杩斿洖 0銆?*/
 static int sema_const_value(Sema *S, const AstExpr *e, ConstValue *out) {
     if (!e || !out) return 0;
     memset(out, 0, sizeof(*out));
@@ -615,8 +611,8 @@ static int synthesize_primitive_cast(Sema *S, AstExpr **ep, AstTypeRef dst) {
     return 0;
 }
 
-/* 三元引用汇合点显式补 checkcast，使两个分支在字节码 StackMap 中具有相同的
-   公共父类型；引用宽化/向下转型在运行期仍由 JVM 校验。 */
+/* 涓夊厓寮曠敤姹囧悎鐐规樉寮忚ˉ checkcast锛屼娇涓や釜鍒嗘敮鍦ㄥ瓧鑺傜爜 StackMap 涓叿鏈夌浉鍚岀殑
+   鍏叡鐖剁被鍨嬶紱寮曠敤瀹藉寲/鍚戜笅杞瀷鍦ㄨ繍琛屾湡浠嶇敱 JVM 鏍￠獙銆?*/
 static int synthesize_reference_cast(Sema *S, AstExpr **ep, AstTypeRef dst) {
     AstExpr *e = ep ? *ep : NULL;
     const char *name = dst.kind == AST_TY_OBJECT ? dst.cls : NULL;
@@ -654,8 +650,7 @@ static char primitive_desc_char(AstTypeRef t) {
     }
 }
 
-/* 装箱转换在 AST 层落成 Wrapper.valueOf(primitive)，使 lower/codegen 继续走
-   普通静态调用链路；JDK 字节码校验器也能看到标准 invokestatic。 */
+/* 瑁呯杞崲鍦?AST 灞傝惤鎴?Wrapper.valueOf(primitive)锛屼娇 lower/codegen 缁х画璧?   鏅€氶潤鎬佽皟鐢ㄩ摼璺紱JDK 瀛楄妭鐮佹牎楠屽櫒涔熻兘鐪嬪埌鏍囧噯 invokestatic銆?*/
 static int synthesize_box_call(Sema *S, AstExpr **ep) {
     AstExpr *e = ep ? *ep : NULL;
     const char *wrapper = e ? boxed_internal_name(e->ty) : NULL;
@@ -699,7 +694,7 @@ static int synthesize_box_call(Sema *S, AstExpr **ep) {
     call->u.call.varargs_elem = ast_ty_builtin(AST_TY_VOID);
     args[0] = e;
     if (!call->u.call.decl_owner) {
-        /* AST 释放会统一释放其余字段；这里只需补上 OOM 诊断。 */
+        /* AST 閲婃斁浼氱粺涓€閲婃斁鍏朵綑瀛楁锛涜繖閲屽彧闇€琛ヤ笂 OOM 璇婃柇銆?*/
         fail_at(S, e->line, e->col, "out of memory");
         *ep = call;
         return -1;
@@ -730,7 +725,7 @@ static const char *unbox_method_name(AstType kind) {
     }
 }
 
-/* 拆箱在 AST 层落成 Wrapper.xxxValue() 虚调用，继续复用普通实例方法代码生成。 */
+/* 鎷嗙鍦?AST 灞傝惤鎴?Wrapper.xxxValue() 铏氳皟鐢紝缁х画澶嶇敤鏅€氬疄渚嬫柟娉曚唬鐮佺敓鎴愩€?*/
 static int synthesize_unbox_call(Sema *S, AstExpr **ep) {
     AstExpr *e = ep ? *ep : NULL;
     AstTypeRef prim = e ? unboxed_type_ref(e->ty) : ast_ty_builtin(AST_TY_VOID);
@@ -781,8 +776,7 @@ static int synthesize_unbox_call(Sema *S, AstExpr **ep) {
     return 0;
 }
 
-/* 目标为原始类型时拆箱；拆箱后的宽化/常量窄化仍交给数值适配处理。
-   类型不匹配时不在这里报错，保留调用点原有的 assignment/invocation 诊断。 */
+/* 鐩爣涓哄師濮嬬被鍨嬫椂鎷嗙锛涙媶绠卞悗鐨勫鍖?甯搁噺绐勫寲浠嶄氦缁欐暟鍊奸€傞厤澶勭悊銆?   绫诲瀷涓嶅尮閰嶆椂涓嶅湪杩欓噷鎶ラ敊锛屼繚鐣欒皟鐢ㄧ偣鍘熸湁鐨?assignment/invocation 璇婃柇銆?*/
 static int adapt_unbox_expr(Sema *S, AstExpr **ep, AstTypeRef dst) {
     AstExpr *e = ep ? *ep : NULL;
     if (!e) return 0;
@@ -799,15 +793,14 @@ static int adapt_unbox_expr(Sema *S, AstExpr **ep, AstTypeRef dst) {
     return synthesize_unbox_call(S, ep);
 }
 
-/* 数值运算符没有预先给定目标类型：只要操作数是包装类型，就按其精确原始类型拆箱。
-   ==/!= 两个包装引用相遇时不能走这里，否则会错误地把引用比较变成值比较。 */
+/* 鏁板€艰繍绠楃娌℃湁棰勫厛缁欏畾鐩爣绫诲瀷锛氬彧瑕佹搷浣滄暟鏄寘瑁呯被鍨嬶紝灏辨寜鍏剁簿纭師濮嬬被鍨嬫媶绠便€?   ==/!= 涓や釜鍖呰寮曠敤鐩搁亣鏃朵笉鑳借蛋杩欓噷锛屽惁鍒欎細閿欒鍦版妸寮曠敤姣旇緝鍙樻垚鍊兼瘮杈冦€?*/
 static int adapt_unbox_operand(Sema *S, AstExpr **ep) {
     AstExpr *e = ep ? *ep : NULL;
     if (!e || unboxed_type_ref(e->ty).kind == AST_TY_VOID) return 0;
     return synthesize_unbox_call(S, ep);
 }
 
-/* 数值适配：跨分类宽化，或在允许时合成窄化 cast。 */
+/* 鏁板€奸€傞厤锛氳法鍒嗙被瀹藉寲锛屾垨鍦ㄥ厑璁告椂鍚堟垚绐勫寲 cast銆?*/
 static int adapt_numeric_ex(Sema *S, AstExpr **ep, AstTypeRef dst,
                             int allow_narrow) {
     AstExpr *e = ep ? *ep : NULL;
@@ -825,15 +818,13 @@ static int adapt_numeric_ex(Sema *S, AstExpr **ep, AstTypeRef dst,
 }
 
 static int adapt_numeric_expr(Sema *S, AstExpr **ep, AstTypeRef dst) {
-    /* 方法实参/二元提升等既有路径仍由调用点决定是否允许窄化；
-       当前保留教学编译器此前的窄化适配行为。 */
+    /* 鏂规硶瀹炲弬/浜屽厓鎻愬崌绛夋棦鏈夎矾寰勪粛鐢辫皟鐢ㄧ偣鍐冲畾鏄惁鍏佽绐勫寲锛?       褰撳墠淇濈暀鏁欏缂栬瘧鍣ㄦ鍓嶇殑绐勫寲閫傞厤琛屼负銆?*/
     return adapt_numeric_ex(S, ep, dst, 1);
 }
 
 static int invocation_numeric_allowed(AstTypeRef dst, AstTypeRef src);
 
-/* 调用/赋值转换共用的数值目标展开：精确包装目标先展开成其原始类型，
-   使 int→long→Long、Integer→long 等组合转换能复用同一套宽化逻辑。 */
+/* 璋冪敤/璧嬪€艰浆鎹㈠叡鐢ㄧ殑鏁板€肩洰鏍囧睍寮€锛氱簿纭寘瑁呯洰鏍囧厛灞曞紑鎴愬叾鍘熷绫诲瀷锛?   浣?int鈫抣ong鈫扡ong銆両nteger鈫抣ong 绛夌粍鍚堣浆鎹㈣兘澶嶇敤鍚屼竴濂楀鍖栭€昏緫銆?*/
 static AstTypeRef numeric_conversion_target(AstTypeRef dst, AstExpr *e) {
     AstTypeRef box_prim = unboxed_type_ref(dst);
     if (box_prim.kind != AST_TY_VOID && e &&
@@ -843,7 +834,7 @@ static AstTypeRef numeric_conversion_target(AstTypeRef dst, AstExpr *e) {
     return dst;
 }
 
-/* JLS 5.3 调用上下文：只合成宽化转换；窄化必须由源码显式 cast。 */
+/* JLS 5.3 璋冪敤涓婁笅鏂囷細鍙悎鎴愬鍖栬浆鎹紱绐勫寲蹇呴』鐢辨簮鐮佹樉寮?cast銆?*/
 static int adapt_invocation_expr(Sema *S, AstExpr **ep, AstTypeRef dst) {
     AstExpr *e = ep ? *ep : NULL;
     if (!e) return 0;
@@ -869,7 +860,7 @@ static int adapt_invocation_expr(Sema *S, AstExpr **ep, AstTypeRef dst) {
     return adapt_boxing_expr(S, ep, dst);
 }
 
-/* JLS 5.2 赋值上下文：窄化只接受可表示的 int 常量；复合赋值由 JLS 自动 cast。 */
+/* JLS 5.2 璧嬪€间笂涓嬫枃锛氱獎鍖栧彧鎺ュ彈鍙〃绀虹殑 int 甯搁噺锛涘鍚堣祴鍊肩敱 JLS 鑷姩 cast銆?*/
 static int adapt_assignment_expr(Sema *S, AstExpr **ep, AstTypeRef dst,
                                  int compound_assignment) {
     AstExpr *e = ep ? *ep : NULL;
@@ -901,8 +892,7 @@ static int adapt_assignment_expr(Sema *S, AstExpr **ep, AstTypeRef dst,
     return adapt_boxing_expr(S, ep, dst);
 }
 
-/* 复合赋值 op= 的运算类型：普通运算符按二元数值提升；移位运算符分别提升。
-   目标旧值由 codegen 按目标类型读出，因此这里只适配右值。 */
+/* 澶嶅悎璧嬪€?op= 鐨勮繍绠楃被鍨嬶細鏅€氳繍绠楃鎸変簩鍏冩暟鍊兼彁鍗囷紱绉讳綅杩愮畻绗﹀垎鍒彁鍗囥€?   鐩爣鏃у€肩敱 codegen 鎸夌洰鏍囩被鍨嬭鍑猴紝鍥犳杩欓噷鍙€傞厤鍙冲€笺€?*/
 static int prepare_compound_rhs(Sema *S, AstTypeRef dst, AstExpr **rhs,
                                 AstBinOp op, int line, int col,
                                 AstTypeRef *result_type) {
@@ -964,9 +954,8 @@ static int class_is_interface(const Sema *S, int ci) {
     return ci >= 0 && ci < S->class_count && S->classes[ci].decl->is_interface;
 }
 
-/* src 是否是 dst 本身、dst 的子类，或者（传递地）实现了 dst 这个接口。
-   两张图要一起走：先沿 super 链（类继承），再对链上每个类型的直接接口
-   递归——这正是 JLS 4.10.2 的子类型定义。 */
+/* src 鏄惁鏄?dst 鏈韩銆乨st 鐨勫瓙绫伙紝鎴栬€咃紙浼犻€掑湴锛夊疄鐜颁簡 dst 杩欎釜鎺ュ彛銆?   涓ゅ紶鍥捐涓€璧疯蛋锛氬厛娌?super 閾撅紙绫荤户鎵匡級锛屽啀瀵归摼涓婃瘡涓被鍨嬬殑鐩存帴鎺ュ彛
+   閫掑綊鈥斺€旇繖姝ｆ槸 JLS 4.10.2 鐨勫瓙绫诲瀷瀹氫箟銆?*/
 static int class_is_sub_rec(const Sema *S, int src, int dst, int depth) {
     if (src < 0 || dst < 0 || depth > 32) return 0;
     int guard = 0;
@@ -986,7 +975,7 @@ static int class_is_sub_rec(const Sema *S, int src, int dst, int depth) {
     return 0;
 }
 
-/* src 是否是 dst 的同类或子类（含接口实现关系） */
+/* src 鏄惁鏄?dst 鐨勫悓绫绘垨瀛愮被锛堝惈鎺ュ彛瀹炵幇鍏崇郴锛?*/
 static int class_is_sub(const Sema *S, int src, int dst) {
     return class_is_sub_rec(S, src, dst, 0);
 }
@@ -1101,8 +1090,8 @@ static int type_is_throwable(Sema *S, AstTypeRef t) {
            binary_is_subtype_named(S, t.cls, "Throwable", 0);
 }
 
-/* 两个类是否同一个包（JLS 6.6）。名字都是二进制名，取最后一个 '/' 之前的部分比较；
-   默认包（没有 '/'）之间视为同包。 */
+/* 涓や釜绫绘槸鍚﹀悓涓€涓寘锛圝LS 6.6锛夈€傚悕瀛楅兘鏄簩杩涘埗鍚嶏紝鍙栨渶鍚庝竴涓?'/' 涔嬪墠鐨勯儴鍒嗘瘮杈冿紱
+   榛樿鍖咃紙娌℃湁 '/'锛変箣闂磋涓哄悓鍖呫€?*/
 static int same_package(const char *a, const char *b) {
     if (!a || !b) return 0;
     const char *sa = strrchr(a, '/');
@@ -1112,9 +1101,8 @@ static int same_package(const char *a, const char *b) {
     return na == nb && (na == 0 || strncmp(a, b, na) == 0);
 }
 
-/* JLS 6.6 的访问判定：当前类（S->cls）能否访问 decl_cls 里声明的成员。
-   private 只对本类开放；protected 在同包内等同 public，跨包还要求使用方是
-   声明方的子类；包可见只在同包内成立。 */
+/* JLS 6.6 鐨勮闂垽瀹氾細褰撳墠绫伙紙S->cls锛夎兘鍚﹁闂?decl_cls 閲屽０鏄庣殑鎴愬憳銆?   private 鍙鏈被寮€鏀撅紱protected 鍦ㄥ悓鍖呭唴绛夊悓 public锛岃法鍖呰繕瑕佹眰浣跨敤鏂规槸
+   澹版槑鏂圭殑瀛愮被锛涘寘鍙鍙湪鍚屽寘鍐呮垚绔嬨€?*/
 static int same_nest_host(const char *a, const char *b) {
     if (!a || !b) return 0;
     const char *da = strchr(a, '$');
@@ -1151,11 +1139,11 @@ static const char *access_text(int access) {
     }
 }
 
-/* 访问被拒时的诊断（javac 的措辞：'m()' has private access in A） */
+/* 璁块棶琚嫆鏃剁殑璇婃柇锛坖avac 鐨勬帾杈烇細'm()' has private access in A锛?*/
 static int access_check(Sema *S, int access, const char *decl_cls,
                         const char *what, int line, int col) {
     if (access_allowed(S, access, decl_cls)) return 0;
-    /* 措辞对齐 javac：secret has private access in Vault */
+    /* 鎺緸瀵归綈 javac锛歴ecret has private access in Vault */
     char msg[224];
     snprintf(msg, sizeof(msg), "%s has %s access in %s", what,
              access_text(access), decl_cls ? decl_cls : "?");
@@ -1214,7 +1202,7 @@ static int wrapper_name_is(const char *cls, const char *binary,
     return strcmp(cls, binary) == 0 || strcmp(cls, simple) == 0;
 }
 
-/* 精确包装引用类型 → 原始类型；Number/Serializable 等超类型不参与拆箱。 */
+/* 绮剧‘鍖呰寮曠敤绫诲瀷 鈫?鍘熷绫诲瀷锛汵umber/Serializable 绛夎秴绫诲瀷涓嶅弬涓庢媶绠便€?*/
 static AstTypeRef unboxed_type_ref(AstTypeRef t) {
     if (t.kind != AST_TY_OBJECT || !t.cls)
         return ast_ty_builtin(AST_TY_VOID);
@@ -1237,8 +1225,7 @@ static AstTypeRef unboxed_type_ref(AstTypeRef t) {
     return ast_ty_builtin(AST_TY_VOID);
 }
 
-/* 教学版 lambda 返回值合并：原始类型先归一到包装类型；同一类型保留，
-   不同引用类型回退到 Object。完整 JLS lub 还会处理公共父类/接口与数组协变。 */
+/* 鏁欏鐗?lambda 杩斿洖鍊煎悎骞讹細鍘熷绫诲瀷鍏堝綊涓€鍒板寘瑁呯被鍨嬶紱鍚屼竴绫诲瀷淇濈暀锛?   涓嶅悓寮曠敤绫诲瀷鍥為€€鍒?Object銆傚畬鏁?JLS lub 杩樹細澶勭悊鍏叡鐖剁被/鎺ュ彛涓庢暟缁勫崗鍙樸€?*/
 static AstTypeRef join_lambda_return(AstTypeRef a, AstTypeRef b) {
     if (a.kind == AST_TY_VOID) return b;
     if (b.kind == AST_TY_VOID) return a;
@@ -1255,7 +1242,7 @@ static int is_java_object_type(AstTypeRef t) {
            (strcmp(t.cls, "Object") == 0 || strcmp(t.cls, "java/lang/Object") == 0);
 }
 
-/* JLS 4.10.3：任何数组类型都直接实现 Cloneable 与 java.io.Serializable。 */
+/* JLS 4.10.3锛氫换浣曟暟缁勭被鍨嬮兘鐩存帴瀹炵幇 Cloneable 涓?java.io.Serializable銆?*/
 static int array_interface_target(AstTypeRef t) {
     if (t.kind != AST_TY_OBJECT || !t.cls) return 0;
     return strcmp(t.cls, "java/lang/Cloneable") == 0 ||
@@ -1268,8 +1255,8 @@ static int is_box_target(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     const char *wrapper = boxed_internal_name(src);
     if (!wrapper || dst.kind != AST_TY_OBJECT || !dst.cls) return 0;
 
-    /* 精确包装目标：允许先做原始宽化（调用上下文）或常量窄化（赋值上下文），
-       真正的可表示性由适配阶段按上下文再检查。 */
+    /* 绮剧‘鍖呰鐩爣锛氬厑璁稿厛鍋氬師濮嬪鍖栵紙璋冪敤涓婁笅鏂囷級鎴栧父閲忕獎鍖栵紙璧嬪€间笂涓嬫枃锛夛紝
+       鐪熸鐨勫彲琛ㄧず鎬х敱閫傞厤闃舵鎸変笂涓嬫枃鍐嶆鏌ャ€?*/
     AstTypeRef dst_prim = unboxed_type_ref(dst);
     if (dst_prim.kind != AST_TY_VOID) {
         if (dst_prim.kind == AST_TY_BOOL || src.kind == AST_TY_BOOL)
@@ -1280,7 +1267,7 @@ static int is_box_target(const Sema *S, AstTypeRef dst, AstTypeRef src) {
         return invocation_numeric_allowed(dst_prim, src);
     }
 
-    /* 装箱后可继续走引用宽化：Integer <: Number/Serializable/Object。 */
+    /* 瑁呯鍚庡彲缁х画璧板紩鐢ㄥ鍖栵細Integer <: Number/Serializable/Object銆?*/
     return class_name_is_sub(S, wrapper, dst.cls);
 }
 
@@ -1403,9 +1390,8 @@ static const char *common_class_lub(Sema *S, const char *a, const char *b) {
     return "java/lang/Object";
 }
 
-/* 教学版 JLS 引用 lub：优先取非 Object 的公共类父类型；否则在公共接口闭包中
-   取一个确定接口作为擦除代表。完整交叉类型的多个边界仍由 poly 目标类型和
-   checkcast 分担，AstTypeRef 暂不保存 intersection 列表。 */
+/* 鏁欏鐗?JLS 寮曠敤 lub锛氫紭鍏堝彇闈?Object 鐨勫叕鍏辩被鐖剁被鍨嬶紱鍚﹀垯鍦ㄥ叕鍏辨帴鍙ｉ棴鍖呬腑
+   鍙栦竴涓‘瀹氭帴鍙ｄ綔涓烘摝闄や唬琛ㄣ€傚畬鏁翠氦鍙夌被鍨嬬殑澶氫釜杈圭晫浠嶇敱 poly 鐩爣绫诲瀷鍜?   checkcast 鍒嗘媴锛孉stTypeRef 鏆備笉淇濆瓨 intersection 鍒楄〃銆?*/
 static const char *reference_lub_name(Sema *S, AstTypeRef a, AstTypeRef b) {
     if (a.kind != AST_TY_OBJECT || b.kind != AST_TY_OBJECT || !a.cls || !b.cls)
         return NULL;
@@ -1419,9 +1405,8 @@ static const char *reference_lub_name(Sema *S, AstTypeRef a, AstTypeRef b) {
     int count = 0;
     collect_interface_closure(S, a.cls, ifaces, &count, 64, 0);
 
-    /* 收集两侧共同实现的接口，再过滤掉被另一个公共接口严格继承的候选，
-       得到 JLS 意义下的极大特化接口代表（如 PA/PB 同时实现 P1、P2 且
-       P2 extends P1 时选 P2，而不是声明顺序里先出现的 P1）。 */
+    /* 鏀堕泦涓や晶鍏卞悓瀹炵幇鐨勬帴鍙ｏ紝鍐嶈繃婊ゆ帀琚彟涓€涓叕鍏辨帴鍙ｄ弗鏍肩户鎵跨殑鍊欓€夛紝
+       寰楀埌 JLS 鎰忎箟涓嬬殑鏋佸ぇ鐗瑰寲鎺ュ彛浠ｈ〃锛堝 PA/PB 鍚屾椂瀹炵幇 P1銆丳2 涓?       P2 extends P1 鏃堕€?P2锛岃€屼笉鏄０鏄庨『搴忛噷鍏堝嚭鐜扮殑 P1锛夈€?*/
     char common[64][256];
     int common_count = 0;
     for (int i = 0; i < count; i++) {
@@ -1453,17 +1438,15 @@ static const char *reference_lub_name(Sema *S, AstTypeRef a, AstTypeRef b) {
             }
         }
         if (!dominated) {
-            /* 多个互不可比的极大接口对应交叉类型，AstTypeRef 尚不能保存
-               边界列表；沿用取首个极大接口作为擦除代表的保守策略。 */
+            /* 澶氫釜浜掍笉鍙瘮鐨勬瀬澶ф帴鍙ｅ搴斾氦鍙夌被鍨嬶紝AstTypeRef 灏氫笉鑳戒繚瀛?               杈圭晫鍒楄〃锛涙部鐢ㄥ彇棣栦釜鏋佸ぇ鎺ュ彛浣滀负鎿﹂櫎浠ｈ〃鐨勪繚瀹堢瓥鐣ャ€?*/
             return sema_intern(S, common[i]);
         }
     }
-    /* 只有 Object 公共边界时沿用旧的宽松 Object 汇合，不额外插入 checkcast。 */
+    /* 鍙湁 Object 鍏叡杈圭晫鏃舵部鐢ㄦ棫鐨勫鏉?Object 姹囧悎锛屼笉棰濆鎻掑叆 checkcast銆?*/
     return NULL;
 }
 
-/* 精确包装类都是 final，且父类/接口集合固定；两个无父子/实现关系的包装类型
-   不可能通过运行期 checkcast 转换，javac 在编译期直接拒绝。 */
+/* 绮剧‘鍖呰绫婚兘鏄?final锛屼笖鐖剁被/鎺ュ彛闆嗗悎鍥哄畾锛涗袱涓棤鐖跺瓙/瀹炵幇鍏崇郴鐨勫寘瑁呯被鍨?   涓嶅彲鑳介€氳繃杩愯鏈?checkcast 杞崲锛宩avac 鍦ㄧ紪璇戞湡鐩存帴鎷掔粷銆?*/
 static int reference_cast_possible(const Sema *S, const char *src, const char *dst) {
     if (!src || !dst) return 1;
     if (class_name_is_sub(S, src, dst) || class_name_is_sub(S, dst, src))
@@ -1473,25 +1456,23 @@ static int reference_cast_possible(const Sema *S, const char *src, const char *d
     return 1;
 }
 
-/* 定义在泛型 Signature 解析辅助函数之后；返回 -1 表示没有参数化签名可判定，
-   0/1 分别表示明确不兼容/兼容。 */
+/* 瀹氫箟鍦ㄦ硾鍨?Signature 瑙ｆ瀽杈呭姪鍑芥暟涔嬪悗锛涜繑鍥?-1 琛ㄧず娌℃湁鍙傛暟鍖栫鍚嶅彲鍒ゅ畾锛?   0/1 鍒嗗埆琛ㄧず鏄庣‘涓嶅吋瀹?鍏煎銆?*/
 static int generic_parameterized_assignable(const Sema *S,
                                             const char *dst_sig,
                                             const char *src_sig);
 
-/* 把 raw/参数化子类沿继承链映射到目标泛型父类型后比较实参。 */
+/* 鎶?raw/鍙傛暟鍖栧瓙绫绘部缁ф壙閾炬槧灏勫埌鐩爣娉涘瀷鐖剁被鍨嬪悗姣旇緝瀹炲弬銆?*/
 static int generic_view_assignable(const Sema *S, const char *dst_sig,
                                    const char *src_owner,
                                    const char *src_sig);
 
-/* 赋值兼容性（JLS 5.2 的简化版）：窄整数同栈分类互通，支持数值宽化；引用按子类关系。 */
+/* 璧嬪€煎吋瀹规€э紙JLS 5.2 鐨勭畝鍖栫増锛夛細绐勬暣鏁板悓鏍堝垎绫讳簰閫氾紝鏀寔鏁板€煎鍖栵紱寮曠敤鎸夊瓙绫诲叧绯汇€?*/
 static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
-    /* JLS 装箱上下文：原始类型可装箱到精确包装类型，或装箱后宽化到
-       Number/Serializable/Object；int→long→Long 这类宽化后装箱也在此判定。 */
+    /* JLS 瑁呯涓婁笅鏂囷細鍘熷绫诲瀷鍙绠卞埌绮剧‘鍖呰绫诲瀷锛屾垨瑁呯鍚庡鍖栧埌
+       Number/Serializable/Object锛沬nt鈫抣ong鈫扡ong 杩欑被瀹藉寲鍚庤绠变篃鍦ㄦ鍒ゅ畾銆?*/
     if (boxed_internal_name(src) && is_box_target(S, dst, src)) return 1;
 
-    /* 拆箱上下文：精确包装类型可转对应原始类型，并允许后续原始宽化。
-       必须先于 boolean/int 同槽隔离，否则 Boolean→boolean 会被提前拒绝。 */
+    /* 鎷嗙涓婁笅鏂囷細绮剧‘鍖呰绫诲瀷鍙浆瀵瑰簲鍘熷绫诲瀷锛屽苟鍏佽鍚庣画鍘熷瀹藉寲銆?       蹇呴』鍏堜簬 boolean/int 鍚屾Ы闅旂锛屽惁鍒?Boolean鈫抌oolean 浼氳鎻愬墠鎷掔粷銆?*/
     AstTypeRef src_unboxed = unboxed_type_ref(src);
     if (src_unboxed.kind != AST_TY_VOID &&
         (dst.kind == AST_TY_BOOL || numeric_category(dst) >= 0)) {
@@ -1503,8 +1484,7 @@ static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
         return invocation_numeric_allowed(dst, src_unboxed);
     }
 
-    /* boolean 与 int 虽共享 JVM int 槽，但源码赋值/返回/字段写入不能隐式互通。
-       数组元素递归也会经过这里，因此 boolean[] 与 int[] 同样不会被当作协变。 */
+    /* boolean 涓?int 铏藉叡浜?JVM int 妲斤紝浣嗘簮鐮佽祴鍊?杩斿洖/瀛楁鍐欏叆涓嶈兘闅愬紡浜掗€氥€?       鏁扮粍鍏冪礌閫掑綊涔熶細缁忚繃杩欓噷锛屽洜姝?boolean[] 涓?int[] 鍚屾牱涓嶄細琚綋浣滃崗鍙樸€?*/
     if (dst.kind == AST_TY_BOOL || src.kind == AST_TY_BOOL) {
         return dst.kind == AST_TY_BOOL && src.kind == AST_TY_BOOL;
     }
@@ -1522,14 +1502,14 @@ static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
         if (generic >= 0) return generic;
     }
     if (ty_same(dst, src)) return 1;
-    /* null 字面量（bottom：OBJECT 且 cls==NULL）可赋给任意引用类型 */
+    /* null 瀛楅潰閲忥紙bottom锛歄BJECT 涓?cls==NULL锛夊彲璧嬬粰浠绘剰寮曠敤绫诲瀷 */
     if (src.kind == AST_TY_OBJECT && !src.cls && is_ref_type(dst)) return 1;
-    /* 任意引用（含数组、String）可赋给 Object */
+    /* 浠绘剰寮曠敤锛堝惈鏁扮粍銆丼tring锛夊彲璧嬬粰 Object */
     if (is_java_object_type(dst) &&
         (is_ref_type(src) || (src.kind == AST_TY_OBJECT && !src.cls))) {
         return 1;
     }
-    /* 数组类型直接实现 Cloneable / java.io.Serializable。 */
+    /* 鏁扮粍绫诲瀷鐩存帴瀹炵幇 Cloneable / java.io.Serializable銆?*/
     if (ast_ty_is_array(src) && array_interface_target(dst)) return 1;
     if (dst.kind == AST_TY_OBJECT && src.kind == AST_TY_OBJECT) {
         return class_name_is_sub(S, src.cls, dst.cls);
@@ -1537,7 +1517,7 @@ static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     if (dst.kind == AST_TY_OBJECT && src.kind == AST_TY_STRING) {
         return class_name_is_sub(S, "java/lang/String", dst.cls);
     }
-    /* 引用数组协变：S[] → T[] 当 S <: T */
+    /* 寮曠敤鏁扮粍鍗忓彉锛歋[] 鈫?T[] 褰?S <: T */
     if (is_ref_array1(dst) && is_ref_array1(src)) {
         return ty_assignable(S, ref_array1_elem(dst), ref_array1_elem(src));
     }
@@ -1550,9 +1530,8 @@ static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     return 0;
 }
 
-/* JLS 5.3 调用上下文的基本类型宽化矩阵；调用上下文不做窄化转换。
-   byte/short/char 虽然在 JVM 上共用 int 槽位，但 byte→char、short→char
-   并不是合法的宽化转换。 */
+/* JLS 5.3 璋冪敤涓婁笅鏂囩殑鍩烘湰绫诲瀷瀹藉寲鐭╅樀锛涜皟鐢ㄤ笂涓嬫枃涓嶅仛绐勫寲杞崲銆?   byte/short/char 铏界劧鍦?JVM 涓婂叡鐢?int 妲戒綅锛屼絾 byte鈫抍har銆乻hort鈫抍har
+   骞朵笉鏄悎娉曠殑瀹藉寲杞崲銆?*/
 static int invocation_numeric_allowed(AstTypeRef dst, AstTypeRef src) {
     if (numeric_category(dst) < 0 || numeric_category(src) < 0) return 0;
     if (dst.kind == src.kind) return 1;
@@ -1580,8 +1559,8 @@ static int invocation_numeric_allowed(AstTypeRef dst, AstTypeRef src) {
 }
 
 static int invocation_arg_compatible(const Sema *S, AstTypeRef dst, AstTypeRef src) {
-    /* JLS 调用上下文不把 boolean 当 int：即使二者在 JVM 上都使用 int 槽，
-       true 也不能选择 f(int)，int 也不能选择 f(boolean)。 */
+    /* JLS 璋冪敤涓婁笅鏂囦笉鎶?boolean 褰?int锛氬嵆浣夸簩鑰呭湪 JVM 涓婇兘浣跨敤 int 妲斤紝
+       true 涔熶笉鑳介€夋嫨 f(int)锛宨nt 涔熶笉鑳介€夋嫨 f(boolean)銆?*/
     if (dst.kind == AST_TY_BOOL || src.kind == AST_TY_BOOL) {
         return dst.kind == AST_TY_BOOL && src.kind == AST_TY_BOOL;
     }
@@ -1591,7 +1570,7 @@ static int invocation_arg_compatible(const Sema *S, AstTypeRef dst, AstTypeRef s
     return ty_assignable(S, dst, src);
 }
 
-/* 数组二进制名（[I / [LFoo; / [[Ljava/lang/String; / [[[I 等）→ AstTypeRef */
+/* 鏁扮粍浜岃繘鍒跺悕锛圼I / [LFoo; / [[Ljava/lang/String; / [[[I 绛夛級鈫?AstTypeRef */
 static AstTypeRef ast_ty_from_array_binary(Sema *S, const char *bin) {
     if (!bin || bin[0] != '[') return ast_ty_builtin(AST_TY_VOID);
     if (bin[1] == '[' && bin[2] == '[' && bin[3] == 'I' && !bin[4])
@@ -1665,7 +1644,7 @@ static AstTypeRef ast_ty_from_binary(Sema *S, const char *bin) {
     return ast_ty_object(bin);
 }
 
-/* AstTypeRef 数组 → JVM 数组描述符（[I / [LL...; / [[Ljava/lang/String; 等）。 */
+/* AstTypeRef 鏁扮粍 鈫?JVM 鏁扮粍鎻忚堪绗︼紙[I / [LL...; / [[Ljava/lang/String; 绛夛級銆?*/
 static int ast_array_descriptor(AstTypeRef t, char *out, size_t cap) {
     int dims = 0;
     const char *prim = NULL;
@@ -1721,9 +1700,9 @@ static int ast_array_descriptor(AstTypeRef t, char *out, size_t cap) {
 static int array_lub_descriptor(Sema *S, const char *da, const char *db,
                                 char *out, size_t cap);
 
-/* 计算数组一层组件的 lub 描述符：引用组件递归求 lub；两个组件若本身
-   是数组，递归没有更具体数组超类型时仍可把组件退为 Object；组件是
-   原始类型且不相等时说明不存在公共数组超类型，返回 -1。 */
+/* 璁＄畻鏁扮粍涓€灞傜粍浠剁殑 lub 鎻忚堪绗︼細寮曠敤缁勪欢閫掑綊姹?lub锛涗袱涓粍浠惰嫢鏈韩
+   鏄暟缁勶紝閫掑綊娌℃湁鏇村叿浣撴暟缁勮秴绫诲瀷鏃朵粛鍙妸缁勪欢閫€涓?Object锛涚粍浠舵槸
+   鍘熷绫诲瀷涓斾笉鐩哥瓑鏃惰鏄庝笉瀛樺湪鍏叡鏁扮粍瓒呯被鍨嬶紝杩斿洖 -1銆?*/
 static int array_component_lub_descriptor(Sema *S, const char *ca,
                                           const char *cb, char *out,
                                           size_t cap) {
@@ -1766,8 +1745,7 @@ static int array_component_lub_descriptor(Sema *S, const char *ca,
     return 0;
 }
 
-/* 两个数组类型的 lub 描述符；-1 表示除 Object/Cloneable/Serializable 外
-   没有公共数组类型（例如 int[] 与 long[]、int[][] 与 int[]）。 */
+/* 涓や釜鏁扮粍绫诲瀷鐨?lub 鎻忚堪绗︼紱-1 琛ㄧず闄?Object/Cloneable/Serializable 澶?   娌℃湁鍏叡鏁扮粍绫诲瀷锛堜緥濡?int[] 涓?long[]銆乮nt[][] 涓?int[]锛夈€?*/
 static int array_lub_descriptor(Sema *S, const char *da, const char *db,
                                 char *out, size_t cap) {
     if (!da || !db || da[0] != '[' || db[0] != '[') return -1;
@@ -1785,8 +1763,7 @@ static int array_lub_descriptor(Sema *S, const char *da, const char *db,
     return 0;
 }
 
-/* 完整引用 lub：对象/字符串走公共类/极大特化接口；数组按组件递归构造
-   covariant 数组类型，无法形成公共数组类型时回退 java/lang/Object。 */
+/* 瀹屾暣寮曠敤 lub锛氬璞?瀛楃涓茶蛋鍏叡绫?鏋佸ぇ鐗瑰寲鎺ュ彛锛涙暟缁勬寜缁勪欢閫掑綊鏋勯€?   covariant 鏁扮粍绫诲瀷锛屾棤娉曞舰鎴愬叕鍏辨暟缁勭被鍨嬫椂鍥為€€ java/lang/Object銆?*/
 static AstTypeRef reference_lub_type(Sema *S, AstTypeRef a, AstTypeRef b) {
     if (ty_same(a, b)) return a;
     int a_arr = ast_ty_is_array(a);
@@ -1818,7 +1795,7 @@ static AstTypeRef reference_lub_type(Sema *S, AstTypeRef a, AstTypeRef b) {
     return ast_ty_object(lub ? lub : "java/lang/Object");
 }
 
-/* 把源码类型名规范成二进制类名，写入 *out（malloc） */
+/* 鎶婃簮鐮佺被鍨嬪悕瑙勮寖鎴愪簩杩涘埗绫诲悕锛屽啓鍏?*out锛坢alloc锛?*/
 static int resolve_binary_type_name(Sema *S, const char *src, int line, int col,
                                     char **out) {
     const char *bin = NULL;
@@ -1826,7 +1803,7 @@ static int resolve_binary_type_name(Sema *S, const char *src, int line, int col,
         fail_at(S, line, col, "missing type name");
         return -1;
     }
-    /* 数组：parser 已写成 JVM 二进制名 */
+    /* 鏁扮粍锛歱arser 宸插啓鎴?JVM 浜岃繘鍒跺悕 */
     if (src[0] == '[') {
         if (ast_ty_from_array_binary(S, src).kind == AST_TY_VOID) {
             fail_at(S, line, col, "unsupported array type");
@@ -1912,7 +1889,7 @@ static const char *ty_desc(AstTypeRef t, char *buf, size_t cap) {
     }
 }
 
-/* ---------- 作用域 ---------- */
+/* ---------- 浣滅敤鍩?---------- */
 
 static int scope_start(const Sema *S) {
     return S->mark_count > 0 ? S->marks[S->mark_count - 1] : 0;
@@ -1942,7 +1919,7 @@ static int locals_find(const SemaLocals *l, const char *name) {
     return -1;
 }
 
-/* 在 lambda 的捕获表里登记一项；同名只记一次。返回 0 成功。 */
+/* 鍦?lambda 鐨勬崟鑾疯〃閲岀櫥璁颁竴椤癸紱鍚屽悕鍙涓€娆°€傝繑鍥?0 鎴愬姛銆?*/
 static int lambda_add_capture(AstExpr *lam, const char *name, AstTypeRef type) {
     if (!lam || lam->kind != AST_EX_LAMBDA || !name) return 0;
     for (int i = 0; i < lam->u.lambda.cap_count; i++) {
@@ -1991,7 +1968,7 @@ static void note_local_assign(Sema *S, int idx) {
     S->mutated_uids[S->mutated_count++] = uid;
 }
 
-/* 登记一处对局部的捕获，方法 resolve 结束后再对照赋值做 effectively final。 */
+/* 鐧昏涓€澶勫灞€閮ㄧ殑鎹曡幏锛屾柟娉?resolve 缁撴潫鍚庡啀瀵圭収璧嬪€煎仛 effectively final銆?*/
 static void note_efinal_capture(Sema *S, int idx, AstExpr *site) {
     if (!S || !site || idx < 0 || idx >= S->locals.count) return;
     if (S->locals.names[idx] && strcmp(S->locals.names[idx], "this") == 0) return;
@@ -2021,8 +1998,7 @@ static int check_efinal_captures(Sema *S) {
     return 0;
 }
 
-/* 名字解析到局部槽 idx 后，把它记进所有「看不到该槽」的外围 lambda。
-   idx 属于某一层 lambda 的形参时，更外层不需要捕获它。 */
+/* 鍚嶅瓧瑙ｆ瀽鍒板眬閮ㄦЫ idx 鍚庯紝鎶婂畠璁拌繘鎵€鏈夈€岀湅涓嶅埌璇ユЫ銆嶇殑澶栧洿 lambda銆?   idx 灞炰簬鏌愪竴灞?lambda 鐨勫舰鍙傛椂锛屾洿澶栧眰涓嶉渶瑕佹崟鑾峰畠銆?*/
 static void lambda_note_local(Sema *S, int idx) {
     if (idx < 0) return;
     for (int d = S->lambda_depth - 1; d >= 0; d--) {
@@ -2036,7 +2012,7 @@ static void lambda_note_local(Sema *S, int idx) {
     }
 }
 
-/* 隐式使用 this（实例字段、实例方法、super）：记进 lambda 捕获表。 */
+/* 闅愬紡浣跨敤 this锛堝疄渚嬪瓧娈点€佸疄渚嬫柟娉曘€乻uper锛夛細璁拌繘 lambda 鎹曡幏琛ㄣ€?*/
 static void lambda_note_this(Sema *S) {
     if (S->lambda_depth == 0) return;
     int idx = locals_find(&S->locals, "this");
@@ -2083,7 +2059,7 @@ static int locals_add(Sema *S, const char *name, AstTypeRef type, int line, int 
         l->const_long_values = const_long_values;
         l->cap = cap;
     }
-    l->names[l->count] = (char *)name; /* 借用 AST 中的名字，不负责释放 */
+    l->names[l->count] = (char *)name; /* 鍊熺敤 AST 涓殑鍚嶅瓧锛屼笉璐熻矗閲婃斁 */
     l->types[l->count] = type;
     l->uids[l->count] = S->next_local_uid++;
     l->finals[l->count] = 0;
@@ -2136,11 +2112,10 @@ static void locals_free(Sema *S) {
     S->final_written_count = 0;
     S->final_written_cap = 0;
     S->next_local_uid = 0;
-    /* S->scratch 的生命周期延续到 lower 结束；成功时移交 AstProgram，
-       失败时由 sema_analyze 统一释放。 */
+    /* S->scratch 鐨勭敓鍛藉懆鏈熷欢缁埌 lower 缁撴潫锛涙垚鍔熸椂绉讳氦 AstProgram锛?       澶辫触鏃剁敱 sema_analyze 缁熶竴閲婃斁銆?*/
 }
 
-/* ---------- 成员查找（类继承链 + 接口图） ---------- */
+/* ---------- 鎴愬憳鏌ユ壘锛堢被缁ф壙閾?+ 鎺ュ彛鍥撅級 ---------- */
 
 static int field_lookup_walk(const Sema *S, int ci, const char *name,
                              FieldRef *out, int depth) {
@@ -2157,21 +2132,21 @@ static int field_lookup_walk(const Sema *S, int ci, const char *name,
         }
     }
     if (field_lookup_walk(S, info->super, name, out, depth + 1)) return 1;
-    /* 接口常量（public static final）会被实现类继承（JLS 8.5） */
+    /* 鎺ュ彛甯搁噺锛坧ublic static final锛変細琚疄鐜扮被缁ф壙锛圝LS 8.5锛?*/
     for (int k = 0; k < info->iface_count; k++) {
         if (field_lookup_walk(S, info->ifaces[k], name, out, depth + 1)) return 1;
     }
     return 0;
 }
 
-/* 字段查找：本类 → 父类链 → 父接口图 */
+/* 瀛楁鏌ユ壘锛氭湰绫?鈫?鐖剁被閾?鈫?鐖舵帴鍙ｅ浘 */
 static int field_lookup(const Sema *S, const char *cls_name, const char *name,
                         FieldRef *out) {
     return field_lookup_walk(S, class_index(S, cls_name), name, out, 0);
 }
 
-/* JLS 常量变量的整数/long/boolean 子集：static final 字段，且声明初始化式
-   本身是编译期常量表达式。求值结果按 AstField 指针缓存，并拦截循环常量引用。 */
+/* JLS 甯搁噺鍙橀噺鐨勬暣鏁?long/boolean 瀛愰泦锛歴tatic final 瀛楁锛屼笖澹版槑鍒濆鍖栧紡
+   鏈韩鏄紪璇戞湡甯搁噺琛ㄨ揪寮忋€傛眰鍊肩粨鏋滄寜 AstField 鎸囬拡缂撳瓨锛屽苟鎷︽埅寰幆甯搁噺寮曠敤銆?*/
 static int static_field_const_value(Sema *S, const char *owner,
                                     const char *name, ConstValue *out) {
     FieldRef fr;
@@ -2203,7 +2178,7 @@ static int static_field_const_value(Sema *S, const char *owner,
             out->l = S->const_field_long_values[idx];
             return 1;
         }
-        return 0; /* 求值中（循环）或已判定为非常量 */
+        return 0; /* 姹傚€间腑锛堝惊鐜級鎴栧凡鍒ゅ畾涓洪潪甯搁噺 */
     }
 
     if (S->const_field_count >= S->const_field_cap) {
@@ -2242,7 +2217,7 @@ static int static_field_const_value(Sema *S, const char *owner,
     S->const_field_values[idx] = 0;
     S->const_field_long_values[idx] = 0;
 
-    /* 字段初始化式中的简单名按声明类解析，而不是触发查询的子类。 */
+    /* 瀛楁鍒濆鍖栧紡涓殑绠€鍗曞悕鎸夊０鏄庣被瑙ｆ瀽锛岃€屼笉鏄Е鍙戞煡璇㈢殑瀛愮被銆?*/
     const AstClass *saved_cls = S->cls;
     S->cls = fr.owner;
     ok = sema_const_value(S, fr.field->init, &cv);
@@ -2268,13 +2243,11 @@ static int static_field_const_value(Sema *S, const char *owner,
     return ok;
 }
 
-/* final 字段写检查（JLS 8.3.1.2 / 8.8 / 12.4.2 / 12.5）：
-   - static final 只能在 <clinit>（本实现即声明处初始化）里赋值；
-   - 实例 final 只能在「声明该字段的类」自己的构造器里赋值（子类不能写
-     父类的 final，super 构造器已经赋过）；
-   - 声明处已有初始化表达式、或本方法已赋过一次，都算二次赋值。
-   本工程没有用户可写的 <clinit>/实例初始化块；blank final「每个构造器
-   必须赋值」的确定赋值分析未做，未赋值时保持默认零值（见 README 差异）。 */
+/* final 瀛楁鍐欐鏌ワ紙JLS 8.3.1.2 / 8.8 / 12.4.2 / 12.5锛夛細
+   - static final 鍙兘鍦?<clinit>锛堟湰瀹炵幇鍗冲０鏄庡鍒濆鍖栵級閲岃祴鍊硷紱
+   - 瀹炰緥 final 鍙兘鍦ㄣ€屽０鏄庤瀛楁鐨勭被銆嶈嚜宸辩殑鏋勯€犲櫒閲岃祴鍊硷紙瀛愮被涓嶈兘鍐?     鐖剁被鐨?final锛宻uper 鏋勯€犲櫒宸茬粡璧嬭繃锛夛紱
+   - 澹版槑澶勫凡鏈夊垵濮嬪寲琛ㄨ揪寮忋€佹垨鏈柟娉曞凡璧嬭繃涓€娆★紝閮界畻浜屾璧嬪€笺€?   鏈伐绋嬫病鏈夌敤鎴峰彲鍐欑殑 <clinit>/瀹炰緥鍒濆鍖栧潡锛沚lank final銆屾瘡涓瀯閫犲櫒
+   蹇呴』璧嬪€笺€嶇殑纭畾璧嬪€煎垎鏋愭湭鍋氾紝鏈祴鍊兼椂淇濇寔榛樿闆跺€硷紙瑙?README 宸紓锛夈€?*/
 static int check_final_field_write(Sema *S, int line, int col, const FieldRef *fr) {
     const AstField *f = fr->field;
     if (!f || !f->is_final) return 0;
@@ -2322,8 +2295,7 @@ static int is_poly_expr(const AstExpr *e) {
     return e && (e->kind == AST_EX_LAMBDA || e->kind == AST_EX_METHOD_REF);
 }
 
-/* 方法重载选择前，条件表达式先保留为 poly：其独立 lub 可能不是调用目标，
-   例如两个实现类共同实现目标接口，但自然公共父类是另一个类型。 */
+/* 鏂规硶閲嶈浇閫夋嫨鍓嶏紝鏉′欢琛ㄨ揪寮忓厛淇濈暀涓?poly锛氬叾鐙珛 lub 鍙兘涓嶆槸璋冪敤鐩爣锛?   渚嬪涓や釜瀹炵幇绫诲叡鍚屽疄鐜扮洰鏍囨帴鍙ｏ紝浣嗚嚜鐒跺叕鍏辩埗绫绘槸鍙︿竴涓被鍨嬨€?*/
 static int is_deferred_cond_arg(const AstExpr *e) {
     return e && e->kind == AST_EX_COND && e->ty.kind == AST_TY_VOID;
 }
@@ -2338,8 +2310,8 @@ static int prepared_cond_branch_applicable(const Sema *S, AstTypeRef dst,
         if (is_deferred_cond_arg(branch))
             return cond_branches_applicable(S, dst, branch);
     }
-    /* 分支内仍是未给定目标的 lambda/方法引用/嵌套条件时，沿用 poly 的乐观策略，
-       选定外层方法后再做完整检查。 */
+    /* 鍒嗘敮鍐呬粛鏄湭缁欏畾鐩爣鐨?lambda/鏂规硶寮曠敤/宓屽鏉′欢鏃讹紝娌跨敤 poly 鐨勪箰瑙傜瓥鐣ワ紝
+       閫夊畾澶栧眰鏂规硶鍚庡啀鍋氬畬鏁存鏌ャ€?*/
     if (branch->ty.kind == AST_TY_VOID) return 1;
     return invocation_arg_compatible(S, dst, branch->ty);
 }
@@ -2351,14 +2323,14 @@ static int cond_branches_applicable(const Sema *S, AstTypeRef dst,
            prepared_cond_branch_applicable(S, dst, e->u.cond.else_expr);
 }
 
-/* 实参能否精确匹配形参表（个数相同；varargs 末参可为数组整体传入） */
+/* 瀹炲弬鑳藉惁绮剧‘鍖归厤褰㈠弬琛紙涓暟鐩稿悓锛泇arargs 鏈弬鍙负鏁扮粍鏁翠綋浼犲叆锛?*/
 static int params_applicable(const Sema *S, const AstMethod *m, AstExpr **args,
                              int argc) {
     if (m->param_count != argc) return 0;
     for (int i = 0; i < argc; i++) {
         if (!args[i]) return 0;
-        /* 尚未确定目标类型的 lambda / 方法引用：先按「可适用」处理，
-           选定方法后由 check_args_against 用形参类型补全 */
+        /* 灏氭湭纭畾鐩爣绫诲瀷鐨?lambda / 鏂规硶寮曠敤锛氬厛鎸夈€屽彲閫傜敤銆嶅鐞嗭紝
+           閫夊畾鏂规硶鍚庣敱 check_args_against 鐢ㄥ舰鍙傜被鍨嬭ˉ鍏?*/
         if (is_poly_expr(args[i]) && args[i]->ty.kind == AST_TY_VOID) continue;
         if (is_deferred_cond_arg(args[i])) {
             if (!cond_branches_applicable(S, m->params[i].type, args[i])) return 0;
@@ -2369,7 +2341,7 @@ static int params_applicable(const Sema *S, const AstMethod *m, AstExpr **args,
     return 1;
 }
 
-/* varargs 打包适用：固定前缀 + 尾部元素可赋给组件类型（精确数组匹配不算打包） */
+/* varargs 鎵撳寘閫傜敤锛氬浐瀹氬墠缂€ + 灏鹃儴鍏冪礌鍙祴缁欑粍浠剁被鍨嬶紙绮剧‘鏁扮粍鍖归厤涓嶇畻鎵撳寘锛?*/
 static int params_applicable_varargs_pack(const Sema *S, const AstMethod *m,
                                           AstExpr **args, int argc) {
     if (!m->is_varargs || m->param_count < 1) return 0;
@@ -2387,7 +2359,7 @@ static int params_applicable_varargs_pack(const Sema *S, const AstMethod *m,
     AstTypeRef arr = m->params[fixed].type;
     if (argc == m->param_count && args[fixed] &&
         invocation_arg_compatible(S, arr, args[fixed]->ty)) {
-        return 0; /* 应由精确匹配吃掉 */
+        return 0; /* 搴旂敱绮剧‘鍖归厤鍚冩帀 */
     }
     AstTypeRef elem = ast_ty_element(arr);
     if (elem.kind == AST_TY_VOID) return 0;
@@ -2403,12 +2375,10 @@ static int params_applicable_varargs_pack(const Sema *S, const AstMethod *m,
     return 1;
 }
 
-/* 方法查找：精确适用 > varargs 打包 > 参数个数相同 > 仅同名。
-   同类多个 LOOK_EXACT 候选时取声明顺序第一个（教学简化，不做最具体）。 */
+/* 鏂规硶鏌ユ壘锛氱簿纭€傜敤 > varargs 鎵撳寘 > 鍙傛暟涓暟鐩稿悓 > 浠呭悓鍚嶃€?   鍚岀被澶氫釜 LOOK_EXACT 鍊欓€夋椂鍙栧０鏄庨『搴忕涓€涓紙鏁欏绠€鍖栵紝涓嶅仛鏈€鍏蜂綋锛夈€?*/
 enum { LOOK_EXACT = 0, LOOK_VARARGS = 1, LOOK_ARITY = 2, LOOK_ANY = 3 };
 
-/* 类型图上的深度优先查找：先本类型，再父类，最后父接口。
-   与 JVMS 5.4.3.3 / 5.4.3.4 的顺序一致——类层次优先于接口。 */
+/* 绫诲瀷鍥句笂鐨勬繁搴︿紭鍏堟煡鎵撅細鍏堟湰绫诲瀷锛屽啀鐖剁被锛屾渶鍚庣埗鎺ュ彛銆?   涓?JVMS 5.4.3.3 / 5.4.3.4 鐨勯『搴忎竴鑷粹€斺€旂被灞傛浼樺厛浜庢帴鍙ｃ€?*/
 static int lookup_walk(const Sema *S, int ci, const char *name, AstExpr **args,
                        int argc, int mode, MethodRef *out, int depth) {
     if (ci < 0 || depth > 32) return 0;
@@ -2444,7 +2414,7 @@ static int lookup_walk(const Sema *S, int ci, const char *name, AstExpr **args,
     return 0;
 }
 
-/* 沿 super 链与父接口图查同名方法（JVMS 5.4.3.3 + 5.4.3.4）。 */
+/* 娌?super 閾句笌鐖舵帴鍙ｅ浘鏌ュ悓鍚嶆柟娉曪紙JVMS 5.4.3.3 + 5.4.3.4锛夈€?*/
 static int method_lookup(const Sema *S, const char *cls_name, const char *name,
                          AstExpr **args, int argc, MethodRef *out) {
     int ci = class_index(S, cls_name);
@@ -2455,7 +2425,7 @@ static int method_lookup(const Sema *S, const char *cls_name, const char *name,
     return 0;
 }
 
-/* 松散 varargs 调用需要把从末参数起的实参包装成数组。精确数组实参不打包。 */
+/* 鏉炬暎 varargs 璋冪敤闇€瑕佹妸浠庢湯鍙傛暟璧风殑瀹炲弬鍖呰鎴愭暟缁勩€傜簿纭暟缁勫疄鍙備笉鎵撳寘銆?*/
 static int varargs_pack_start(const Sema *S, const AstMethod *m,
                               AstExpr **args, int argc, AstTypeRef *elem) {
     if (elem) *elem = ast_ty_builtin(AST_TY_VOID);
@@ -2473,9 +2443,7 @@ static void call_set_varargs_pack(const Sema *S, AstExpr *e, const AstMethod *m)
     e->u.call.varargs_elem = elem;
 }
 
-/* 只在接口图里查方法：起点是指名的接口 I，走到它的父接口为止。
-   接口的 super 恒为 -1，所以 lookup_walk 天然只沿父接口图走。
-   用于 I.super.m() 的方法解析（JLS 15.12.1）。 */
+/* 鍙湪鎺ュ彛鍥鹃噷鏌ユ柟娉曪細璧风偣鏄寚鍚嶇殑鎺ュ彛 I锛岃蛋鍒板畠鐨勭埗鎺ュ彛涓烘銆?   鎺ュ彛鐨?super 鎭掍负 -1锛屾墍浠?lookup_walk 澶╃劧鍙部鐖舵帴鍙ｅ浘璧般€?   鐢ㄤ簬 I.super.m() 鐨勬柟娉曡В鏋愶紙JLS 15.12.1锛夈€?*/
 static int iface_method_lookup(const Sema *S, int ii, const char *name,
                                AstExpr **args, int argc, MethodRef *out) {
     if (ii < 0) return 0;
@@ -2485,7 +2453,7 @@ static int iface_method_lookup(const Sema *S, int ii, const char *name,
     return 0;
 }
 
-/* 构造器不参与继承（JLS 8.8）：只在指定类自己的 <init> 里挑，选择规则同 method_lookup。 */
+/* 鏋勯€犲櫒涓嶅弬涓庣户鎵匡紙JLS 8.8锛夛細鍙湪鎸囧畾绫昏嚜宸辩殑 <init> 閲屾寫锛岄€夋嫨瑙勫垯鍚?method_lookup銆?*/
 static int ctor_lookup(const Sema *S, const char *cls_name, AstExpr **args,
                        int argc, MethodRef *out) {
     int ci = class_index(S, cls_name);
@@ -2516,7 +2484,7 @@ static int ctor_lookup(const Sema *S, const char *cls_name, AstExpr **args,
     return 0;
 }
 
-/* 记下一个直接父接口 */
+/* 璁颁笅涓€涓洿鎺ョ埗鎺ュ彛 */
 static int add_class_iface(Sema *S, int ci, int ii) {
     ClassInfo *info = &S->classes[ci];
     if (info->iface_count >= info->ifaces_cap) {
@@ -2530,7 +2498,7 @@ static int add_class_iface(Sema *S, int ci, int ii) {
     return 0;
 }
 
-/* from 能否沿 super / 父接口走到 target（环检测用） */
+/* from 鑳藉惁娌?super / 鐖舵帴鍙ｈ蛋鍒?target锛堢幆妫€娴嬬敤锛?*/
 static int type_reaches(const Sema *S, int from, int target, int depth) {
     if (from < 0 || depth > S->class_count + 2) return 0;
     if (from == target) return 1;
@@ -2543,14 +2511,14 @@ static int type_reaches(const Sema *S, int from, int target, int depth) {
 }
 
 static int check_class_table(Sema *S, AstProgram *program) {
-    /* 第一遍：解析父类与父接口 */
+    /* 绗竴閬嶏細瑙ｆ瀽鐖剁被涓庣埗鎺ュ彛 */
     for (int i = 0; i < program->class_count; i++) {
         AstClass *cl = &program->classes[i];
         S->classes[i].super = -1;
         if (cl->super_name) {
             int si = class_index(S, cl->super_name);
             if (si < 0) {
-                /* 允许继承 classpath 上的类（例如后续的 java/lang/Exception） */
+                /* 鍏佽缁ф壙 classpath 涓婄殑绫伙紙渚嬪鍚庣画鐨?java/lang/Exception锛?*/
                 if (!cp_has_class(S->classpath, cl->super_name)) {
                     char msg[192];
                     snprintf(msg, sizeof(msg), "unknown superclass '%s'", cl->super_name);
@@ -2571,8 +2539,7 @@ static int check_class_table(Sema *S, AstProgram *program) {
         for (int k = 0; k < cl->iface_count; k++) {
             int ii = class_index(S, cl->ifaces[k]);
             if (ii < 0) {
-                /* 允许实现 classpath 上的外部接口。当前 ClassInfo 层次表只保存本编译
-                   单元内的类型下标；外部接口的方法解析在调用点按 .class 完成。 */
+                /* 鍏佽瀹炵幇 classpath 涓婄殑澶栭儴鎺ュ彛銆傚綋鍓?ClassInfo 灞傛琛ㄥ彧淇濆瓨鏈紪璇?                   鍗曞厓鍐呯殑绫诲瀷涓嬫爣锛涘閮ㄦ帴鍙ｇ殑鏂规硶瑙ｆ瀽鍦ㄨ皟鐢ㄧ偣鎸?.class 瀹屾垚銆?*/
                 int external_iface = classpath_is_interface(S, cl->ifaces[k]);
                 if (external_iface < 0) {
                     char msg[192];
@@ -2596,7 +2563,7 @@ static int check_class_table(Sema *S, AstProgram *program) {
             }
         }
     }
-    /* 环检测：类继承链、接口扩展图、以及跨两者的环（C implements C） */
+    /* 鐜娴嬶細绫荤户鎵块摼銆佹帴鍙ｆ墿灞曞浘銆佷互鍙婅法涓よ€呯殑鐜紙C implements C锛?*/
     for (int i = 0; i < program->class_count; i++) {
         const ClassInfo *ci = &S->classes[i];
         int cyclic = 0;
@@ -2615,7 +2582,7 @@ static int check_class_table(Sema *S, AstProgram *program) {
     return 0;
 }
 
-/* ---------- 抽象方法与接口实现 ---------- */
+/* ---------- 鎶借薄鏂规硶涓庢帴鍙ｅ疄鐜?---------- */
 
 static const char *ty_display(AstTypeRef t) {
     switch (t.kind) {
@@ -2652,7 +2619,7 @@ static const char *ty_display(AstTypeRef t) {
         case AST_TY_LONG_ARRAY3: return "long[][][]";
         case AST_TY_FLOAT_ARRAY3: return "float[][][]";
         case AST_TY_DOUBLE_ARRAY3: return "double[][][]";
-        case AST_TY_REF_ARRAY: return t.cls ? t.cls : "Object[]"; /* 显示用组件名+[] 见下 */
+        case AST_TY_REF_ARRAY: return t.cls ? t.cls : "Object[]"; /* 鏄剧ず鐢ㄧ粍浠跺悕+[] 瑙佷笅 */
         case AST_TY_REF_ARRAY2: return t.cls ? t.cls : "Object[][]";
         case AST_TY_REF_ARRAY3: return t.cls ? t.cls : "Object[][][]";
         case AST_TY_OBJECT: return t.cls ? t.cls : "Object";
@@ -2660,7 +2627,7 @@ static const char *ty_display(AstTypeRef t) {
     }
 }
 
-/* 形如 m(int, String) 的签名文本，用于诊断 */
+/* 褰㈠ m(int, String) 鐨勭鍚嶆枃鏈紝鐢ㄤ簬璇婃柇 */
 static void method_sig_text(const AstMethod *m, char *buf, size_t cap) {
     size_t n = 0;
     int w = snprintf(buf, cap, "%s(", m->name ? m->name : "?");
@@ -2683,7 +2650,7 @@ static int method_same_signature(const AstMethod *a, const AstMethod *b) {
     return 1;
 }
 
-/* 覆写返回类型：相同，或引用类型协变（子返回可赋给父返回）；void 仅对 void。 */
+/* 瑕嗗啓杩斿洖绫诲瀷锛氱浉鍚岋紝鎴栧紩鐢ㄧ被鍨嬪崗鍙橈紙瀛愯繑鍥炲彲璧嬬粰鐖惰繑鍥烇級锛泇oid 浠呭 void銆?*/
 static int return_override_ok(const Sema *S, AstTypeRef parent, AstTypeRef child) {
     if (parent.kind == AST_TY_VOID && child.kind == AST_TY_VOID) return 1;
     if (parent.kind == AST_TY_VOID || child.kind == AST_TY_VOID) return 0;
@@ -2704,7 +2671,7 @@ static int check_one_override_return(Sema *S, const AstMethod *child,
     return -1;
 }
 
-/* 沿 from 的接口图查同签名祖先方法的返回类型。 */
+/* 娌?from 鐨勬帴鍙ｅ浘鏌ュ悓绛惧悕绁栧厛鏂规硶鐨勮繑鍥炵被鍨嬨€?*/
 static int check_iface_override_returns(Sema *S, const AstMethod *m, int from,
                                         int depth) {
     if (from < 0 || depth > 32) return 0;
@@ -2723,7 +2690,7 @@ static int check_iface_override_returns(Sema *S, const AstMethod *m, int from,
     return 0;
 }
 
-/* 对类/接口自身每个实例方法，沿超类与父接口检查覆写返回类型兼容性。 */
+/* 瀵圭被/鎺ュ彛鑷韩姣忎釜瀹炰緥鏂规硶锛屾部瓒呯被涓庣埗鎺ュ彛妫€鏌ヨ鍐欒繑鍥炵被鍨嬪吋瀹规€с€?*/
 static int check_override_returns(Sema *S, int ci) {
     const AstClass *cl = S->classes[ci].decl;
     for (int i = 0; i < cl->method_count; i++) {
@@ -2747,8 +2714,7 @@ static int check_override_returns(Sema *S, int ci) {
     return 0;
 }
 
-/* 在类继承链上找 req 的具体实现；抽象声明或 static 都不算实现
-   （JLS 8.4.8.1：抽象的覆写会「挡住」父类的实现）。 */
+/* 鍦ㄧ被缁ф壙閾句笂鎵?req 鐨勫叿浣撳疄鐜帮紱鎶借薄澹版槑鎴?static 閮戒笉绠楀疄鐜?   锛圝LS 8.4.8.1锛氭娊璞＄殑瑕嗗啓浼氥€屾尅浣忋€嶇埗绫荤殑瀹炵幇锛夈€?*/
 static int has_concrete_impl(const Sema *S, int ci, const AstMethod *req) {
     int guard = 0;
     for (int c = ci; c >= 0 && guard++ <= S->class_count; c = S->classes[c].super) {
@@ -2776,7 +2742,7 @@ static int check_one_abstract(Sema *S, int ci, const AstClass *decl,
     return -1;
 }
 
-/* 递归检查一个类型的所有（传递）父接口里的抽象方法 */
+/* 閫掑綊妫€鏌ヤ竴涓被鍨嬬殑鎵€鏈夛紙浼犻€掞級鐖舵帴鍙ｉ噷鐨勬娊璞℃柟娉?*/
 static int check_iface_impls(Sema *S, int ci, int from, int depth) {
     if (from < 0 || depth > 32) return 0;
     const ClassInfo *info = &S->classes[from];
@@ -2792,8 +2758,7 @@ static int check_iface_impls(Sema *S, int ci, int from, int depth) {
     return 0;
 }
 
-/* JLS 8.1.1.1：具体类必须实现所有抽象方法（含自己声明的）。
-   接口与 abstract 类把这件事留给子类，这里直接放过。 */
+/* JLS 8.1.1.1锛氬叿浣撶被蹇呴』瀹炵幇鎵€鏈夋娊璞℃柟娉曪紙鍚嚜宸卞０鏄庣殑锛夈€?   鎺ュ彛涓?abstract 绫绘妸杩欎欢浜嬬暀缁欏瓙绫伙紝杩欓噷鐩存帴鏀捐繃銆?*/
 static int check_abstract_impl(Sema *S, int ci) {
     const AstClass *cl = S->classes[ci].decl;
     if (cl->is_interface || cl->is_abstract) return 0;
@@ -2809,15 +2774,15 @@ static int check_abstract_impl(Sema *S, int ci) {
     return 0;
 }
 
-/* ---------- 默认方法冲突（JLS 9.4.1.3） ---------- */
+/* ---------- 榛樿鏂规硶鍐茬獊锛圝LS 9.4.1.3锛?---------- */
 
-/* 一个签名在某个接口里的声明 */
+/* 涓€涓鍚嶅湪鏌愪釜鎺ュ彛閲岀殑澹版槑 */
 typedef struct {
-    int iface;              /* 声明它的接口在类型表里的下标 */
+    int iface;              /* 澹版槑瀹冪殑鎺ュ彛鍦ㄧ被鍨嬭〃閲岀殑涓嬫爣 */
     const AstMethod *m;
 } DefaultDecl;
 
-/* ifaces[0..n) 里有没有「与 m 同签名」的方法；有就写入 out[(*count)++] */
+/* ifaces[0..n) 閲屾湁娌℃湁銆屼笌 m 鍚岀鍚嶃€嶇殑鏂规硶锛涙湁灏卞啓鍏?out[(*count)++] */
 static void collect_sig_decls(const Sema *S, const int *ifaces, int ifn,
                               const AstMethod *m, DefaultDecl *out, int *count,
                               int cap) {
@@ -2826,7 +2791,7 @@ static void collect_sig_decls(const Sema *S, const int *ifaces, int ifn,
         for (int k = 0; k < iface->method_count; k++) {
             const AstMethod *cand = &iface->methods[k];
             if (!method_same_signature(cand, m)) continue;
-            if (cand->is_static) continue;      /* static 不参与继承 */
+            if (cand->is_static) continue;      /* static 涓嶅弬涓庣户鎵?*/
             out[*count].iface = ifaces[i];
             out[*count].m = cand;
             (*count)++;
@@ -2835,13 +2800,11 @@ static void collect_sig_decls(const Sema *S, const int *ifaces, int ifn,
     }
 }
 
-/* JLS 9.4.1.3：一个类型从两个**无关**的父接口继承了同签名的默认方法时，
-   必须在自身里覆写一个；否则 javac 报 types A and B are incompatible。
-   相关的接口（子接口覆写了父接口的）不算冲突——子接口的声明胜出。 */
+/* JLS 9.4.1.3锛氫竴涓被鍨嬩粠涓や釜**鏃犲叧**鐨勭埗鎺ュ彛缁ф壙浜嗗悓绛惧悕鐨勯粯璁ゆ柟娉曟椂锛?   蹇呴』鍦ㄨ嚜韬噷瑕嗗啓涓€涓紱鍚﹀垯 javac 鎶?types A and B are incompatible銆?   鐩稿叧鐨勬帴鍙ｏ紙瀛愭帴鍙ｈ鍐欎簡鐖舵帴鍙ｇ殑锛変笉绠楀啿绐佲€斺€斿瓙鎺ュ彛鐨勫０鏄庤儨鍑恒€?*/
 static int check_default_conflicts(Sema *S, int ci) {
     const AstClass *cl = S->classes[ci].decl;
 
-    /* 收集 ci 的所有（传递）父接口 */
+    /* 鏀堕泦 ci 鐨勬墍鏈夛紙浼犻€掞級鐖舵帴鍙?*/
     int ifaces_buf[64];
     int *ifaces = ifaces_buf;
     int ifn = 0;
@@ -2860,13 +2823,13 @@ static int check_default_conflicts(Sema *S, int ci) {
     }
 
     int rc = 0;
-    /* 同一个签名只判定一次：从「默认方法」入手遍历 */
+    /* 鍚屼竴涓鍚嶅彧鍒ゅ畾涓€娆★細浠庛€岄粯璁ゆ柟娉曘€嶅叆鎵嬮亶鍘?*/
     for (int i = 0; i < ifn && rc == 0; i++) {
         const AstClass *iface = S->classes[ifaces[i]].decl;
         for (int k = 0; k < iface->method_count && rc == 0; k++) {
             const AstMethod *m = &iface->methods[k];
             if (!m->name || m->is_ctor || m->is_static || m->is_abstract) continue;
-            /* 已经处理过这个签名？看 i 之前的接口里有没有同样的默认方法 */
+            /* 宸茬粡澶勭悊杩囪繖涓鍚嶏紵鐪?i 涔嬪墠鐨勬帴鍙ｉ噷鏈夋病鏈夊悓鏍风殑榛樿鏂规硶 */
             int seen = 0;
             for (int p = 0; p < i && !seen; p++) {
                 const AstClass *prev = S->classes[ifaces[p]].decl;
@@ -2881,7 +2844,7 @@ static int check_default_conflicts(Sema *S, int ci) {
             }
             if (seen) continue;
 
-            /* 本类型（或它的父类链）自己声明了就覆盖了接口的默认方法 */
+            /* 鏈被鍨嬶紙鎴栧畠鐨勭埗绫婚摼锛夎嚜宸卞０鏄庝簡灏辫鐩栦簡鎺ュ彛鐨勯粯璁ゆ柟娉?*/
             int own = 0;
             int guard = 0;
             for (int c = ci; c >= 0 && guard++ <= S->class_count && !own;
@@ -2898,7 +2861,7 @@ static int check_default_conflicts(Sema *S, int ci) {
             collect_sig_decls(S, ifaces, ifn, m, decls, &dn, 64);
             if (dn < 2) continue;
 
-            /* 只留极大元：被更具体的子接口覆写掉的声明不算 */
+            /* 鍙暀鏋佸ぇ鍏冿細琚洿鍏蜂綋鐨勫瓙鎺ュ彛瑕嗗啓鎺夌殑澹版槑涓嶇畻 */
             int first = -1, second = -1;
             for (int a = 0; a < dn; a++) {
                 if (decls[a].m->is_abstract) continue;
@@ -2935,7 +2898,7 @@ static int check_default_conflicts(Sema *S, int ci) {
     return rc;
 }
 
-/* 接口与抽象类不能实例化（JLS 15.9.1） */
+/* 鎺ュ彛涓庢娊璞＄被涓嶈兘瀹炰緥鍖栵紙JLS 15.9.1锛?*/
 static int check_instantiable(Sema *S, const char *cls, int line, int col) {    int ci = class_index(S, cls);
     if (ci < 0) return 0;
     if (S->classes[ci].decl->is_interface || S->classes[ci].decl->is_abstract) {
@@ -2972,7 +2935,7 @@ static int check_field_table(Sema *S, AstClass *cl) {
             }
         }
     }
-    /* 同名同参数的方法（含构造器重载）不能重复定义 */
+    /* 鍚屽悕鍚屽弬鏁扮殑鏂规硶锛堝惈鏋勯€犲櫒閲嶈浇锛変笉鑳介噸澶嶅畾涔?*/
     for (int i = 0; i < cl->method_count; i++) {
         for (int j = 0; j < i; j++) {
             const AstMethod *a = &cl->methods[i];
@@ -2998,7 +2961,7 @@ static int check_field_table(Sema *S, AstClass *cl) {
     return 0;
 }
 
-/* ---------- 构造器链 ---------- */
+/* ---------- 鏋勯€犲櫒閾?---------- */
 
 static int has_ctor(const AstClass *cl) {
     for (int i = 0; i < cl->method_count; i++) {
@@ -3007,8 +2970,7 @@ static int has_ctor(const AstClass *cl) {
     return 0;
 }
 
-/* JLS 8.8.9：类没有声明任何构造器时，隐式补一个无参构造器，
-   访问级别与类相同，体内只有隐式 super()。 */
+/* JLS 8.8.9锛氱被娌℃湁澹版槑浠讳綍鏋勯€犲櫒鏃讹紝闅愬紡琛ヤ竴涓棤鍙傛瀯閫犲櫒锛?   璁块棶绾у埆涓庣被鐩稿悓锛屼綋鍐呭彧鏈夐殣寮?super()銆?*/
 static int synthesize_default_ctor(Sema *S, AstClass *cl) {
     AstMethod *methods = realloc(cl->methods,
                                  (size_t)(cl->method_count + 1) * sizeof(*methods));
@@ -3049,7 +3011,7 @@ static int block_insert_front(Sema *S, AstBlock *b, const AstStmt *s,
     return 0;
 }
 
-/* ---------- 局部类对 effectively-final 局部变量的捕获 ---------- */
+/* ---------- 灞€閮ㄧ被瀵?effectively-final 灞€閮ㄥ彉閲忕殑鎹曡幏 ---------- */
 
 typedef struct {
     char *name;
@@ -3074,7 +3036,7 @@ static void cap_add_name(char ***names, int *count, const char *name) {
 static void cap_add_cand(CaptureCand **c, int *n, const char *name,
                          AstTypeRef type) {
     if (!name) return;
-    /* 追加而不是去重：内层同名声明遮蔽外层，恢复作用域时按 count 回退。 */
+    /* 杩藉姞鑰屼笉鏄幓閲嶏細鍐呭眰鍚屽悕澹版槑閬斀澶栧眰锛屾仮澶嶄綔鐢ㄥ煙鏃舵寜 count 鍥為€€銆?*/
     CaptureCand *tmp = realloc(*c, (size_t)(*n + 1) * sizeof(*tmp));
     if (!tmp) return;
     *c = tmp;
@@ -3088,14 +3050,13 @@ static void cap_truncate(CaptureCand *c, int *n, int save) {
     *n = save;
 }
 
-/* 按词法顺序收集局部类声明点之前、仍在作用域内的局部变量与形参。
-   返回 1 表示找到了目标局部类声明（此时保留沿途候选）。 */
+/* 鎸夎瘝娉曢『搴忔敹闆嗗眬閮ㄧ被澹版槑鐐逛箣鍓嶃€佷粛鍦ㄤ綔鐢ㄥ煙鍐呯殑灞€閮ㄥ彉閲忎笌褰㈠弬銆?   杩斿洖 1 琛ㄧず鎵惧埌浜嗙洰鏍囧眬閮ㄧ被澹版槑锛堟鏃朵繚鐣欐部閫斿€欓€夛級銆?*/
 static int collect_scope_block(const AstBlock *b, const char *simple_name,
                                int target_line, CaptureCand **c, int *n);
 static int collect_scope_stmt(const AstStmt *s, const char *simple_name,
                               int target_line, CaptureCand **c, int *n);
 
-/* 子块有独立作用域：未命中目标时回退其局部声明。 */
+/* 瀛愬潡鏈夌嫭绔嬩綔鐢ㄥ煙锛氭湭鍛戒腑鐩爣鏃跺洖閫€鍏跺眬閮ㄥ０鏄庛€?*/
 static int collect_scope_child(const AstBlock *b, const char *simple_name,
                                int target_line, CaptureCand **c, int *n) {
     int save = *n;
@@ -3354,10 +3315,139 @@ static void scan_cap_block(const AstBlock *b, CaptureCand *c, int cn,
         scan_cap_stmt(&b->items[i], c, cn, used, un, depth+1);
 }
 
-/* 为局部类收集外层方法/参数候选、识别其自由变量并合成捕获字段，
-   同时给每个构造器前置捕获参数并在 super/this 调用后写回字段。 */
+/* ---------- 鍖垮悕绫伙細瀹氫綅鍒涘缓琛ㄨ揪寮忔墍鍦ㄦ柟娉曘€佹敹闆嗗彲瑙佸眬閮ㄥ彉閲?---------- */
+
+static char *build_ast_descriptor(Sema *S, const AstMethod *m);
+
+static int expr_has_anon_name(const AstExpr *e, const char *anon_name) {
+    if (!e || !anon_name) return 0;
+    switch (e->kind) {
+        case AST_EX_NEW_OBJECT:
+            if (e->u.new_object.is_anonymous && e->u.new_object.anon_name &&
+                strcmp(e->u.new_object.anon_name, anon_name) == 0)
+                return 1;
+            for (int i = 0; i < e->u.new_object.arg_count; i++)
+                if (expr_has_anon_name(e->u.new_object.args[i], anon_name))
+                    return 1;
+            return expr_has_anon_name(e->u.new_object.qualifier, anon_name);
+        case AST_EX_BIN:
+            return expr_has_anon_name(e->u.bin.lhs, anon_name) ||
+                   expr_has_anon_name(e->u.bin.rhs, anon_name);
+        case AST_EX_CMP:
+            return expr_has_anon_name(e->u.cmp.lhs, anon_name) ||
+                   expr_has_anon_name(e->u.cmp.rhs, anon_name);
+        case AST_EX_LOGIC:
+            return expr_has_anon_name(e->u.logic.lhs, anon_name) ||
+                   expr_has_anon_name(e->u.logic.rhs, anon_name);
+        case AST_EX_COND:
+            return expr_has_anon_name(e->u.cond.cond, anon_name) ||
+                   expr_has_anon_name(e->u.cond.then_expr, anon_name) ||
+                   expr_has_anon_name(e->u.cond.else_expr, anon_name);
+        case AST_EX_INCDEC:
+        case AST_EX_NEG:
+        case AST_EX_BITNOT:
+        case AST_EX_NOT:
+        case AST_EX_ARRAY_LENGTH:
+            return expr_has_anon_name(e->u.operand, anon_name);
+        case AST_EX_CALL:
+            if (expr_has_anon_name(e->u.call.receiver, anon_name)) return 1;
+            for (int i = 0; i < e->u.call.arg_count; i++)
+                if (expr_has_anon_name(e->u.call.args[i], anon_name)) return 1;
+            return 0;
+        case AST_EX_FIELD:
+            return expr_has_anon_name(e->u.field.object, anon_name);
+        case AST_EX_NEW_ARRAY:
+            return expr_has_anon_name(e->u.new_array.size, anon_name) ||
+                   expr_has_anon_name(e->u.new_array.size2, anon_name) ||
+                   expr_has_anon_name(e->u.new_array.size3, anon_name) ||
+                   expr_has_anon_name(e->u.new_array.init, anon_name);
+        case AST_EX_ARRAY_LOAD:
+            return expr_has_anon_name(e->u.at.array, anon_name) ||
+                   expr_has_anon_name(e->u.at.index, anon_name);
+        case AST_EX_INSTANCEOF:
+        case AST_EX_CAST:
+            return expr_has_anon_name(e->u.typeop.operand, anon_name);
+        case AST_EX_ASSIGN:
+            return expr_has_anon_name(e->u.assign.lhs, anon_name) ||
+                   expr_has_anon_name(e->u.assign.rhs, anon_name);
+        case AST_EX_ARRAY_INIT:
+            for (int i = 0; i < e->u.array_init.count; i++)
+                if (expr_has_anon_name(e->u.array_init.items[i], anon_name))
+                    return 1;
+            return 0;
+        default:
+            return 0;
+    }
+}
+
+static int block_has_anon_name(const AstBlock *b, const char *anon_name);
+
+static int stmt_has_anon_name(const AstStmt *s, const char *anon_name) {
+    if (!s) return 0;
+    if (expr_has_anon_name(s->expr, anon_name) ||
+        expr_has_anon_name(s->index, anon_name) ||
+        expr_has_anon_name(s->index2, anon_name) ||
+        expr_has_anon_name(s->index3, anon_name) ||
+        expr_has_anon_name(s->object, anon_name) ||
+        expr_has_anon_name(s->for_cond, anon_name))
+        return 1;
+    for (int i = 0; i < s->arg_count; i++)
+        if (expr_has_anon_name(s->args[i], anon_name)) return 1;
+    if (block_has_anon_name(&s->then_block, anon_name) ||
+        block_has_anon_name(&s->else_block, anon_name) ||
+        block_has_anon_name(&s->for_body, anon_name) ||
+        block_has_anon_name(&s->try_block, anon_name) ||
+        block_has_anon_name(&s->finally_block, anon_name))
+        return 1;
+    if (s->for_init && stmt_has_anon_name(s->for_init, anon_name)) return 1;
+    if (s->for_update && stmt_has_anon_name(s->for_update, anon_name)) return 1;
+    if (s->labeled_stmt && stmt_has_anon_name(s->labeled_stmt, anon_name)) return 1;
+    for (int i = 0; i < s->case_count; i++)
+        if (block_has_anon_name(&s->cases[i].body, anon_name)) return 1;
+    for (int i = 0; i < s->catch_count; i++)
+        if (block_has_anon_name(&s->catches[i].body, anon_name)) return 1;
+    return 0;
+}
+
+static int block_has_anon_name(const AstBlock *b, const char *anon_name) {
+    if (!b) return 0;
+    for (int i = 0; i < b->count; i++)
+        if (stmt_has_anon_name(&b->items[i], anon_name)) return 1;
+    return 0;
+}
+
+static void collect_anon_locals_block(const AstBlock *b, int max_line,
+                                      CaptureCand **c, int *cn);
+
+static void collect_anon_locals_stmt(const AstStmt *s, int max_line,
+                                     CaptureCand **c, int *cn) {
+    if (!s) return;
+    if (s->kind == AST_ST_DECL && s->name && s->line <= max_line)
+        cap_add_cand(c, cn, s->name, s->type);
+    if (s->for_init) collect_anon_locals_stmt(s->for_init, max_line, c, cn);
+    if (s->labeled_stmt) collect_anon_locals_stmt(s->labeled_stmt, max_line, c, cn);
+    collect_anon_locals_block(&s->then_block, max_line, c, cn);
+    collect_anon_locals_block(&s->else_block, max_line, c, cn);
+    collect_anon_locals_block(&s->for_body, max_line, c, cn);
+    collect_anon_locals_block(&s->try_block, max_line, c, cn);
+    collect_anon_locals_block(&s->finally_block, max_line, c, cn);
+    for (int i = 0; i < s->case_count; i++)
+        collect_anon_locals_block(&s->cases[i].body, max_line, c, cn);
+    for (int i = 0; i < s->catch_count; i++)
+        collect_anon_locals_block(&s->catches[i].body, max_line, c, cn);
+}
+
+static void collect_anon_locals_block(const AstBlock *b, int max_line,
+                                      CaptureCand **c, int *cn) {
+    if (!b) return;
+    for (int i = 0; i < b->count; i++)
+        collect_anon_locals_stmt(&b->items[i], max_line, c, cn);
+}
+
+/* 涓哄眬閮ㄧ被鏀堕泦澶栧眰鏂规硶/鍙傛暟鍊欓€夈€佽瘑鍒叾鑷敱鍙橀噺骞跺悎鎴愭崟鑾峰瓧娈碉紝
+   鍚屾椂缁欐瘡涓瀯閫犲櫒鍓嶇疆鎹曡幏鍙傛暟骞跺湪 super/this 璋冪敤鍚庡啓鍥炲瓧娈点€?*/
 static int setup_capture_class(Sema *S, AstClass *cl) {
-    if (!cl || !cl->is_local || !cl->outer_name) return 0;
+    if (!cl || (!cl->is_local && !cl->is_anonymous) || !cl->outer_name) return 0;
     const AstClass *outer = NULL;
     for (int i = 0; i < S->class_count; i++) {
         if (S->classes[i].decl && S->classes[i].decl->name &&
@@ -3368,7 +3458,7 @@ static int setup_capture_class(Sema *S, AstClass *cl) {
     }
     if (!outer) return 0;
 
-    /* 只收集局部类声明所在的那个外层方法的形参及声明点前仍在作用域的局部变量。 */
+    /* 鍙敹闆嗗眬閮ㄧ被澹版槑鎵€鍦ㄧ殑閭ｄ釜澶栧眰鏂规硶鐨勫舰鍙傚強澹版槑鐐瑰墠浠嶅湪浣滅敤鍩熺殑灞€閮ㄥ彉閲忋€?*/
     const char *simple = cl->name ? strrchr(cl->name, '$') : NULL;
     char simple_buf[256];
     simple = simple ? simple + 1 : cl->name;
@@ -3389,20 +3479,41 @@ static int setup_capture_class(Sema *S, AstClass *cl) {
     CaptureCand *cands = NULL;
     int cn = 0;
     int found_scope = 0;
-    for (int mi = 0; mi < outer->method_count && !found_scope; mi++) {
-        AstMethod *m = &outer->methods[mi];
-        int save = cn;
-        for (int k = 0; k < m->param_count; k++)
-            cap_add_cand(&cands, &cn, m->params[k].name, m->params[k].type);
-        if (simple && collect_scope_block(&m->body, simple, cl->line,
-                                          &cands, &cn)) {
+    if (cl->is_anonymous) {
+        const char *marker = cl->name ? strrchr(cl->name, '$') : NULL;
+        for (int mi = 0; marker && mi < outer->method_count; mi++) {
+            AstMethod *m = &outer->methods[mi];
+            if (!block_has_anon_name(&m->body, marker)) continue;
             found_scope = 1;
+            if (!cl->enclosing_method) {
+                cl->enclosing_method = dup_text(m->is_ctor ? "<init>" : m->name);
+                cl->enclosing_desc = build_ast_descriptor(S, m);
+            }
+            for (int k = 0; k < m->param_count; k++)
+                cap_add_cand(&cands, &cn, m->params[k].name, m->params[k].type);
+            collect_anon_locals_block(&m->body, cl->line, &cands, &cn);
             break;
         }
-        cap_truncate(cands, &cn, save);
+    } else {
+        for (int mi = 0; mi < outer->method_count && !found_scope; mi++) {
+            AstMethod *m = &outer->methods[mi];
+            int save = cn;
+            for (int k = 0; k < m->param_count; k++)
+                cap_add_cand(&cands, &cn, m->params[k].name, m->params[k].type);
+            if (simple && collect_scope_block(&m->body, simple, cl->line,
+                                              &cands, &cn)) {
+                found_scope = 1;
+                if (!cl->enclosing_method) {
+                    cl->enclosing_method = dup_text(m->is_ctor ? "<init>" : m->name);
+                    cl->enclosing_desc = build_ast_descriptor(S, m);
+                }
+                break;
+            }
+            cap_truncate(cands, &cn, save);
+        }
     }
     if (!found_scope) {
-        /* 退化路径：无法定位声明点时退回只扫描方法形参，避免误跨方法捕获。 */
+        /* 閫€鍖栬矾寰勶細鏃犳硶瀹氫綅澹版槑鐐规椂閫€鍥炲彧鎵弿鏂规硶褰㈠弬锛岄伩鍏嶈璺ㄦ柟娉曟崟鑾枫€?*/
         for (int mi = 0; mi < outer->method_count; mi++) {
             AstMethod *m = &outer->methods[mi];
             for (int k = 0; k < m->param_count; k++)
@@ -3428,7 +3539,7 @@ static int setup_capture_class(Sema *S, AstClass *cl) {
         for (int k = cn - 1; k >= 0; k--) {
             if (strcmp(cands[k].name, nm) == 0) { ty = cands[k].type; break; }
         }
-        /* 合成捕获字段 */
+        /* 鍚堟垚鎹曡幏瀛楁 */
         AstField *nf = realloc(cl->fields, (size_t)(cl->field_count + 1) * sizeof(*nf));
         if (!nf) { fail_at(S, cl->line, cl->col, "out of memory"); return -1; }
         cl->fields = nf;
@@ -3446,7 +3557,7 @@ static int setup_capture_class(Sema *S, AstClass *cl) {
         cl->capture_names[cl->capture_count++] = dup_text(nm);
     }
 
-    /* 构造器前置捕获参数，并写回捕获字段 */
+    /* 鏋勯€犲櫒鍓嶇疆鎹曡幏鍙傛暟锛屽苟鍐欏洖鎹曡幏瀛楁 */
     for (int ci = 0; ci < cl->capture_count; ci++) {
         const char *nm = cl->capture_names[ci];
         char pname[160];
@@ -3511,12 +3622,11 @@ static int setup_capture_class(Sema *S, AstClass *cl) {
     return 0;
 }
 
-/* 非 static 成员内部类：合成 this$0 字段，并给每个构造器前置外层实例参数，
-   在构造器调用 super/this 之后写入 this$0。调用点参数由 AST_EX_NEW_OBJECT
-   解析时自动前置。 */
+/* 闈?static 鎴愬憳鍐呴儴绫伙細鍚堟垚 this$0 瀛楁锛屽苟缁欐瘡涓瀯閫犲櫒鍓嶇疆澶栧眰瀹炰緥鍙傛暟锛?   鍦ㄦ瀯閫犲櫒璋冪敤 super/this 涔嬪悗鍐欏叆 this$0銆傝皟鐢ㄧ偣鍙傛暟鐢?AST_EX_NEW_OBJECT
+   瑙ｆ瀽鏃惰嚜鍔ㄥ墠缃€?*/
 static int setup_inner_class(Sema *S, AstClass *cl) {
     if (!cl || !cl->outer_name || cl->is_local || cl->is_anonymous ||
-        cl->is_static_nested)
+        cl->is_static_nested || cl->is_interface)
         return 0;
     int has = 0;
     for (int i = 0; i < cl->field_count; i++) {
@@ -3565,7 +3675,7 @@ static int setup_inner_class(Sema *S, AstClass *cl) {
             fail_at(S, m->line, m->col, "out of memory");
             return -1;
         }
-        /* 插入 this.this$0 = this$0; 位于显式/隐式 super 调用之后 */
+        /* 鎻掑叆 this.this$0 = this$0; 浣嶄簬鏄惧紡/闅愬紡 super 璋冪敤涔嬪悗 */
         AstStmt st;
         memset(&st, 0, sizeof(st));
         st.kind = AST_ST_FIELD_STORE;
@@ -3605,10 +3715,91 @@ static int setup_inner_class(Sema *S, AstClass *cl) {
     return 0;
 }
 
-/* 把每个构造器规范化：首句必须是显式构造器调用，否则补一个隐式 super()
-   （JLS 8.8.7）。这一步在 resolve 之前完成，之后构造器链就是普通语句。 */
+/* 鍖垮悕绫诲湪瀹炰緥涓婁笅鏂囷紙闈?static 鏂规硶/瀹炰緥瀛楁鍒濆鍖栧紡锛夊垱寤烘椂锛屼笌澶栧眰瀹炰緥寤虹珛
+   璇嶆硶鍏崇郴锛氬悎鎴?this$0 瀛楁涓庢瀯閫犲櫒棣栧弬锛岃皟鐢ㄧ偣鐢?new 瑙ｆ瀽鑷姩鍓嶇疆 this銆?*/
+static int setup_anonymous_outer(Sema *S, AstClass *cl) {
+    if (!cl || !cl->is_anonymous || !cl->outer_name || cl->has_outer_this) return 0;
+    const char *marker = cl->name ? strrchr(cl->name, '$') : NULL;
+    if (!marker) return 0;
+    int oi = class_index(S, cl->outer_name);
+    if (oi < 0) return 0;
+    const AstClass *outer = S->classes[oi].decl;
+    if (!outer) return 0;
+    int instance_ctx = 0;
+    for (int i = 0; i < outer->field_count && !instance_ctx; i++) {
+        if (!outer->fields[i].is_static &&
+            expr_has_anon_name(outer->fields[i].init, marker))
+            instance_ctx = 1;
+    }
+    for (int i = 0; i < outer->method_count && !instance_ctx; i++) {
+        const AstMethod *m = &outer->methods[i];
+        if (m->is_static) continue;
+        if (block_has_anon_name(&m->body, marker)) instance_ctx = 1;
+    }
+    if (!instance_ctx) return 0;
+    cl->has_outer_this = 1;
+    int has = 0;
+    for (int i = 0; i < cl->field_count; i++)
+        if (cl->fields[i].name && strcmp(cl->fields[i].name, "this$0") == 0) has = 1;
+    if (!has) {
+        AstField *nf = realloc(cl->fields, (size_t)(cl->field_count + 1) * sizeof(*nf));
+        if (!nf) { fail_at(S, cl->line, cl->col, "out of memory"); return -1; }
+        cl->fields = nf;
+        AstField *f = &cl->fields[cl->field_count++];
+        memset(f, 0, sizeof(*f));
+        f->name = dup_text("this$0");
+        f->type = ast_ty_object(cl->outer_name);
+        f->access = AST_ACCESS_PRIVATE;
+        f->line = cl->line;
+        f->col = cl->col;
+        if (!f->name) { fail_at(S, cl->line, cl->col, "out of memory"); return -1; }
+    }
+    for (int i = 0; i < cl->method_count; i++) {
+        AstMethod *m = &cl->methods[i];
+        if (!m->is_ctor) continue;
+        AstParam *np = realloc(m->params, (size_t)(m->param_count + 1) * sizeof(*np));
+        if (!np) { fail_at(S, m->line, m->col, "out of memory"); return -1; }
+        m->params = np;
+        if (m->param_count > 0)
+            memmove(&m->params[1], &m->params[0], (size_t)m->param_count * sizeof(*np));
+        memset(&m->params[0], 0, sizeof(*np));
+        m->params[0].name = dup_text("this$0");
+        m->params[0].type = ast_ty_object(cl->outer_name);
+        m->param_count++;
+        if (!m->params[0].name) { fail_at(S, m->line, m->col, "out of memory"); return -1; }
+        AstStmt st;
+        memset(&st, 0, sizeof(st));
+        st.kind = AST_ST_FIELD_STORE;
+        st.line = m->line;
+        st.col = m->col;
+        st.name = dup_text("this$0");
+        st.expr = ast_alloc_expr();
+        st.object = ast_alloc_expr();
+        if (!st.name || !st.expr || !st.object) { fail_at(S, m->line, m->col, "out of memory"); return -1; }
+        st.object->kind = AST_EX_NAME;
+        st.object->line = m->line;
+        st.object->col = m->col;
+        st.object->u.name.name = dup_text("this");
+        st.expr->kind = AST_EX_NAME;
+        st.expr->line = m->line;
+        st.expr->col = m->col;
+        st.expr->u.name.name = dup_text("this$0");
+        int at = (m->body.count > 0 && m->body.items[0].kind == AST_ST_CTOR_CALL) ? 1 : 0;
+        AstStmt *items = realloc(m->body.items, (size_t)(m->body.count + 1) * sizeof(*items));
+        if (!items) { fail_at(S, m->line, m->col, "out of memory"); return -1; }
+        m->body.items = items;
+        if (m->body.count > at)
+            memmove(&items[at + 1], &items[at], (size_t)(m->body.count - at) * sizeof(*items));
+        items[at] = st;
+        m->body.count++;
+    }
+    return 0;
+}
+
+/* 鎶婃瘡涓瀯閫犲櫒瑙勮寖鍖栵細棣栧彞蹇呴』鏄樉寮忔瀯閫犲櫒璋冪敤锛屽惁鍒欒ˉ涓€涓殣寮?super()
+   锛圝LS 8.8.7锛夈€傝繖涓€姝ュ湪 resolve 涔嬪墠瀹屾垚锛屼箣鍚庢瀯閫犲櫒閾惧氨鏄櫘閫氳鍙ャ€?*/
 static int normalize_ctors(Sema *S, AstClass *cl) {
-    /* 接口没有构造器（JLS 9.1.5），不要补 <init> */
+    /* 鎺ュ彛娌℃湁鏋勯€犲櫒锛圝LS 9.1.5锛夛紝涓嶈琛?<init> */
     if (cl->is_interface) return 0;
     if (!has_ctor(cl) && synthesize_default_ctor(S, cl) != 0) return -1;
     for (int i = 0; i < cl->method_count; i++) {
@@ -3633,13 +3824,13 @@ static int normalize_ctors(Sema *S, AstClass *cl) {
     return 0;
 }
 
-/* JLS 7.6：一个编译单元最多一个 public 顶层类。javac 的完整规则还要求文件名与
-   之相同；本工程的用例文件名是 snake_case，因此只检查数量。 */
+/* JLS 7.6锛氫竴涓紪璇戝崟鍏冩渶澶氫竴涓?public 椤跺眰绫汇€俲avac 鐨勫畬鏁磋鍒欒繕瑕佹眰鏂囦欢鍚嶄笌
+   涔嬬浉鍚岋紱鏈伐绋嬬殑鐢ㄤ緥鏂囦欢鍚嶆槸 snake_case锛屽洜姝ゅ彧妫€鏌ユ暟閲忋€?*/
 static int check_unit_visibility(Sema *S, const AstProgram *p) {
     for (int i = 0; i < p->class_count; i++) {
         const AstClass *cl = &p->classes[i];
         if (!cl->is_public) continue;
-        /* 模块批编译把多个源文件合并到同一张类型表，按声明的源文件分组检查 */
+        /* 妯″潡鎵圭紪璇戞妸澶氫釜婧愭枃浠跺悎骞跺埌鍚屼竴寮犵被鍨嬭〃锛屾寜澹版槑鐨勬簮鏂囦欢鍒嗙粍妫€鏌?*/
         for (int k = 0; k < i; k++) {
             const AstClass *seen = &p->classes[k];
             if (!seen->is_public) continue;
@@ -3657,7 +3848,7 @@ static int check_unit_visibility(Sema *S, const AstProgram *p) {
     return 0;
 }
 
-/* ---------- 描述符 ---------- */
+/* ---------- 鎻忚堪绗?---------- */
 
 static char *build_ast_descriptor(Sema *S, const AstMethod *m) {
     char buf[128];
@@ -3714,8 +3905,7 @@ static int desc_arg_count(const char *d) {
     return n;
 }
 
-/* 解析一个字段描述符（可能是返回类型，也可能是参数表中的一项），
-   把 *pp 推进到该描述符之后。引用类型名会 intern 进 S 的临时池。 */
+/* 瑙ｆ瀽涓€涓瓧娈垫弿杩扮锛堝彲鑳芥槸杩斿洖绫诲瀷锛屼篃鍙兘鏄弬鏁拌〃涓殑涓€椤癸級锛?   鎶?*pp 鎺ㄨ繘鍒拌鎻忚堪绗︿箣鍚庛€傚紩鐢ㄧ被鍨嬪悕浼?intern 杩?S 鐨勪复鏃舵睜銆?*/
 static AstTypeRef ty_from_desc_at(Sema *S, const char **pp) {
     const char *p = pp ? *pp : NULL;
     if (!p || !*p) return ast_ty_builtin(AST_TY_VOID);
@@ -3773,13 +3963,13 @@ static AstTypeRef ty_from_desc_at(Sema *S, const char **pp) {
     }
 }
 
-/* 解析字段描述符（如 I、Ljava/lang/String;、[I）。 */
+/* 瑙ｆ瀽瀛楁鎻忚堪绗︼紙濡?I銆丩java/lang/String;銆乕I锛夈€?*/
 static AstTypeRef ty_from_field_desc(Sema *S, const char *desc) {
     const char *p = desc;
     return ty_from_desc_at(S, &p);
 }
 
-/* ---------- 外部类（classpath / Bootstrap）的成员查找 ---------- */
+/* ---------- 澶栭儴绫伙紙classpath / Bootstrap锛夌殑鎴愬憳鏌ユ壘 ---------- */
 
 static AstAccess ast_access_from_flags(uint16_t flags) {
     if (flags & ACC_PUBLIC) return AST_ACCESS_PUBLIC;
@@ -3788,7 +3978,7 @@ static AstAccess ast_access_from_flags(uint16_t flags) {
     return AST_ACCESS_PACKAGE;
 }
 
-/* 常量池下标指向 CONSTANT_Class 时取其二进制名（用于 super_class / interfaces）。 */
+/* 甯搁噺姹犱笅鏍囨寚鍚?CONSTANT_Class 鏃跺彇鍏朵簩杩涘埗鍚嶏紙鐢ㄤ簬 super_class / interfaces锛夈€?*/
 static const char *cf_cp_class_name_at(const ClassFile *cf, uint16_t index) {
     if (!cf || index == 0 || index >= cf->cp_count) return NULL;
     const CpEntry *e = &cf->cp[index];
@@ -3796,8 +3986,8 @@ static const char *cf_cp_class_name_at(const ClassFile *cf, uint16_t index) {
     return cf_utf8(cf, e->u.class_ref.name_index);
 }
 
-/* 把方法描述符 + 访问标志转换成接近 AstMethod 的临时结构，供参数适用性与
-   实参检查复用（params 数组由调用方 free）。 */
+/* 鎶婃柟娉曟弿杩扮 + 璁块棶鏍囧織杞崲鎴愭帴杩?AstMethod 鐨勪复鏃剁粨鏋勶紝渚涘弬鏁伴€傜敤鎬т笌
+   瀹炲弬妫€鏌ュ鐢紙params 鏁扮粍鐢辫皟鐢ㄦ柟 free锛夈€?*/
 static int external_desc_to_ast_method(Sema *S, const char *desc, uint16_t flags,
                                        AstMethod *out) {
     if (!S || !desc || desc[0] != '(' || !out) return -1;
@@ -3837,23 +4027,22 @@ static int external_desc_to_ast_method(Sema *S, const char *desc, uint16_t flags
 }
 
 typedef struct {
-    char *desc;              /* malloc：命中方法的描述符 */
-    char *signature;         /* malloc：泛型 Signature，可能为 NULL */
-    char *decl_owner;        /* malloc：真正声明该方法的类二进制名 */
-    uint16_t flags;          /* 原始方法访问标志 */
+    char *desc;              /* malloc锛氬懡涓柟娉曠殑鎻忚堪绗?*/
+    char *signature;         /* malloc锛氭硾鍨?Signature锛屽彲鑳戒负 NULL */
+    char *decl_owner;        /* malloc锛氱湡姝ｅ０鏄庤鏂规硶鐨勭被浜岃繘鍒跺悕 */
+    uint16_t flags;          /* 鍘熷鏂规硶璁块棶鏍囧織 */
     int access;              /* AstAccess */
     int is_static;
     int is_varargs;
-    int is_interface_owner;  /* 命中方法的声明类是接口 */
-    int receiver_is_interface; /* 调用接收者的静态类型本身是接口 */
-    uint16_t owner_flags;    /* 声明类自身的 ACC_INTERFACE / ACC_ABSTRACT 等 */
-    char **throws_names;     /* 外部方法的 Exceptions 属性（二进制名） */
+    int is_interface_owner;  /* 鍛戒腑鏂规硶鐨勫０鏄庣被鏄帴鍙?*/
+    int receiver_is_interface; /* 璋冪敤鎺ユ敹鑰呯殑闈欐€佺被鍨嬫湰韬槸鎺ュ彛 */
+    uint16_t owner_flags;    /* 澹版槑绫昏嚜韬殑 ACC_INTERFACE / ACC_ABSTRACT 绛?*/
+    char **throws_names;     /* 澶栭儴鏂规硶鐨?Exceptions 灞炴€э紙浜岃繘鍒跺悕锛?*/
     int throws_count;
 } ExternalMethodHit;
 
-/* 沿外部类的 super 链与父接口图做一次按名查找（JVMS 5.4.3.3 / 5.4.3.4），
-   mode 与本地 method_lookup 相同：LOOK_EXACT → LOOK_VARARGS → LOOK_ARITY → LOOK_ANY。
-   每层类文件按需读取，命中后复制所需字符串立即释放解码结果。 */
+/* 娌垮閮ㄧ被鐨?super 閾句笌鐖舵帴鍙ｅ浘鍋氫竴娆℃寜鍚嶆煡鎵撅紙JVMS 5.4.3.3 / 5.4.3.4锛夛紝
+   mode 涓庢湰鍦?method_lookup 鐩稿悓锛歀OOK_EXACT 鈫?LOOK_VARARGS 鈫?LOOK_ARITY 鈫?LOOK_ANY銆?   姣忓眰绫绘枃浠舵寜闇€璇诲彇锛屽懡涓悗澶嶅埗鎵€闇€瀛楃涓茬珛鍗抽噴鏀捐В鐮佺粨鏋溿€?*/
 static int external_lookup_walk(Sema *S, const char *cls_name, const char *method_name,
                                 AstExpr **args, int argc, int mode,
                                 ExternalMethodHit *out, int depth,
@@ -3876,7 +4065,7 @@ static int external_lookup_walk(Sema *S, const char *cls_name, const char *metho
         const MethodInfo *mi = &cf.methods[i];
         const char *nm = cf_utf8(&cf, mi->name_index);
         if (!nm || strcmp(nm, method_name) != 0) continue;
-        if (mi->access_flags & ACC_BRIDGE) continue; /* 跳过泛型桥方法 */
+        if (mi->access_flags & ACC_BRIDGE) continue; /* 璺宠繃娉涘瀷妗ユ柟娉?*/
         if (static_only && !(mi->access_flags & ACC_STATIC)) continue;
         const char *d = cf_utf8(&cf, mi->desc_index);
         if (!d) continue;
@@ -4019,8 +4208,8 @@ static int resolve_external_static_method(Sema *S, const char *owner,
     return -1;
 }
 
-/* 构造器不继承：只查当前类自己的 <init>。选择顺序与普通方法一致；
-   松散 varargs 命中后由 check_external_ctor_call 记录打包位置。 */
+/* 鏋勯€犲櫒涓嶇户鎵匡細鍙煡褰撳墠绫昏嚜宸辩殑 <init>銆傞€夋嫨椤哄簭涓庢櫘閫氭柟娉曚竴鑷达紱
+   鏉炬暎 varargs 鍛戒腑鍚庣敱 check_external_ctor_call 璁板綍鎵撳寘浣嶇疆銆?*/
 static int resolve_external_ctor(Sema *S, const char *owner, AstExpr **args,
                                  int argc, ExternalMethodHit *out) {
     memset(out, 0, sizeof(*out));
@@ -4162,7 +4351,7 @@ static void external_field_hit_free(ExternalFieldHit *hit) {
     hit->decl_owner = NULL;
 }
 
-/* ---------- 外部泛型 Signature 的最小实参替换 ---------- */
+/* ---------- 澶栭儴娉涘瀷 Signature 鐨勬渶灏忓疄鍙傛浛鎹?---------- */
 
 static int ext_read_class(Sema *S, const char *name, ClassFile *cf,
                           uint8_t **bytes);
@@ -4170,8 +4359,8 @@ static int ext_read_class(Sema *S, const char *name, ClassFile *cf,
 typedef struct {
     char name[64];
     AstTypeRef type;
-    int resolved; /* 0=仅声明未推断，1=已绑定，2=多个实参类型冲突 */
-    char wildcard; /* 0=具体实参；'+' extends；'-' super；'*' 无界通配符 */
+    int resolved; /* 0=浠呭０鏄庢湭鎺ㄦ柇锛?=宸茬粦瀹氾紝2=澶氫釜瀹炲弬绫诲瀷鍐茬獊 */
+    char wildcard; /* 0=鍏蜂綋瀹炲弬锛?+' extends锛?-' super锛?*' 鏃犵晫閫氶厤绗?*/
 } ExtTypeVar;
 
 typedef struct {
@@ -4198,7 +4387,7 @@ static void ext_map_put(Sema *S, ExtTypeMap *map, const char *name,
     if (var->type.cls) var->type.cls = sema_intern(S, var->type.cls);
 }
 
-/* 跳过一个 JVMS 4.7.9.1 字段/方法类型签名，返回类型结尾后的位置。 */
+/* 璺宠繃涓€涓?JVMS 4.7.9.1 瀛楁/鏂规硶绫诲瀷绛惧悕锛岃繑鍥炵被鍨嬬粨灏惧悗鐨勪綅缃€?*/
 static const char *generic_sig_skip_type(const char *p) {
     if (!p) return p;
     while (*p == '[') p++;
@@ -4222,7 +4411,7 @@ static const char *generic_sig_skip_type(const char *p) {
     return p;
 }
 
-/* 跳过类/方法的类型形参段 <T:...;U:...;>。 */
+/* 璺宠繃绫?鏂规硶鐨勭被鍨嬪舰鍙傛 <T:...;U:...;>銆?*/
 static const char *generic_sig_skip_formals(const char *p) {
     if (!p || *p != '<') return p;
     int angle = 0;
@@ -4234,8 +4423,7 @@ static const char *generic_sig_skip_formals(const char *p) {
     return p;
 }
 
-/* 若类型签名直接是类型变量（如 TT;），复制变量名并返回 1。
-   数组、参数化类型等复合签名不在直接变量替换切片内。 */
+/* 鑻ョ被鍨嬬鍚嶇洿鎺ユ槸绫诲瀷鍙橀噺锛堝 TT;锛夛紝澶嶅埗鍙橀噺鍚嶅苟杩斿洖 1銆?   鏁扮粍銆佸弬鏁板寲绫诲瀷绛夊鍚堢鍚嶄笉鍦ㄧ洿鎺ュ彉閲忔浛鎹㈠垏鐗囧唴銆?*/
 static int generic_sig_var_name(const char *p, char *name, size_t cap) {
     if (!p || !name || cap == 0 || *p != 'T') return 0;
     p++;
@@ -4245,7 +4433,7 @@ static int generic_sig_var_name(const char *p, char *name, size_t cap) {
     return n > 0 && *p == ';';
 }
 
-/* 收集 <T:Ljava/lang/Object;U:...;> 中的类型变量名。 */
+/* 鏀堕泦 <T:Ljava/lang/Object;U:...;> 涓殑绫诲瀷鍙橀噺鍚嶃€?*/
 static int generic_sig_collect_formals(const char *p, ExtTypeMap *map) {
     if (!p || *p != '<' || !map) return 0;
     p++;
@@ -4271,8 +4459,8 @@ static int generic_sig_collect_formals(const char *p, ExtTypeMap *map) {
     return map->count;
 }
 
-/* 解析 Lraw<args>; 形式的类类型签名；剥离嵌套实参，只保留擦除 raw 名和
-   最外层实参区间。 */
+/* 瑙ｆ瀽 Lraw<args>; 褰㈠紡鐨勭被绫诲瀷绛惧悕锛涘墺绂诲祵濂楀疄鍙傦紝鍙繚鐣欐摝闄?raw 鍚嶅拰
+   鏈€澶栧眰瀹炲弬鍖洪棿銆?*/
 static int generic_sig_class_parts(const char *p, char *raw, size_t raw_cap,
                                   const char **args, const char **args_end,
                                   const char **next) {
@@ -4304,7 +4492,7 @@ static int generic_sig_class_parts(const char *p, char *raw, size_t raw_cap,
     return raw[0] != 0;
 }
 
-/* 跳过一个类型实参；JVM Signature 的多个实参之间没有逗号。 */
+/* 璺宠繃涓€涓被鍨嬪疄鍙傦紱JVM Signature 鐨勫涓疄鍙備箣闂存病鏈夐€楀彿銆?*/
 static const char *generic_arg_skip(const char *p) {
     if (!p) return p;
     if (*p == '*') return p + 1;
@@ -4312,8 +4500,7 @@ static const char *generic_arg_skip(const char *p) {
     return generic_sig_skip_type(p);
 }
 
-/* 取参数化类型最外层最后一个类型实参中的裸变量名。
-   用于识别 AGenericFunction<T,R> 的 R 返回位置；通配符仅剥掉一层方差标记。 */
+/* 鍙栧弬鏁板寲绫诲瀷鏈€澶栧眰鏈€鍚庝竴涓被鍨嬪疄鍙備腑鐨勮８鍙橀噺鍚嶃€?   鐢ㄤ簬璇嗗埆 AGenericFunction<T,R> 鐨?R 杩斿洖浣嶇疆锛涢€氶厤绗︿粎鍓ユ帀涓€灞傛柟宸爣璁般€?*/
 static int generic_sig_last_type_var(const char *sig, char *var, size_t cap) {
     char raw[256];
     const char *args = NULL, *args_end = NULL;
@@ -4332,7 +4519,7 @@ static int generic_sig_last_type_var(const char *sig, char *var, size_t cap) {
     return generic_sig_var_name(last, var, cap);
 }
 
-/* 取一个类型签名的擦除 raw 名；未替换类型变量按其上界 Object 处理。 */
+/* 鍙栦竴涓被鍨嬬鍚嶇殑鎿﹂櫎 raw 鍚嶏紱鏈浛鎹㈢被鍨嬪彉閲忔寜鍏朵笂鐣?Object 澶勭悊銆?*/
 static int generic_erased_raw(const char *p, char *raw, size_t cap) {
     if (!p || !raw || cap == 0) return 0;
     while (*p == '[') p++;
@@ -4391,11 +4578,11 @@ static int generic_type_exact(const char *a, const char *a_end,
     return strncmp(a, b, an) == 0;
 }
 
-/* JLS 4.5.1 类型实参包含关系的教学切片：
-   - 具体不变位置要求完全相同的类型；
-   - ? extends B 接受 B 子类型/上界更窄的 extends 通配符；
-   - ? super B 接受 B 超类型/下界更宽的 super 通配符；
-   - 不建模通配符捕获后的完整类型变量推断。 */
+/* JLS 4.5.1 绫诲瀷瀹炲弬鍖呭惈鍏崇郴鐨勬暀瀛﹀垏鐗囷細
+   - 鍏蜂綋涓嶅彉浣嶇疆瑕佹眰瀹屽叏鐩稿悓鐨勭被鍨嬶紱
+   - ? extends B 鎺ュ彈 B 瀛愮被鍨?涓婄晫鏇寸獎鐨?extends 閫氶厤绗︼紱
+   - ? super B 鎺ュ彈 B 瓒呯被鍨?涓嬬晫鏇村鐨?super 閫氶厤绗︼紱
+   - 涓嶅缓妯￠€氶厤绗︽崟鑾峰悗鐨勫畬鏁寸被鍨嬪彉閲忔帹鏂€?*/
 static int generic_arg_contains(const Sema *S,
                                 const char *dst, const char *dst_end,
                                 const char *src, const char *src_end) {
@@ -4433,11 +4620,11 @@ static int generic_arg_contains(const Sema *S,
         if (src_wild == '+')
             return generic_sig_ref_subtype(S, src_bound, dst_bound);
         if (src_wild == '-')
-            return 0; /* 仅当 dst 上界为 Object 且做捕获转换时可进一步放宽 */
+            return 0; /* 浠呭綋 dst 涓婄晫涓?Object 涓斿仛鎹曡幏杞崲鏃跺彲杩涗竴姝ユ斁瀹?*/
         return generic_sig_ref_subtype(S, src_bound, dst_bound);
     }
 
-    /* dst 为 ? super B */
+    /* dst 涓?? super B */
     if (src_wild == '-')
         return generic_sig_ref_subtype(S, dst_bound, src_bound);
     if (src_wild)
@@ -4459,8 +4646,8 @@ static int generic_parameterized_assignable(const Sema *S,
                                  &sp, &send, NULL))
         return -1;
 
-    /* raw 父类到参数化子类的实参映射仍由继承 DFS 负责；这里只判定同一泛型
-       raw 类型的外层实参，避免把 Box<String> 错当成 Box<Object>。 */
+    /* raw 鐖剁被鍒板弬鏁板寲瀛愮被鐨勫疄鍙傛槧灏勪粛鐢辩户鎵?DFS 璐熻矗锛涜繖閲屽彧鍒ゅ畾鍚屼竴娉涘瀷
+       raw 绫诲瀷鐨勫灞傚疄鍙傦紝閬垮厤鎶?Box<String> 閿欏綋鎴?Box<Object>銆?*/
     if (!dp || !dend || !sp || !send || strcmp(dst_raw, src_raw) != 0)
         return -1;
 
@@ -4480,11 +4667,8 @@ static int generic_parameterized_assignable(const Sema *S,
     return dp == dend && sp == send;
 }
 
-/* 检查方法形参签名中是否存在“接收者通配符捕获变量”的不变嵌套使用。
-   直接 T 只限制 extends/无界捕获（? super T 仍可按下界写入）；进入
-   Pair<T>、Consumer<T> 等不变类型实参后，? super 捕获也不能接受一个
-   已按 String 构造的嵌套对象。方法签名自身写出的 ? extends/? super 使用
-   点通配符交给 generic_arg_contains，不在此做捕获身份拒绝。 */
+/* 妫€鏌ユ柟娉曞舰鍙傜鍚嶄腑鏄惁瀛樺湪鈥滄帴鏀惰€呴€氶厤绗︽崟鑾峰彉閲忊€濈殑涓嶅彉宓屽浣跨敤銆?   鐩存帴 T 鍙檺鍒?extends/鏃犵晫鎹曡幏锛? super T 浠嶅彲鎸変笅鐣屽啓鍏ワ級锛涜繘鍏?   Pair<T>銆丆onsumer<T> 绛変笉鍙樼被鍨嬪疄鍙傚悗锛? super 鎹曡幏涔熶笉鑳芥帴鍙椾竴涓?   宸叉寜 String 鏋勯€犵殑宓屽瀵硅薄銆傛柟娉曠鍚嶈嚜韬啓鍑虹殑 ? extends/? super 浣跨敤
+   鐐归€氶厤绗︿氦缁?generic_arg_contains锛屼笉鍦ㄦ鍋氭崟鑾疯韩浠芥嫆缁濄€?*/
 static char generic_param_capture_info(const char *p,
                                        const ExtTypeMap *class_map,
                                        const ExtTypeMap *method_map,
@@ -4530,8 +4714,7 @@ static char generic_param_capture_info(const char *p,
             if (*q == '*') {
                 q++;
             } else if (*q == '+' || *q == '-') {
-                /* 使用点通配符的边界由实参包含检查处理，避免把
-                   Consumer<? super T> 与 Consumer<T> 混为一谈。 */
+                /* 浣跨敤鐐归€氶厤绗︾殑杈圭晫鐢卞疄鍙傚寘鍚鏌ュ鐞嗭紝閬垮厤鎶?                   Consumer<? super T> 涓?Consumer<T> 娣蜂负涓€璋堛€?*/
                 char use_wildcard = *q;
                 q++;
                 const char *after = generic_sig_skip_type(q);
@@ -4545,7 +4728,7 @@ static char generic_param_capture_info(const char *p,
             }
 
             if (child_cap) {
-                /* 多态目标只展开最外层函数式接口；记录该接口的直接实参位置。 */
+                /* 澶氭€佺洰鏍囧彧灞曞紑鏈€澶栧眰鍑芥暟寮忔帴鍙ｏ紱璁板綍璇ユ帴鍙ｇ殑鐩存帴瀹炲弬浣嶇疆銆?*/
                 if (arg_index) *arg_index = index;
                 return child_cap;
             }
@@ -4557,8 +4740,8 @@ static char generic_param_capture_info(const char *p,
     return 0;
 }
 
-/* 把替换后的 Signature 片段写入固定缓冲区。只保留类型结构，不建立完整
-   参数化 AST；嵌套实参中的类类型变量会被递归替换。 */
+/* 鎶婃浛鎹㈠悗鐨?Signature 鐗囨鍐欏叆鍥哄畾缂撳啿鍖恒€傚彧淇濈暀绫诲瀷缁撴瀯锛屼笉寤虹珛瀹屾暣
+   鍙傛暟鍖?AST锛涘祵濂楀疄鍙備腑鐨勭被绫诲瀷鍙橀噺浼氳閫掑綊鏇挎崲銆?*/
 static int generic_sig_emit(const char *p,
                             const ExtTypeMap *class_map,
                             const ExtTypeMap *method_map,
@@ -4661,9 +4844,7 @@ static int generic_sig_emit(const char *p,
     return 0;
 }
 
-/* 解析一个 Signature 类型。方法自有类型变量优先于类类型变量；未推断/冲突的
-   方法变量按其擦除上界 Object 处理。参数化类型的语义类型取 raw 类，同时在
-   AstTypeRef.sig 保留替换后的完整 Signature，供下一级调用继续传递实参。 */
+/* 瑙ｆ瀽涓€涓?Signature 绫诲瀷銆傛柟娉曡嚜鏈夌被鍨嬪彉閲忎紭鍏堜簬绫荤被鍨嬪彉閲忥紱鏈帹鏂?鍐茬獊鐨?   鏂规硶鍙橀噺鎸夊叾鎿﹂櫎涓婄晫 Object 澶勭悊銆傚弬鏁板寲绫诲瀷鐨勮涔夌被鍨嬪彇 raw 绫伙紝鍚屾椂鍦?   AstTypeRef.sig 淇濈暀鏇挎崲鍚庣殑瀹屾暣 Signature锛屼緵涓嬩竴绾ц皟鐢ㄧ户缁紶閫掑疄鍙傘€?*/
 static int generic_sig_parse_type(Sema *S, const char *p,
                                   const ExtTypeMap *class_map,
                                   const ExtTypeMap *method_map,
@@ -4694,7 +4875,7 @@ static int generic_sig_parse_type(Sema *S, const char *p,
                    : ast_ty_object(interned);
         cursor = np;
     } else if (*p == '[') {
-        return 0; /* 顶层数组元素中的 T 替换留待后续切片；嵌套实参内可递归透传 */
+        return 0; /* 椤跺眰鏁扮粍鍏冪礌涓殑 T 鏇挎崲鐣欏緟鍚庣画鍒囩墖锛涘祵濂楀疄鍙傚唴鍙€掑綊閫忎紶 */
     } else {
         AstTypeRef primitive = ty_from_desc_at(S, &cursor);
         if (cursor == p) return 0;
@@ -4842,7 +5023,7 @@ static int ext_generic_map_walk(Sema *S, const char *current,
                                  super_raw, &super_map);
     }
 
-    /* Signature 中的指针指向 ClassFile 常量池，递归读取下一个类前先释放。 */
+    /* Signature 涓殑鎸囬拡鎸囧悜 ClassFile 甯搁噺姹狅紝閫掑綊璇诲彇涓嬩竴涓被鍓嶅厛閲婃斁銆?*/
     cf_free(&cf);
     free(bytes);
 
@@ -4872,8 +5053,8 @@ static int ext_generic_decl_map_with_sig(Sema *S, const char *view_owner,
                                          ExtTypeMap *out) {
     memset(out, 0, sizeof(*out));
 
-    /* 接收者自身可能是参数化类型（例如方法返回的 Pair<String,Integer>），
-       此时 view_owner 是擦除 raw 类，实参保存在 AstTypeRef.sig。 */
+    /* 鎺ユ敹鑰呰嚜韬彲鑳芥槸鍙傛暟鍖栫被鍨嬶紙渚嬪鏂规硶杩斿洖鐨?Pair<String,Integer>锛夛紝
+       姝ゆ椂 view_owner 鏄摝闄?raw 绫伙紝瀹炲弬淇濆瓨鍦?AstTypeRef.sig銆?*/
     if (view_owner && view_sig && *view_sig == 'L') {
         char raw[256];
         const char *args = NULL, *args_end = NULL;
@@ -4892,14 +5073,14 @@ static int ext_generic_decl_map_with_sig(Sema *S, const char *view_owner,
     return ext_generic_map_walk(S, view_owner, decl_owner, &initial, 0, out);
 }
 
-/* 把任意子类视图（常见为没有 Signature 实参的 raw 外部子类）映射到目标泛型
-   父类型，并逐实参执行包含检查。无法建立完整映射时返回 -1，交给旧的 raw
-   继承/未检查转换逻辑，避免把教学切片误报成硬错误。 */
+/* 鎶婁换鎰忓瓙绫昏鍥撅紙甯歌涓烘病鏈?Signature 瀹炲弬鐨?raw 澶栭儴瀛愮被锛夋槧灏勫埌鐩爣娉涘瀷
+   鐖剁被鍨嬶紝骞堕€愬疄鍙傛墽琛屽寘鍚鏌ャ€傛棤娉曞缓绔嬪畬鏁存槧灏勬椂杩斿洖 -1锛屼氦缁欐棫鐨?raw
+   缁ф壙/鏈鏌ヨ浆鎹㈤€昏緫锛岄伩鍏嶆妸鏁欏鍒囩墖璇姤鎴愮‖閿欒銆?*/
 static int generic_view_assignable(const Sema *S, const char *dst_sig,
                                    const char *src_owner,
                                    const char *src_sig) {
-    /* 继承映射会把解析出的类名/签名驻留到 sema 临时池；调用链的类型谓词
-       本身保持 const，实际 S 在 typecheck 阶段始终可变。 */
+    /* 缁ф壙鏄犲皠浼氭妸瑙ｆ瀽鍑虹殑绫诲悕/绛惧悕椹荤暀鍒?sema 涓存椂姹狅紱璋冪敤閾剧殑绫诲瀷璋撹瘝
+       鏈韩淇濇寔 const锛屽疄闄?S 鍦?typecheck 闃舵濮嬬粓鍙彉銆?*/
     Sema *MS = (Sema *)(void *)S;
     if (!dst_sig || *dst_sig != 'L') return -1;
 
@@ -4986,8 +5167,7 @@ static AstTypeRef ext_generic_field_type_ex(Sema *S, const char *view_owner,
     AstTypeRef refined;
     if (generic_sig_parse_type(S, fh->signature, &class_map, NULL,
                                &refined, NULL)) {
-        /* Box<? extends T>/Box<?> 的字段是只读捕获：除 null 外不能写入。
-           ? super T 仍可按下界 T 写入，因此不在此拒绝。 */
+        /* Box<? extends T>/Box<?> 鐨勫瓧娈垫槸鍙鎹曡幏锛氶櫎 null 澶栦笉鑳藉啓鍏ャ€?           ? super T 浠嶅彲鎸変笅鐣?T 鍐欏叆锛屽洜姝や笉鍦ㄦ鎷掔粷銆?*/
         if (for_write && capture_write_denied) {
             char var_name[64];
             if (generic_sig_var_name(fh->signature, var_name,
@@ -5009,8 +5189,7 @@ static AstTypeRef ext_generic_field_type(Sema *S, const char *view_owner,
     return ext_generic_field_type_ex(S, view_owner, view_sig, fh, 0, NULL);
 }
 
-/* 泛型方法签名替换：先推断方法自有类型变量，再叠加声明类的类型实参。
-   擦除描述符仍用于方法解析和字节码；这里只细化 sema 类型。 */
+/* 娉涘瀷鏂规硶绛惧悕鏇挎崲锛氬厛鎺ㄦ柇鏂规硶鑷湁绫诲瀷鍙橀噺锛屽啀鍙犲姞澹版槑绫荤殑绫诲瀷瀹炲弬銆?   鎿﹂櫎鎻忚堪绗︿粛鐢ㄤ簬鏂规硶瑙ｆ瀽鍜屽瓧鑺傜爜锛涜繖閲屽彧缁嗗寲 sema 绫诲瀷銆?*/
 static void ext_generic_apply_method_ex(Sema *S, const ExternalMethodHit *hit,
                                         const char *view_owner,
                                         const char *view_sig,
@@ -5028,8 +5207,7 @@ static void ext_generic_apply_method_ex(Sema *S, const ExternalMethodHit *hit,
     generic_sig_collect_formals(p, &method_map);
     p = generic_sig_skip_formals(p);
 
-    /* 多态 lambda/方法引用实参在首轮检查后才能反向确定嵌套返回变量；
-       二次解析时用 forced 覆盖这些方法自有变量。 */
+    /* 澶氭€?lambda/鏂规硶寮曠敤瀹炲弬鍦ㄩ杞鏌ュ悗鎵嶈兘鍙嶅悜纭畾宓屽杩斿洖鍙橀噺锛?       浜屾瑙ｆ瀽鏃剁敤 forced 瑕嗙洊杩欎簺鏂规硶鑷湁鍙橀噺銆?*/
     if (forced) {
         for (int fi = 0; fi < forced->count; fi++) {
             const ExtTypeVar *in = &forced->items[fi];
@@ -5068,8 +5246,7 @@ static void ext_generic_apply_method_ex(Sema *S, const ExternalMethodHit *hit,
     for (int i = 0; i < n && i < argc; i++) {
         char var[64];
         if (!generic_sig_var_name(param_sig[i], var, sizeof(var))) continue;
-        /* 类类型变量由接收者签名映射，不能被实参推断成方法自有变量；
-           否则 Box<? extends String>.set(x) 会按 String 形参放行。 */
+        /* 绫荤被鍨嬪彉閲忕敱鎺ユ敹鑰呯鍚嶆槧灏勶紝涓嶈兘琚疄鍙傛帹鏂垚鏂规硶鑷湁鍙橀噺锛?           鍚﹀垯 Box<? extends String>.set(x) 浼氭寜 String 褰㈠弬鏀捐銆?*/
         if (ext_map_find(&class_map, var)) continue;
         AstExpr *arg = args[i];
         if (!arg || !is_ref_type(arg->ty) ||
@@ -5190,9 +5367,9 @@ static void poly_expr_refine_return_desc(AstExpr *arg, AstTypeRef ret) {
     }
 }
 
-/* 方法自有变量位于函数式实参的嵌套返回位置时（例如 <R> R m(Function<T,R>)），
-   首轮只能按上界 Object 检查 lambda；check_args_against 完成后用实际返回类型
-   反向绑定 R，并重解析外层方法返回签名与 poly 实参的实例描述符。 */
+/* 鏂规硶鑷湁鍙橀噺浣嶄簬鍑芥暟寮忓疄鍙傜殑宓屽杩斿洖浣嶇疆鏃讹紙渚嬪 <R> R m(Function<T,R>)锛夛紝
+   棣栬疆鍙兘鎸変笂鐣?Object 妫€鏌?lambda锛沜heck_args_against 瀹屾垚鍚庣敤瀹為檯杩斿洖绫诲瀷
+   鍙嶅悜缁戝畾 R锛屽苟閲嶈В鏋愬灞傛柟娉曡繑鍥炵鍚嶄笌 poly 瀹炲弬鐨勫疄渚嬫弿杩扮銆?*/
 static void ext_generic_infer_poly_returns(Sema *S,
                                            const ExternalMethodHit *hit,
                                            const char *view_owner,
@@ -5233,7 +5410,7 @@ static void ext_generic_infer_poly_returns(Sema *S,
         if (ext_map_find(&class_map, var)) continue;
         if (!ext_map_find(&formals, var)) continue;
 
-        /* 同一变量若也出现在直接形参位置，普通实参推断优先；嵌套返回推断只补位。 */
+        /* 鍚屼竴鍙橀噺鑻ヤ篃鍑虹幇鍦ㄧ洿鎺ュ舰鍙備綅缃紝鏅€氬疄鍙傛帹鏂紭鍏堬紱宓屽杩斿洖鎺ㄦ柇鍙ˉ浣嶃€?*/
         int directly_bound = 0;
         for (int j = 0; j < n && j < argc; j++) {
             char direct[64];
@@ -5285,8 +5462,7 @@ static void ext_generic_infer_poly_returns(Sema *S,
     ext_generic_apply_method_ex(S, hit, view_owner, view_sig,
                                args, argc, m, &forced);
 
-    /* 二次 apply 只更新 AstMethod 形参/返回；lambda/method_ref 自身的
-       instantiatedMethodType 返回段仍需同步，否则桥接描述符会停留在 Object。 */
+    /* 浜屾 apply 鍙洿鏂?AstMethod 褰㈠弬/杩斿洖锛沴ambda/method_ref 鑷韩鐨?       instantiatedMethodType 杩斿洖娈典粛闇€鍚屾锛屽惁鍒欐ˉ鎺ユ弿杩扮浼氬仠鐣欏湪 Object銆?*/
     for (int i = 0; i < poly_count; i++) {
         AstTypeRef ret;
         if (poly_expr_inferred_return(args[poly_arg[i]], &ret))
@@ -5294,11 +5470,11 @@ static void ext_generic_infer_poly_returns(Sema *S,
     }
 }
 
-/* ---------- 外部接口抽象方法实现完整性 ---------- */
+/* ---------- 澶栭儴鎺ュ彛鎶借薄鏂规硶瀹炵幇瀹屾暣鎬?---------- */
 
 typedef struct {
-    char *root;   /* 本编译单元直接实现的外部接口（限定查找起点） */
-    char *owner;  /* 抽象方法的声明接口 */
+    char *root;   /* 鏈紪璇戝崟鍏冪洿鎺ュ疄鐜扮殑澶栭儴鎺ュ彛锛堥檺瀹氭煡鎵捐捣鐐癸級 */
+    char *owner;  /* 鎶借薄鏂规硶鐨勫０鏄庢帴鍙?*/
     char *name;
     char *desc;
 } ExtIfaceReq;
@@ -5415,7 +5591,7 @@ static int ext_iface_collect_abstract(Sema *S, const char *iface, int depth,
     return 0;
 }
 
-/* 外部接口之间的 extends 子类型判断（只看接口继承图）。 */
+/* 澶栭儴鎺ュ彛涔嬮棿鐨?extends 瀛愮被鍨嬪垽鏂紙鍙湅鎺ュ彛缁ф壙鍥撅級銆?*/
 static int ext_iface_is_subtype(Sema *S, const char *sub, const char *sup,
                                 int depth) {
     if (depth > 32 || !sub || !sup) return 0;
@@ -5440,7 +5616,7 @@ static int ext_iface_is_subtype(Sema *S, const char *sub, const char *sup,
 }
 
 typedef struct {
-    char *owner; /* 显式声明该默认方法的接口 */
+    char *owner; /* 鏄惧紡澹版槑璇ラ粯璁ゆ柟娉曠殑鎺ュ彛 */
     char *name;
     char *desc;
 } ExtDefaultMethod;
@@ -5465,8 +5641,7 @@ static int ext_default_contains(const ExtDefaultMethod *defs, int count,
     return 0;
 }
 
-/* 只收集每个接口 class 文件中显式声明的非 static、非 private 具体方法；
-   父接口中的默认实现由递归进入父接口时收集，避免把继承方法重复算成多个来源。 */
+/* 鍙敹闆嗘瘡涓帴鍙?class 鏂囦欢涓樉寮忓０鏄庣殑闈?static銆侀潪 private 鍏蜂綋鏂规硶锛?   鐖舵帴鍙ｄ腑鐨勯粯璁ゅ疄鐜扮敱閫掑綊杩涘叆鐖舵帴鍙ｆ椂鏀堕泦锛岄伩鍏嶆妸缁ф壙鏂规硶閲嶅绠楁垚澶氫釜鏉ユ簮銆?*/
 static int ext_iface_collect_defaults(Sema *S, const char *iface, int depth,
                                       ExtDefaultMethod **defs, int *count,
                                       int *cap) {
@@ -5542,9 +5717,9 @@ static int ext_iface_collect_defaults(Sema *S, const char *iface, int depth,
     return 0;
 }
 
-/* 按 JVMS “极大特化”语义过滤同名同描述符默认方法：若候选 j 的接口是候选 i
-   的子接口，则 i 被 j 覆盖；若某个子接口重新声明为 abstract，父接口默认实现
-   也不再作为可继承默认候选。返回剩余极大候选数量。 */
+/* 鎸?JVMS 鈥滄瀬澶х壒鍖栤€濊涔夎繃婊ゅ悓鍚嶅悓鎻忚堪绗﹂粯璁ゆ柟娉曪細鑻ュ€欓€?j 鐨勬帴鍙ｆ槸鍊欓€?i
+   鐨勫瓙鎺ュ彛锛屽垯 i 琚?j 瑕嗙洊锛涜嫢鏌愪釜瀛愭帴鍙ｉ噸鏂板０鏄庝负 abstract锛岀埗鎺ュ彛榛樿瀹炵幇
+   涔熶笉鍐嶄綔涓哄彲缁ф壙榛樿鍊欓€夈€傝繑鍥炲墿浣欐瀬澶у€欓€夋暟閲忋€?*/
 static int ext_default_maximal(const ExtDefaultMethod *defs, int count,
                                const ExtIfaceReq *reqs, int req_count,
                                Sema *S, const char *name, const char *desc,
@@ -5591,7 +5766,7 @@ static int ext_default_maximal(const ExtDefaultMethod *defs, int count,
     return n;
 }
 
-/* 外部父类链上是否有具体实例方法（外部父类可能实现了某个外部接口）。 */
+/* 澶栭儴鐖剁被閾句笂鏄惁鏈夊叿浣撳疄渚嬫柟娉曪紙澶栭儴鐖剁被鍙兘瀹炵幇浜嗘煇涓閮ㄦ帴鍙ｏ級銆?*/
 static int ext_super_has_concrete(Sema *S, const char *super_name,
                                   const char *name, const char *desc,
                                   int depth) {
@@ -5627,7 +5802,7 @@ static int ext_super_has_concrete(Sema *S, const char *super_name,
     return next[0] ? ext_super_has_concrete(S, next, name, desc, depth + 1) : 0;
 }
 
-/* 外部父类链自身 implements 的接口也属于具体子类必须满足的接口集合。 */
+/* 澶栭儴鐖剁被閾捐嚜韬?implements 鐨勬帴鍙ｄ篃灞炰簬鍏蜂綋瀛愮被蹇呴』婊¤冻鐨勬帴鍙ｉ泦鍚堛€?*/
 static int ext_super_collect_ifaces(Sema *S, const char *super_name, int depth,
                                     ExtIfaceReq **reqs, int *count, int *cap,
                                     ExtDefaultMethod **defs, int *dcount,
@@ -5682,8 +5857,7 @@ static int ext_super_collect_ifaces(Sema *S, const char *super_name, int depth,
                    : 0;
 }
 
-/* 具体类必须实现其直接/传递外部接口中的抽象方法；本地类链或外部父类中的
-   具体实现、以及子接口提供的默认方法均可满足。 */
+/* 鍏蜂綋绫诲繀椤诲疄鐜板叾鐩存帴/浼犻€掑閮ㄦ帴鍙ｄ腑鐨勬娊璞℃柟娉曪紱鏈湴绫婚摼鎴栧閮ㄧ埗绫讳腑鐨?   鍏蜂綋瀹炵幇銆佷互鍙婂瓙鎺ュ彛鎻愪緵鐨勯粯璁ゆ柟娉曞潎鍙弧瓒炽€?*/
 static int check_external_iface_impls(Sema *S, int ci) {
     if (ci < 0 || ci >= S->class_count) return 0;
     const AstClass *cl = S->classes[ci].decl;
@@ -5735,8 +5909,8 @@ static int check_external_iface_impls(Sema *S, int ci) {
         goto done;
     }
 
-    /* 先检查跨接口默认方法冲突。类自身或外部父类的具体方法会覆盖接口默认实现，
-       因此此时不再要求多个默认候选之间存在唯一极大特化者。 */
+    /* 鍏堟鏌ヨ法鎺ュ彛榛樿鏂规硶鍐茬獊銆傜被鑷韩鎴栧閮ㄧ埗绫荤殑鍏蜂綋鏂规硶浼氳鐩栨帴鍙ｉ粯璁ゅ疄鐜帮紝
+       鍥犳姝ゆ椂涓嶅啀瑕佹眰澶氫釜榛樿鍊欓€変箣闂村瓨鍦ㄥ敮涓€鏋佸ぇ鐗瑰寲鑰呫€?*/
     for (int i = 0; i < dcount && rc == 0; i++) {
         int first = 1;
         for (int j = 0; j < i; j++) {
@@ -5781,7 +5955,7 @@ static int check_external_iface_impls(Sema *S, int ci) {
         AstMethod tmp;
         if (external_desc_to_ast_method(S, reqs[i].desc, ACC_PUBLIC, &tmp) != 0)
             continue;
-        tmp.name = reqs[i].name; /* 仅借用，external_desc_to_ast_method 不持有方法名 */
+        tmp.name = reqs[i].name; /* 浠呭€熺敤锛宔xternal_desc_to_ast_method 涓嶆寔鏈夋柟娉曞悕 */
         int implemented = has_concrete_impl(S, ci, &tmp);
         if (!implemented && external_super) {
             implemented = ext_super_has_concrete(S, external_super,
@@ -5816,7 +5990,7 @@ done:
     return rc;
 }
 
-/* 校验外部构造器的访问权限与实参；成功时 *out_desc 接管 hit.desc。 */
+/* 鏍￠獙澶栭儴鏋勯€犲櫒鐨勮闂潈闄愪笌瀹炲弬锛涙垚鍔熸椂 *out_desc 鎺ョ hit.desc銆?*/
 static int check_args_against(Sema *S, AstExpr **args, int arg_count,
                               const AstMethod *callee, int line, int col);
 
@@ -5891,7 +6065,7 @@ static int init_method_params(Sema *S, const AstMethod *m) {
     return 0;
 }
 
-/* 接收者其实是本编译单元里的类名时，这是限定静态调用 Foo.bar()。 */
+/* 鎺ユ敹鑰呭叾瀹炴槸鏈紪璇戝崟鍏冮噷鐨勭被鍚嶆椂锛岃繖鏄檺瀹氶潤鎬佽皟鐢?Foo.bar()銆?*/
 static int try_unit_static_call(Sema *S, AstExpr *e) {
     if (!e || e->kind != AST_EX_CALL || !e->u.call.receiver || e->u.call.owner) {
         return 0;
@@ -5917,10 +6091,10 @@ static int try_unit_static_call(Sema *S, AstExpr *e) {
             matched = cn;
         }
     }
-    if (!matched) return 0;                                /* 不是本单元的类 */
-    if (locals_find(&S->locals, owner) >= 0) return 0;     /* 被局部变量遮蔽 */
+    if (!matched) return 0;                                /* 涓嶆槸鏈崟鍏冪殑绫?*/
+    if (locals_find(&S->locals, owner) >= 0) return 0;     /* 琚眬閮ㄥ彉閲忛伄钄?*/
     FieldRef fr;
-    if (field_lookup(S, S->cls->name, owner, &fr)) return 0; /* 被字段遮蔽 */
+    if (field_lookup(S, S->cls->name, owner, &fr)) return 0; /* 琚瓧娈甸伄钄?*/
     e->u.call.owner = dup_text(matched);
     if (!e->u.call.owner) {
         fail_at(S, e->line, e->col, "out of memory");
@@ -5930,7 +6104,47 @@ static int try_unit_static_call(Sema *S, AstExpr *e) {
     return 1;
 }
 
-/* 简单名 → 导入表中的二进制类名（单类型导入 / 按需导入 / 隐式 java.lang）。 */
+/* 鍖垮悕绫昏〃杈惧紡缁戝畾锛氭寜瑙ｆ瀽鏈熷悕瀛楋紙$anonN锛変笌鎵€鍦ㄥ灞傜被鍖归厤鐢熸垚鐨勫尶鍚嶇被銆?*/
+static int find_anon_class_index(Sema *S, const char *anon_name) {
+    if (!S || !S->cls || !anon_name) return -1;
+    size_t alen = strlen(anon_name);
+    for (int i = 0; i < S->class_count; i++) {
+        const AstClass *d = S->classes[i].decl;
+        if (!d || !d->is_anonymous || !d->name) continue;
+        if (!d->outer_name || !S->cls->name ||
+            strcmp(d->outer_name, S->cls->name) != 0)
+            continue;
+        size_t nlen = strlen(d->name);
+        if (nlen >= alen && strcmp(d->name + nlen - alen, anon_name) == 0)
+            return i;
+    }
+    return -1;
+}
+
+/* 鍖垮悕绫荤户鎵跨洰鏍囪嫢涓烘帴鍙ｏ紝搴斿啓鍏?interfaces 鍒楄〃鑰屼笉鏄?superclass銆?*/
+static void setup_anonymous_bases(Sema *S, AstProgram *program) {
+    for (int i = 0; i < program->class_count; i++) {
+        AstClass *cl = &program->classes[i];
+        if (!cl->is_anonymous || !cl->super_name) continue;
+        int is_iface = 0;
+        int si = class_index(S, cl->super_name);
+        if (si >= 0) {
+            is_iface = S->classes[si].decl && S->classes[si].decl->is_interface;
+        } else {
+            is_iface = classpath_is_interface(S, cl->super_name) == 1;
+        }
+        if (is_iface) {
+            char **ni = realloc(cl->ifaces,
+                                (size_t)(cl->iface_count + 1) * sizeof(char *));
+            if (!ni) continue;
+            cl->ifaces = ni;
+            cl->ifaces[cl->iface_count++] = cl->super_name;
+            cl->super_name = NULL;
+        }
+    }
+}
+
+/* 绠€鍗曞悕 鈫?瀵煎叆琛ㄤ腑鐨勪簩杩涘埗绫诲悕锛堝崟绫诲瀷瀵煎叆 / 鎸夐渶瀵煎叆 / 闅愬紡 java.lang锛夈€?*/
 static const char *sema_lookup_imported_type(Sema *S, const char *simple,
                                              char *buf, size_t cap) {
     if (!S || !S->program || !simple || !simple[0]) return NULL;
@@ -5966,7 +6180,7 @@ static const char *sema_lookup_imported_type(Sema *S, const char *simple,
     return NULL;
 }
 
-/* 简单名是否可当作他类静态调用的限定名（Util.foo） */
+/* 绠€鍗曞悕鏄惁鍙綋浣滀粬绫婚潤鎬佽皟鐢ㄧ殑闄愬畾鍚嶏紙Util.foo锛?*/
 static int try_external_static_call(Sema *S, AstExpr *e) {
     if (!e || e->kind != AST_EX_CALL || !e->u.call.receiver ||
         e->u.call.owner) {
@@ -6051,8 +6265,7 @@ static int validate_catch_types(Sema *S, AstCatch *c) {
 
 static int is_checked_exception_type(Sema *S, AstTypeRef t) {
     if (t.kind != AST_TY_OBJECT || !t.cls) return 0;
-    /* 调用方已确认该类型是 Throwable（源码 throw/throws 校验，或外部方法的
-       Exceptions 属性）；RuntimeException / Error 子树之外一律按受检异常处理。 */
+    /* 璋冪敤鏂瑰凡纭璇ョ被鍨嬫槸 Throwable锛堟簮鐮?throw/throws 鏍￠獙锛屾垨澶栭儴鏂规硶鐨?       Exceptions 灞炴€э級锛汻untimeException / Error 瀛愭爲涔嬪涓€寰嬫寜鍙楁寮傚父澶勭悊銆?*/
     if (binary_is_subtype_named(S, t.cls, "java/lang/RuntimeException", 0) ||
         binary_is_subtype_named(S, t.cls, "RuntimeException", 0))
         return 0;
@@ -6062,7 +6275,7 @@ static int is_checked_exception_type(Sema *S, AstTypeRef t) {
     return 1;
 }
 
-/* 异常是否被当前方法 throws 子句或外层 try 的某个 catch 吸收。 */
+/* 寮傚父鏄惁琚綋鍓嶆柟娉?throws 瀛愬彞鎴栧灞?try 鐨勬煇涓?catch 鍚告敹銆?*/
 static int exception_handled_type(Sema *S, AstTypeRef ex) {
     if (ex.kind != AST_TY_OBJECT || !ex.cls) return 1;
     for (int ti = S->try_depth - 1; ti >= 0; ti--) {
@@ -6114,9 +6327,9 @@ static int check_ast_method_throws(Sema *S, const AstMethod *m, int line, int co
                                          line, col);
 }
 
-/* TWR 隐式 close() 的受检异常传播检查。rt 里的 AutoCloseable 类文件暂未写
-   Exceptions 属性，因此对声明 owner 为 AutoCloseable 且无异常表的情况
-   按 JLS 语义补回 throws Exception。 */
+/* TWR 闅愬紡 close() 鐨勫彈妫€寮傚父浼犳挱妫€鏌ャ€俽t 閲岀殑 AutoCloseable 绫绘枃浠舵殏鏈啓
+   Exceptions 灞炴€э紝鍥犳瀵瑰０鏄?owner 涓?AutoCloseable 涓旀棤寮傚父琛ㄧ殑鎯呭喌
+   鎸?JLS 璇箟琛ュ洖 throws Exception銆?*/
 static int check_resource_close_throws(Sema *S, AstTypeRef rt, int line, int col) {
     if (rt.kind != AST_TY_OBJECT || !rt.cls) return 0;
     int ci = class_index(S, rt.cls);
@@ -6183,7 +6396,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             e->ty = ast_ty_object(NULL);
             return 0;
         case AST_EX_CLASS_LIT: {
-            /* parser 暂存源类型名（可带 [] 后缀）；这里规范成 JVM 二进制名 */
+            /* parser 鏆傚瓨婧愮被鍨嬪悕锛堝彲甯?[] 鍚庣紑锛夛紱杩欓噷瑙勮寖鎴?JVM 浜岃繘鍒跺悕 */
             const char *src = e->u.class_lit.binary_name;
             if (!src) {
                 fail_at(S, e->line, e->col, "invalid class literal");
@@ -6240,7 +6453,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 strcpy(elem, "java/lang/Object");
                 is_ref = 1;
             } else if (strchr(base, '/')) {
-                /* 名称解析阶段已按 classpath 归一过的二进制类名；数组维已在上面剥离。 */
+                /* 鍚嶇О瑙ｆ瀽闃舵宸叉寜 classpath 褰掍竴杩囩殑浜岃繘鍒剁被鍚嶏紱鏁扮粍缁村凡鍦ㄤ笂闈㈠墺绂汇€?*/
                 if (strlen(base) >= sizeof(elem)) {
                     fail_at(S, e->line, e->col, "class literal name too long");
                     return -1;
@@ -6303,7 +6516,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
         }
         case AST_EX_CAST: {
             if (resolve_expr(S, e->u.typeop.operand) != 0) return -1;
-            /* 基本类型强转保留关键字；引用强转规范成二进制名 */
+            /* 鍩烘湰绫诲瀷寮鸿浆淇濈暀鍏抽敭瀛楋紱寮曠敤寮鸿浆瑙勮寖鎴愪簩杩涘埗鍚?*/
             AstType ignored_kind;
             if (primitive_type_from_name(e->u.typeop.type_name, &ignored_kind)) {
                 return 0;
@@ -6339,14 +6552,15 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             }
             FieldRef fr;
             if (!field_lookup(S, S->cls->name, e->u.name.name, &fr)) {
-                /* 非 static 成员内部类：按词法外层类查找字段，改写为
-                   this.this$0.<field>。 */
+                /* 闈?static 鎴愬憳鍐呴儴绫伙細鎸夎瘝娉曞灞傜被鏌ユ壘瀛楁锛屾敼鍐欎负
+                   this.this$0.<field>銆?*/
                 const AstClass *ac = S->cls;
                 if (ac && ac->outer_name && !ac->is_local &&
+                    (!ac->is_anonymous || ac->has_outer_this) &&
                     !ac->is_static_nested) {
                     FieldRef ofr;
                     if (field_lookup(S, ac->outer_name, e->u.name.name, &ofr)) {
-                        char *fname = e->u.name.name; /* 转移给外层字段访问 */
+                        char *fname = e->u.name.name; /* 杞Щ缁欏灞傚瓧娈佃闂?*/
                         AstExpr *th = ast_alloc_expr();
                         AstExpr *o = ast_alloc_expr();
                         if (!th || !o) {
@@ -6390,8 +6604,8 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 lambda_note_this(S);
             } else {
                 e->u.name.is_field = 1;
-                /* 记下声明类：接口常量被实现类继承时，getstatic 的 owner
-                   必须是真正声明它的接口，否则初始化的是错的类型 */
+                /* 璁颁笅澹版槑绫伙細鎺ュ彛甯搁噺琚疄鐜扮被缁ф壙鏃讹紝getstatic 鐨?owner
+                   蹇呴』鏄湡姝ｅ０鏄庡畠鐨勬帴鍙ｏ紝鍚﹀垯鍒濆鍖栫殑鏄敊鐨勭被鍨?*/
                 e->u.name.owner = dup_text(fr.owner->name);
                 if (!e->u.name.owner) {
                     fail_at(S, e->line, e->col, "out of memory");
@@ -6402,13 +6616,13 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             return 0;
         }
         case AST_EX_SUPER:
-            /* super 的类型就是直接父类：方法/字段解析都从父类开始找 */
+            /* super 鐨勭被鍨嬪氨鏄洿鎺ョ埗绫伙細鏂规硶/瀛楁瑙ｆ瀽閮戒粠鐖剁被寮€濮嬫壘 */
             lambda_note_this(S);
             e->ty = ast_ty_object(S->cls && S->cls->super_name ? S->cls->super_name
                                                                : "java/lang/Object");
             return 0;
         case AST_EX_IFACE_SUPER:
-            /* I.super 的静态类型就是 I；合法性在调用点检查（JLS 15.12.1） */
+            /* I.super 鐨勯潤鎬佺被鍨嬪氨鏄?I锛涘悎娉曟€у湪璋冪敤鐐规鏌ワ紙JLS 15.12.1锛?*/
             lambda_note_this(S);
             e->ty = ast_ty_object(e->u.iface_super);
             return 0;
@@ -6417,6 +6631,22 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             if (!cls) {
                 fail_at(S, e->line, e->col, "unknown class in object creation");
                 return -1;
+            }
+            if (e->u.new_object.is_anonymous && e->u.new_object.anon_name) {
+                int ai = find_anon_class_index(S, e->u.new_object.anon_name);
+                if (ai < 0) {
+                    fail_at(S, e->line, e->col, "anonymous class was not generated");
+                    return -1;
+                }
+                if (!e->u.new_object.anon_base)
+                    e->u.new_object.anon_base = dup_text(cls);
+                free(e->u.new_object.cls);
+                e->u.new_object.cls = dup_text(S->classes[ai].decl->name);
+                if (!e->u.new_object.cls) {
+                    fail_at(S, e->line, e->col, "out of memory");
+                    return -1;
+                }
+                cls = e->u.new_object.cls;
             }
             if (class_index(S, cls) < 0) {
                 if (!cp_has_class(S->classpath, cls)) {
@@ -6431,7 +6661,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             }
             int ci = class_index(S, cls);
             if (ci >= 0 && S->classes[ci].decl &&
-                S->classes[ci].decl->is_local &&
+                (S->classes[ci].decl->is_local || S->classes[ci].decl->is_anonymous) &&
                 S->classes[ci].decl->capture_count > 0) {
                 const AstClass *ld = S->classes[ci].decl;
                 for (int k = 0; k < ld->capture_count; k++) {
@@ -6465,8 +6695,10 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             if (ci >= 0 && S->classes[ci].decl &&
                 S->classes[ci].decl->outer_name &&
                 !S->classes[ci].decl->is_local &&
+                (!S->classes[ci].decl->is_anonymous ||
+                 S->classes[ci].decl->has_outer_this) &&
                 !S->classes[ci].decl->is_static_nested) {
-                /* 成员内部类构造器隐式首参是外层实例：qualifier 优先，否则 this */
+                /* 鎴愬憳鍐呴儴绫绘瀯閫犲櫒闅愬紡棣栧弬鏄灞傚疄渚嬶細qualifier 浼樺厛锛屽惁鍒?this */
                 AstExpr *outer = e->u.new_object.qualifier;
                 e->u.new_object.qualifier = NULL;
                 if (!outer) {
@@ -6500,7 +6732,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             return 0;
         }
         case AST_EX_FIELD: {
-            /* Type.NAME：限定类型名访问静态字段（接口常量也是这条路） */
+            /* Type.NAME锛氶檺瀹氱被鍨嬪悕璁块棶闈欐€佸瓧娈碉紙鎺ュ彛甯搁噺涔熸槸杩欐潯璺級 */
             AstExpr *obj = e->u.field.object;
             if (obj && obj->kind == AST_EX_NAME && obj->u.name.name &&
                 locals_find(&S->locals, obj->u.name.name) < 0 &&
@@ -6691,7 +6923,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                     if (ext < 0) return -1;
                 }
             } else if (!e->u.call.owner) {
-                /* 无限定名调用可能靠隐式 this；保守地记下 this 捕获 */
+                /* 鏃犻檺瀹氬悕璋冪敤鍙兘闈犻殣寮?this锛涗繚瀹堝湴璁颁笅 this 鎹曡幏 */
                 lambda_note_this(S);
             }
             if (e->u.call.receiver && resolve_expr(S, e->u.call.receiver) != 0) {
@@ -6702,8 +6934,8 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             }
             return 0;
         case AST_EX_LAMBDA: {
-            /* 形参先以语法类型入栈（未写类型为 VOID，typecheck 时按 SAM 补全）；
-               base_count 用来判断 body 里哪些名字来自外围。 */
+            /* 褰㈠弬鍏堜互璇硶绫诲瀷鍏ユ爤锛堟湭鍐欑被鍨嬩负 VOID锛宼ypecheck 鏃舵寜 SAM 琛ュ叏锛夛紱
+               base_count 鐢ㄦ潵鍒ゆ柇 body 閲屽摢浜涘悕瀛楁潵鑷鍥淬€?*/
             int base = S->locals.count;
             if (S->lambda_depth >= (int)(sizeof(S->lambdas) / sizeof(S->lambdas[0]))) {
                 fail_at(S, e->line, e->col, "lambda nesting too deep");
@@ -6732,7 +6964,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             return rc;
         }
         case AST_EX_METHOD_REF: {
-            /* 裸名字先按类型处理；若它是局部/字段/this，则改写成接收者表达式 */
+            /* 瑁稿悕瀛楀厛鎸夌被鍨嬪鐞嗭紱鑻ュ畠鏄眬閮?瀛楁/this锛屽垯鏀瑰啓鎴愭帴鏀惰€呰〃杈惧紡 */
             if (e->u.method_ref.is_type && e->u.method_ref.type_name) {
                 const char *name = e->u.method_ref.type_name;
                 int is_value = strcmp(name, "this") == 0 ||
@@ -6786,7 +7018,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 resolve_expr(S, e->u.new_array.size3) != 0) return -1;
             if (e->u.new_array.init &&
                 resolve_expr(S, e->u.new_array.init) != 0) return -1;
-            /* 结果类型与 type_of 对齐，供后续字段/调用解析 */
+            /* 缁撴灉绫诲瀷涓?type_of 瀵归綈锛屼緵鍚庣画瀛楁/璋冪敤瑙ｆ瀽 */
             {
                 int d = e->u.new_array.dims;
                 switch (e->u.new_array.elem_type.kind) {
@@ -6859,7 +7091,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
     }
 }
 
-/* 模式 instanceof：收集条件为真/假时必定绑定的模式变量并登记到当前作用域。 */
+/* 妯″紡 instanceof锛氭敹闆嗘潯浠朵负鐪?鍋囨椂蹇呭畾缁戝畾鐨勬ā寮忓彉閲忓苟鐧昏鍒板綋鍓嶄綔鐢ㄥ煙銆?*/
 static int declare_pattern_local(Sema *S, AstExpr *e) {
     if (!e || !e->u.typeop.pattern_name || !e->u.typeop.type_name) return 0;
     AstTypeRef t = ast_ty_object(e->u.typeop.type_name);
@@ -6928,7 +7160,7 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             return resolve_expr(S, s->expr);
         }
         case AST_ST_FIELD_STORE: {
-            /* Type.NAME = v：限定类型名写静态字段 */
+            /* Type.NAME = v锛氶檺瀹氱被鍨嬪悕鍐欓潤鎬佸瓧娈?*/
             AstExpr *obj = s->object;
             if (obj && obj->kind == AST_EX_NAME && obj->u.name.name &&
                 locals_find(&S->locals, obj->u.name.name) < 0 &&
@@ -7041,8 +7273,8 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             return resolve_expr(S, s->expr);
         }
         case AST_ST_CTOR_CALL: {
-            /* 位置合法性已由 normalize_ctors 保证；这里只拦「非构造器里写
-               super(...)/this(...)」这种语法上合法、语义上非法的用法 */
+            /* 浣嶇疆鍚堟硶鎬у凡鐢?normalize_ctors 淇濊瘉锛涜繖閲屽彧鎷︺€岄潪鏋勯€犲櫒閲屽啓
+               super(...)/this(...)銆嶈繖绉嶈娉曚笂鍚堟硶銆佽涔変笂闈炴硶鐨勭敤娉?*/
             if (!S->method || !S->method->is_ctor) {
                 fail_at(S, s->line, s->col,
                         s->is_super
@@ -7148,8 +7380,8 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             return rc;
         }
         case AST_ST_LOCAL_CLASS:
-            /* 类体已由 parser 提升为独立 AstClass 并进入编译单元类表，
-               这里只是声明位置的占位语句，运行期无动作。 */
+            /* 绫讳綋宸茬敱 parser 鎻愬崌涓虹嫭绔?AstClass 骞惰繘鍏ョ紪璇戝崟鍏冪被琛紝
+               杩欓噷鍙槸澹版槑浣嶇疆鐨勫崰浣嶈鍙ワ紝杩愯鏈熸棤鍔ㄤ綔銆?*/
             return 0;
         case AST_ST_IF: {
             if (resolve_expr(S, s->expr) != 0) return -1;
@@ -7320,7 +7552,7 @@ static int resolve_method(Sema *S, AstMethod *m) {
 static int pass_resolve(Sema *S, AstClass *cl) {
     S->cls = cl;
     if (check_field_table(S, cl) != 0) return -1;
-    /* 字段初值在无 locals 环境下解析 */
+    /* 瀛楁鍒濆€煎湪鏃?locals 鐜涓嬭В鏋?*/
     locals_reset(S);
     S->method = NULL;
     for (int i = 0; i < cl->field_count; i++) {
@@ -7342,8 +7574,7 @@ static int pass_resolve(Sema *S, AstClass *cl) {
 static AstTypeRef type_of(Sema *S, AstExpr *e);
 static AstTypeRef type_of_expected(Sema *S, AstExpr *e, AstTypeRef expected);
 
-/* 条件实参在重载查找前只解析条件和非条件叶子；嵌套条件同样保留 VOID，
-   等外层候选形参确定后由 type_of_expected 递归下传目标类型。 */
+/* 鏉′欢瀹炲弬鍦ㄩ噸杞芥煡鎵惧墠鍙В鏋愭潯浠跺拰闈炴潯浠跺彾瀛愶紱宓屽鏉′欢鍚屾牱淇濈暀 VOID锛?   绛夊灞傚€欓€夊舰鍙傜‘瀹氬悗鐢?type_of_expected 閫掑綊涓嬩紶鐩爣绫诲瀷銆?*/
 static int prepare_cond_arg_types(Sema *S, AstExpr *cond) {
     if (!cond || cond->kind != AST_EX_COND) return -1;
 
@@ -7365,13 +7596,12 @@ static int prepare_cond_arg_types(Sema *S, AstExpr *cond) {
         }
     }
 
-    /* 整个条件表达式的 lub 等候选形参确定后再合并。 */
+    /* 鏁翠釜鏉′欢琛ㄨ揪寮忕殑 lub 绛夊€欓€夊舰鍙傜‘瀹氬悗鍐嶅悎骞躲€?*/
     cond->ty = ast_ty_builtin(AST_TY_VOID);
     return 0;
 }
 
-/* 调用/构造器实参在重载查找前的类型收集。普通表达式得到独立类型；lambda、
-   方法引用和顶层条件表达式保留 VOID，等候选方法形参确定后做目标推断。 */
+/* 璋冪敤/鏋勯€犲櫒瀹炲弬鍦ㄩ噸杞芥煡鎵惧墠鐨勭被鍨嬫敹闆嗐€傛櫘閫氳〃杈惧紡寰楀埌鐙珛绫诲瀷锛沴ambda銆?   鏂规硶寮曠敤鍜岄《灞傛潯浠惰〃杈惧紡淇濈暀 VOID锛岀瓑鍊欓€夋柟娉曞舰鍙傜‘瀹氬悗鍋氱洰鏍囨帹鏂€?*/
 static int prepare_call_arg_types(Sema *S, AstExpr **args, int arg_count) {
     for (int i = 0; i < arg_count; i++) {
         if (!args[i]) continue;
@@ -7389,7 +7619,7 @@ static int prepare_call_arg_types(Sema *S, AstExpr **args, int arg_count) {
     return 0;
 }
 
-/* 方法访问检查：错误信息里带 javac 那样的括号（'m()' has private access in A） */
+/* 鏂规硶璁块棶妫€鏌ワ細閿欒淇℃伅閲屽甫 javac 閭ｆ牱鐨勬嫭鍙凤紙'm()' has private access in A锛?*/
 static int method_access_check(Sema *S, AstExpr *call, const char *decl_cls, int access) {
     char what[192];
     snprintf(what, sizeof(what), "%s()", call->u.call.name ? call->u.call.name : "?");
@@ -7402,7 +7632,7 @@ static int forbid_ret_break_block(Sema *S, const AstBlock *b);
 
 static int check_args_against(Sema *S, AstExpr **args, int arg_count,
                               const AstMethod *callee, int line, int col) {
-    /* 多态实参（lambda / 方法引用）此时才拿到目标类型 */
+    /* 澶氭€佸疄鍙傦紙lambda / 鏂规硶寮曠敤锛夋鏃舵墠鎷垮埌鐩爣绫诲瀷 */
     if (callee && callee->param_count == arg_count) {
         for (int i = 0; i < arg_count; i++) {
             if (is_poly_expr(args[i]) || is_deferred_cond_arg(args[i])) {
@@ -7502,8 +7732,7 @@ static int check_call_args(Sema *S, AstExpr *call, const AstMethod *callee) {
                               callee, call->line, call->col);
 }
 
-/* 沿本地 super 链找到跨到 classpath/Bootstrap 的第一个外部父类。
-   ClassInfo.super 在外部父类边界上没有本地下标。 */
+/* 娌挎湰鍦?super 閾炬壘鍒拌法鍒?classpath/Bootstrap 鐨勭涓€涓閮ㄧ埗绫汇€?   ClassInfo.super 鍦ㄥ閮ㄧ埗绫昏竟鐣屼笂娌℃湁鏈湴涓嬫爣銆?*/
 static const char *local_external_super_name(Sema *S, const char *cls_name) {
     int ci = class_index(S, cls_name);
     int guard = 0;
@@ -7515,7 +7744,7 @@ static const char *local_external_super_name(Sema *S, const char *cls_name) {
         const char *super_name = decl ? decl->super_name : NULL;
         if (super_name && super_name[0] && class_index(S, super_name) < 0)
             return super_name;
-        /* 未显式写 extends 的类/接口，继承链根是 java.lang.Object。 */
+        /* 鏈樉寮忓啓 extends 鐨勭被/鎺ュ彛锛岀户鎵块摼鏍规槸 java.lang.Object銆?*/
         if (!super_name || !super_name[0]) return "java/lang/Object";
         return NULL;
     }
@@ -7529,8 +7758,8 @@ static int binary_name_list_contains(char **names, int count, const char *name) 
     return 0;
 }
 
-/* 收集本地类继承链上直接 implements 的外部接口；外部父类自身的接口由
-   external_lookup_walk 沿外部 super 链自行展开。 */
+/* 鏀堕泦鏈湴绫荤户鎵块摼涓婄洿鎺?implements 鐨勫閮ㄦ帴鍙ｏ紱澶栭儴鐖剁被鑷韩鐨勬帴鍙ｇ敱
+   external_lookup_walk 娌垮閮?super 閾捐嚜琛屽睍寮€銆?*/
 static int local_collect_external_ifaces(Sema *S, const char *cls_name,
                                          char ***out, int *count) {
     *out = NULL;
@@ -7575,8 +7804,7 @@ static int local_collect_external_ifaces(Sema *S, const char *cls_name,
     return 0;
 }
 
-/* 本地 AST 方法查找失败后，从外部父类链或外部接口默认方法解析继承调用。
-   返回 1：命中并已回填 call；0：没有适用方法；-1：已产生语义诊断。 */
+/* 鏈湴 AST 鏂规硶鏌ユ壘澶辫触鍚庯紝浠庡閮ㄧ埗绫婚摼鎴栧閮ㄦ帴鍙ｉ粯璁ゆ柟娉曡В鏋愮户鎵胯皟鐢ㄣ€?   杩斿洖 1锛氬懡涓苟宸插洖濉?call锛?锛氭病鏈夐€傜敤鏂规硶锛?1锛氬凡浜х敓璇箟璇婃柇銆?*/
 static int apply_external_inherited_call(Sema *S, AstExpr *e,
                                          const char *lookup_owner,
                                          const char *ref_owner,
@@ -7588,7 +7816,7 @@ static int apply_external_inherited_call(Sema *S, AstExpr *e,
                                          &hit) != 0)
         return 0;
 
-    /* 接口 static 方法不被实现类继承，不能通过简单方法名/this 调用。 */
+    /* 鎺ュ彛 static 鏂规硶涓嶈瀹炵幇绫荤户鎵匡紝涓嶈兘閫氳繃绠€鍗曟柟娉曞悕/this 璋冪敤銆?*/
     if (from_interface && hit.is_static) {
         external_method_hit_free(&hit);
         return 0;
@@ -7601,8 +7829,8 @@ static int apply_external_inherited_call(Sema *S, AstExpr *e,
         return -1;
     }
     if (!hit.is_static) {
-        /* 显式接收者（如 obj.m()）不依赖当前实例上下文；只有隐式 this 调用
-           才要求当前方法本身是实例方法。 */
+        /* 鏄惧紡鎺ユ敹鑰咃紙濡?obj.m()锛変笉渚濊禆褰撳墠瀹炰緥涓婁笅鏂囷紱鍙湁闅愬紡 this 璋冪敤
+           鎵嶈姹傚綋鍓嶆柟娉曟湰韬槸瀹炰緥鏂规硶銆?*/
         if (implicit_this && (!S->method || S->method->is_static)) {
             external_method_hit_free(&hit);
             fail_at(S, e->line, e->col, "instance method call from static context");
@@ -7678,14 +7906,14 @@ static int apply_external_inherited_call(Sema *S, AstExpr *e,
         e->u.call.invoke_kind = AST_CALL_SPECIAL;
         e->u.call.owner_iface = 0;
     } else {
-        /* 本地子类作为 Methodref 的静态 owner；JVM 解析时会继续进入外部父类。 */
+        /* 鏈湴瀛愮被浣滀负 Methodref 鐨勯潤鎬?owner锛汮VM 瑙ｆ瀽鏃朵細缁х画杩涘叆澶栭儴鐖剁被銆?*/
         e->u.call.invoke_kind = AST_CALL_VIRTUAL;
         e->u.call.owner_iface = 0;
     }
     return 1;
 }
 
-/* 类父链优先于接口默认方法；super.m() 只查直接外部父类。 */
+/* 绫荤埗閾句紭鍏堜簬鎺ュ彛榛樿鏂规硶锛泂uper.m() 鍙煡鐩存帴澶栭儴鐖剁被銆?*/
 static int apply_external_inherited_lookup(Sema *S, AstExpr *e,
                                             const char *cls_name,
                                             const char *ref_owner,
@@ -7715,10 +7943,8 @@ static int apply_external_inherited_lookup(Sema *S, AstExpr *e,
     return rc;
 }
 
-/* I.super.m(...)：显式调用直接父接口 I 的（默认）方法。
-   JLS 15.12.1 要求 I 是当前类的直接超接口，并且只能出现在实例上下文里；
-   语义上是**非虚**调用——这正是 JVM 把 invokespecial 也留给接口方法的原因
-   （JVMS 6.5：InterfaceMethodref 形式的 invokespecial）。 */
+/* I.super.m(...)锛氭樉寮忚皟鐢ㄧ洿鎺ョ埗鎺ュ彛 I 鐨勶紙榛樿锛夋柟娉曘€?   JLS 15.12.1 瑕佹眰 I 鏄綋鍓嶇被鐨勭洿鎺ヨ秴鎺ュ彛锛屽苟涓斿彧鑳藉嚭鐜板湪瀹炰緥涓婁笅鏂囬噷锛?   璇箟涓婃槸**闈炶櫄**璋冪敤鈥斺€旇繖姝ｆ槸 JVM 鎶?invokespecial 涔熺暀缁欐帴鍙ｆ柟娉曠殑鍘熷洜
+   锛圝VMS 6.5锛欼nterfaceMethodref 褰㈠紡鐨?invokespecial锛夈€?*/
 static AstTypeRef resolve_iface_super_call(Sema *S, AstExpr *e) {
     AstExpr *recv = e->u.call.receiver;
     const char *raw_name = recv->u.iface_super;
@@ -7765,7 +7991,7 @@ static AstTypeRef resolve_iface_super_call(Sema *S, AstExpr *e) {
             free(iname);
             return ast_ty_builtin(AST_TY_VOID);
         }
-        /* 抽象方法不能这样访问：I.super 只能用来「借用」默认实现 */
+        /* 鎶借薄鏂规硶涓嶈兘杩欐牱璁块棶锛欼.super 鍙兘鐢ㄦ潵銆屽€熺敤銆嶉粯璁ゅ疄鐜?*/
         if (mr.method->is_abstract) {
             char sig[160];
             char msg[256];
@@ -7791,7 +8017,7 @@ static AstTypeRef resolve_iface_super_call(Sema *S, AstExpr *e) {
             return ast_ty_builtin(AST_TY_VOID);
         }
         call_set_varargs_pack(S, e, mr.method);
-        /* JVMS 4.4.2：限定类型就是写在源码里的 I，而不是真正声明该方法的接口 */
+        /* JVMS 4.4.2锛氶檺瀹氱被鍨嬪氨鏄啓鍦ㄦ簮鐮侀噷鐨?I锛岃€屼笉鏄湡姝ｅ０鏄庤鏂规硶鐨勬帴鍙?*/
         e->u.call.decl_owner = iname;
         e->u.call.desc = build_ast_descriptor(S, mr.method);
         if (!e->u.call.desc) {
@@ -7880,7 +8106,7 @@ static AstTypeRef resolve_iface_super_call(Sema *S, AstExpr *e) {
     e->u.call.desc = hit.desc;
     hit.desc = NULL;
     external_method_hit_free(&hit);
-    /* 外部父接口默认方法同样生成 InterfaceMethodref 形式的 invokespecial。 */
+    /* 澶栭儴鐖舵帴鍙ｉ粯璁ゆ柟娉曞悓鏍风敓鎴?InterfaceMethodref 褰㈠紡鐨?invokespecial銆?*/
     e->u.call.invoke_kind = AST_CALL_SPECIAL;
     e->u.call.owner_iface = 1;
     return e->ty;
@@ -7892,7 +8118,7 @@ static int block_always_returns(const AstBlock *b);
 static AstTypeRef type_of(Sema *S, AstExpr *e);
 static AstTypeRef type_of_expected(Sema *S, AstExpr *e, AstTypeRef expected);
 
-/* 同一个签名（名字 + 参数表）在接口图里只算一个抽象方法 */
+/* 鍚屼竴涓鍚嶏紙鍚嶅瓧 + 鍙傛暟琛級鍦ㄦ帴鍙ｅ浘閲屽彧绠椾竴涓娊璞℃柟娉?*/
 static int sam_sig_same(const AstMethod *a, const AstMethod *b) {
     if (!a || !b || !a->name || !b->name) return 0;
     if (strcmp(a->name, b->name) != 0) return 0;
@@ -7908,7 +8134,7 @@ static int sam_sig_same(const AstMethod *a, const AstMethod *b) {
     return 1;
 }
 
-/* Object 的 public 方法不算函数式接口的抽象方法（JLS 9.8） */
+/* Object 鐨?public 鏂规硶涓嶇畻鍑芥暟寮忔帴鍙ｇ殑鎶借薄鏂规硶锛圝LS 9.8锛?*/
 static int sam_is_object_method(const AstMethod *m) {
     if (!m || !m->name) return 0;
     if (strcmp(m->name, "toString") == 0 && m->param_count == 0) return 1;
@@ -7946,7 +8172,7 @@ static int sam_collect(Sema *S, int ci, const AstMethod **out, int *count,
     return 0;
 }
 
-/* 找到目标函数式接口的唯一抽象方法；失败时已报错。 */
+/* 鎵惧埌鐩爣鍑芥暟寮忔帴鍙ｇ殑鍞竴鎶借薄鏂规硶锛涘け璐ユ椂宸叉姤閿欍€?*/
 static const AstMethod *sam_find(Sema *S, AstTypeRef iface, AstExpr *at) {
     if (iface.kind != AST_TY_OBJECT || !iface.cls) {
         fail_at(S, at->line, at->col, "lambda target type must be an interface");
@@ -7981,8 +8207,8 @@ static const AstMethod *sam_find(Sema *S, AstTypeRef iface, AstExpr *at) {
     return cands[0];
 }
 
-/* 外部泛型函数式接口的 SAM 解析结果。params 由 external_desc_to_ast_method
-   分配；hit 持有 Signature / 声明类等字符串。 */
+/* 澶栭儴娉涘瀷鍑芥暟寮忔帴鍙ｇ殑 SAM 瑙ｆ瀽缁撴灉銆俻arams 鐢?external_desc_to_ast_method
+   鍒嗛厤锛沨it 鎸佹湁 Signature / 澹版槑绫荤瓑瀛楃涓层€?*/
 typedef struct {
     ExternalMethodHit hit;
     AstMethod method;
@@ -8009,8 +8235,7 @@ static int ext_sam_is_object_desc(const char *name, const char *desc) {
     return 0;
 }
 
-/* 从 classpath 接口读取唯一抽象方法，并按 expected 的泛型实参/捕获变化细化。
-   字节码描述符始终保留外部类文件中的擦除形式。 */
+/* 浠?classpath 鎺ュ彛璇诲彇鍞竴鎶借薄鏂规硶锛屽苟鎸?expected 鐨勬硾鍨嬪疄鍙?鎹曡幏鍙樺寲缁嗗寲銆?   瀛楄妭鐮佹弿杩扮濮嬬粓淇濈暀澶栭儴绫绘枃浠朵腑鐨勬摝闄ゅ舰寮忋€?*/
 static int ext_sam_load(Sema *S, AstTypeRef expected, AstExpr *at,
                         ExtSam *out) {
     memset(out, 0, sizeof(*out));
@@ -8099,9 +8324,9 @@ static int ext_sam_load(Sema *S, AstTypeRef expected, AstExpr *at,
     ext_generic_apply_method(S, &out->hit, expected.cls, expected.sig,
                              NULL, 0, &out->method);
 
-    /* Consumer<? super CAP> 或外层 Box<? super ...>.consume(Consumer<T>)
-       中的捕获形参，在 lambda 体内只能按上界 Object 使用；方法引用也必须
-       接受 Object 形参的实现。extends 捕获保留已替换出的上界类型。 */
+    /* Consumer<? super CAP> 鎴栧灞?Box<? super ...>.consume(Consumer<T>)
+       涓殑鎹曡幏褰㈠弬锛屽湪 lambda 浣撳唴鍙兘鎸変笂鐣?Object 浣跨敤锛涙柟娉曞紩鐢ㄤ篃蹇呴』
+       鎺ュ彈 Object 褰㈠弬鐨勫疄鐜般€俥xtends 鎹曡幏淇濈暀宸叉浛鎹㈠嚭鐨勪笂鐣岀被鍨嬨€?*/
     if (out->hit.signature && out->method.param_count > 0) {
         ExtTypeMap map;
         ext_generic_decl_map_with_sig(S, expected.cls, expected.sig,
@@ -8200,7 +8425,7 @@ static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
         e->u.lambda.param_types[i] = want;
     }
 
-    /* 捕获类型按 lambda 外层的局部变量确定；this 是外围实例 */
+    /* 鎹曡幏绫诲瀷鎸?lambda 澶栧眰鐨勫眬閮ㄥ彉閲忕‘瀹氾紱this 鏄鍥村疄渚?*/
     for (int i = 0; i < e->u.lambda.cap_count; i++) {
         if (strcmp(e->u.lambda.cap_names[i], "this") == 0) {
             e->u.lambda.cap_types[i] = ast_ty_object(S->cls ? S->cls->name : NULL);
@@ -8279,8 +8504,8 @@ static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
         return ast_ty_builtin(AST_TY_VOID);
     }
 
-    /* lambda 实现方法保留捕获上界描述符；LambdaMetafactory 会以擦除 SAM
-       作为接口方法类型，并在运行时生成到特化实例类型的桥接适配。 */
+    /* lambda 瀹炵幇鏂规硶淇濈暀鎹曡幏涓婄晫鎻忚堪绗︼紱LambdaMetafactory 浼氫互鎿﹂櫎 SAM
+       浣滀负鎺ュ彛鏂规硶绫诲瀷锛屽苟鍦ㄨ繍琛屾椂鐢熸垚鍒扮壒鍖栧疄渚嬬被鍨嬬殑妗ユ帴閫傞厤銆?*/
     ext_sam_free(&ext_sam);
 
     e->u.lambda.inferred_ret = inferred_ret;
@@ -8290,14 +8515,14 @@ static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
     return e->ty;
 }
 
-/* 在类/接口的继承图里按名字找方法，并对签名做 SAM 兼容检查。 */
+/* 鍦ㄧ被/鎺ュ彛鐨勭户鎵垮浘閲屾寜鍚嶅瓧鎵炬柟娉曪紝骞跺绛惧悕鍋?SAM 鍏煎妫€鏌ャ€?*/
 static const AstMethod *find_method_ref(Sema *S, const char *owner, const char *name,
                                         int want_static, const AstMethod *sam,
                                         int bound, const AstMethod **owner_out,
                                         const AstClass **decl_out) {
     int ci = class_index(S, owner);
     if (ci < 0) return NULL;
-    /* 广度优先地沿父类与接口走；逐个同名方法试签名 */
+    /* 骞垮害浼樺厛鍦版部鐖剁被涓庢帴鍙ｈ蛋锛涢€愪釜鍚屽悕鏂规硶璇曠鍚?*/
     int stack[64];
     int sp = 0;
     stack[sp++] = ci;
@@ -8405,7 +8630,7 @@ static int ext_method_ref_match(Sema *S, const char *owner, const char *name,
 
     memset(hit, 0, sizeof(*hit));
     hit->owner = dup_text(owner);
-    hit->name = m.name; /* 转移 */
+    hit->name = m.name; /* 杞Щ */
     hit->desc = dup_text(desc);
     hit->flags = flags;
     hit->owner_is_interface = owner_is_interface;
@@ -8417,8 +8642,8 @@ static int ext_method_ref_match(Sema *S, const char *owner, const char *name,
     return 1;
 }
 
-/* 沿外部 class 的父类与接口查找方法引用目标。class 方法优先于接口默认方法，
-   与 JVM 方法解析的类优先模型保持一致。 */
+/* 娌垮閮?class 鐨勭埗绫讳笌鎺ュ彛鏌ユ壘鏂规硶寮曠敤鐩爣銆俢lass 鏂规硶浼樺厛浜庢帴鍙ｉ粯璁ゆ柟娉曪紝
+   涓?JVM 鏂规硶瑙ｆ瀽鐨勭被浼樺厛妯″瀷淇濇寔涓€鑷淬€?*/
 static int ext_find_method_ref_walk(Sema *S, const char *owner,
                                     const char *name, int depth,
                                     int want_static, const AstMethod *sam,
@@ -8593,7 +8818,7 @@ static AstTypeRef type_external_ctor_ref(Sema *S, AstExpr *e,
     e->u.method_ref.ref_kind = 8; /* REF_newInvokeSpecial */
     e->ty = expected;
 
-    /* owner/desc/name 已转移给 AST；参数列表仍由 hit 的清理函数释放。 */
+    /* owner/desc/name 宸茶浆绉荤粰 AST锛涘弬鏁板垪琛ㄤ粛鐢?hit 鐨勬竻鐞嗗嚱鏁伴噴鏀俱€?*/
     hit.owner = NULL;
     hit.desc = NULL;
     hit.name = NULL;
@@ -8706,7 +8931,7 @@ static AstTypeRef type_external_method_ref(Sema *S, AstExpr *e,
     e->u.method_ref.ref_kind = ref_kind;
     e->ty = expected;
 
-    /* owner/desc/name 已转移给 AST；参数列表仍由 hit 的清理函数释放。 */
+    /* owner/desc/name 宸茶浆绉荤粰 AST锛涘弬鏁板垪琛ㄤ粛鐢?hit 鐨勬竻鐞嗗嚱鏁伴噴鏀俱€?*/
     hit.owner = NULL;
     hit.desc = NULL;
     hit.name = NULL;
@@ -8795,7 +9020,7 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
         ref_kind = 8; /* REF_newInvokeSpecial */
     } else {
         int bound = !e->u.method_ref.is_type;
-        /* 先试实例方法（绑定接收者或未绑定接收者），再试静态方法 */
+        /* 鍏堣瘯瀹炰緥鏂规硶锛堢粦瀹氭帴鏀惰€呮垨鏈粦瀹氭帴鏀惰€咃級锛屽啀璇曢潤鎬佹柟娉?*/
         impl = find_method_ref(S, owner_bin, e->u.method_ref.name, 0, sam, bound,
                                NULL, &decl);
         if (impl) {
@@ -8821,7 +9046,7 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
             return ast_ty_builtin(AST_TY_VOID);
         }
         if (!bound && ref_kind != 6) {
-            /* 未绑定实例引用：SAM 的第一个参数是接收者 */
+            /* 鏈粦瀹氬疄渚嬪紩鐢細SAM 鐨勭涓€涓弬鏁版槸鎺ユ敹鑰?*/
             if (sam->param_count < 1 ||
                 !ty_assignable(S, sam->params[0].type, owner_ty)) {
                 fail_at(S, e->line, e->col,
@@ -8880,17 +9105,15 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
     e->u.method_ref.impl_desc = desc;
     e->u.method_ref.ref_kind = ref_kind;
     if (e->u.method_ref.is_type) {
-        /* 类型限定保持不变；绑定接收者已是表达式 */
+        /* 绫诲瀷闄愬畾淇濇寔涓嶅彉锛涚粦瀹氭帴鏀惰€呭凡鏄〃杈惧紡 */
     }
     ext_sam_free(&ext_sam);
     e->ty = expected;
     return e->ty;
 }
 
-/* 引用赋值/返回/字段目标下的三元 poly 推断。
-   仅当两个分支都能按赋值上下文适配目标时才改写 AST；否则回退到独立三元类型
-   推断，由原有赋值/返回路径产生兼容旧测试的诊断。包装目标和原始目标已由
-   数值条件提升 + 外层装箱/拆箱覆盖，这里不重复进入。 */
+/* 寮曠敤璧嬪€?杩斿洖/瀛楁鐩爣涓嬬殑涓夊厓 poly 鎺ㄦ柇銆?   浠呭綋涓や釜鍒嗘敮閮借兘鎸夎祴鍊间笂涓嬫枃閫傞厤鐩爣鏃舵墠鏀瑰啓 AST锛涘惁鍒欏洖閫€鍒扮嫭绔嬩笁鍏冪被鍨?   鎺ㄦ柇锛岀敱鍘熸湁璧嬪€?杩斿洖璺緞浜х敓鍏煎鏃ф祴璇曠殑璇婃柇銆傚寘瑁呯洰鏍囧拰鍘熷鐩爣宸茬敱
+   鏁板€兼潯浠舵彁鍗?+ 澶栧眰瑁呯/鎷嗙瑕嗙洊锛岃繖閲屼笉閲嶅杩涘叆銆?*/
 static AstTypeRef type_of_poly_cond(Sema *S, AstExpr *e, AstTypeRef expected) {
     if (expected.kind != AST_TY_OBJECT || !expected.cls ||
         unboxed_type_ref(expected).kind != AST_TY_VOID) {
@@ -8907,15 +9130,14 @@ static AstTypeRef type_of_poly_cond(Sema *S, AstExpr *e, AstTypeRef expected) {
     AstExpr **branches[2] = {&e->u.cond.then_expr, &e->u.cond.else_expr};
     AstTypeRef branch_types[2];
     for (int i = 0; i < 2; i++) {
-        /* 嵌套条件本身也是 poly 表达式：把同一个外层目标继续向下传播，
-           避免内层先按自然 lub 合并成另一个公共接口。 */
+        /* 宓屽鏉′欢鏈韩涔熸槸 poly 琛ㄨ揪寮忥細鎶婂悓涓€涓灞傜洰鏍囩户缁悜涓嬩紶鎾紝
+           閬垮厤鍐呭眰鍏堟寜鑷劧 lub 鍚堝苟鎴愬彟涓€涓叕鍏辨帴鍙ｃ€?*/
         if ((*branches[i])->kind == AST_EX_COND)
             branch_types[i] = type_of_expected(S, *branches[i], expected);
         else
             branch_types[i] = type_of(S, *branches[i]);
         if (S->failed) return ast_ty_builtin(AST_TY_VOID);
-        /* 原始/包装混合数值三元继续走既有拆箱提升与外层装箱适配；
-           数组分支也按引用处理，才能把 Serializable/Cloneable 目标继续下传。 */
+        /* 鍘熷/鍖呰娣峰悎鏁板€间笁鍏冪户缁蛋鏃㈡湁鎷嗙鎻愬崌涓庡灞傝绠遍€傞厤锛?           鏁扮粍鍒嗘敮涔熸寜寮曠敤澶勭悊锛屾墠鑳芥妸 Serializable/Cloneable 鐩爣缁х画涓嬩紶銆?*/
         if (!is_ref_type(branch_types[i]) ||
             unboxed_type_ref(branch_types[i]).kind != AST_TY_VOID ||
             !ty_assignable(S, expected, branch_types[i])) {
@@ -8923,9 +9145,8 @@ static AstTypeRef type_of_poly_cond(Sema *S, AstExpr *e, AstTypeRef expected) {
         }
     }
 
-    /* 自然 lub 已经是目标子类型时，旧的三元汇合 + 赋值适配路径更稳定，
-       不额外插入目标 checkcast。只有数组/多公共接口选择了更宽类型等场景才
-       在这里按目标类型改写。 */
+    /* 鑷劧 lub 宸茬粡鏄洰鏍囧瓙绫诲瀷鏃讹紝鏃х殑涓夊厓姹囧悎 + 璧嬪€奸€傞厤璺緞鏇寸ǔ瀹氾紝
+       涓嶉澶栨彃鍏ョ洰鏍?checkcast銆傚彧鏈夋暟缁?澶氬叕鍏辨帴鍙ｉ€夋嫨浜嗘洿瀹界被鍨嬬瓑鍦烘櫙鎵?       鍦ㄨ繖閲屾寜鐩爣绫诲瀷鏀瑰啓銆?*/
     AstTypeRef natural_join;
     int b0_null = branch_types[0].kind == AST_TY_OBJECT &&
                   !branch_types[0].cls;
@@ -8958,8 +9179,8 @@ static AstTypeRef type_of_poly_cond(Sema *S, AstExpr *e, AstTypeRef expected) {
         AstTypeRef bt = (*bp)->ty;
         if (!ty_assignable(S, expected, bt))
             return type_of(S, e);
-        /* 两个不同数组的自然合并类型常是 Object，但其组件不同时无法形成
-           Serializable/Cloneable 统一验证帧；按目标类型补 checkcast。 */
+        /* 涓や釜涓嶅悓鏁扮粍鐨勮嚜鐒跺悎骞剁被鍨嬪父鏄?Object锛屼絾鍏剁粍浠朵笉鍚屾椂鏃犳硶褰㈡垚
+           Serializable/Cloneable 缁熶竴楠岃瘉甯э紱鎸夌洰鏍囩被鍨嬭ˉ checkcast銆?*/
         if (((bt.kind == AST_TY_OBJECT && bt.cls) || ast_ty_is_array(bt)) &&
             !ty_same(bt, expected) &&
             synthesize_reference_cast(S, bp, expected) != 0) {
@@ -9060,7 +9281,7 @@ static int scan_switch_yields(Sema *S, const AstStmt *s, AstTypeRef *res, int *h
 
 static AstTypeRef type_of_expected(Sema *S, AstExpr *e, AstTypeRef expected);
 
-/* 按目标数组类型检查 { ... }：元素按目标组件类型传播（支持嵌套初始化器）。 */
+/* 鎸夌洰鏍囨暟缁勭被鍨嬫鏌?{ ... }锛氬厓绱犳寜鐩爣缁勪欢绫诲瀷浼犳挱锛堟敮鎸佸祵濂楀垵濮嬪寲鍣級銆?*/
 static AstTypeRef type_array_init(Sema *S, AstExpr *e, AstTypeRef expected) {
     if (!e || e->kind != AST_EX_ARRAY_INIT) return ast_ty_builtin(AST_TY_VOID);
     if (!ast_ty_is_array(expected)) {
@@ -9093,6 +9314,91 @@ static AstTypeRef type_array_init(Sema *S, AstExpr *e, AstTypeRef expected) {
     }
     e->ty = expected;
     return expected;
+}
+
+/* 鍖垮悕绫绘瀯閫犲櫒鍚堟垚锛氭寜琚户鎵跨被鐨勫疄鍙傞€夊畾 super 鏋勯€犲櫒锛屾妸鍏跺舰鍙傝拷鍔犲埌鍖垮悕绫?   鏋勯€犲櫒锛堜綅浜?this$0/鎹曡幏鍙傛暟涔嬪悗锛夛紝骞舵妸闅愬紡 super() 鏀瑰啓涓?super(p0,...)銆?*/
+static int patch_anon_ctor(Sema *S, AstExpr *e, const char *anon_cls) {
+    int ai = class_index(S, anon_cls);
+    if (ai < 0) return 0;
+    AstClass *ac = (AstClass *)S->classes[ai].decl;
+    if (!ac || !ac->is_anonymous) return 0;
+    const char *base = e->u.new_object.anon_base;
+    if (!base) base = ac->super_name;
+    if (!base) return 0;
+    int prep = (ac->has_outer_this ? 1 : 0) + ac->capture_count;
+    AstMethod *ctor = NULL;
+    for (int i = 0; i < ac->method_count; i++)
+        if (ac->methods[i].is_ctor) { ctor = &ac->methods[i]; break; }
+    if (!ctor || ctor->param_count != prep) return 0;
+    int user_argc = e->u.new_object.arg_count - prep;
+    if (user_argc <= 0) return 0;
+    AstExpr **uargs = e->u.new_object.args + prep;
+    AstParam *sp = NULL;
+    int spn = 0;
+    if (class_index(S, base) >= 0) {
+        MethodRef mr;
+        if (!ctor_lookup(S, base, uargs, user_argc, &mr)) return 0;
+        spn = mr.method->param_count;
+        if (spn > 0) {
+            sp = malloc((size_t)spn * sizeof(*sp));
+            if (!sp) { fail_at(S, e->line, e->col, "out of memory"); return -1; }
+            for (int i = 0; i < spn; i++) sp[i] = mr.method->params[i];
+        }
+    } else {
+        char *desc = NULL;
+        int pf = -1;
+        AstTypeRef pe;
+        if (check_external_ctor_call(S, base, uargs, user_argc,
+                                     e->line, e->col, 0, &desc, &pf, &pe) != 0)
+            return -1;
+        AstMethod tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        if (external_desc_to_ast_method(S, desc, 0, &tmp) == 0) {
+            spn = tmp.param_count;
+            if (spn > 0) {
+                sp = malloc((size_t)spn * sizeof(*sp));
+                if (!sp) { free(tmp.params); free(desc); fail_at(S, e->line, e->col, "out of memory"); return -1; }
+                for (int i = 0; i < spn; i++) sp[i] = tmp.params[i];
+            }
+            free(tmp.params);
+        }
+        free(desc);
+    }
+    if (spn <= 0) { free(sp); return 0; }
+    AstParam *np = realloc(ctor->params, (size_t)(prep + spn) * sizeof(*np));
+    if (!np) { free(sp); fail_at(S, e->line, e->col, "out of memory"); return -1; }
+    ctor->params = np;
+    for (int i = 0; i < spn; i++) {
+        AstParam *p = &ctor->params[prep + i];
+        memset(p, 0, sizeof(*p));
+        char nb[32];
+        snprintf(nb, sizeof(nb), "$super%d", i);
+        p->name = dup_text(nb);
+        p->type = sp[i].type;
+        if (!p->name) { free(sp); fail_at(S, ctor->line, ctor->col, "out of memory"); return -1; }
+    }
+    ctor->param_count = prep + spn;
+    for (int i = 0; i < ctor->body.count; i++) {
+        AstStmt *st = &ctor->body.items[i];
+        if (st->kind != AST_ST_CTOR_CALL || !st->is_super) continue;
+        AstExpr **na = malloc((size_t)spn * sizeof(*na));
+        if (!na) { free(sp); fail_at(S, e->line, e->col, "out of memory"); return -1; }
+        for (int k = 0; k < spn; k++) {
+            na[k] = ast_alloc_expr();
+            if (!na[k]) { free(na); free(sp); fail_at(S, e->line, e->col, "out of memory"); return -1; }
+            na[k]->kind = AST_EX_NAME;
+            na[k]->line = e->line;
+            na[k]->col = e->col;
+            na[k]->u.name.name = dup_text(ctor->params[prep + k].name);
+        }
+        st->args = na;
+        st->arg_count = spn;
+        free(st->ctor_desc);
+        st->ctor_desc = NULL;
+        break;
+    }
+    free(sp);
+    return 1;
 }
 
 static AstTypeRef type_of_expected(Sema *S, AstExpr *e, AstTypeRef expected) {
@@ -9157,6 +9463,10 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 e->u.new_object.varargs_pack_from = pack_from;
                 e->u.new_object.varargs_elem = pack_elem;
             } else {
+                if (e->u.new_object.is_anonymous) {
+                    int pr = patch_anon_ctor(S, e, cls);
+                    if (pr < 0 || S->failed) return ast_ty_builtin(AST_TY_VOID);
+                }
                 MethodRef mr;
                 if (!cls || !ctor_lookup(S, cls, e->u.new_object.args,
                                          e->u.new_object.arg_count, &mr)) {
@@ -9187,17 +9497,20 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
             }
-            e->ty = ast_ty_object(cls);
+            if (e->u.new_object.is_anonymous && e->u.new_object.anon_base)
+                e->ty = ast_ty_object(e->u.new_object.anon_base);
+            else
+                e->ty = ast_ty_object(cls);
             return e->ty;
         }
         case AST_EX_SUPER:
-            /* 类型已由 resolve 填好（直接父类） */
+            /* 绫诲瀷宸茬敱 resolve 濉ソ锛堢洿鎺ョ埗绫伙級 */
             return e->ty;
         case AST_EX_IFACE_SUPER:
-            /* 类型已由 resolve 填好（点名的接口） */
+            /* 绫诲瀷宸茬敱 resolve 濉ソ锛堢偣鍚嶇殑鎺ュ彛锛?*/
             return e->ty;
         case AST_EX_FIELD: {
-            /* Type.NAME：resolve 期已解析成静态字段访问 */
+            /* Type.NAME锛歳esolve 鏈熷凡瑙ｆ瀽鎴愰潤鎬佸瓧娈佃闂?*/
             if (e->u.field.is_static) {
                 if (e->u.field.decl_owner &&
                     class_index(S, e->u.field.decl_owner) < 0) {
@@ -9347,7 +9660,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             }
             l = e->u.bin.lhs->ty;
             r = e->u.bin.rhs->ty;
-            /* 任一侧是 String 时，+ 是拼接（JLS 15.18.1），结果仍是 String */
+            /* 浠讳竴渚ф槸 String 鏃讹紝+ 鏄嫾鎺ワ紙JLS 15.18.1锛夛紝缁撴灉浠嶆槸 String */
             if (l.kind == AST_TY_STRING || r.kind == AST_TY_STRING) {
                 if (e->u.bin.op != AST_OP_ADD) {
                     fail_at(S, e->line, e->col,
@@ -9365,7 +9678,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 e->ty = ast_ty_builtin(AST_TY_STRING);
                 return e->ty;
             }
-            /* 移位：左操作数 int/long，右操作数必须是整数；窄整数按 int 运算。 */
+            /* 绉讳綅锛氬乏鎿嶄綔鏁?int/long锛屽彸鎿嶄綔鏁板繀椤绘槸鏁存暟锛涚獎鏁存暟鎸?int 杩愮畻銆?*/
             if (is_shift_op(e->u.bin.op)) {
                 if (!is_integral_type(r)) {
                     fail_at(S, e->line, e->col, "shift count requires int");
@@ -9419,7 +9732,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             if (S->failed) return ast_ty_builtin(AST_TY_VOID);
             e->u.cmp.is_ref = 0;
 
-            /* 原始类型与包装类型比较时按值比较，先拆包装侧；两个包装引用仍保留引用比较。 */
+            /* 鍘熷绫诲瀷涓庡寘瑁呯被鍨嬫瘮杈冩椂鎸夊€兼瘮杈冿紝鍏堟媶鍖呰渚э紱涓や釜鍖呰寮曠敤浠嶄繚鐣欏紩鐢ㄦ瘮杈冦€?*/
             if (unboxed_type_ref(l).kind == AST_TY_VOID &&
                 numeric_category(l) >= 0) {
                 if (adapt_unbox_expr(S, &e->u.cmp.rhs, l) != 0)
@@ -9438,7 +9751,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             l = e->u.cmp.lhs->ty;
             r = e->u.cmp.rhs->ty;
 
-            /* == / !=：两端皆引用（含 null）→ 引用比较；否则须数值 */
+            /* == / !=锛氫袱绔殕寮曠敤锛堝惈 null锛夆啋 寮曠敤姣旇緝锛涘惁鍒欓』鏁板€?*/
             if (e->u.cmp.op == AST_CMP_EQ || e->u.cmp.op == AST_CMP_NE) {
                 int lref = is_ref_type(l) || (l.kind == AST_TY_OBJECT && !l.cls);
                 int rref = is_ref_type(r) || (r.kind == AST_TY_OBJECT && !r.cls);
@@ -9507,8 +9820,8 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 return ast_ty_builtin(AST_TY_VOID);
             }
 
-            /* 混合三元分支：一侧是原始数值/boolean，另一侧是精确包装类型时，
-               先拆包装侧，随后复用普通数值提升或 boolean 分支检查。 */
+            /* 娣峰悎涓夊厓鍒嗘敮锛氫竴渚ф槸鍘熷鏁板€?boolean锛屽彟涓€渚ф槸绮剧‘鍖呰绫诲瀷鏃讹紝
+               鍏堟媶鍖呰渚э紝闅忓悗澶嶇敤鏅€氭暟鍊兼彁鍗囨垨 boolean 鍒嗘敮妫€鏌ャ€?*/
             AstTypeRef tt_unboxed = unboxed_type_ref(tt);
             AstTypeRef et_unboxed = unboxed_type_ref(et);
             if (numeric_category(tt) >= 0 && numeric_category(et) < 0 &&
@@ -9531,8 +9844,8 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                        numeric_category(tt_unboxed) >= 0 &&
                        numeric_category(et_unboxed) >= 0 &&
                        tt_unboxed.kind != et_unboxed.kind) {
-                /* 不同数值包装类型相遇时按 JLS 数值条件表达式双侧拆箱并提升；
-                   同类型包装分支保留引用结果，避免改变 null/对象同一性语义。 */
+                /* 涓嶅悓鏁板€煎寘瑁呯被鍨嬬浉閬囨椂鎸?JLS 鏁板€兼潯浠惰〃杈惧紡鍙屼晶鎷嗙骞舵彁鍗囷紱
+                   鍚岀被鍨嬪寘瑁呭垎鏀繚鐣欏紩鐢ㄧ粨鏋滐紝閬垮厤鏀瑰彉 null/瀵硅薄鍚屼竴鎬ц涔夈€?*/
                 if (adapt_unbox_operand(S, &e->u.cond.then_expr) != 0 ||
                     adapt_unbox_operand(S, &e->u.cond.else_expr) != 0) {
                     return ast_ty_builtin(AST_TY_VOID);
@@ -9582,19 +9895,16 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 }
             }
 
-            /* 引用条件结果可能是 Number/Object 等超类型；若某一侧仍是原始值，
-               需要先装箱，保证两个分支在字节码层都是引用栈类型。精确包装混合
-               通常已在上面拆箱并走数值条件表达式，这里处理装箱后引用宽化。 */
+            /* 寮曠敤鏉′欢缁撴灉鍙兘鏄?Number/Object 绛夎秴绫诲瀷锛涜嫢鏌愪竴渚т粛鏄師濮嬪€硷紝
+               闇€瑕佸厛瑁呯锛屼繚璇佷袱涓垎鏀湪瀛楄妭鐮佸眰閮芥槸寮曠敤鏍堢被鍨嬨€傜簿纭寘瑁呮贩鍚?               閫氬父宸插湪涓婇潰鎷嗙骞惰蛋鏁板€兼潯浠惰〃杈惧紡锛岃繖閲屽鐞嗚绠卞悗寮曠敤瀹藉寲銆?*/
             if (result.kind == AST_TY_OBJECT) {
                 if (adapt_boxing_expr(S, &e->u.cond.then_expr, result) != 0 ||
                     adapt_boxing_expr(S, &e->u.cond.else_expr, result) != 0) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
 
-                /* StackMap 生成器不自行计算完整 JLS lub，且局部槽会按实际存入
-                   类型流敏感收窄：即使分支 AST 声明类型与 result 相同，局部槽帧
-                   也可能是更具体的 Integer，而方法调用帧是 Number。这里统一把
-                   非 null 引用分支 checkcast 到 result，保证汇合帧类型一致。 */
+                /* StackMap 鐢熸垚鍣ㄤ笉鑷璁＄畻瀹屾暣 JLS lub锛屼笖灞€閮ㄦЫ浼氭寜瀹為檯瀛樺叆
+                   绫诲瀷娴佹晱鎰熸敹绐勶細鍗充娇鍒嗘敮 AST 澹版槑绫诲瀷涓?result 鐩稿悓锛屽眬閮ㄦЫ甯?                   涔熷彲鑳芥槸鏇村叿浣撶殑 Integer锛岃€屾柟娉曡皟鐢ㄥ抚鏄?Number銆傝繖閲岀粺涓€鎶?                   闈?null 寮曠敤鍒嗘敮 checkcast 鍒?result锛屼繚璇佹眹鍚堝抚绫诲瀷涓€鑷淬€?*/
                 AstExpr **branch_ptrs[2] = {
                     &e->u.cond.then_expr, &e->u.cond.else_expr
                 };
@@ -9669,14 +9979,14 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             return vt;
         }
         case AST_EX_CALL: {
-            e->u.call.varargs_pack_from = -1; /* 默认不打包；命中 varargs 后再改 */
+            e->u.call.varargs_pack_from = -1; /* 榛樿涓嶆墦鍖咃紱鍛戒腑 varargs 鍚庡啀鏀?*/
             if (prepare_call_arg_types(S, e->u.call.args,
                                        e->u.call.arg_count) != 0)
                 return ast_ty_builtin(AST_TY_VOID);
             free(e->u.call.desc);
             e->u.call.desc = NULL;
 
-            /* 1) 限定类名调用 Foo.bar() */
+            /* 1) 闄愬畾绫诲悕璋冪敤 Foo.bar() */
             if (e->u.call.owner) {
                 int oi = class_index(S, e->u.call.owner);
                 if (oi >= 0) {
@@ -9720,7 +10030,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     e->ty = mr.method->return_type;
                     return e->ty;
                 }
-                /* classpath 上的类（例如 JDK 静态方法或预编译辅助类） */
+                /* classpath 涓婄殑绫伙紙渚嬪 JDK 闈欐€佹柟娉曟垨棰勭紪璇戣緟鍔╃被锛?*/
                 ExternalMethodHit hit;
                 if (resolve_external_static_method(S, e->u.call.owner,
                                                    e->u.call.name,
@@ -9789,7 +10099,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 return e->ty;
             }
 
-            /* 2) 显式接收者：obj.m(...) / super.m(...) / I.super.m(...) */
+            /* 2) 鏄惧紡鎺ユ敹鑰咃細obj.m(...) / super.m(...) / I.super.m(...) */
             if (e->u.call.receiver) {
                 if (e->u.call.receiver->kind == AST_EX_IFACE_SUPER) {
                     return resolve_iface_super_call(S, e);
@@ -9800,8 +10110,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 int unit_recv = (rt.kind == AST_TY_OBJECT && rt.cls &&
                                  class_index(S, rt.cls) >= 0);
                 if (!unit_recv) {
-                    /* classpath / Bootstrap 上的外部类：没有 AST，按 class 文件描述符解析。
-                       String 也是这条路径（java/lang/String.class）的特例。 */
+                    /* classpath / Bootstrap 涓婄殑澶栭儴绫伙細娌℃湁 AST锛屾寜 class 鏂囦欢鎻忚堪绗﹁В鏋愩€?                       String 涔熸槸杩欐潯璺緞锛坖ava/lang/String.class锛夌殑鐗逛緥銆?*/
                     const char *ext_owner = NULL;
                     if (rt.kind == AST_TY_STRING) {
                         ext_owner = "java/lang/String";
@@ -9873,9 +10182,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                             return ast_ty_builtin(AST_TY_VOID);
                         }
                         e->u.call.desc = hit.desc;
-                        /* 接收者静态类型是接口时用 invokeinterface；类接收者继承到的
-                           接口默认方法仍走 invokevirtual，由 VM 的默认方法选择兜底。
-                           super.m() 必须静态绑定到直接父类，否则子类覆写会被虚分派递归命中。 */
+                        /* 鎺ユ敹鑰呴潤鎬佺被鍨嬫槸鎺ュ彛鏃剁敤 invokeinterface锛涚被鎺ユ敹鑰呯户鎵垮埌鐨?                           鎺ュ彛榛樿鏂规硶浠嶈蛋 invokevirtual锛岀敱 VM 鐨勯粯璁ゆ柟娉曢€夋嫨鍏滃簳銆?                           super.m() 蹇呴』闈欐€佺粦瀹氬埌鐩存帴鐖剁被锛屽惁鍒欏瓙绫昏鍐欎細琚櫄鍒嗘淳閫掑綊鍛戒腑銆?*/
                         int invoke_iface = hit.is_interface_owner &&
                                            hit.receiver_is_interface;
                         int invoke_super =
@@ -9925,13 +10232,12 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 call_set_varargs_pack(S, e, mr.method);
-                /* super.m() 与 private 方法都是「静态绑定」，
-                   正是 JVM 把 invokespecial 留给它们的原因（JVMS 6.5）。 */
+                /* super.m() 涓?private 鏂规硶閮芥槸銆岄潤鎬佺粦瀹氥€嶏紝
+                   姝ｆ槸 JVM 鎶?invokespecial 鐣欑粰瀹冧滑鐨勫師鍥狅紙JVMS 6.5锛夈€?*/
                 int is_special = e->u.call.receiver->kind == AST_EX_SUPER ||
                                  mr.method->access == AST_ACCESS_PRIVATE;
-                /* JVMS 4.4.2：常量池里的 owner 是「限定类型」（qualifying type），
-                   也就是接收者的静态类型；接口类型必须配 InterfaceMethodref，
-                   所以这里同时决定了发 invokevirtual 还是 invokeinterface。 */
+                /* JVMS 4.4.2锛氬父閲忔睜閲岀殑 owner 鏄€岄檺瀹氱被鍨嬨€嶏紙qualifying type锛夛紝
+                   涔熷氨鏄帴鏀惰€呯殑闈欐€佺被鍨嬶紱鎺ュ彛绫诲瀷蹇呴』閰?InterfaceMethodref锛?                   鎵€浠ヨ繖閲屽悓鏃跺喅瀹氫簡鍙?invokevirtual 杩樻槸 invokeinterface銆?*/
                 e->u.call.decl_owner = dup_text(
                     is_special ? mr.owner->name
                                : (rt.cls ? rt.cls : mr.owner->name));
@@ -9951,7 +10257,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 return e->ty;
             }
 
-            /* 3) 无限定名：本类或父类里的方法；直接父类在 classpath 时走外部解析 */
+            /* 3) 鏃犻檺瀹氬悕锛氭湰绫绘垨鐖剁被閲岀殑鏂规硶锛涚洿鎺ョ埗绫诲湪 classpath 鏃惰蛋澶栭儴瑙ｆ瀽 */
             MethodRef mr;
             if (!method_lookup(S, S->cls->name, e->u.call.name, e->u.call.args,
                                e->u.call.arg_count, &mr)) {
@@ -9960,6 +10266,66 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 if (ext_rc > 0) return e->ty;
                 if (ext_rc < 0 || S->failed) {
                     return ast_ty_builtin(AST_TY_VOID);
+                }
+                /* 璇嶆硶澶栧眰锛氬唴閮ㄧ被/鍖垮悕绫诲彲鏃犻檺瀹氳皟鐢ㄥ灞傚疄渚嬫柟娉曪紝
+                   鏀瑰啓鎺ユ敹鑰呬负 this.this$0锛堝彲澶氱骇閾撅級銆?*/
+                {
+                    const AstClass *ac = S->cls;
+                    AstExpr *recv = NULL;
+                    const char *cur_ty = S->cls->name;
+                    while (ac && ac->outer_name && !ac->is_local &&
+                           !ac->is_static_nested &&
+                           (!ac->is_anonymous || ac->has_outer_this)) {
+                        AstExpr *th = ast_alloc_expr();
+                        AstExpr *fo = ast_alloc_expr();
+                        if (!th || !fo) {
+                            fail_at(S, e->line, e->col, "out of memory");
+                            return ast_ty_builtin(AST_TY_VOID);
+                        }
+                        th->kind = AST_EX_NAME;
+                        th->line = e->line;
+                        th->col = e->col;
+                        th->u.name.name = dup_text("this");
+                        th->ty = ast_ty_object(cur_ty);
+                        fo->kind = AST_EX_FIELD;
+                        fo->line = e->line;
+                        fo->col = e->col;
+                        fo->u.field.object = recv ? recv : th;
+                        fo->u.field.name = dup_text("this$0");
+                        fo->u.field.decl_owner = dup_text(cur_ty);
+                        fo->ty = ast_ty_object(ac->outer_name);
+                        recv = fo;
+                        cur_ty = ac->outer_name;
+                        MethodRef omr;
+                        if (method_lookup(S, ac->outer_name, e->u.call.name,
+                                          e->u.call.args, e->u.call.arg_count, &omr) &&
+                            !omr.method->is_static) {
+                            if (method_access_check(S, e, omr.owner->name,
+                                                    omr.method->access) != 0)
+                                return ast_ty_builtin(AST_TY_VOID);
+                            if (check_call_args(S, e, omr.method) != 0)
+                                return ast_ty_builtin(AST_TY_VOID);
+                            if (check_ast_method_throws(S, omr.method,
+                                                        e->line, e->col) != 0)
+                                return ast_ty_builtin(AST_TY_VOID);
+                            call_set_varargs_pack(S, e, omr.method);
+                            e->u.call.receiver = recv;
+                            e->u.call.decl_owner = dup_text(omr.owner->name);
+                            e->u.call.desc = build_ast_descriptor(S, omr.method);
+                            e->u.call.invoke_kind =
+                                (omr.method->access == AST_ACCESS_PRIVATE)
+                                    ? AST_CALL_SPECIAL
+                                    : AST_CALL_VIRTUAL;
+                            e->ty = omr.method->return_type;
+                            if (!e->u.call.decl_owner || !e->u.call.desc) {
+                                fail_at(S, e->line, e->col, "out of memory");
+                                return ast_ty_builtin(AST_TY_VOID);
+                            }
+                            return e->ty;
+                        }
+                        int oi2 = class_index(S, cur_ty);
+                        ac = oi2 >= 0 ? S->classes[oi2].decl : NULL;
+                    }
                 }
                 fail_at(S, e->line, e->col, "unknown method call");
                 return ast_ty_builtin(AST_TY_VOID);
@@ -9985,16 +10351,14 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 return ast_ty_builtin(AST_TY_VOID);
             }
             call_set_varargs_pack(S, e, mr.method);
-            /* 无限定名调用的接收者是隐式 this，限定类型就是当前类型 */
+            /* 鏃犻檺瀹氬悕璋冪敤鐨勬帴鏀惰€呮槸闅愬紡 this锛岄檺瀹氱被鍨嬪氨鏄綋鍓嶇被鍨?*/
             if (mr.method->is_static) {
                 e->u.call.decl_owner = dup_text(mr.owner->name);
                 e->u.call.invoke_kind = AST_CALL_STATIC;
                 e->u.call.owner_iface = mr.owner->is_interface;
             } else if (mr.method->access == AST_ACCESS_PRIVATE) {
                 e->u.call.decl_owner = dup_text(mr.owner->name);
-                /* 接口里的私有实例方法：javac 发 invokeinterface（不用
-                   invokespecial），因为它不是「继承来的父实现」，而是同一个
-                   接口内部的成员；类的私有方法仍然是 invokespecial。 */
+                /* 鎺ュ彛閲岀殑绉佹湁瀹炰緥鏂规硶锛歫avac 鍙?invokeinterface锛堜笉鐢?                   invokespecial锛夛紝鍥犱负瀹冧笉鏄€岀户鎵挎潵鐨勭埗瀹炵幇銆嶏紝鑰屾槸鍚屼竴涓?                   鎺ュ彛鍐呴儴鐨勬垚鍛橈紱绫荤殑绉佹湁鏂规硶浠嶇劧鏄?invokespecial銆?*/
                 if (mr.owner->is_interface) {
                     e->u.call.invoke_kind = AST_CALL_INTERFACE;
                     e->u.call.owner_iface = 1;
@@ -10309,8 +10673,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 if (oc < 0 && numeric_category(src_unboxed) >= 0) {
-                    /* 拆箱转换只能搭配宽化；窄化必须再写一层原始类型 cast，
-                       例如 (byte)(int) integer。 */
+                    /* 鎷嗙杞崲鍙兘鎼厤瀹藉寲锛涚獎鍖栧繀椤诲啀鍐欎竴灞傚師濮嬬被鍨?cast锛?                       渚嬪 (byte)(int) integer銆?*/
                     if (!invocation_numeric_allowed(dst_prim, src_unboxed)) {
                         fail_at(S, e->line, e->col,
                                 "inconvertible types in primitive cast");
@@ -10333,9 +10696,8 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
 
             if (!is_ref_type(ot2) &&
                 !(ot2.kind == AST_TY_OBJECT && !ot2.cls)) {
-                /* 装箱 cast 只做精确装箱，或装箱后向 Number/Serializable/Object
-                   引用宽化；不能把 int 先宽化/窄化再直接装箱成 Long/Byte。
-                   需要数值转换时由嵌套原始 cast 显式表达。 */
+                /* 瑁呯 cast 鍙仛绮剧‘瑁呯锛屾垨瑁呯鍚庡悜 Number/Serializable/Object
+                   寮曠敤瀹藉寲锛涗笉鑳芥妸 int 鍏堝鍖?绐勫寲鍐嶇洿鎺ヨ绠辨垚 Long/Byte銆?                   闇€瑕佹暟鍊艰浆鎹㈡椂鐢卞祵濂楀師濮?cast 鏄惧紡琛ㄨ揪銆?*/
                 const char *exact_wrapper = boxed_internal_name(ot2);
                 AstTypeRef target_prim = unboxed_type_ref(target);
                 int box_cast_allowed = 0;
@@ -10387,7 +10749,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
     if (!s || S->failed) return S->failed ? -1 : 0;
     switch (s->kind) {
         case AST_ST_PRINT: {
-            if (!s->expr) return 0; /* print()/println() 无参形式 */
+            if (!s->expr) return 0; /* print()/println() 鏃犲弬褰㈠紡 */
             AstTypeRef t = type_of(S, s->expr);
             if (S->failed) return -1;
             if (t.kind != AST_TY_INT && t.kind != AST_TY_LONG &&
@@ -10533,7 +10895,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
         }
         case AST_ST_FIELD_STORE: {
             if (s->name_is_field == 1) {
-                /* 静态字段写入：resolve 期已解析出声明类 */
+                /* 闈欐€佸瓧娈靛啓鍏ワ細resolve 鏈熷凡瑙ｆ瀽鍑哄０鏄庣被 */
                 if (s->field_owner && class_index(S, s->field_owner) < 0) {
                     ExternalFieldHit fh;
                     if (resolve_external_field(S, s->field_owner, s->name, &fh) != 0 ||
@@ -10770,7 +11132,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             s->ctor_varargs_pack_from = -1;
             s->ctor_varargs_elem = ast_ty_builtin(AST_TY_VOID);
 
-            /* this(...) 转发到本类，super(...) 转发到直接父类（JVMS 4.10.1.9） */
+            /* this(...) 杞彂鍒版湰绫伙紝super(...) 杞彂鍒扮洿鎺ョ埗绫伙紙JVMS 4.10.1.9锛?*/
             const char *target = s->is_super
                                      ? (S->cls->super_name ? S->cls->super_name
                                                            : "java/lang/Object")
@@ -10790,7 +11152,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 return 0;
             }
             if (class_index(S, target) < 0) {
-                /* classpath 上的父类：构造器描述符来自真实类文件 */
+                /* classpath 涓婄殑鐖剁被锛氭瀯閫犲櫒鎻忚堪绗︽潵鑷湡瀹炵被鏂囦欢 */
                 char *desc = NULL;
                 int pack_from = -1;
                 AstTypeRef pack_elem;
@@ -10901,8 +11263,8 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             return rc;
         }
         case AST_ST_LOCAL_CLASS:
-            /* 类体已由 parser 提升为独立 AstClass 并进入编译单元类表，
-               这里只是声明位置的占位语句，运行期无动作。 */
+            /* 绫讳綋宸茬敱 parser 鎻愬崌涓虹嫭绔?AstClass 骞惰繘鍏ョ紪璇戝崟鍏冪被琛紝
+               杩欓噷鍙槸澹版槑浣嶇疆鐨勫崰浣嶈鍙ワ紝杩愯鏈熸棤鍔ㄤ綔銆?*/
             return 0;
         case AST_ST_SWITCH: {
             AstTypeRef st = type_of(S, s->expr);
@@ -10968,7 +11330,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 return -1;
             }
             if (typecheck_block(S, &s->then_block, 1) != 0) return -1;
-            /* 脱糖为 try/finally：禁止 return/break 穿过（与 finally 永久简化一致） */
+            /* 鑴辩硸涓?try/finally锛氱姝?return/break 绌胯繃锛堜笌 finally 姘镐箙绠€鍖栦竴鑷达級 */
             if (forbid_ret_break_block(S, &s->then_block) != 0) return -1;
             return 0;
         }
@@ -11225,7 +11587,7 @@ static int pass_typecheck(Sema *S, AstClass *cl) {
     return 0;
 }
 
-/* ---------- finally 区域禁止 return/break（范围 A） ---------- */
+/* ---------- finally 鍖哄煙绂佹 return/break锛堣寖鍥?A锛?---------- */
 
 static int forbid_ret_break_block(Sema *S, const AstBlock *b);
 
@@ -11290,7 +11652,7 @@ static int block_always_returns(const AstBlock *b) {
         if (stmt_always_returns(&b->items[i])) return 1;
         if (b->items[i].kind == AST_ST_BREAK ||
             b->items[i].kind == AST_ST_CONTINUE) {
-            return 0;  /* 后续语句不可达，且该块不以 return 结束 */
+            return 0;  /* 鍚庣画璇彞涓嶅彲杈撅紝涓旇鍧椾笉浠?return 缁撴潫 */
         }
     }
     return 0;
@@ -11350,7 +11712,7 @@ static int stmt_always_returns(const AstStmt *s) {
         case AST_ST_BLOCK:
             return block_always_returns(&s->then_block);
         case AST_ST_WHILE:
-            /* 字面 true 且循环体内没有可退出该循环的 break 时不会走到块末尾。 */
+            /* 瀛楅潰 true 涓斿惊鐜綋鍐呮病鏈夊彲閫€鍑鸿寰幆鐨?break 鏃朵笉浼氳蛋鍒板潡鏈熬銆?*/
             if (s->expr && s->expr->kind == AST_EX_BOOL && s->expr->u.int_value == 1)
                 return !block_has_break(&s->then_block);
             return 0;
@@ -11361,7 +11723,7 @@ static int stmt_always_returns(const AstStmt *s) {
             return 0;
         case AST_ST_FOR:
             if (block_always_returns(&s->for_body)) return 1;
-            /* for 降糖后若 cond 恒真则等同 while(true)；缺省 cond 视为恒真 */
+            /* for 闄嶇硸鍚庤嫢 cond 鎭掔湡鍒欑瓑鍚?while(true)锛涚己鐪?cond 瑙嗕负鎭掔湡 */
             if (!s->for_cond ||
                 (s->for_cond->kind == AST_EX_BOOL && s->for_cond->u.int_value == 1))
                 return !block_has_break(&s->for_body);
@@ -11408,7 +11770,7 @@ static int stmt_always_returns(const AstStmt *s) {
 static int pass_returns(Sema *S, AstClass *cl) {
     for (int i = 0; i < cl->method_count; i++) {
         AstMethod *m = &cl->methods[i];
-        if (m->is_abstract || m->is_native) continue;   /* 抽象/native 方法没有方法体 */
+        if (m->is_abstract || m->is_native) continue;   /* 鎶借薄/native 鏂规硶娌℃湁鏂规硶浣?*/
         if (m->return_type.kind == AST_TY_VOID) continue;
         if (!block_always_returns(&m->body)) {
             fail_at(S, m->line, m->col, "missing return statement");
@@ -11428,8 +11790,8 @@ static int sema_is_ident_char(unsigned char c, int first) {
            c == '_' || c == '$' || (!first && c >= '0' && c <= '9');
 }
 
-/* 从 P1 保留的类型参数源码摘要（如 "< K , V extends Number >"）中提取
-   类型变量名及擦除上界，用于声明侧泛型的擦除语义。 */
+/* 浠?P1 淇濈暀鐨勭被鍨嬪弬鏁版簮鐮佹憳瑕侊紙濡?"< K , V extends Number >"锛変腑鎻愬彇
+   绫诲瀷鍙橀噺鍚嶅強鎿﹂櫎涓婄晫锛岀敤浜庡０鏄庝晶娉涘瀷鐨勬摝闄よ涔夈€?*/
 static int sema_parse_type_vars(Sema *S, const char *text, SemTypeVar *out,
                                 int max) {
     int n = 0;
@@ -11650,8 +12012,8 @@ static void norm_ast_block(Sema *S, AstBlock *b, const SemTypeVar *vars, int n) 
         norm_ast_stmt(S, &b->items[i], vars, n);
 }
 
-/* 声明侧泛型第一步：把类/方法类型变量擦除成上界（默认 Object），
-   保证签名/描述符/局部变量与调用兼容性检查可用。 */
+/* 澹版槑渚ф硾鍨嬬涓€姝ワ細鎶婄被/鏂规硶绫诲瀷鍙橀噺鎿﹂櫎鎴愪笂鐣岋紙榛樿 Object锛夛紝
+   淇濊瘉绛惧悕/鎻忚堪绗?灞€閮ㄥ彉閲忎笌璋冪敤鍏煎鎬ф鏌ュ彲鐢ㄣ€?*/
 static void normalize_decl_generics(Sema *S, AstProgram *program) {
     SemTypeVar cvars[64];
     SemTypeVar mvars[128];
@@ -11679,13 +12041,12 @@ int sema_analyze(AstProgram *program, const char *classpath) {
     memset(&S, 0, sizeof(S));
     S.src_name = program->src_name ? program->src_name : "<input>";
     S.program = program;
-    /* 编译期类路径 = 平台类库（教学 rt 或显式 --platform）+ 用户 -cp：
-       javac 同样隐式包含平台类库，否则 java/lang 下的父类与成员查不到。 */
+    /* 缂栬瘧鏈熺被璺緞 = 骞冲彴绫诲簱锛堟暀瀛?rt 鎴栨樉寮?--platform锛? 鐢ㄦ埛 -cp锛?       javac 鍚屾牱闅愬紡鍖呭惈骞冲彴绫诲簱锛屽惁鍒?java/lang 涓嬬殑鐖剁被涓庢垚鍛樻煡涓嶅埌銆?*/
     char *cpbuf = compiler_build_classpath(classpath);
     if (!cpbuf) return -1;
     S.classpath = cpbuf;
 
-    /* JLS 6.5.5：先把简单名解析成二进制名，之后全流程只用二进制名 */
+    /* JLS 6.5.5锛氬厛鎶婄畝鍗曞悕瑙ｆ瀽鎴愪簩杩涘埗鍚嶏紝涔嬪悗鍏ㄦ祦绋嬪彧鐢ㄤ簩杩涘埗鍚?*/
     if (!program->names_resolved &&
         resolve_unit_names(program, S.classpath) != 0) {
         for (int i = 0; i < S.scratch_count; i++) free(S.scratch[i]);
@@ -11709,32 +12070,35 @@ int sema_analyze(AstProgram *program, const char *classpath) {
         }
     }
 
-    /* 声明侧泛型：类型变量先按擦除上界归一化，后续检查与描述符才有一致类型。 */
+    /* 澹版槑渚ф硾鍨嬶細绫诲瀷鍙橀噺鍏堟寜鎿﹂櫎涓婄晫褰掍竴鍖栵紝鍚庣画妫€鏌ヤ笌鎻忚堪绗︽墠鏈変竴鑷寸被鍨嬨€?*/
     normalize_decl_generics(&S, program);
+    setup_anonymous_bases(&S, program);
 
     int rc = -1;
     if (check_class_table(&S, program) != 0) goto done;
     if (check_unit_visibility(&S, program) != 0) goto done;
-    /* 具体类必须实现全部抽象方法（含接口里的） */
+    /* 鍏蜂綋绫诲繀椤诲疄鐜板叏閮ㄦ娊璞℃柟娉曪紙鍚帴鍙ｉ噷鐨勶級 */
     for (int i = 0; i < program->class_count; i++) {
         if (check_abstract_impl(&S, i) != 0) goto done;
         if (check_external_iface_impls(&S, i) != 0) goto done;
     }
-    /* 覆写返回类型须兼容（含引用协变） */
+    /* 瑕嗗啓杩斿洖绫诲瀷椤诲吋瀹癸紙鍚紩鐢ㄥ崗鍙橈級 */
     for (int i = 0; i < program->class_count; i++) {
         if (check_override_returns(&S, i) != 0) goto done;
     }
-    /* 两个无关父接口给了同签名的默认方法时必须自己覆写（JLS 9.4.1.3） */
+    /* 涓や釜鏃犲叧鐖舵帴鍙ｇ粰浜嗗悓绛惧悕鐨勯粯璁ゆ柟娉曟椂蹇呴』鑷繁瑕嗗啓锛圝LS 9.4.1.3锛?*/
     for (int i = 0; i < program->class_count; i++) {
         if (check_default_conflicts(&S, i) != 0) goto done;
     }
-    /* 构造器链必须先规范化：补默认构造器、补隐式 super()，
-       之后 resolve/typecheck 就能把构造器调用当普通语句处理 */
+    /* 鏋勯€犲櫒閾惧繀椤诲厛瑙勮寖鍖栵細琛ラ粯璁ゆ瀯閫犲櫒銆佽ˉ闅愬紡 super()锛?       涔嬪悗 resolve/typecheck 灏辫兘鎶婃瀯閫犲櫒璋冪敤褰撴櫘閫氳鍙ュ鐞?*/
     for (int i = 0; i < program->class_count; i++) {
         if (normalize_ctors(&S, &program->classes[i]) != 0) goto done;
     }
     for (int i = 0; i < program->class_count; i++) {
         if (setup_capture_class(&S, &program->classes[i]) != 0) goto done;
+    }
+    for (int i = 0; i < program->class_count; i++) {
+        if (setup_anonymous_outer(&S, &program->classes[i]) != 0) goto done;
     }
     for (int i = 0; i < program->class_count; i++) {
         if (setup_inner_class(&S, &program->classes[i]) != 0) goto done;
@@ -11751,8 +12115,8 @@ done:
     free(S.classes);
     free(cpbuf);
 
-    /* AstTypeRef.cls/sig 可能仍指向 scratch；把所有权移交给 AST，等 lower
-       完成后由 ast_free 释放，避免 sema 结束后 lower 读到悬空字符串。 */
+    /* AstTypeRef.cls/sig 鍙兘浠嶆寚鍚?scratch锛涙妸鎵€鏈夋潈绉讳氦缁?AST锛岀瓑 lower
+       瀹屾垚鍚庣敱 ast_free 閲婃斁锛岄伩鍏?sema 缁撴潫鍚?lower 璇诲埌鎮┖瀛楃涓层€?*/
     if (program->sema_strings) {
         for (int i = 0; i < program->sema_string_count; i++)
             free(program->sema_strings[i]);
@@ -11766,3 +12130,4 @@ done:
     S.scratch_cap = 0;
     return rc;
 }
+

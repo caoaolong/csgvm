@@ -45,7 +45,7 @@ static void parse_for(Parser *ps, AstStmt *out);
 static void parse_class_body(Parser *ps, AstClass *cl);
 static AstExpr *parse_array_init(Parser *ps);
 static AstExpr *parse_switch_expr(Parser *ps);
-static void parse_anonymous_body(Parser *ps, const char *base_name);
+static AstClass *parse_anonymous_body(Parser *ps, const char *base_name);
 static int parse_iface_list(Parser *ps, AstClass *cl);
 static int add_iface_name(AstClass *cl, const char *name);
 static AstClass *add_nested_class(Parser *ps, const char *name, int line, int col);
@@ -954,8 +954,10 @@ static AstExpr *parse_primary(Parser *ps) {
             skip_annotations(ps);
             if (cur_is(ps, "{")) {
                 e->u.new_object.is_anonymous = 1;
-                parse_anonymous_body(ps, cls_name);
+                AstClass *ac = parse_anonymous_body(ps, cls_name);
                 if (ps->failed) return NULL;
+                if (ac && ac->name)
+                    e->u.new_object.anon_name = dup_text(ac->name);
             }
             return e;
         }
@@ -1437,8 +1439,10 @@ static AstExpr *parse_postfix_from(Parser *ps, AstExpr *e) {
             skip_annotations(ps);
             if (cur_is(ps, "{")) {
                 n->u.new_object.is_anonymous = 1;
-                parse_anonymous_body(ps, inner);
+                AstClass *ac = parse_anonymous_body(ps, inner);
                 if (ps->failed) return NULL;
+                if (ac && ac->name)
+                    n->u.new_object.anon_name = dup_text(ac->name);
             }
             e = n;
         } else if (cur_is(ps, ".") &&
@@ -3867,13 +3871,13 @@ static void parse_nested_type_decl(Parser *ps, int kind, int is_static) {
 }
 
 /* new X(...) { ... } / enum 常量类体：当前位置在 '{' */
-static void parse_anonymous_body(Parser *ps, const char *base_name) {
-    if (!cur_is(ps, "{")) return;
+static AstClass *parse_anonymous_body(Parser *ps, const char *base_name) {
+    if (!cur_is(ps, "{")) return NULL;
     char aname[64];
     int idx = ps->current_class ? ps->current_class->nested_count + 1 : 1;
     snprintf(aname, sizeof(aname), "$anon%d", idx);
     AstClass *child = add_nested_class(ps, aname, cur_tok(ps)->line, cur_tok(ps)->col);
-    if (!child) { fail(ps, "out of memory"); return; }
+    if (!child) { fail(ps, "out of memory"); return NULL; }
     child->is_anonymous = 1;
     if (base_name) child->super_name = dup_text(base_name);
     AstClass *outer = ps->current_class;
@@ -3882,6 +3886,7 @@ static void parse_anonymous_body(Parser *ps, const char *base_name) {
     parse_class_body(ps, child);
     if (!ps->failed) expect(ps, "}");
     ps->current_class = outer;
+    return child;
 }
 
 /* 解析一个类的成员表（'{' 之后到匹配的 '}' 之前） */
@@ -4579,7 +4584,7 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
             free(kids[k].name);
             kids[k].name = dup_text(full);
             if (!kids[k].name) { free(outer); free(kids); return -1; }
-            if (!kids[k].is_anonymous) {
+            if (1) {
                 free(kids[k].outer_name);
                 kids[k].outer_name = dup_text(outer);
                 if (!kids[k].outer_name) { free(outer); free(kids); return -1; }

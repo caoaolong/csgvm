@@ -309,6 +309,8 @@ struct AstExpr {
             AstTypeRef varargs_elem;
             AstExpr *qualifier;    /* outer.new Inner() 的外层表达式；NULL=无 */
             int is_anonymous;      /* 1=new X(...) { ... } */
+            char *anon_name;       /* 匿名类解析期名字（如 $anon1），用于绑定到生成的类 */
+            char *anon_base;       /* 匿名类表达式的静态类型（被继承类/接口） */
         } new_object;
         struct { AstExpr *array; AstExpr *index; } at;
         struct { AstExpr *operand; char *type_name; char *pattern_name; } typeop; /* INSTANCEOF / CAST / 模式绑定 */
@@ -563,8 +565,11 @@ struct AstClass {
     int is_nested;        /* 1=成员嵌套类型 */
     int is_local;         /* 1=局部类型 */
     int is_anonymous;     /* 1=匿名类 */
+    int has_outer_this;   /* 匿名类在实例上下文创建：携带 this$0 外层实例 */
     int is_static_nested; /* 1=static 成员类型（不携带外层实例） */
     char *outer_name;     /* 外层类二进制名（成员/局部类型） */
+    char *enclosing_method; /* 匿名/局部类所在外层方法名（可空） */
+    char *enclosing_desc;   /* enclosing_method 的方法描述符（可空） */
     char **capture_names; /* 局部类捕获的词法局部变量名（与构造器前置参数平行） */
     int capture_count;
     int line;

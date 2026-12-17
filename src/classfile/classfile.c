@@ -1315,6 +1315,18 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     }
 
     int count = p->method_count;
+    uint16_t enclosing_attr = 0, enclosing_class_idx = 0, enclosing_nat_idx = 0;
+    if (p->enclosing_class && p->enclosing_method) {
+        enclosing_attr = cp_utf8(cp, &n, "EnclosingMethod");
+        enclosing_class_idx = cp_class(cp, &n, p->enclosing_class);
+        uint16_t em_name = cp_utf8(cp, &n, p->enclosing_method);
+        uint16_t em_desc = cp_utf8(cp, &n,
+                                   p->enclosing_desc ? p->enclosing_desc : "()V");
+        enclosing_nat_idx = cp_nat(cp, &n, p->enclosing_method,
+                                   p->enclosing_desc ? p->enclosing_desc : "()V");
+        (void)em_name;
+        (void)em_desc;
+    }
     uint16_t *mname = calloc((size_t)count + 1, sizeof(*mname));
     uint16_t *mdesc = calloc((size_t)count + 1, sizeof(*mdesc));
     uint16_t *mstack = calloc((size_t)count + 1, sizeof(*mstack));
@@ -1736,7 +1748,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     /* 类属性：BootstrapMethods + nestmates（NestHost / NestMembers） */
     int class_attr_count = (cctx.boot_count > 0 ? 1 : 0) +
                            (nest_host_attr ? 1 : 0) +
-                           (nest_members_attr ? 1 : 0);
+                           (nest_members_attr ? 1 : 0) +
+                           (enclosing_attr ? 1 : 0);
     buf_u2(out, (uint16_t)class_attr_count);
     if (cctx.boot_count > 0) {
         uint32_t body = 2;
@@ -1764,6 +1777,12 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         buf_u4(out, (uint32_t)(2 + nest_member_n * 2));
         buf_u2(out, (uint16_t)nest_member_n);
         for (int i = 0; i < nest_member_n; i++) buf_u2(out, nest_member_idx[i]);
+    }
+    if (enclosing_attr) {
+        buf_u2(out, enclosing_attr);
+        buf_u4(out, 4);
+        buf_u2(out, enclosing_class_idx);
+        buf_u2(out, enclosing_nat_idx);
     }
     free(nest_member_idx);
     free_boots(&cctx);

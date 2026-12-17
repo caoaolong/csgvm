@@ -2333,6 +2333,16 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
     out->is_interface = ast->is_interface;
     /* 接口天然是抽象的（JVMS 4.1：ACC_INTERFACE 必须同时带 ACC_ABSTRACT） */
     out->is_abstract = ast->is_interface || ast->is_abstract;
+    if (ast->outer_name && ast->enclosing_method) {
+        out->enclosing_class = dup_text(ast->outer_name);
+        out->enclosing_method = dup_text(ast->enclosing_method);
+        out->enclosing_desc = ast->enclosing_desc
+                                  ? dup_text(ast->enclosing_desc)
+                                  : dup_text("()V");
+        if (!out->enclosing_class || !out->enclosing_method ||
+            !out->enclosing_desc)
+            return -1;
+    }
     if (!out->class_name || (ast->super_name && !out->super_name)) return -1;
     if (ast->iface_count > 0) {
         out->ifaces = calloc((size_t)ast->iface_count, sizeof(*out->ifaces));

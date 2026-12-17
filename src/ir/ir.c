@@ -255,6 +255,9 @@ void ir_free(IrProgram *program) {
     }
     free(program->class_name);
     free(program->super_name);
+    free(program->enclosing_class);
+    free(program->enclosing_method);
+    free(program->enclosing_desc);
     for (int i = 0; i < program->iface_count; i++) free(program->ifaces[i]);
     free(program->ifaces);
     program->type_decls = NULL;

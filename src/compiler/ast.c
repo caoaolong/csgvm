@@ -52,6 +52,8 @@ static void free_expr(AstExpr *e) {
             free(e->u.iface_super);
             break;
         case AST_EX_NEW_OBJECT:
+            free(e->u.new_object.anon_name);
+            free(e->u.new_object.anon_base);
             free(e->u.new_object.cls);
             free(e->u.new_object.desc);
             free(e->u.new_object.args);

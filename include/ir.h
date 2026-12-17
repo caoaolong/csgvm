@@ -469,6 +469,10 @@ typedef struct {
     int method_count;
     IrTypeDecl *type_decls; /* 同一源文件内全部类型，供 StackMap 层次合并 */
     int type_decl_count;
+    /* EnclosingMethod 属性（匿名类/局部类）：外层类名 + 方法名/描述符 */
+    char *enclosing_class;
+    char *enclosing_method;
+    char *enclosing_desc;
 } IrProgram;
 
 IrExpr *ir_alloc_expr();
