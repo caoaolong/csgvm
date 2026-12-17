@@ -1392,6 +1392,13 @@ static int merge_exc_handlers(SmtCp *cp, uint32_t pc, const Frame *fr_before,
         if (thr == 0) thr = cp->ensure_class(cp, "java/lang/Throwable");
         if (thr == 0) return -1;
         Frame hf = *fr_before;
+        /* JVMS 4.10.1.9：异常边进入 handler 时，局部槽中的未初始化对象
+           可能因构造器尚未完成而不可用，统一失效为 TOP 再参与帧合并。 */
+        for (int li = 0; li < hf.max_locals; li++) {
+            if (hf.locals[li].tag == VT_UNINIT ||
+                hf.locals[li].tag == VT_UNINIT_THIS)
+                hf.locals[li] = vt_top();
+        }
         hf.sp = 0;
         if (push(&hf, vt_obj(thr)) != 0) return -1;
         if (install_target(cp, tf, tf_count, exc_ranges[i].handler_pc, &hf,

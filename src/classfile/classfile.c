@@ -290,11 +290,43 @@ static int type_hierarchy_get(const IrProgram *p, ClassLoader *loader,
     return 0;
 }
 
+/* 数组描述符的组件名：'[Lfoo;' → 'foo'，'[[I' → '[I'；原始组件返回 -1。 */
+static int type_desc_component_name(const char *comp, char *out, size_t cap) {
+    if (!comp || !out || cap == 0) return -1;
+    if (comp[0] == '[') {
+        size_t n = strlen(comp);
+        if (n + 1 > cap) return -1;
+        memcpy(out, comp, n + 1);
+        return 0;
+    }
+    if (comp[0] == 'L') {
+        size_t n = strlen(comp);
+        if (n < 3 || comp[n - 1] != ';' || n - 2 >= cap) return -1;
+        memcpy(out, comp + 1, n - 2);
+        out[n - 2] = 0;
+        return 0;
+    }
+    return -1;
+}
+
 static int type_is_subtype(const IrProgram *p, ClassLoader *loader,
                            const char *src, const char *dst, int depth) {
     if (!src || !dst || depth > SMT_HIER_DEPTH_MAX) return 0;
     if (strcmp(src, dst) == 0) return 1;
-    if (strcmp(dst, "java/lang/Object") == 0 && src[0] != '[') return 1;
+    if (strcmp(dst, "java/lang/Object") == 0) return 1;
+
+    if (src[0] == '[') {
+        if (strcmp(dst, "java/lang/Cloneable") == 0 ||
+            strcmp(dst, "java/io/Serializable") == 0)
+            return 1;
+        if (dst[0] != '[') return 0;
+        char sn[512], dn[512];
+        if (type_desc_component_name(src + 1, sn, sizeof(sn)) != 0 ||
+            type_desc_component_name(dst + 1, dn, sizeof(dn)) != 0)
+            return 0;
+        return type_is_subtype(p, loader, sn, dn, depth + 1);
+    }
+    if (dst[0] == '[') return 0;
 
     TypeHierarchy h;
     if (type_hierarchy_get(p, loader, src, &h) != 0 || !h.found) return 0;
@@ -308,12 +340,28 @@ static int type_is_subtype(const IrProgram *p, ClassLoader *loader,
     return 0;
 }
 
+static void type_add_interface_name(const char *name, const char **names,
+                                    int *count, int cap) {
+    if (!name || *count >= cap) return;
+    for (int i = 0; i < *count; i++) {
+        if (strcmp(names[i], name) == 0) return;
+    }
+    names[(*count)++] = name;
+}
+
 static int type_collect_interfaces(const IrProgram *p, ClassLoader *loader,
                                    const char *name,
                                    const char **names, int *count, int cap,
                                    int depth) {
     if (!name || depth > SMT_HIER_DEPTH_MAX || *count >= cap) return 0;
-    if (name[0] == '[' || strcmp(name, "java/lang/Object") == 0) return 0;
+    if (strcmp(name, "java/lang/Object") == 0) return 0;
+
+    /* 数组的 JVM 验证类层次只暴露 Object / Cloneable / Serializable。 */
+    if (name[0] == '[') {
+        type_add_interface_name("java/lang/Cloneable", names, count, cap);
+        type_add_interface_name("java/io/Serializable", names, count, cap);
+        return 0;
+    }
 
     for (int i = 0; i < *count; i++) {
         if (strcmp(names[i], name) == 0) return 0;
@@ -332,21 +380,88 @@ static int type_collect_interfaces(const IrProgram *p, ClassLoader *loader,
     return 0;
 }
 
+/* 在两侧的公共接口闭包中取唯一极大特化接口；多个不可比较的极大接口
+   对应 JLS 交叉类型，验证帧无法直接表示，返回 -1 由调用方回退到较宽类型。 */
+static int type_common_max_interface(const IrProgram *p, ClassLoader *loader,
+                                     const char *left, const char *right,
+                                     char *out, size_t out_cap) {
+    const char *left_ifaces[SMT_HIER_MAX_IFACES];
+    int left_count = 0;
+    type_collect_interfaces(p, loader, left, left_ifaces, &left_count,
+                            SMT_HIER_MAX_IFACES, 0);
+
+    const char *common[SMT_HIER_MAX_IFACES];
+    int common_count = 0;
+    for (int i = 0; i < left_count; i++) {
+        const char *cand = left_ifaces[i];
+        if (strcmp(cand, "java/lang/Object") == 0) continue;
+        if (!type_is_subtype(p, loader, right, cand, 0)) continue;
+        type_add_interface_name(cand, common, &common_count,
+                                SMT_HIER_MAX_IFACES);
+    }
+
+    const char *best = NULL;
+    int multiple = 0;
+    for (int i = 0; i < common_count; i++) {
+        int dominated = 0;
+        for (int j = 0; j < common_count; j++) {
+            if (i == j || strcmp(common[j], common[i]) == 0) continue;
+            if (type_is_subtype(p, loader, common[j], common[i], 0)) {
+                dominated = 1;
+                break;
+            }
+        }
+        if (dominated) continue;
+        if (!best) {
+            best = common[i];
+        } else if (strcmp(best, common[i]) != 0) {
+            multiple = 1;
+            break;
+        }
+    }
+    if (!best || multiple) return -1;
+    if (strlen(best) + 1 > out_cap) return -1;
+    snprintf(out, out_cap, "%s", best);
+    return 0;
+}
+
 static int type_common_reference(const IrProgram *p, ClassLoader *loader,
                                 const char *left, const char *right,
                                 char *out, size_t out_cap) {
     if (!left || !right || !out || out_cap == 0) return -1;
 
-    if (left[0] == '[' || right[0] == '[') {
-        snprintf(out, out_cap, "java/lang/Object");
-        return 0;
-    }
     if (type_is_subtype(p, loader, left, right, 0)) {
+        if (strlen(right) + 1 > out_cap) return -1;
         snprintf(out, out_cap, "%s", right);
         return 0;
     }
     if (type_is_subtype(p, loader, right, left, 0)) {
+        if (strlen(left) + 1 > out_cap) return -1;
         snprintf(out, out_cap, "%s", left);
+        return 0;
+    }
+
+    /* 数组与数组：仅当两侧组件都是引用类型（含数组）时按组件 lub 构造
+       covariant 数组类型；原始组件不同、或数组与非数组则回退 Object。 */
+    if (left[0] == '[' && right[0] == '[') {
+        char lc[512], rc[512], comp[512], buf[1024];
+        if (type_desc_component_name(left + 1, lc, sizeof(lc)) == 0 &&
+            type_desc_component_name(right + 1, rc, sizeof(rc)) == 0 &&
+            type_common_reference(p, loader, lc, rc, comp, sizeof(comp)) == 0) {
+            if (comp[0] == '[')
+                snprintf(buf, sizeof(buf), "[%s", comp);
+            else
+                snprintf(buf, sizeof(buf), "[L%s;", comp);
+            if (strlen(buf) + 1 <= out_cap) {
+                snprintf(out, out_cap, "%s", buf);
+                return 0;
+            }
+        }
+        snprintf(out, out_cap, "java/lang/Object");
+        return 0;
+    }
+    if (left[0] == '[' || right[0] == '[') {
+        snprintf(out, out_cap, "java/lang/Object");
         return 0;
     }
 
@@ -374,17 +489,13 @@ static int type_common_reference(const IrProgram *p, ClassLoader *loader,
         }
     }
 
-    /* 两个类仅共享 Object 时，若它们实现同一接口，可把验证帧收窄到该接口；
-       这仍是两侧共同的引用超类型，JVM 验证器接受接口 Object_variable_info。 */
-    const char *interfaces[SMT_HIER_MAX_IFACES];
-    int count = 0;
-    type_collect_interfaces(p, loader, left, interfaces, &count,
-                            SMT_HIER_MAX_IFACES, 0);
-    for (int i = 0; i < count; i++) {
-        if (type_is_subtype(p, loader, right, interfaces[i], 0)) {
-            snprintf(out, out_cap, "%s", interfaces[i]);
-            return 0;
-        }
+    /* 两个类仅共享 Object 时，在共同接口中取极大特化代表；仍有多个不可比较
+       的极大接口时退回 Object（交叉类型留待后续切片）。 */
+    char iface[512];
+    if (type_common_max_interface(p, loader, left, right, iface,
+                                  sizeof(iface)) == 0) {
+        snprintf(out, out_cap, "%s", iface);
+        return 0;
     }
 
     snprintf(out, out_cap, "java/lang/Object");

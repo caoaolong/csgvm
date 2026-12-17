@@ -1343,9 +1343,45 @@ static const char *reference_lub_name(Sema *S, AstTypeRef a, AstTypeRef b) {
     char ifaces[64][256];
     int count = 0;
     collect_interface_closure(S, a.cls, ifaces, &count, 64, 0);
+
+    /* 收集两侧共同实现的接口，再过滤掉被另一个公共接口严格继承的候选，
+       得到 JLS 意义下的极大特化接口代表（如 PA/PB 同时实现 P1、P2 且
+       P2 extends P1 时选 P2，而不是声明顺序里先出现的 P1）。 */
+    char common[64][256];
+    int common_count = 0;
     for (int i = 0; i < count; i++) {
-        if (class_name_is_sub(S, b.cls, ifaces[i]))
-            return sema_intern(S, ifaces[i]);
+        if (strcmp(ifaces[i], "java/lang/Object") == 0 ||
+            strcmp(ifaces[i], "Object") == 0)
+            continue;
+        if (!class_name_is_sub(S, b.cls, ifaces[i])) continue;
+        int dup = 0;
+        for (int k = 0; k < common_count; k++) {
+            if (strcmp(common[k], ifaces[i]) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup && common_count < 64) {
+            snprintf(common[common_count], sizeof(common[common_count]), "%s",
+                     ifaces[i]);
+            common_count++;
+        }
+    }
+
+    for (int i = 0; i < common_count; i++) {
+        int dominated = 0;
+        for (int j = 0; j < common_count; j++) {
+            if (i == j || strcmp(common[j], common[i]) == 0) continue;
+            if (class_name_is_sub(S, common[j], common[i])) {
+                dominated = 1;
+                break;
+            }
+        }
+        if (!dominated) {
+            /* 多个互不可比的极大接口对应交叉类型，AstTypeRef 尚不能保存
+               边界列表；沿用取首个极大接口作为擦除代表的保守策略。 */
+            return sema_intern(S, common[i]);
+        }
     }
     /* 只有 Object 公共边界时沿用旧的宽松 Object 汇合，不额外插入 checkcast。 */
     return NULL;
@@ -1550,6 +1586,159 @@ static AstTypeRef ast_ty_from_binary(Sema *S, const char *bin) {
         if (a.kind != AST_TY_VOID) return a;
     }
     return ast_ty_object(bin);
+}
+
+/* AstTypeRef 数组 → JVM 数组描述符（[I / [LL...; / [[Ljava/lang/String; 等）。 */
+static int ast_array_descriptor(AstTypeRef t, char *out, size_t cap) {
+    int dims = 0;
+    const char *prim = NULL;
+    const char *cls = NULL;
+    switch (t.kind) {
+        case AST_TY_INT_ARRAY: dims = 1; prim = "I"; break;
+        case AST_TY_BYTE_ARRAY: dims = 1; prim = "B"; break;
+        case AST_TY_CHAR_ARRAY: dims = 1; prim = "C"; break;
+        case AST_TY_SHORT_ARRAY: dims = 1; prim = "S"; break;
+        case AST_TY_LONG_ARRAY: dims = 1; prim = "J"; break;
+        case AST_TY_FLOAT_ARRAY: dims = 1; prim = "F"; break;
+        case AST_TY_DOUBLE_ARRAY: dims = 1; prim = "D"; break;
+        case AST_TY_INT_ARRAY2: dims = 2; prim = "I"; break;
+        case AST_TY_BYTE_ARRAY2: dims = 2; prim = "B"; break;
+        case AST_TY_CHAR_ARRAY2: dims = 2; prim = "C"; break;
+        case AST_TY_SHORT_ARRAY2: dims = 2; prim = "S"; break;
+        case AST_TY_LONG_ARRAY2: dims = 2; prim = "J"; break;
+        case AST_TY_FLOAT_ARRAY2: dims = 2; prim = "F"; break;
+        case AST_TY_DOUBLE_ARRAY2: dims = 2; prim = "D"; break;
+        case AST_TY_INT_ARRAY3: dims = 3; prim = "I"; break;
+        case AST_TY_BYTE_ARRAY3: dims = 3; prim = "B"; break;
+        case AST_TY_CHAR_ARRAY3: dims = 3; prim = "C"; break;
+        case AST_TY_SHORT_ARRAY3: dims = 3; prim = "S"; break;
+        case AST_TY_LONG_ARRAY3: dims = 3; prim = "J"; break;
+        case AST_TY_FLOAT_ARRAY3: dims = 3; prim = "F"; break;
+        case AST_TY_DOUBLE_ARRAY3: dims = 3; prim = "D"; break;
+        case AST_TY_STRING_ARRAY: dims = 1; cls = "java/lang/String"; break;
+        case AST_TY_STRING_ARRAY2: dims = 2; cls = "java/lang/String"; break;
+        case AST_TY_STRING_ARRAY3: dims = 3; cls = "java/lang/String"; break;
+        case AST_TY_REF_ARRAY: dims = 1; cls = t.cls; break;
+        case AST_TY_REF_ARRAY2: dims = 2; cls = t.cls; break;
+        case AST_TY_REF_ARRAY3: dims = 3; cls = t.cls; break;
+        default: return -1;
+    }
+    char comp[512];
+    if (prim) {
+        snprintf(comp, sizeof(comp), "%s", prim);
+    } else if (cls && cls[0]) {
+        if (cls[0] == '[')
+            snprintf(comp, sizeof(comp), "%s", cls);
+        else
+            snprintf(comp, sizeof(comp), "L%s;", cls);
+    } else {
+        return -1;
+    }
+    if ((size_t)dims + strlen(comp) + 1 > cap) return -1;
+    size_t k = 0;
+    for (int i = 0; i < dims; i++) out[k++] = '[';
+    memcpy(out + k, comp, strlen(comp) + 1);
+    return 0;
+}
+
+static int array_lub_descriptor(Sema *S, const char *da, const char *db,
+                                char *out, size_t cap);
+
+/* 计算数组一层组件的 lub 描述符：引用组件递归求 lub；两个组件若本身
+   是数组，递归没有更具体数组超类型时仍可把组件退为 Object；组件是
+   原始类型且不相等时说明不存在公共数组超类型，返回 -1。 */
+static int array_component_lub_descriptor(Sema *S, const char *ca,
+                                          const char *cb, char *out,
+                                          size_t cap) {
+    if (strcmp(ca, cb) == 0) {
+        if (strlen(ca) + 1 > cap) return -1;
+        snprintf(out, cap, "%s", ca);
+        return 0;
+    }
+    int a_arr = ca[0] == '[';
+    int b_arr = cb[0] == '[';
+    int a_obj = ca[0] == 'L';
+    int b_obj = cb[0] == 'L';
+    if (!(a_arr || a_obj) || !(b_arr || b_obj)) return -1;
+    if (a_arr && b_arr) {
+        if (array_lub_descriptor(S, ca, cb, out, cap) == 0) return 0;
+        if (snprintf(out, cap, "Ljava/lang/Object;") >= (int)cap) return -1;
+        return 0;
+    }
+    if (a_arr != b_arr) {
+        if (snprintf(out, cap, "Ljava/lang/Object;") >= (int)cap) return -1;
+        return 0;
+    }
+    char na[256], nb[256];
+    size_t la = strlen(ca), lb = strlen(cb);
+    if (la < 3 || lb < 3 || la - 2 >= sizeof(na) || lb - 2 >= sizeof(nb))
+        return -1;
+    memcpy(na, ca + 1, la - 2);
+    na[la - 2] = 0;
+    memcpy(nb, cb + 1, lb - 2);
+    nb[lb - 2] = 0;
+    const char *lub = NULL;
+    if (class_name_is_sub(S, na, nb))
+        lub = nb;
+    else if (class_name_is_sub(S, nb, na))
+        lub = na;
+    else
+        lub = reference_lub_name(S, ast_ty_object(na), ast_ty_object(nb));
+    if (!lub) lub = "java/lang/Object";
+    if (snprintf(out, cap, "L%s;", lub) >= (int)cap) return -1;
+    return 0;
+}
+
+/* 两个数组类型的 lub 描述符；-1 表示除 Object/Cloneable/Serializable 外
+   没有公共数组类型（例如 int[] 与 long[]、int[][] 与 int[]）。 */
+static int array_lub_descriptor(Sema *S, const char *da, const char *db,
+                                char *out, size_t cap) {
+    if (!da || !db || da[0] != '[' || db[0] != '[') return -1;
+    if (strcmp(da, db) == 0) {
+        if (strlen(da) + 1 > cap) return -1;
+        snprintf(out, cap, "%s", da);
+        return 0;
+    }
+    char comp[512];
+    if (array_component_lub_descriptor(S, da + 1, db + 1, comp,
+                                       sizeof(comp)) != 0)
+        return -1;
+    if (strlen(comp) + 2 > cap) return -1;
+    snprintf(out, cap, "[%s", comp);
+    return 0;
+}
+
+/* 完整引用 lub：对象/字符串走公共类/极大特化接口；数组按组件递归构造
+   covariant 数组类型，无法形成公共数组类型时回退 java/lang/Object。 */
+static AstTypeRef reference_lub_type(Sema *S, AstTypeRef a, AstTypeRef b) {
+    if (ty_same(a, b)) return a;
+    int a_arr = ast_ty_is_array(a);
+    int b_arr = ast_ty_is_array(b);
+    if (a_arr && b_arr) {
+        char da[512], db[512], desc[600];
+        if (ast_array_descriptor(a, da, sizeof(da)) == 0 &&
+            ast_array_descriptor(b, db, sizeof(db)) == 0 &&
+            array_lub_descriptor(S, da, db, desc, sizeof(desc)) == 0) {
+            AstTypeRef r = ast_ty_from_array_binary(S, desc);
+            if (r.kind != AST_TY_VOID) return r;
+        }
+        return ast_ty_object("java/lang/Object");
+    }
+    if (a_arr || b_arr) {
+        if (ty_assignable(S, a, b)) return a;
+        if (ty_assignable(S, b, a)) return b;
+        return ast_ty_object("java/lang/Object");
+    }
+    if (ty_assignable(S, a, b)) return a;
+    if (ty_assignable(S, b, a)) return b;
+    const char *na = (a.kind == AST_TY_STRING) ? "java/lang/String"
+                     : (a.kind == AST_TY_OBJECT ? a.cls : NULL);
+    const char *nb = (b.kind == AST_TY_STRING) ? "java/lang/String"
+                     : (b.kind == AST_TY_OBJECT ? b.cls : NULL);
+    if (!na || !nb) return ast_ty_object("java/lang/Object");
+    const char *lub =
+        reference_lub_name(S, ast_ty_object(na), ast_ty_object(nb));
+    return ast_ty_object(lub ? lub : "java/lang/Object");
 }
 
 /* 把源码类型名规范成二进制类名，写入 *out（malloc） */
@@ -8069,8 +8258,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 } else if (et_null && is_ref_type(tt)) {
                     result = tt;
                 } else if (is_ref_type(tt) && is_ref_type(et)) {
-                    const char *lub_name = reference_lub_name(S, tt, et);
-                    result = ast_ty_object(lub_name ? lub_name : "java/lang/Object");
+                    result = reference_lub_type(S, tt, et);
                 } else {
                     fail_at(S, e->line, e->col,
                             "conditional expression branch types are incompatible");
