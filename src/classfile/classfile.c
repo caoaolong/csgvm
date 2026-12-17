@@ -1308,6 +1308,10 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     smt_cp.ensure_class = smt_ensure_class;
     smt_cp.common_reference = smt_common_reference;
     smt_cp.this_class = p->class_name;
+    smt_cp.super_class = (p->super_name && p->super_name[0])
+                             ? p->super_name
+                             : "java/lang/Object";
+    smt_cp.is_constructor = 0;
 
     for (int i = 0; i < p->method_count; i++) {
         const IrMethod *m = &p->methods[i];
@@ -1355,6 +1359,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
         SmtExcRange exc_buf[64];
         int exc_n = 0;
+        smt_cp.is_constructor =
+            m->name && strcmp(m->name, "<init>") == 0;
         for (uint16_t e = 0; e < method_exc_n[i] && exc_n < 64; e++) {
             exc_buf[exc_n].start_pc = method_exc[i][e].start_pc;
             exc_buf[exc_n].end_pc = method_exc[i][e].end_pc;

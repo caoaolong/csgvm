@@ -1187,6 +1187,15 @@ static int is_java_object_type(AstTypeRef t) {
            (strcmp(t.cls, "Object") == 0 || strcmp(t.cls, "java/lang/Object") == 0);
 }
 
+/* JLS 4.10.3：任何数组类型都直接实现 Cloneable 与 java.io.Serializable。 */
+static int array_interface_target(AstTypeRef t) {
+    if (t.kind != AST_TY_OBJECT || !t.cls) return 0;
+    return strcmp(t.cls, "java/lang/Cloneable") == 0 ||
+           strcmp(t.cls, "Cloneable") == 0 ||
+           strcmp(t.cls, "java/io/Serializable") == 0 ||
+           strcmp(t.cls, "Serializable") == 0;
+}
+
 static int is_box_target(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     const char *wrapper = boxed_internal_name(src);
     if (!wrapper || dst.kind != AST_TY_OBJECT || !dst.cls) return 0;
@@ -1454,6 +1463,8 @@ static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
         (is_ref_type(src) || (src.kind == AST_TY_OBJECT && !src.cls))) {
         return 1;
     }
+    /* 数组类型直接实现 Cloneable / java.io.Serializable。 */
+    if (ast_ty_is_array(src) && array_interface_target(dst)) return 1;
     if (dst.kind == AST_TY_OBJECT && src.kind == AST_TY_OBJECT) {
         return class_name_is_sub(S, src.cls, dst.cls);
     }
@@ -7739,8 +7750,9 @@ static AstTypeRef type_of_poly_cond(Sema *S, AstExpr *e, AstTypeRef expected) {
         else
             branch_types[i] = type_of(S, *branches[i]);
         if (S->failed) return ast_ty_builtin(AST_TY_VOID);
-        /* 原始/包装混合数值三元继续走既有拆箱提升与外层装箱适配。 */
-        if (branch_types[i].kind != AST_TY_OBJECT || !branch_types[i].cls ||
+        /* 原始/包装混合数值三元继续走既有拆箱提升与外层装箱适配；
+           数组分支也按引用处理，才能把 Serializable/Cloneable 目标继续下传。 */
+        if (!is_ref_type(branch_types[i]) ||
             unboxed_type_ref(branch_types[i]).kind != AST_TY_VOID ||
             !ty_assignable(S, expected, branch_types[i])) {
             return type_of(S, e);
@@ -7748,20 +7760,28 @@ static AstTypeRef type_of_poly_cond(Sema *S, AstExpr *e, AstTypeRef expected) {
     }
 
     /* 自然 lub 已经是目标子类型时，旧的三元汇合 + 赋值适配路径更稳定，
-       不额外插入目标 checkcast。只有多公共接口选择了另一个接口等场景才
+       不额外插入目标 checkcast。只有数组/多公共接口选择了更宽类型等场景才
        在这里按目标类型改写。 */
-    const char *natural_join = NULL;
-    if (ty_same(branch_types[0], branch_types[1])) {
-        natural_join = branch_types[0].cls;
-    } else if (class_name_is_sub(S, branch_types[0].cls, branch_types[1].cls)) {
-        natural_join = branch_types[1].cls;
-    } else if (class_name_is_sub(S, branch_types[1].cls, branch_types[0].cls)) {
-        natural_join = branch_types[0].cls;
+    AstTypeRef natural_join;
+    int b0_null = branch_types[0].kind == AST_TY_OBJECT &&
+                  !branch_types[0].cls;
+    int b1_null = branch_types[1].kind == AST_TY_OBJECT &&
+                  !branch_types[1].cls;
+    if (!b0_null && ty_assignable(S, branch_types[0], branch_types[1])) {
+        natural_join = branch_types[0];
+    } else if (!b1_null && ty_assignable(S, branch_types[1], branch_types[0])) {
+        natural_join = branch_types[1];
+    } else if (b0_null && is_ref_type(branch_types[1])) {
+        natural_join = branch_types[1];
+    } else if (b1_null && is_ref_type(branch_types[0])) {
+        natural_join = branch_types[0];
     } else {
-        natural_join = reference_lub_name(S, branch_types[0], branch_types[1]);
+        natural_join = reference_lub_type(S, branch_types[0], branch_types[1]);
     }
-    if (natural_join && class_name_is_sub(S, natural_join, expected.cls))
+    if (is_ref_type(natural_join) &&
+        ty_assignable(S, expected, natural_join)) {
         return type_of(S, e);
+    }
 
     if (ct.kind != AST_TY_BOOL &&
         adapt_unbox_expr(S, &e->u.cond.cond, ast_ty_builtin(AST_TY_BOOL)) != 0)
@@ -7774,7 +7794,10 @@ static AstTypeRef type_of_poly_cond(Sema *S, AstExpr *e, AstTypeRef expected) {
         AstTypeRef bt = (*bp)->ty;
         if (!ty_assignable(S, expected, bt))
             return type_of(S, e);
-        if (bt.kind == AST_TY_OBJECT && bt.cls && !ty_same(bt, expected) &&
+        /* 两个不同数组的自然合并类型常是 Object，但其组件不同时无法形成
+           Serializable/Cloneable 统一验证帧；按目标类型补 checkcast。 */
+        if (((bt.kind == AST_TY_OBJECT && bt.cls) || ast_ty_is_array(bt)) &&
+            !ty_same(bt, expected) &&
             synthesize_reference_cast(S, bp, expected) != 0) {
             return ast_ty_builtin(AST_TY_VOID);
         }
@@ -9073,7 +9096,9 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                         return -1;
                     }
                     external_field_hit_free(&fh);
-                    AstTypeRef got = type_of(S, s->expr);
+                    AstTypeRef got = s->is_compound
+                                         ? type_of(S, s->expr)
+                                         : type_of_expected(S, s->expr, s->type);
                     if (S->failed) return -1;
                     if (wildcard_write_denied &&
                         s->expr->kind != AST_EX_NULL) {
@@ -9102,7 +9127,9 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 }
                 s->type = sfr.field->type;
                 if (check_final_field_write(S, s->line, s->col, &sfr) != 0) return -1;
-                AstTypeRef got = type_of(S, s->expr);
+                AstTypeRef got = s->is_compound
+                                     ? type_of(S, s->expr)
+                                     : type_of_expected(S, s->expr, s->type);
                 if (S->failed) return -1;
                 if (!ty_assignable(S, s->type, got)) {
                     fail_at(S, s->line, s->col, "assignment type mismatch");
@@ -9150,7 +9177,9 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                     fail_at(S, s->line, s->col, "out of memory");
                     return -1;
                 }
-                AstTypeRef got = type_of(S, s->expr);
+                AstTypeRef got = s->is_compound
+                                     ? type_of(S, s->expr)
+                                     : type_of_expected(S, s->expr, s->type);
                 if (S->failed) return -1;
                 if (wildcard_write_denied &&
                     s->expr->kind != AST_EX_NULL) {
@@ -9183,7 +9212,9 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             s->type = fr.field->type;
             s->field_owner = dup_text(fr.owner->name);
             if (check_final_field_write(S, s->line, s->col, &fr) != 0) return -1;
-            AstTypeRef got = type_of(S, s->expr);
+            AstTypeRef got = s->is_compound
+                                 ? type_of(S, s->expr)
+                                 : type_of_expected(S, s->expr, s->type);
             if (S->failed) return -1;
             if (!ty_assignable(S, s->type, got)) {
                 fail_at(S, s->line, s->col, "assignment type mismatch");
@@ -9246,7 +9277,9 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                     return -1;
                 }
             }
-            AstTypeRef val = type_of(S, s->expr);
+            AstTypeRef val = s->is_compound
+                                 ? type_of(S, s->expr)
+                                 : type_of_expected(S, s->expr, s->type);
             if (S->failed) return -1;
             if (!ty_assignable(S, s->type, val)) {
                 fail_at(S, s->line, s->col, "array element type mismatch");

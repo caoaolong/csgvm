@@ -10,6 +10,8 @@ typedef struct SmtCp SmtCp;
 struct SmtCp {
     void *userdata;
     const char *this_class; /* 本类二进制名，TY_OBJECT / new 用 */
+    const char *super_class; /* 直接父类二进制名；构造器校验 uninitializedThis 的 <init> 目标 */
+    int is_constructor;      /* 当前方法是否为 <init>：入口 local0 用 uninitializedThis */
     uint8_t (*get_tag)(SmtCp *cp, uint16_t index);
     uint16_t (*get_a)(SmtCp *cp, uint16_t index);
     uint16_t (*get_b)(SmtCp *cp, uint16_t index);

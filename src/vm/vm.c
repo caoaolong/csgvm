@@ -2330,7 +2330,9 @@ static int value_instanceof(Vm *vm, const Value *val, const char *target) {
                strcmp(target, "java/lang/String") == 0;
     }
     if (obj_is_prim_array(o->kind) || obj_is_ref_array(o->kind)) {
-        if (strcmp(target, "java/lang/Object") == 0) return 1;
+        if (strcmp(target, "java/lang/Object") == 0 ||
+            strcmp(target, "java/lang/Cloneable") == 0 ||
+            strcmp(target, "java/io/Serializable") == 0) return 1;
         char buf[256];
         const char *mine = obj_array_binary_name(o, buf, sizeof(buf));
         if (!mine) return 0;

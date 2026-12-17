@@ -92,6 +92,14 @@ static VType vt_uninitialized(uint16_t class_cp, uint32_t new_pc) {
     return t;
 }
 
+static VType vt_uninitialized_this(uint16_t class_cp) {
+    VType t;
+    t.tag = VT_UNINIT_THIS;
+    t.cp_index = class_cp;
+    t.new_pc = 0;
+    return t;
+}
+
 static int vt_is_uninitialized(VType t) {
     return t.tag == VT_UNINIT || t.tag == VT_UNINIT_THIS;
 }
@@ -113,10 +121,14 @@ static int vt_equal(VType a, VType b) {
     return 1;
 }
 
+static const char *cp_class_name(SmtCp *cp, uint16_t class_cp) {
+    if (!cp || class_cp == 0 || cp->get_tag(cp, class_cp) != 7) return NULL;
+    return cp->get_utf8(cp, cp->get_a(cp, class_cp));
+}
+
 static const char *object_class_name(SmtCp *cp, VType t) {
     if (!cp || t.tag != VT_OBJECT || t.cp_index == 0) return NULL;
-    uint16_t name_index = cp->get_a(cp, t.cp_index);
-    return cp->get_utf8(cp, name_index);
+    return cp_class_name(cp, t.cp_index);
 }
 
 static int vt_merge(SmtCp *cp, VType *dst, VType src) {
@@ -301,8 +313,7 @@ static int pop_expect(Frame *f, uint8_t tag) {
     VType t;
     if (pop(f, &t) != 0) return -1;
     if (tag == VT_OBJECT) {
-        if (t.tag != VT_OBJECT && t.tag != VT_NULL &&
-            !vt_is_uninitialized(t)) return -1;
+        if (t.tag != VT_OBJECT && t.tag != VT_NULL) return -1;
     } else if (t.tag != tag) {
         return -1;
     }
@@ -548,6 +559,12 @@ static const char *cp_ref_name(SmtCp *cp, uint16_t ref_index) {
     nat_index = cp->get_b(cp, ref_index);
     if (cp->get_tag(cp, nat_index) != 12) return NULL;
     return cp->get_utf8(cp, cp->get_a(cp, nat_index));
+}
+
+static const char *cp_ref_owner(SmtCp *cp, uint16_t ref_index) {
+    uint8_t tag = cp->get_tag(cp, ref_index);
+    if (tag != 9 && tag != 10 && tag != 11) return NULL;
+    return cp_class_name(cp, cp->get_a(cp, ref_index));
 }
 
 static void initialize_uninitialized_aliases(Frame *fr, VType recv) {
@@ -889,7 +906,8 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
         case 0x3a: {
             uint8_t slot = code[pc + 1];
             if (pop(fr, &tmp) != 0) return -1;
-            if (tmp.tag != VT_OBJECT && tmp.tag != VT_NULL) return -1;
+            if (tmp.tag != VT_OBJECT && tmp.tag != VT_NULL &&
+                !vt_is_uninitialized(tmp)) return -1;
             if (slot >= fr->max_locals) return -1;
             fr->locals[slot] = tmp;
             return 0;
@@ -913,7 +931,8 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
         case 0x4b: case 0x4c: case 0x4d: case 0x4e: {
             int slot = op - 0x4b;
             if (pop(fr, &tmp) != 0) return -1;
-            if (tmp.tag != VT_OBJECT && tmp.tag != VT_NULL) return -1;
+            if (tmp.tag != VT_OBJECT && tmp.tag != VT_NULL &&
+                !vt_is_uninitialized(tmp)) return -1;
             fr->locals[slot] = tmp;
             return 0;
         }
@@ -1269,13 +1288,33 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             }
             recv = vt_top();
             if (op != 0xb8) {
-                /* invokevirtual / special：弹出接收者；<init> 后同一 NEW 的副本全部初始化。 */
                 if (pop(fr, &recv) != 0) return -1;
-                if (recv.tag != VT_OBJECT && recv.tag != VT_NULL &&
-                    !vt_is_uninitialized(recv)) return -1;
+                if (op == 0xb7 && strcmp(method_name, "<init>") == 0) {
+                    /* JVMS 4.10.1.9：<init> 只能作用于 NEW 产生的未初始化对象
+                       或构造器入口的 uninitializedThis；后者目标限本类或直接父类。 */
+                    const char *owner = cp_ref_owner(cp, idx);
+                    if (!owner) return -1;
+                    if (recv.tag == VT_UNINIT) {
+                        const char *alloc = cp_class_name(cp, recv.cp_index);
+                        if (!alloc || strcmp(owner, alloc) != 0) return -1;
+                    } else if (recv.tag == VT_UNINIT_THIS) {
+                        int is_this = cp->this_class &&
+                                      strcmp(owner, cp->this_class) == 0;
+                        int is_super = cp->super_class &&
+                                       strcmp(owner, cp->super_class) == 0;
+                        if (!is_this && !is_super) return -1;
+                    } else {
+                        return -1;
+                    }
+                    /* 初始化完成后，局部槽/操作数栈里同一对象的别名全部
+                       变为已初始化的本类/被构造类类型。 */
+                    initialize_uninitialized_aliases(fr, recv);
+                } else {
+                    /* 普通 invokevirtual / invokespecial / invokeinterface
+                       不能把未初始化对象当作已初始化接收者。 */
+                    if (recv.tag != VT_OBJECT && recv.tag != VT_NULL) return -1;
+                }
             }
-            if (op == 0xb7 && strcmp(method_name, "<init>") == 0)
-                initialize_uninitialized_aliases(fr, recv);
             if (ret.tag != VT_TOP) return push_cat(fr, ret);
             return 0;
         }
@@ -1539,7 +1578,22 @@ int smt_build(const uint8_t *code, uint32_t code_len,
 
     Frame entry;
     frame_clear(&entry, max_locals);
-    for (int i = 0; i < entry_local_count && i < max_locals; i++) {
+    int first_local = 0;
+    if (cp->is_constructor && entry_local_count > 0 &&
+        entry_locals[0] == TY_OBJECT) {
+        if (!cp->this_class || !cp->this_class[0]) {
+            free(is_target);
+            return -1;
+        }
+        uint16_t self = cp->ensure_class(cp, cp->this_class);
+        if (self == 0) {
+            free(is_target);
+            return -1;
+        }
+        entry.locals[0] = vt_uninitialized_this(self);
+        first_local = 1;
+    }
+    for (int i = first_local; i < entry_local_count && i < max_locals; i++) {
         const char *cls = entry_local_cls ? entry_local_cls[i] : NULL;
         entry.locals[i] = ir_to_vt(cp, entry_locals[i], cls);
         if (entry.locals[i].tag == VT_OBJECT && entry.locals[i].cp_index == 0) {
