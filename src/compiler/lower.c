@@ -2244,6 +2244,20 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
                                 strcmp(body.items[0].ctor_owner, cl->name) == 0;
         if (!delegates_to_this) {
             int at = has_ctor_call ? 1 : 0;
+            /* 局部类捕获字段的写回必须在实例字段初始化式之前完成。 */
+            while (at < body.count && body.items[at].kind == ST_FIELD_STORE &&
+                   body.items[at].field_name) {
+                int is_cap = 0;
+                for (int c = 0; c < cl->capture_count; c++) {
+                    if (cl->capture_names[c] &&
+                        strcmp(cl->capture_names[c], body.items[at].field_name) == 0) {
+                        is_cap = 1;
+                        break;
+                    }
+                }
+                if (!is_cap) break;
+                at++;
+            }
             if (lower_field_inits_into(L, cl, &body, at, am->line, am->col) != 0) {
                 free(body.items);
                 return -1;

@@ -29,19 +29,23 @@ $checks = @(
     'AST_EX_SWITCH', 'AST_EX_ARRAY_INIT', 'AST_EX_ASSIGN',
     'AST_ST_YIELD', 'AST_ST_LOCAL_CLASS', 'AST_EX_INSTANCEOF',
     '"pattern":', '"arrow":', '"is_static":', '"is_sealed":',
-    '"is_record":', '"is_annotation"', '"record_params":', '"nested":'
+    '"is_record":', '"is_annotation"', '"record_params":'
 )
 $missing = @()
 foreach ($k in $checks) {
     if ($raw.IndexOf($k, [StringComparison]::Ordinal) -lt 0) { $missing += $k }
 }
-if ($j.class_count -ne 1 -or $j.classes[0].name -ne 'P1Syntax') {
+if ($j.class_count -lt 1 -or $j.classes[0].name -ne 'P1Syntax') {
     throw 'P1 syntax AST top-level class mismatch'
 }
 if (-not $j.imports[0].is_static) { $missing += 'imports[0].is_static' }
-$nested = $j.classes[0].nested
+$nested = @()
+if ($j.classes[0].PSObject.Properties.Name -contains 'nested') { $nested = $j.classes[0].nested }
+$topNames = @($j.classes | ForEach-Object { $_.name })
 foreach ($nm in @('Ann', 'I', 'Pair', 'E', 'Sub', 'Inner', 'Local', 'Outer')) {
-    if (-not ($nested | Where-Object { $_.name -eq $nm })) { $missing += "nested $nm" }
+    $flat = "P1Syntax`$$nm"
+    $found = ($nested | Where-Object { $_.name -eq $nm }) -or ($topNames -contains $flat)
+    if (-not $found) { $missing += "nested $nm" }
 }
 if ($missing.Count -gt 0) {
     throw ('P1 AST JSON missing: ' + ($missing -join ', '))

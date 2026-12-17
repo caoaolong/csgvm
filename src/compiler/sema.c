@@ -69,6 +69,7 @@ typedef struct {
     const AstClass *cls;        /* 当前正在分析的类 */
     const AstMethod *method;
     const char *classpath;
+    int in_instance_field_init; /* 正在检查非 static 字段初始化式 */
     ClassInfo *classes;
     int class_count;
     SemaLocals locals;
@@ -3048,6 +3049,468 @@ static int block_insert_front(Sema *S, AstBlock *b, const AstStmt *s,
     return 0;
 }
 
+/* ---------- 局部类对 effectively-final 局部变量的捕获 ---------- */
+
+typedef struct {
+    char *name;
+    AstTypeRef type;
+} CaptureCand;
+
+static int cap_has_name(char **names, int count, const char *name) {
+    if (!name) return 1;
+    for (int i = 0; i < count; i++)
+        if (names[i] && strcmp(names[i], name) == 0) return 1;
+    return 0;
+}
+
+static void cap_add_name(char ***names, int *count, const char *name) {
+    if (!name || cap_has_name(*names, *count, name)) return;
+    char **tmp = realloc(*names, (size_t)(*count + 1) * sizeof(char *));
+    if (!tmp) return;
+    *names = tmp;
+    (*names)[(*count)++] = dup_text(name);
+}
+
+static void cap_add_cand(CaptureCand **c, int *n, const char *name,
+                         AstTypeRef type) {
+    if (!name) return;
+    /* 追加而不是去重：内层同名声明遮蔽外层，恢复作用域时按 count 回退。 */
+    CaptureCand *tmp = realloc(*c, (size_t)(*n + 1) * sizeof(*tmp));
+    if (!tmp) return;
+    *c = tmp;
+    (*c)[*n].name = dup_text(name);
+    (*c)[*n].type = type;
+    (*n)++;
+}
+
+static void cap_truncate(CaptureCand *c, int *n, int save) {
+    for (int i = save; i < *n; i++) free(c[i].name);
+    *n = save;
+}
+
+/* 按词法顺序收集局部类声明点之前、仍在作用域内的局部变量与形参。
+   返回 1 表示找到了目标局部类声明（此时保留沿途候选）。 */
+static int collect_scope_block(const AstBlock *b, const char *simple_name,
+                               int target_line, CaptureCand **c, int *n);
+static int collect_scope_stmt(const AstStmt *s, const char *simple_name,
+                              int target_line, CaptureCand **c, int *n);
+
+/* 子块有独立作用域：未命中目标时回退其局部声明。 */
+static int collect_scope_child(const AstBlock *b, const char *simple_name,
+                               int target_line, CaptureCand **c, int *n) {
+    int save = *n;
+    if (collect_scope_block(b, simple_name, target_line, c, n))
+        return 1;
+    cap_truncate(*c, n, save);
+    return 0;
+}
+
+static int collect_scope_block(const AstBlock *b, const char *simple_name,
+                               int target_line, CaptureCand **c, int *n) {
+    if (!b) return 0;
+    for (int i = 0; i < b->count; i++) {
+        if (collect_scope_stmt(&b->items[i], simple_name, target_line, c, n))
+            return 1;
+    }
+    return 0;
+}
+
+static int collect_scope_catch(const AstCatch *ct, const char *simple_name,
+                               int target_line, CaptureCand **c, int *n) {
+    if (!ct) return 0;
+    int save = *n;
+    if (ct->var_name && ct->type_count > 0)
+        cap_add_cand(c, n, ct->var_name, ct->type_names ? ast_ty_object(ct->type_names[0]) : ast_ty_builtin(AST_TY_OBJECT));
+    if (collect_scope_block(&ct->body, simple_name, target_line, c, n))
+        return 1;
+    cap_truncate(*c, n, save);
+    return 0;
+}
+
+static int collect_scope_stmt(const AstStmt *s, const char *simple_name,
+                              int target_line, CaptureCand **c, int *n) {
+    if (!s) return 0;
+    if (s->kind == AST_ST_LOCAL_CLASS && s->local_class_name &&
+        simple_name && strcmp(s->local_class_name, simple_name) == 0 &&
+        (s->line == target_line ||
+         (s->line <= target_line && target_line - s->line <= 2)))
+        return 1;
+    if ((s->kind == AST_ST_DECL || s->kind == AST_ST_FOREACH) && s->name)
+        cap_add_cand(c, n, s->name, s->type);
+    switch (s->kind) {
+        case AST_ST_IF:
+            if (collect_scope_child(&s->then_block, simple_name, target_line, c, n))
+                return 1;
+            if (collect_scope_child(&s->else_block, simple_name, target_line, c, n))
+                return 1;
+            break;
+        case AST_ST_WHILE:
+        case AST_ST_DO:
+            if (collect_scope_child(&s->then_block, simple_name, target_line, c, n))
+                return 1;
+            break;
+        case AST_ST_FOR: {
+            int save = *n;
+            if (s->for_init &&
+                collect_scope_stmt(s->for_init, simple_name, target_line, c, n))
+                return 1;
+            if (collect_scope_block(&s->for_body, simple_name, target_line, c, n))
+                return 1;
+            cap_truncate(*c, n, save);
+            break;
+        }
+        case AST_ST_BLOCK:
+            if (collect_scope_child(&s->then_block, simple_name, target_line, c, n))
+                return 1;
+            break;
+        case AST_ST_SWITCH: {
+            int save = *n;
+            for (int i = 0; i < s->case_count; i++) {
+                if (collect_scope_block(&s->cases[i].body, simple_name,
+                                        target_line, c, n))
+                    return 1;
+            }
+            cap_truncate(*c, n, save);
+            break;
+        }
+        case AST_ST_TRY: {
+            int save = *n;
+            for (int i = 0; i < s->resource_count; i++) {
+                if (s->resources[i].var_name)
+                    cap_add_cand(c, n, s->resources[i].var_name,
+                                 s->resources[i].type);
+            }
+            if (collect_scope_block(&s->try_block, simple_name, target_line, c, n))
+                return 1;
+            cap_truncate(*c, n, save);
+            for (int i = 0; i < s->catch_count; i++) {
+                if (collect_scope_catch(&s->catches[i], simple_name,
+                                        target_line, c, n))
+                    return 1;
+            }
+            if (collect_scope_child(&s->finally_block, simple_name, target_line, c, n))
+                return 1;
+            break;
+        }
+        case AST_ST_LABEL:
+            if (s->labeled_stmt &&
+                collect_scope_stmt(s->labeled_stmt, simple_name, target_line, c, n))
+                return 1;
+            break;
+        default:
+            break;
+    }
+    return 0;
+}
+
+static void collect_inner_decls_stmt(AstStmt *s, char ***names, int *n) {
+    if (!s) return;
+    if (s->kind == AST_ST_DECL || s->kind == AST_ST_FOREACH)
+        cap_add_name(names, n, s->name);
+    for (int i = 0; i < s->then_block.count; i++)
+        collect_inner_decls_stmt(&s->then_block.items[i], names, n);
+    for (int i = 0; i < s->else_block.count; i++)
+        collect_inner_decls_stmt(&s->else_block.items[i], names, n);
+    for (int i = 0; i < s->for_body.count; i++)
+        collect_inner_decls_stmt(&s->for_body.items[i], names, n);
+    if (s->for_init) collect_inner_decls_stmt(s->for_init, names, n);
+    if (s->for_update) collect_inner_decls_stmt(s->for_update, names, n);
+    for (int i = 0; i < s->case_count; i++)
+        for (int j = 0; j < s->cases[i].body.count; j++)
+            collect_inner_decls_stmt(&s->cases[i].body.items[j], names, n);
+    for (int i = 0; i < s->try_block.count; i++)
+        collect_inner_decls_stmt(&s->try_block.items[i], names, n);
+    for (int i = 0; i < s->catch_count; i++)
+        for (int j = 0; j < s->catches[i].body.count; j++)
+            collect_inner_decls_stmt(&s->catches[i].body.items[j], names, n);
+    for (int i = 0; i < s->finally_block.count; i++)
+        collect_inner_decls_stmt(&s->finally_block.items[i], names, n);
+    if (s->labeled_stmt) collect_inner_decls_stmt(s->labeled_stmt, names, n);
+}
+
+static void collect_inner_decls_class(AstClass *cl, char ***names, int *n) {
+    for (int i = 0; i < cl->field_count; i++)
+        cap_add_name(names, n, cl->fields[i].name);
+    for (int i = 0; i < cl->method_count; i++) {
+        AstMethod *m = &cl->methods[i];
+        for (int k = 0; k < m->param_count; k++)
+            cap_add_name(names, n, m->params[k].name);
+        for (int k = 0; k < m->body.count; k++)
+            collect_inner_decls_stmt(&m->body.items[k], names, n);
+    }
+}
+
+static void scan_cap_expr(const AstExpr *e, CaptureCand *c, int cn,
+                          char ***used, int *un, int depth);
+static void scan_cap_block(const AstBlock *b, CaptureCand *c, int cn,
+                           char ***used, int *un, int depth);
+static void scan_cap_stmt(const AstStmt *s, CaptureCand *c, int cn,
+                          char ***used, int *un, int depth);
+
+static void scan_cap_expr(const AstExpr *e, CaptureCand *c, int cn,
+                          char ***used, int *un, int depth) {
+    if (!e || depth > 64) return;
+    switch (e->kind) {
+        case AST_EX_NAME:
+            if (e->u.name.name && !cap_has_name(*used, *un, e->u.name.name)) {
+                for (int i = 0; i < cn; i++) {
+                    if (strcmp(c[i].name, e->u.name.name) == 0) {
+                        cap_add_name(used, un, e->u.name.name);
+                        break;
+                    }
+                }
+            }
+            break;
+        case AST_EX_BIN: scan_cap_expr(e->u.bin.lhs, c, cn, used, un, depth+1);
+            scan_cap_expr(e->u.bin.rhs, c, cn, used, un, depth+1); break;
+        case AST_EX_CMP: scan_cap_expr(e->u.cmp.lhs, c, cn, used, un, depth+1);
+            scan_cap_expr(e->u.cmp.rhs, c, cn, used, un, depth+1); break;
+        case AST_EX_LOGIC: scan_cap_expr(e->u.logic.lhs, c, cn, used, un, depth+1);
+            scan_cap_expr(e->u.logic.rhs, c, cn, used, un, depth+1); break;
+        case AST_EX_COND: scan_cap_expr(e->u.cond.cond, c, cn, used, un, depth+1);
+            scan_cap_expr(e->u.cond.then_expr, c, cn, used, un, depth+1);
+            scan_cap_expr(e->u.cond.else_expr, c, cn, used, un, depth+1); break;
+        case AST_EX_INCDEC: scan_cap_expr(e->u.incdec.operand, c, cn, used, un, depth+1); break;
+        case AST_EX_NEG: case AST_EX_BITNOT: case AST_EX_NOT: case AST_EX_ARRAY_LENGTH:
+            scan_cap_expr(e->u.operand, c, cn, used, un, depth+1); break;
+        case AST_EX_CALL:
+            scan_cap_expr(e->u.call.receiver, c, cn, used, un, depth+1);
+            for (int i = 0; i < e->u.call.arg_count; i++)
+                scan_cap_expr(e->u.call.args[i], c, cn, used, un, depth+1);
+            break;
+        case AST_EX_FIELD:
+            scan_cap_expr(e->u.field.object, c, cn, used, un, depth+1); break;
+        case AST_EX_NEW_OBJECT:
+            scan_cap_expr(e->u.new_object.qualifier, c, cn, used, un, depth+1);
+            for (int i = 0; i < e->u.new_object.arg_count; i++)
+                scan_cap_expr(e->u.new_object.args[i], c, cn, used, un, depth+1);
+            break;
+        case AST_EX_NEW_ARRAY:
+            scan_cap_expr(e->u.new_array.size, c, cn, used, un, depth+1);
+            scan_cap_expr(e->u.new_array.size2, c, cn, used, un, depth+1);
+            scan_cap_expr(e->u.new_array.size3, c, cn, used, un, depth+1);
+            scan_cap_expr(e->u.new_array.init, c, cn, used, un, depth+1); break;
+        case AST_EX_ARRAY_LOAD:
+            scan_cap_expr(e->u.at.array, c, cn, used, un, depth+1);
+            scan_cap_expr(e->u.at.index, c, cn, used, un, depth+1); break;
+        case AST_EX_CAST: case AST_EX_INSTANCEOF:
+            scan_cap_expr(e->u.typeop.operand, c, cn, used, un, depth+1); break;
+        case AST_EX_ASSIGN:
+            scan_cap_expr(e->u.assign.lhs, c, cn, used, un, depth+1);
+            scan_cap_expr(e->u.assign.rhs, c, cn, used, un, depth+1); break;
+        case AST_EX_ARRAY_INIT:
+            for (int i = 0; i < e->u.array_init.count; i++)
+                scan_cap_expr(e->u.array_init.items[i], c, cn, used, un, depth+1);
+            break;
+        case AST_EX_SWITCH:
+            if (e->u.switch_expr.stmt) {
+                const AstStmt *sw = e->u.switch_expr.stmt;
+                scan_cap_expr(sw->expr, c, cn, used, un, depth+1);
+                for (int i = 0; i < sw->case_count; i++)
+                    scan_cap_block(&sw->cases[i].body, c, cn, used, un, depth+1);
+            }
+            break;
+        case AST_EX_LAMBDA:
+            for (int i = 0; i < e->u.lambda.body_count; i++)
+                scan_cap_stmt(&e->u.lambda.body_items[i], c, cn, used, un, depth+1);
+            break;
+        case AST_EX_METHOD_REF:
+            scan_cap_expr(e->u.method_ref.receiver, c, cn, used, un, depth+1); break;
+        default: break;
+    }
+}
+
+static void scan_cap_stmt(const AstStmt *s, CaptureCand *c, int cn,
+                          char ***used, int *un, int depth) {
+    if (!s || depth > 64) return;
+    scan_cap_expr(s->expr, c, cn, used, un, depth+1);
+    scan_cap_expr(s->index, c, cn, used, un, depth+1);
+    scan_cap_expr(s->index2, c, cn, used, un, depth+1);
+    scan_cap_expr(s->index3, c, cn, used, un, depth+1);
+    scan_cap_expr(s->object, c, cn, used, un, depth+1);
+    for (int i = 0; i < s->arg_count; i++)
+        scan_cap_expr(s->args[i], c, cn, used, un, depth+1);
+    scan_cap_expr(s->for_cond, c, cn, used, un, depth+1);
+    if (s->for_init) scan_cap_stmt(s->for_init, c, cn, used, un, depth+1);
+    if (s->for_update) scan_cap_stmt(s->for_update, c, cn, used, un, depth+1);
+    if (s->labeled_stmt) scan_cap_stmt(s->labeled_stmt, c, cn, used, un, depth+1);
+    scan_cap_block(&s->then_block, c, cn, used, un, depth+1);
+    scan_cap_block(&s->else_block, c, cn, used, un, depth+1);
+    scan_cap_block(&s->for_body, c, cn, used, un, depth+1);
+    for (int i = 0; i < s->case_count; i++)
+        scan_cap_block(&s->cases[i].body, c, cn, used, un, depth+1);
+    for (int i = 0; i < s->resource_count; i++)
+        scan_cap_expr(s->resources[i].init, c, cn, used, un, depth+1);
+    scan_cap_block(&s->try_block, c, cn, used, un, depth+1);
+    for (int i = 0; i < s->catch_count; i++)
+        scan_cap_block(&s->catches[i].body, c, cn, used, un, depth+1);
+    scan_cap_block(&s->finally_block, c, cn, used, un, depth+1);
+}
+
+static void scan_cap_block(const AstBlock *b, CaptureCand *c, int cn,
+                           char ***used, int *un, int depth) {
+    if (!b) return;
+    for (int i = 0; i < b->count; i++)
+        scan_cap_stmt(&b->items[i], c, cn, used, un, depth+1);
+}
+
+/* 为局部类收集外层方法/参数候选、识别其自由变量并合成捕获字段，
+   同时给每个构造器前置捕获参数并在 super/this 调用后写回字段。 */
+static int setup_capture_class(Sema *S, AstClass *cl) {
+    if (!cl || !cl->is_local || !cl->outer_name) return 0;
+    const AstClass *outer = NULL;
+    for (int i = 0; i < S->class_count; i++) {
+        if (S->classes[i].decl && S->classes[i].decl->name &&
+            strcmp(S->classes[i].decl->name, cl->outer_name) == 0) {
+            outer = S->classes[i].decl;
+            break;
+        }
+    }
+    if (!outer) return 0;
+
+    /* 只收集局部类声明所在的那个外层方法的形参及声明点前仍在作用域的局部变量。 */
+    const char *simple = cl->name ? strrchr(cl->name, '$') : NULL;
+    char simple_buf[256];
+    simple = simple ? simple + 1 : cl->name;
+    if (simple && simple[0]) {
+        int all_digit = 1;
+        for (const char *q = simple; *q; q++)
+            if (*q < '0' || *q > '9') { all_digit = 0; break; }
+        if (all_digit) {
+            snprintf(simple_buf, sizeof(simple_buf), "%s", cl->name ? cl->name : "");
+            char *sep = strrchr(simple_buf, '$');
+            if (sep) {
+                *sep = '\0';
+                char *prev = strrchr(simple_buf, '$');
+                simple = prev ? prev + 1 : simple_buf;
+            }
+        }
+    }
+    CaptureCand *cands = NULL;
+    int cn = 0;
+    int found_scope = 0;
+    for (int mi = 0; mi < outer->method_count && !found_scope; mi++) {
+        AstMethod *m = &outer->methods[mi];
+        int save = cn;
+        for (int k = 0; k < m->param_count; k++)
+            cap_add_cand(&cands, &cn, m->params[k].name, m->params[k].type);
+        if (simple && collect_scope_block(&m->body, simple, cl->line,
+                                          &cands, &cn)) {
+            found_scope = 1;
+            break;
+        }
+        cap_truncate(cands, &cn, save);
+    }
+    if (!found_scope) {
+        /* 退化路径：无法定位声明点时退回只扫描方法形参，避免误跨方法捕获。 */
+        for (int mi = 0; mi < outer->method_count; mi++) {
+            AstMethod *m = &outer->methods[mi];
+            for (int k = 0; k < m->param_count; k++)
+                cap_add_cand(&cands, &cn, m->params[k].name, m->params[k].type);
+        }
+    }
+    if (cn == 0) { free(cands); return 0; }
+
+    char **inner_decl = NULL;
+    int inner_n = 0;
+    collect_inner_decls_class(cl, &inner_decl, &inner_n);
+    char **used = NULL;
+    int un = 0;
+    for (int i = 0; i < cl->field_count; i++)
+        scan_cap_expr(cl->fields[i].init, cands, cn, &used, &un, 0);
+    for (int i = 0; i < cl->method_count; i++)
+        scan_cap_block(&cl->methods[i].body, cands, cn, &used, &un, 0);
+
+    for (int i = 0; i < un; i++) {
+        const char *nm = used[i];
+        if (cap_has_name(inner_decl, inner_n, nm)) continue;
+        AstTypeRef ty = ast_ty_builtin(AST_TY_OBJECT);
+        for (int k = cn - 1; k >= 0; k--) {
+            if (strcmp(cands[k].name, nm) == 0) { ty = cands[k].type; break; }
+        }
+        /* 合成捕获字段 */
+        AstField *nf = realloc(cl->fields, (size_t)(cl->field_count + 1) * sizeof(*nf));
+        if (!nf) { fail_at(S, cl->line, cl->col, "out of memory"); return -1; }
+        cl->fields = nf;
+        AstField *f = &cl->fields[cl->field_count++];
+        memset(f, 0, sizeof(*f));
+        f->name = dup_text(nm);
+        f->type = ty;
+        f->access = AST_ACCESS_PRIVATE;
+        f->line = cl->line;
+        f->col = cl->col;
+        char **cnm = realloc(cl->capture_names,
+                             (size_t)(cl->capture_count + 1) * sizeof(char *));
+        if (!cnm) { fail_at(S, cl->line, cl->col, "out of memory"); return -1; }
+        cl->capture_names = cnm;
+        cl->capture_names[cl->capture_count++] = dup_text(nm);
+    }
+
+    /* 构造器前置捕获参数，并写回捕获字段 */
+    for (int ci = 0; ci < cl->capture_count; ci++) {
+        const char *nm = cl->capture_names[ci];
+        char pname[160];
+        snprintf(pname, sizeof(pname), "$cap$%s", nm);
+        for (int i = 0; i < cl->method_count; i++) {
+            AstMethod *m = &cl->methods[i];
+            if (!m->is_ctor) continue;
+            AstParam *np = realloc(m->params,
+                                   (size_t)(m->param_count + 1) * sizeof(*np));
+            if (!np) { fail_at(S, m->line, m->col, "out of memory"); return -1; }
+            m->params = np;
+            if (m->param_count > 0)
+                memmove(&m->params[1], &m->params[0],
+                        (size_t)m->param_count * sizeof(*np));
+            memset(&m->params[0], 0, sizeof(*np));
+            m->params[0].name = dup_text(pname);
+            AstTypeRef fty = ast_ty_builtin(AST_TY_OBJECT);
+            for (int fi = 0; fi < cl->field_count; fi++)
+                if (cl->fields[fi].name && strcmp(cl->fields[fi].name, nm) == 0)
+                    fty = cl->fields[fi].type;
+            m->params[0].type = fty;
+            m->param_count++;
+            AstStmt st;
+            memset(&st, 0, sizeof(st));
+            st.kind = AST_ST_FIELD_STORE;
+            st.line = m->line;
+            st.col = m->col;
+            st.name = dup_text(nm);
+            st.object = ast_alloc_expr();
+            st.expr = ast_alloc_expr();
+            if (!st.name || !st.object || !st.expr) {
+                fail_at(S, m->line, m->col, "out of memory");
+                return -1;
+            }
+            st.object->kind = AST_EX_NAME;
+            st.object->line = m->line;
+            st.object->col = m->col;
+            st.object->u.name.name = dup_text("this");
+            st.expr->kind = AST_EX_NAME;
+            st.expr->line = m->line;
+            st.expr->col = m->col;
+            st.expr->u.name.name = dup_text(pname);
+            int at = (m->body.count > 0 &&
+                      m->body.items[0].kind == AST_ST_CTOR_CALL) ? 1 : 0;
+            AstStmt *items = realloc(m->body.items,
+                                     (size_t)(m->body.count + 1) * sizeof(*items));
+            if (!items) { fail_at(S, m->line, m->col, "out of memory"); return -1; }
+            m->body.items = items;
+            if (m->body.count > at)
+                memmove(&m->body.items[at + 1], &m->body.items[at],
+                        (size_t)(m->body.count - at) * sizeof(*items));
+            m->body.items[at] = st;
+            m->body.count++;
+        }
+    }
+    for (int i = 0; i < cn; i++) free(cands[i].name);
+    free(cands);
+    for (int i = 0; i < inner_n; i++) free(inner_decl[i]);
+    free(inner_decl);
+    for (int i = 0; i < un; i++) free(used[i]);
+    free(used);
+    return 0;
+}
+
 /* 非 static 成员内部类：合成 this$0 字段，并给每个构造器前置外层实例参数，
    在构造器调用 super/this 之后写入 this$0。调用点参数由 AST_EX_NEW_OBJECT
    解析时自动前置。 */
@@ -5868,7 +6331,8 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 return -1;
             }
             if (!fr.field->is_static) {
-                if (!S->method || S->method->is_static) {
+                if ((!S->method && !S->in_instance_field_init) ||
+                    (S->method && S->method->is_static)) {
                     fail_at(S, e->line, e->col, "instance field in static context");
                     return -1;
                 }
@@ -5916,6 +6380,38 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 if (resolve_expr(S, e->u.new_object.args[i]) != 0) return -1;
             }
             int ci = class_index(S, cls);
+            if (ci >= 0 && S->classes[ci].decl &&
+                S->classes[ci].decl->is_local &&
+                S->classes[ci].decl->capture_count > 0) {
+                const AstClass *ld = S->classes[ci].decl;
+                for (int k = 0; k < ld->capture_count; k++) {
+                    AstExpr *capv = ast_alloc_expr();
+                    if (!capv) {
+                        fail_at(S, e->line, e->col, "out of memory");
+                        return -1;
+                    }
+                    capv->kind = AST_EX_NAME;
+                    capv->line = e->line;
+                    capv->col = e->col;
+                    capv->u.name.name = dup_text(ld->capture_names[k]);
+                    if (!capv->u.name.name) {
+                        fail_at(S, e->line, e->col, "out of memory");
+                        return -1;
+                    }
+                    int n = e->u.new_object.arg_count;
+                    AstExpr **na = realloc(e->u.new_object.args,
+                                           (size_t)(n + 1) * sizeof(*na));
+                    if (!na) {
+                        fail_at(S, e->line, e->col, "out of memory");
+                        return -1;
+                    }
+                    e->u.new_object.args = na;
+                    memmove(&na[1], &na[0], (size_t)n * sizeof(*na));
+                    na[0] = capv;
+                    e->u.new_object.arg_count = n + 1;
+                    if (resolve_expr(S, capv) != 0) return -1;
+                }
+            }
             if (ci >= 0 && S->classes[ci].decl &&
                 S->classes[ci].decl->outer_name &&
                 !S->classes[ci].decl->is_local &&
@@ -6726,7 +7222,11 @@ static int pass_resolve(Sema *S, AstClass *cl) {
     S->method = NULL;
     for (int i = 0; i < cl->field_count; i++) {
         AstField *f = &cl->fields[i];
-        if (f->init && resolve_expr(S, f->init) != 0) return -1;
+        if (!f->init) continue;
+        S->in_instance_field_init = !f->is_static;
+        int r = resolve_expr(S, f->init);
+        S->in_instance_field_init = 0;
+        if (r != 0) return -1;
     }
     for (int i = 0; i < cl->method_count; i++) {
         if (resolve_method(S, &cl->methods[i]) != 0) return -1;
@@ -10585,7 +11085,9 @@ static int pass_typecheck(Sema *S, AstClass *cl) {
     for (int i = 0; i < cl->field_count; i++) {
         AstField *f = &cl->fields[i];
         if (!f->init) continue;
+        S->in_instance_field_init = !f->is_static;
         AstTypeRef got = type_of_expected(S, f->init, f->type);
+        S->in_instance_field_init = 0;
         if (S->failed) return -1;
         if (!ty_assignable(S, f->type, got)) {
             fail_at(S, f->line, f->col, "field initializer type mismatch");
@@ -10848,6 +11350,9 @@ int sema_analyze(AstProgram *program, const char *classpath) {
        之后 resolve/typecheck 就能把构造器调用当普通语句处理 */
     for (int i = 0; i < program->class_count; i++) {
         if (normalize_ctors(&S, &program->classes[i]) != 0) goto done;
+    }
+    for (int i = 0; i < program->class_count; i++) {
+        if (setup_capture_class(&S, &program->classes[i]) != 0) goto done;
     }
     for (int i = 0; i < program->class_count; i++) {
         if (setup_inner_class(&S, &program->classes[i]) != 0) goto done;

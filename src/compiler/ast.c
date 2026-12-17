@@ -225,6 +225,8 @@ static void free_class_body(AstClass *cl) {
     free(cl->type_params);
     free(cl->annotations);
     free(cl->outer_name);
+    for (int i = 0; i < cl->capture_count; i++) free(cl->capture_names[i]);
+    free(cl->capture_names);
     for (int i = 0; i < cl->nested_count; i++) {
         free_class_body(&cl->nested[i]);
         free(cl->nested[i].name);

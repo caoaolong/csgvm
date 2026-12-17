@@ -565,6 +565,8 @@ struct AstClass {
     int is_anonymous;     /* 1=匿名类 */
     int is_static_nested; /* 1=static 成员类型（不携带外层实例） */
     char *outer_name;     /* 外层类二进制名（成员/局部类型） */
+    char **capture_names; /* 局部类捕获的词法局部变量名（与构造器前置参数平行） */
+    int capture_count;
     int line;
     int col;
     AstField *fields;

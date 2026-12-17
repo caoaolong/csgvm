@@ -4579,7 +4579,7 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
             free(kids[k].name);
             kids[k].name = dup_text(full);
             if (!kids[k].name) { free(outer); free(kids); return -1; }
-            if (!kids[k].is_local && !kids[k].is_anonymous) {
+            if (!kids[k].is_anonymous) {
                 free(kids[k].outer_name);
                 kids[k].outer_name = dup_text(outer);
                 if (!kids[k].outer_name) { free(outer); free(kids); return -1; }
