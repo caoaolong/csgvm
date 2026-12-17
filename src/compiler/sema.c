@@ -77,6 +77,18 @@ typedef struct {
     int scratch_count;
     int scratch_cap;
     int switch_depth;
+    int loop_depth;
+    struct {
+        const char *name;
+        int is_loop;
+    } labels[64];
+    int label_count;
+    /* 当前所在的 try 块 catch 上下文（仅 try 体与资源初始化期间压栈） */
+    struct {
+        const AstCatch *catches;
+        int count;
+    } try_ctx[32];
+    int try_depth;
     int failed;
     /* lambda 捕获分析：body resolve 时记录每一层 lambda 的外围局部变量 */
     struct {
@@ -120,11 +132,89 @@ static int field_lookup(const Sema *S, const char *cls_name, const char *name,
 static int sema_const_value(Sema *S, const AstExpr *e, ConstValue *out);
 static int static_field_const_value(Sema *S, const char *owner,
                                     const char *name, ConstValue *out);
+static int check_checked_exception_type(Sema *S, AstTypeRef t, int line, int col);
+static int check_checked_exception_names(Sema *S, char **names, int count,
+                                         int line, int col);
+static int check_ast_method_throws(Sema *S, const AstMethod *m, int line, int col);
+static int check_resource_close_throws(Sema *S, AstTypeRef rt, int line, int col);
 
 static void fail_at(Sema *S, int line, int col, const char *msg) {
     if (S->failed) return;
     fprintf(stderr, "%s:%d:%d: error: %s\n", S->src_name, line, col, msg);
     S->failed = 1;
+}
+
+/* 标签目标语句的循环属性：嵌套标签展开到最终语句判断。 */
+static const AstStmt *label_target_stmt(const AstStmt *s) {
+    while (s && s->kind == AST_ST_LABEL) s = s->labeled_stmt;
+    return s;
+}
+
+static int stmt_is_loop_target(const AstStmt *s) {
+    const AstStmt *t = label_target_stmt(s);
+    return t && (t->kind == AST_ST_WHILE || t->kind == AST_ST_DO ||
+                 t->kind == AST_ST_FOR);
+}
+
+static int control_label_push(Sema *S, const char *name, int is_loop,
+                              int line, int col) {
+    for (int i = 0; i < S->label_count; i++) {
+        if (S->labels[i].name && strcmp(S->labels[i].name, name) == 0) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "label '%s' already defined", name);
+            fail_at(S, line, col, msg);
+            return -1;
+        }
+    }
+    if (S->label_count >= (int)(sizeof(S->labels) / sizeof(S->labels[0]))) {
+        fail_at(S, line, col, "too many nested labels");
+        return -1;
+    }
+    S->labels[S->label_count].name = name;
+    S->labels[S->label_count].is_loop = is_loop;
+    S->label_count++;
+    return 0;
+}
+
+static void control_label_pop(Sema *S) {
+    if (S->label_count > 0) S->label_count--;
+}
+
+static int find_active_label(const Sema *S, const char *name) {
+    for (int i = S->label_count - 1; i >= 0; i--) {
+        if (S->labels[i].name && strcmp(S->labels[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static int check_break_continue(Sema *S, const AstStmt *s, int is_continue) {
+    if (s->label) {
+        int idx = find_active_label(S, s->label);
+        if (idx < 0) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "undefined label: %s", s->label);
+            fail_at(S, s->line, s->col, msg);
+            return -1;
+        }
+        if (is_continue && !S->labels[idx].is_loop) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "continue label '%s' does not name a loop",
+                     s->label);
+            fail_at(S, s->line, s->col, msg);
+            return -1;
+        }
+        return 0;
+    }
+    if (is_continue) {
+        if (S->loop_depth <= 0) {
+            fail_at(S, s->line, s->col, "continue outside of loop");
+            return -1;
+        }
+    } else if (S->loop_depth <= 0 && S->switch_depth <= 0) {
+        fail_at(S, s->line, s->col, "break statement not inside switch");
+        return -1;
+    }
+    return 0;
 }
 
 static int is_int_type(AstTypeRef t) {
@@ -3223,6 +3313,8 @@ typedef struct {
     int is_interface_owner;  /* 命中方法的声明类是接口 */
     int receiver_is_interface; /* 调用接收者的静态类型本身是接口 */
     uint16_t owner_flags;    /* 声明类自身的 ACC_INTERFACE / ACC_ABSTRACT 等 */
+    char **throws_names;     /* 外部方法的 Exceptions 属性（二进制名） */
+    int throws_count;
 } ExternalMethodHit;
 
 /* 沿外部类的 super 链与父接口图做一次按名查找（JVMS 5.4.3.3 / 5.4.3.4），
@@ -3281,14 +3373,41 @@ static int external_lookup_walk(Sema *S, const char *cls_name, const char *metho
         out->desc = dup_text(d);
         out->signature = sig ? dup_text(sig) : NULL;
         out->decl_owner = dup_text(cls_name);
+        out->throws_names = NULL;
+        out->throws_count = 0;
+        if (mi->throws_count > 0) {
+            out->throws_names = calloc((size_t)mi->throws_count, sizeof(char *));
+            if (!out->throws_names) {
+                free(out->desc);
+                free(out->signature);
+                free(out->decl_owner);
+                out->desc = NULL;
+                out->signature = NULL;
+                out->decl_owner = NULL;
+                cf_free(&cf);
+                free(bytes);
+                return -1;
+            }
+            for (uint16_t ti = 0; ti < mi->throws_count; ti++) {
+                const char *en = cf_cp_class_name_at(&cf, mi->throws_types[ti]);
+                out->throws_names[ti] = en ? dup_text(en) : NULL;
+            }
+            out->throws_count = mi->throws_count;
+        }
         if (!out->desc || (mi->signature_index && sig && !out->signature) ||
             !out->decl_owner) {
             free(out->desc);
             free(out->signature);
             free(out->decl_owner);
+            for (int ti = 0; ti < out->throws_count; ti++) {
+                free(out->throws_names[ti]);
+            }
+            free(out->throws_names);
             out->desc = NULL;
             out->signature = NULL;
             out->decl_owner = NULL;
+            out->throws_names = NULL;
+            out->throws_count = 0;
             cf_free(&cf);
             free(bytes);
             return -1;
@@ -3495,9 +3614,13 @@ static void external_method_hit_free(ExternalMethodHit *hit) {
     free(hit->desc);
     free(hit->signature);
     free(hit->decl_owner);
+    for (int i = 0; i < hit->throws_count; i++) free(hit->throws_names[i]);
+    free(hit->throws_names);
     hit->desc = NULL;
     hit->signature = NULL;
     hit->decl_owner = NULL;
+    hit->throws_names = NULL;
+    hit->throws_count = 0;
 }
 
 static void external_field_hit_free(ExternalFieldHit *hit) {
@@ -5207,11 +5330,19 @@ static int check_external_ctor_call(Sema *S, const char *owner, AstExpr **args,
         external_method_hit_free(&hit);
         return -1;
     }
+    if (check_checked_exception_names(S, hit.throws_names, hit.throws_count,
+                                      line, col) != 0) {
+        free(tmp.params);
+        external_method_hit_free(&hit);
+        return -1;
+    }
     if (pack_from && pack_elem) {
         *pack_from = varargs_pack_start(S, &tmp, args, argc, pack_elem);
     }
     free(tmp.params);
     free(hit.decl_owner);
+    for (int i = 0; i < hit.throws_count; i++) free(hit.throws_names[i]);
+    free(hit.throws_names);
     *out_desc = hit.desc;
     return 0;
 }
@@ -5296,6 +5427,148 @@ static AstExpr *synthetic_this_expr(Sema *S, int line, int col) {
 /* ---------- Resolve ---------- */
 
 static int resolve_expr(Sema *S, AstExpr *e);
+static AstTypeRef catch_common_type(Sema *S, const AstCatch *c) {
+    if (!c || c->type_count <= 0 || !c->type_names || !c->type_names[0]) {
+        return ast_ty_object("java/lang/Throwable");
+    }
+    AstTypeRef acc = ast_ty_object(c->type_names[0]);
+    for (int i = 1; i < c->type_count; i++) {
+        if (!c->type_names[i]) continue;
+        acc = reference_lub_type(S, acc, ast_ty_object(c->type_names[i]));
+    }
+    return acc;
+}
+
+static int validate_catch_types(Sema *S, AstCatch *c) {
+    for (int i = 0; i < c->type_count; i++) {
+        AstTypeRef ti = ast_ty_object(c->type_names[i]);
+        if (!type_is_throwable(S, ti)) {
+            fail_at(S, c->line, c->col,
+                    "catch type must be a Throwable subtype");
+            return -1;
+        }
+    }
+    for (int i = 0; i < c->type_count; i++) {
+        AstTypeRef ti = ast_ty_object(c->type_names[i]);
+        for (int j = i + 1; j < c->type_count; j++) {
+            AstTypeRef tj = ast_ty_object(c->type_names[j]);
+            if (strcmp(c->type_names[i], c->type_names[j]) == 0 ||
+                ty_assignable(S, ti, tj) || ty_assignable(S, tj, ti)) {
+                fail_at(S, c->line, c->col,
+                        "Alternatives in a multi-catch statement cannot be related by subclassing");
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int is_checked_exception_type(Sema *S, AstTypeRef t) {
+    if (t.kind != AST_TY_OBJECT || !t.cls) return 0;
+    /* 调用方已确认该类型是 Throwable（源码 throw/throws 校验，或外部方法的
+       Exceptions 属性）；RuntimeException / Error 子树之外一律按受检异常处理。 */
+    if (binary_is_subtype_named(S, t.cls, "java/lang/RuntimeException", 0) ||
+        binary_is_subtype_named(S, t.cls, "RuntimeException", 0))
+        return 0;
+    if (binary_is_subtype_named(S, t.cls, "java/lang/Error", 0) ||
+        binary_is_subtype_named(S, t.cls, "Error", 0))
+        return 0;
+    return 1;
+}
+
+/* 异常是否被当前方法 throws 子句或外层 try 的某个 catch 吸收。 */
+static int exception_handled_type(Sema *S, AstTypeRef ex) {
+    if (ex.kind != AST_TY_OBJECT || !ex.cls) return 1;
+    for (int ti = S->try_depth - 1; ti >= 0; ti--) {
+        const AstCatch *cs = S->try_ctx[ti].catches;
+        int n = S->try_ctx[ti].count;
+        for (int ci = 0; ci < n; ci++) {
+            for (int k = 0; k < cs[ci].type_count; k++) {
+                const char *tn = cs[ci].type_names[k];
+                if (!tn) continue;
+                if (binary_is_subtype_named(S, ex.cls, tn, 0))
+                    return 1;
+            }
+        }
+    }
+    if (S->method) {
+        for (int i = 0; i < S->method->throws_count; i++) {
+            const char *tn = S->method->throws_names[i];
+            if (!tn) continue;
+            if (binary_is_subtype_named(S, ex.cls, tn, 0)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int check_checked_exception_type(Sema *S, AstTypeRef t, int line, int col) {
+    if (!is_checked_exception_type(S, t)) return 0;
+    if (exception_handled_type(S, t)) return 0;
+    char msg[256];
+    snprintf(msg, sizeof(msg),
+             "unreported exception %s; must be caught or declared to be thrown",
+             t.cls ? t.cls : "?");
+    fail_at(S, line, col, msg);
+    return -1;
+}
+
+static int check_checked_exception_names(Sema *S, char **names, int count,
+                                         int line, int col) {
+    for (int i = 0; i < count; i++) {
+        if (!names || !names[i]) continue;
+        AstTypeRef t = ast_ty_object(names[i]);
+        if (check_checked_exception_type(S, t, line, col) != 0) return -1;
+    }
+    return 0;
+}
+
+static int check_ast_method_throws(Sema *S, const AstMethod *m, int line, int col) {
+    if (!m) return 0;
+    return check_checked_exception_names(S, m->throws_names, m->throws_count,
+                                         line, col);
+}
+
+/* TWR 隐式 close() 的受检异常传播检查。rt 里的 AutoCloseable 类文件暂未写
+   Exceptions 属性，因此对声明 owner 为 AutoCloseable 且无异常表的情况
+   按 JLS 语义补回 throws Exception。 */
+static int check_resource_close_throws(Sema *S, AstTypeRef rt, int line, int col) {
+    if (rt.kind != AST_TY_OBJECT || !rt.cls) return 0;
+    int ci = class_index(S, rt.cls);
+    if (ci >= 0) {
+        MethodRef mr;
+        if (method_lookup(S, rt.cls, "close", NULL, 0, &mr))
+            return check_ast_method_throws(S, mr.method, line, col);
+        return 0;
+    }
+    ExternalMethodHit hit;
+    if (resolve_external_instance_method(S, rt.cls, "close", NULL, 0, &hit) == 0) {
+        int rc = 0;
+        if (hit.throws_count > 0) {
+            rc = check_checked_exception_names(S, hit.throws_names,
+                                               hit.throws_count, line, col);
+        } else if (hit.decl_owner &&
+                   strcmp(hit.decl_owner, "java/lang/AutoCloseable") == 0) {
+            rc = check_checked_exception_type(S, ast_ty_object("java/lang/Exception"),
+                                              line, col);
+        }
+        external_method_hit_free(&hit);
+        return rc;
+    }
+    return 0;
+}
+
+static int type_is_autocloseable(Sema *S, AstTypeRef t) {
+    if (!is_ref_type(t)) return 0;
+    if (t.kind != AST_TY_OBJECT || !t.cls) return 0;
+    if (class_index(S, t.cls) < 0) {
+        char path[512];
+        if (cl_find_class_file(S->classpath, t.cls, path, sizeof(path)) != 0)
+            return 0;
+    }
+    return binary_is_subtype_named(S, t.cls, "java/lang/AutoCloseable", 0) ||
+           binary_is_subtype_named(S, t.cls, "AutoCloseable", 0);
+}
+
 static int resolve_stmt(Sema *S, AstStmt *s);
 static int resolve_block(Sema *S, AstBlock *b, int push_scope);
 
@@ -6060,11 +6333,21 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             return resolve_expr(S, s->expr);
         }
         case AST_ST_BREAK:
-            if (S->switch_depth <= 0) {
-                fail_at(S, s->line, s->col, "break statement not inside switch");
+            return check_break_continue(S, s, 0);
+        case AST_ST_CONTINUE:
+            return check_break_continue(S, s, 1);
+        case AST_ST_LABEL:
+            if (!s->labeled_stmt) {
+                fail_at(S, s->line, s->col, "missing labeled statement");
                 return -1;
             }
-            return 0;
+            if (control_label_push(S, s->label, stmt_is_loop_target(s->labeled_stmt),
+                                   s->line, s->col) != 0) return -1;
+            {
+                int rc = resolve_stmt(S, s->labeled_stmt);
+                control_label_pop(S);
+                return rc;
+            }
         case AST_ST_SWITCH:
             if (resolve_expr(S, s->expr) != 0) return -1;
             S->switch_depth++;
@@ -6089,9 +6372,20 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
                 return -1;
             }
             return 0;
-        case AST_ST_WHILE:
+        case AST_ST_WHILE: {
             if (resolve_expr(S, s->expr) != 0) return -1;
-            return resolve_block(S, &s->then_block, 1);
+            S->loop_depth++;
+            int rc = resolve_block(S, &s->then_block, 1);
+            S->loop_depth--;
+            return rc;
+        }
+        case AST_ST_DO: {
+            S->loop_depth++;
+            int rc = resolve_block(S, &s->then_block, 1);
+            S->loop_depth--;
+            if (rc != 0) return rc;
+            return resolve_expr(S, s->expr);
+        }
         case AST_ST_BLOCK:
             return resolve_block(S, &s->then_block, 1);
         case AST_ST_FOR: {
@@ -6107,10 +6401,13 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
                 scope_pop(S);
                 return -1;
             }
+            S->loop_depth++;
             if (resolve_block(S, &s->for_body, 1) != 0) {
+                S->loop_depth--;
                 scope_pop(S);
                 return -1;
             }
+            S->loop_depth--;
             if (s->for_update && resolve_stmt(S, s->for_update) != 0) {
                 scope_pop(S);
                 return -1;
@@ -6123,15 +6420,44 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
         case AST_ST_SYNC:
             if (resolve_expr(S, s->expr) != 0) return -1;
             return resolve_block(S, &s->then_block, 1);
-        case AST_ST_TRY:
-            if (resolve_block(S, &s->try_block, 1) != 0) return -1;
+        case AST_ST_TRY: {
+            int has_res = s->resource_count > 0;
+            if (has_res && scope_push(S, S->locals.count) != 0) {
+                fail_at(S, s->line, s->col, "out of memory");
+                return -1;
+            }
+            if (has_res) {
+                for (int i = 0; i < s->resource_count; i++) {
+                    AstResource *r = &s->resources[i];
+                    if (r->is_var_ref) {
+                        if (locals_find(&S->locals, r->var_name) < 0) {
+                            fail_at(S, r->line, r->col, "undefined resource variable");
+                            scope_pop(S);
+                            return -1;
+                        }
+                        continue;
+                    }
+                    if (resolve_expr(S, r->init) != 0) {
+                        scope_pop(S);
+                        return -1;
+                    }
+                    if (locals_add(S, r->var_name, r->type, r->line, r->col) < 0) {
+                        scope_pop(S);
+                        return -1;
+                    }
+                    S->locals.finals[S->locals.count - 1] = 1;
+                }
+            }
+            int trc = resolve_block(S, &s->try_block, 1);
+            if (has_res) scope_pop(S);
+            if (trc != 0) return trc;
             for (int i = 0; i < s->catch_count; i++) {
                 AstCatch *c = &s->catches[i];
                 if (scope_push(S, S->locals.count) != 0) {
                     fail_at(S, c->line, c->col, "out of memory");
                     return -1;
                 }
-                AstTypeRef ety = ast_ty_object(c->type_name);
+                AstTypeRef ety = catch_common_type(S, c);
                 if (locals_add(S, c->var_name, ety, c->line, c->col) < 0) {
                     scope_pop(S);
                     return -1;
@@ -6144,6 +6470,7 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             }
             if (s->has_finally && resolve_block(S, &s->finally_block, 1) != 0) return -1;
             return 0;
+        }
         default:
             fail_at(S, s->line, s->col, "unsupported statement");
             return -1;
@@ -6169,6 +6496,9 @@ static int resolve_block(Sema *S, AstBlock *b, int push_scope) {
 
 static int resolve_method(Sema *S, AstMethod *m) {
     S->method = m;
+    S->loop_depth = 0;
+    S->switch_depth = 0;
+    S->label_count = 0;
     efinal_reset(S);
     if (init_method_params(S, m) != 0) return -1;
     if (resolve_block(S, &m->body, 1) != 0) return -1;
@@ -6493,6 +6823,12 @@ static int apply_external_inherited_call(Sema *S, AstExpr *e,
         external_method_hit_free(&hit);
         return -1;
     }
+    if (check_checked_exception_names(S, hit.throws_names, hit.throws_count,
+                                      e->line, e->col) != 0) {
+        free(tmp.params);
+        external_method_hit_free(&hit);
+        return -1;
+    }
     ext_generic_infer_poly_returns(S, &hit, lookup_owner, recv_sig,
                                    e->u.call.args, e->u.call.arg_count, &tmp);
     call_set_varargs_pack(S, e, &tmp);
@@ -6632,6 +6968,10 @@ static AstTypeRef resolve_iface_super_call(Sema *S, AstExpr *e) {
             free(iname);
             return ast_ty_builtin(AST_TY_VOID);
         }
+        if (check_ast_method_throws(S, mr.method, e->line, e->col) != 0) {
+            free(iname);
+            return ast_ty_builtin(AST_TY_VOID);
+        }
         call_set_varargs_pack(S, e, mr.method);
         /* JVMS 4.4.2：限定类型就是写在源码里的 I，而不是真正声明该方法的接口 */
         e->u.call.decl_owner = iname;
@@ -6701,6 +7041,13 @@ static AstTypeRef resolve_iface_super_call(Sema *S, AstExpr *e) {
     ext_generic_apply_method(S, &hit, iname, NULL,
                              e->u.call.args, e->u.call.arg_count, &tmp);
     if (check_call_args(S, e, &tmp) != 0) {
+        free(tmp.params);
+        external_method_hit_free(&hit);
+        free(iname);
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+    if (check_checked_exception_names(S, hit.throws_names, hit.throws_count,
+                                      e->line, e->col) != 0) {
         free(tmp.params);
         external_method_hit_free(&hit);
         free(iname);
@@ -7885,6 +8232,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                                        e->line, e->col) != 0) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
+                if (check_ast_method_throws(S, mr.method, e->line, e->col) != 0) {
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
                 e->u.new_object.varargs_pack_from = varargs_pack_start(
                     S, mr.method, e->u.new_object.args,
                     e->u.new_object.arg_count, &e->u.new_object.varargs_elem);
@@ -8412,6 +8762,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     if (check_call_args(S, e, mr.method) != 0) {
                         return ast_ty_builtin(AST_TY_VOID);
                     }
+                    if (check_ast_method_throws(S, mr.method, e->line, e->col) != 0) {
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
                     call_set_varargs_pack(S, e, mr.method);
                     e->u.call.decl_owner = dup_text(mr.owner->name);
                     e->u.call.desc = build_ast_descriptor(S, mr.method);
@@ -8458,6 +8811,13 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     external_method_hit_free(&hit);
                     return ast_ty_builtin(AST_TY_VOID);
                 }
+                if (check_checked_exception_names(S, hit.throws_names,
+                                                  hit.throws_count,
+                                                  e->line, e->col) != 0) {
+                    free(tmp.params);
+                    external_method_hit_free(&hit);
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
                 ext_generic_infer_poly_returns(
                     S, &hit, e->u.call.owner, NULL,
                     e->u.call.args, e->u.call.arg_count, &tmp);
@@ -8468,6 +8828,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     char *owner_copy = dup_text(hit.decl_owner);
                     char *desc_copy = hit.desc;
                     free(hit.decl_owner);
+                    for (int ti = 0; ti < hit.throws_count; ti++)
+                        free(hit.throws_names[ti]);
+                    free(hit.throws_names);
                     if (!owner_copy) {
                         free(desc_copy);
                         fail_at(S, e->line, e->col, "out of memory");
@@ -8542,6 +8905,17 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                             free(hit.decl_owner);
                             return ast_ty_builtin(AST_TY_VOID);
                         }
+                        if (check_checked_exception_names(S, hit.throws_names,
+                                                          hit.throws_count,
+                                                          e->line, e->col) != 0) {
+                            free(tmp.params);
+                            free(hit.desc);
+                            free(hit.decl_owner);
+                            for (int ti = 0; ti < hit.throws_count; ti++)
+                                free(hit.throws_names[ti]);
+                            free(hit.throws_names);
+                            return ast_ty_builtin(AST_TY_VOID);
+                        }
                         ext_generic_infer_poly_returns(
                             S, &hit, ext_owner, rt.sig,
                             e->u.call.args, e->u.call.arg_count, &tmp);
@@ -8572,6 +8946,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                         }
                         e->u.call.owner_iface = invoke_iface;
                         free(hit.decl_owner);
+                        for (int ti = 0; ti < hit.throws_count; ti++)
+                            free(hit.throws_names[ti]);
+                        free(hit.throws_names);
                         return e->ty;
                     }
                     if (S->failed) return ast_ty_builtin(AST_TY_VOID);
@@ -8599,6 +8976,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 if (check_call_args(S, e, mr.method) != 0) {
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                if (check_ast_method_throws(S, mr.method, e->line, e->col) != 0) {
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 call_set_varargs_pack(S, e, mr.method);
@@ -8656,6 +9036,9 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 }
             }
             if (check_call_args(S, e, mr.method) != 0) {
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            if (check_ast_method_throws(S, mr.method, e->line, e->col) != 0) {
                 return ast_ty_builtin(AST_TY_VOID);
             }
             call_set_varargs_pack(S, e, mr.method);
@@ -9370,6 +9753,9 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                                    s->line, s->col) != 0) {
                 return -1;
             }
+            if (check_ast_method_throws(S, mr.method, s->line, s->col) != 0) {
+                return -1;
+            }
             s->ctor_varargs_pack_from = varargs_pack_start(
                 S, mr.method, s->args, s->arg_count, &s->ctor_varargs_elem);
             s->ctor_owner = dup_text(mr.owner->name);
@@ -9381,11 +9767,20 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             return 0;
         }
         case AST_ST_BREAK:
-            if (S->switch_depth <= 0) {
-                fail_at(S, s->line, s->col, "break statement not inside switch");
+            return check_break_continue(S, s, 0);
+        case AST_ST_CONTINUE:
+            return check_break_continue(S, s, 1);
+        case AST_ST_LABEL: {
+            if (!s->labeled_stmt) {
+                fail_at(S, s->line, s->col, "missing labeled statement");
                 return -1;
             }
-            return 0;
+            if (control_label_push(S, s->label, stmt_is_loop_target(s->labeled_stmt),
+                                   s->line, s->col) != 0) return -1;
+            int rc = typecheck_stmt(S, s->labeled_stmt);
+            control_label_pop(S);
+            return rc;
+        }
         case AST_ST_SWITCH: {
             AstTypeRef st = type_of(S, s->expr);
             if (S->failed) return -1;
@@ -9439,6 +9834,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 fail_at(S, s->line, s->col, "throw expression must be a Throwable subtype");
                 return -1;
             }
+            if (check_checked_exception_type(S, t, s->line, s->col) != 0) return -1;
             return 0;
         }
         case AST_ST_SYNC: {
@@ -9454,14 +9850,84 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             return 0;
         }
         case AST_ST_TRY: {
-            if (typecheck_block(S, &s->try_block, 1) != 0) return -1;
+            int has_res = s->resource_count > 0;
+            if (S->try_depth >= (int)(sizeof(S->try_ctx) / sizeof(S->try_ctx[0]))) {
+                fail_at(S, s->line, s->col, "try nesting too deep");
+                return -1;
+            }
+            S->try_ctx[S->try_depth].catches = s->catches;
+            S->try_ctx[S->try_depth].count = s->catch_count;
+            S->try_depth++;
+            if (has_res && scope_push(S, S->locals.count) != 0) {
+                fail_at(S, s->line, s->col, "out of memory");
+                S->try_depth--;
+                return -1;
+            }
+            if (has_res) {
+                for (int i = 0; i < s->resource_count; i++) {
+                    AstResource *r = &s->resources[i];
+                    AstTypeRef rt;
+                    if (r->is_var_ref) {
+                        int idx = locals_find(&S->locals, r->var_name);
+                        if (idx < 0) {
+                            fail_at(S, r->line, r->col, "undefined resource variable");
+                            S->try_depth--;
+                            if (has_res) scope_pop(S);
+                            return -1;
+                        }
+                        rt = S->locals.types[idx];
+                        r->type = rt;
+                    } else {
+                        rt = r->type;
+                        AstTypeRef got = type_of_expected(S, r->init, rt);
+                        if (S->failed) {
+                            S->try_depth--;
+                            if (has_res) scope_pop(S);
+                            return -1;
+                        }
+                        if (!ty_assignable(S, rt, got)) {
+                            fail_at(S, r->line, r->col, "assignment type mismatch");
+                            S->try_depth--;
+                            if (has_res) scope_pop(S);
+                            return -1;
+                        }
+                        if (adapt_assignment_expr(S, &r->init, rt, 0) != 0) {
+                            S->try_depth--;
+                            if (has_res) scope_pop(S);
+                            return -1;
+                        }
+                        if (locals_add(S, r->var_name, rt, r->line, r->col) < 0) {
+                            S->try_depth--;
+                            if (has_res) scope_pop(S);
+                            return -1;
+                        }
+                        S->locals.finals[S->locals.count - 1] = 1;
+                    }
+                    if (!type_is_autocloseable(S, rt)) {
+                        fail_at(S, r->line, r->col,
+                                "resource type does not implement AutoCloseable");
+                        S->try_depth--;
+                        if (has_res) scope_pop(S);
+                        return -1;
+                    }
+                    if (check_resource_close_throws(S, rt, r->line, r->col) != 0) {
+                        S->try_depth--;
+                        if (has_res) scope_pop(S);
+                        return -1;
+                    }
+                }
+            }
+            int trc = typecheck_block(S, &s->try_block, 1);
+            S->try_depth--;
+            if (trc != 0) {
+                if (has_res) scope_pop(S);
+                return trc;
+            }
+            if (has_res) scope_pop(S);
             for (int i = 0; i < s->catch_count; i++) {
                 AstCatch *c = &s->catches[i];
-                AstTypeRef ety = ast_ty_object(c->type_name);
-                if (!type_is_throwable(S, ety)) {
-                    fail_at(S, c->line, c->col, "catch type must be a Throwable subtype");
-                    return -1;
-                }
+                if (validate_catch_types(S, c) != 0) return -1;
+                AstTypeRef ety = catch_common_type(S, c);
                 if (scope_push(S, S->locals.count) != 0) {
                     fail_at(S, c->line, c->col, "out of memory");
                     return -1;
@@ -9495,10 +9961,24 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 return -1;
             }
             return 0;
-        case AST_ST_WHILE:
+        case AST_ST_WHILE: {
             type_of(S, s->expr);
             if (S->failed) return -1;
-            return typecheck_block(S, &s->then_block, 1);
+            S->loop_depth++;
+            int rc = typecheck_block(S, &s->then_block, 1);
+            S->loop_depth--;
+            return rc;
+        }
+        case AST_ST_DO: {
+            S->loop_depth++;
+            if (typecheck_block(S, &s->then_block, 1) != 0) {
+                S->loop_depth--;
+                return -1;
+            }
+            S->loop_depth--;
+            type_of(S, s->expr);
+            return S->failed ? -1 : 0;
+        }
         case AST_ST_BLOCK:
             return typecheck_block(S, &s->then_block, 1);
         case AST_ST_FOR: {
@@ -9517,10 +9997,13 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                     return -1;
                 }
             }
+            S->loop_depth++;
             if (typecheck_block(S, &s->for_body, 1) != 0) {
+                S->loop_depth--;
                 scope_pop(S);
                 return -1;
             }
+            S->loop_depth--;
             if (s->for_update && typecheck_stmt(S, s->for_update) != 0) {
                 scope_pop(S);
                 return -1;
@@ -9553,7 +10036,19 @@ static int typecheck_block(Sema *S, AstBlock *b, int push_scope) {
 
 static int typecheck_method(Sema *S, AstMethod *m) {
     S->method = m;
+    S->loop_depth = 0;
+    S->switch_depth = 0;
+    S->label_count = 0;
+    S->try_depth = 0;
     S->final_written_count = 0;
+    for (int i = 0; i < m->throws_count; i++) {
+        const char *tn = m->throws_names[i];
+        if (!tn) continue;
+        if (!type_is_throwable(S, ast_ty_object(tn))) {
+            fail_at(S, m->line, m->col, "throws type must be a Throwable subtype");
+            return -1;
+        }
+    }
     if (init_method_params(S, m) != 0) return -1;
     return typecheck_block(S, &m->body, 1);
 }
@@ -9599,11 +10094,18 @@ static int forbid_ret_break_stmt(Sema *S, const AstStmt *s) {
         case AST_ST_BREAK:
             fail_at(S, s->line, s->col, "break not allowed in try/catch/finally");
             return -1;
+        case AST_ST_CONTINUE:
+            fail_at(S, s->line, s->col, "continue not allowed in try/catch/finally");
+            return -1;
+        case AST_ST_LABEL:
+            return forbid_ret_break_stmt(S, s->labeled_stmt);
         case AST_ST_IF:
             if (forbid_ret_break_block(S, &s->then_block) != 0) return -1;
             return forbid_ret_break_block(S, &s->else_block);
         case AST_ST_WHILE:
+        case AST_ST_DO:
         case AST_ST_BLOCK:
+        case AST_ST_SYNC:
             return forbid_ret_break_block(S, &s->then_block);
         case AST_ST_FOR:
             if (s->for_init && forbid_ret_break_stmt(S, s->for_init) != 0) return -1;
@@ -9642,6 +10144,53 @@ static int block_always_returns(const AstBlock *b);
 static int block_always_returns(const AstBlock *b) {
     for (int i = 0; i < b->count; i++) {
         if (stmt_always_returns(&b->items[i])) return 1;
+        if (b->items[i].kind == AST_ST_BREAK ||
+            b->items[i].kind == AST_ST_CONTINUE) {
+            return 0;  /* 后续语句不可达，且该块不以 return 结束 */
+        }
+    }
+    return 0;
+}
+
+static int block_has_break(const AstBlock *b);
+
+static int stmt_has_break(const AstStmt *s) {
+    if (!s) return 0;
+    switch (s->kind) {
+        case AST_ST_BREAK:
+            return 1;
+        case AST_ST_IF:
+            return block_has_break(&s->then_block) || block_has_break(&s->else_block);
+        case AST_ST_WHILE:
+        case AST_ST_DO:
+        case AST_ST_BLOCK:
+        case AST_ST_SYNC:
+            return block_has_break(&s->then_block);
+        case AST_ST_LABEL:
+            return stmt_has_break(s->labeled_stmt);
+        case AST_ST_FOR:
+            return (s->for_init && stmt_has_break(s->for_init)) ||
+                   (s->for_update && stmt_has_break(s->for_update)) ||
+                   block_has_break(&s->for_body);
+        case AST_ST_SWITCH:
+            for (int i = 0; i < s->case_count; i++) {
+                if (block_has_break(&s->cases[i].body)) return 1;
+            }
+            return 0;
+        case AST_ST_TRY:
+            if (block_has_break(&s->try_block)) return 1;
+            for (int i = 0; i < s->catch_count; i++) {
+                if (block_has_break(&s->catches[i].body)) return 1;
+            }
+            return s->has_finally && block_has_break(&s->finally_block);
+        default:
+            return 0;
+    }
+}
+
+static int block_has_break(const AstBlock *b) {
+    for (int i = 0; i < b->count; i++) {
+        if (stmt_has_break(&b->items[i])) return 1;
     }
     return 0;
 }
@@ -9657,16 +10206,24 @@ static int stmt_always_returns(const AstStmt *s) {
         case AST_ST_BLOCK:
             return block_always_returns(&s->then_block);
         case AST_ST_WHILE:
-            /* 语言目前没有 break/continue，字面 true 的循环不会走到块末尾。 */
+            /* 字面 true 且循环体内没有可退出该循环的 break 时不会走到块末尾。 */
             if (s->expr && s->expr->kind == AST_EX_BOOL && s->expr->u.int_value == 1)
-                return 1;
+                return !block_has_break(&s->then_block);
+            return 0;
+        case AST_ST_DO:
+            if (block_always_returns(&s->then_block)) return 1;
+            if (s->expr && s->expr->kind == AST_EX_BOOL && s->expr->u.int_value == 1)
+                return !block_has_break(&s->then_block);
             return 0;
         case AST_ST_FOR:
+            if (block_always_returns(&s->for_body)) return 1;
             /* for 降糖后若 cond 恒真则等同 while(true)；缺省 cond 视为恒真 */
-            if (!s->for_cond) return 1;
-            if (s->for_cond->kind == AST_EX_BOOL && s->for_cond->u.int_value == 1)
-                return 1;
+            if (!s->for_cond ||
+                (s->for_cond->kind == AST_EX_BOOL && s->for_cond->u.int_value == 1))
+                return !block_has_break(&s->for_body);
             return 0;
+        case AST_ST_LABEL:
+            return s->labeled_stmt && stmt_always_returns(s->labeled_stmt);
         case AST_ST_SWITCH: {
             int has_default = 0;
             for (int i = 0; i < s->case_count; i++) {
@@ -9679,9 +10236,26 @@ static int stmt_always_returns(const AstStmt *s) {
             return 1;
         }
         case AST_ST_BREAK:
+        case AST_ST_CONTINUE:
             return 0;
         case AST_ST_THROW:
             return 1;
+        case AST_ST_TRY: {
+            int try_or_catch_abrupt = block_always_returns(&s->try_block);
+            if (try_or_catch_abrupt) {
+                for (int i = 0; i < s->catch_count; i++) {
+                    if (!block_always_returns(&s->catches[i].body)) {
+                        try_or_catch_abrupt = 0;
+                        break;
+                    }
+                }
+            }
+            if (s->has_finally) {
+                if (try_or_catch_abrupt) return 1;
+                return block_always_returns(&s->finally_block);
+            }
+            return try_or_catch_abrupt;
+        }
         default:
             return 0;
     }

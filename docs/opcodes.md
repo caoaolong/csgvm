@@ -210,7 +210,7 @@ VM 用统一的 `Value`（`int` / `long` / `float` / `double` / `ref` / `null` /
 | `0xc2` | monitorenter | 弹出引用；null 抛 `NullPointerException`；单线程可重入（每对象持有计数 +1） |
 | `0xc3` | monitorexit | 弹出引用；未持有则报错；持有计数 -1。`synchronized` 语句块经 try/finally 保证异常路径也会 exit |
 
-csgc 支持 `try` / `catch` / `finally` / `throw`（无 checked throws；`finally` 用复制块实现，无 `jsr`/`ret`；带 `finally` 时禁止 `return`/`break` 穿过——**永久简化**，见 README）。`Code` 属性写出真实 `exception_table`（未捕获路径用 `catch_type=0`）；除零、null 字段/数组、越界、`checkcast`/`aastore` 失败等内建错误会构造 **Bootstrap 里的 `java/lang/*` 异常类**（Java 源码见 `rt/java/lang/`）并走同一抛送路径。抛送落点只看 `exception_table`：命中 `catch_type` 的 handler 时把操作数栈清成「只压异常对象」再跳到 `handler_pc`（`sp=0` 后压 1 槽），因此 handler 的第一条指令总能按 StackMapTable 的期望看到 `sp=1`；`catch_type=0` 是 catch-all。`value_instanceof` 对 `java/lang/*` 不再有硬编码分支，异常类型匹配完全走常量池点名的类与其 `super` 链。
+csgc 支持 `try` / `catch`（含 multi-catch 同 handler 多异常表项）/ `finally` / `throw` / try-with-resources（含声明资源与 Java 9 资源变量复用）以及 `throws` 受检异常检查；`finally` 用复制块实现，无 `jsr`/`ret`；带 `finally` 时禁止 `return`/`break`/`continue` 穿过——**永久简化**，见 README。TWR 关闭资源先于用户 catch/finally 执行，无用户 finally 时支持 return/break/continue 穿过并关闭资源；关闭异常抑制（`addSuppressed`）暂不实现。`throws` 与外部 classfile `Exceptions` 属性参与编译期受检异常传播检查，并写回 `Exceptions` 属性。`Code` 属性写出真实 `exception_table`（未捕获路径用 `catch_type=0`）；除零、null 字段/数组、越界、`checkcast`/`aastore` 失败等内建错误会构造 **Bootstrap 里的 `java/lang/*` 异常类**（Java 源码见 `rt/java/lang/`）并走同一抛送路径。抛送落点只看 `exception_table`：命中 `catch_type` 的 handler 时把操作数栈清成「只压异常对象」再跳到 `handler_pc`（`sp=0` 后压 1 槽），因此 handler 的第一条指令总能按 StackMapTable 的期望看到 `sp=1`；`catch_type=0` 是 catch-all。`value_instanceof` 对 `java/lang/*` 不再有硬编码分支，异常类型匹配完全走常量池点名的类与其 `super` 链。
 
 方法修饰符 `synchronized` 写 `ACC_SYNCHRONIZED`；VM 在进帧时对 `this`（实例）或 `LoadedClass`（静态）加持有计数，退帧（含异常展开）时释放。无多线程、无 `wait`/`notify`。
 
@@ -535,7 +535,7 @@ csgc 对 lambda 表达式生成同类 `private static` 合成方法（捕获值 
 
 L0/L1 已定稿差异（ConstantValue / finally×return·break 永久简化 / 覆写只比参数；数组协变已支持）以根目录 [`README.md`](../README.md)「已知语义差异」为准；下列为运行时与其它长期差异。
 
-1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw、`synchronized`（单线程可重入）与 `java/lang` 下的异常层次（`Throwable` → `Exception` → `RuntimeException` 及各子类，含 `String` 消息构造器）；`finally` 为复制块 + `catch_type=0`，无 `jsr`；带 `finally` 时禁止 `return`/`break` 穿过（**永久简化**，见 README）。无 checked throws 检查、无 JNI 异常约定、无多线程 monitor。
+1. **异常机制为教学子集。** 已有 `exception_table`、`athrow`、try/catch/finally/throw、multi-catch、try-with-resources、`throws` 基础检查、`synchronized`（单线程可重入）与 `java/lang` 下的异常层次（`Throwable` → `Exception`/`Error` → `RuntimeException` 及各子类，含 `String` 消息构造器）；`finally` 为复制块 + `catch_type=0`，无 `jsr`；带 `finally` 时禁止 `return`/`break`/`continue` 穿过（**永久简化**，见 README）。TWR 关闭异常抑制（`addSuppressed`）未实现、无 JNI 异常约定、无多线程 monitor。
 2. **接口与转型。** `checkcast`/`instanceof` 覆盖本单元类、`Object`/`String` 与教学子集数组（引用数组支持组件子类型协变）；覆写只按「同名 + 同参数类型」，不检查返回类型兼容。默认方法冲突只报第一对。
 3. **基本类型与类别 2。** `Value` 含 `int` / `long` / `float` / `double` / `ref` / `null` / `TOP`；`byte`/`short`/`char` 在运行时复用 int 值，`long`/`double` 占两槽，`float` 单槽。已支持一至三维数组及 `B/S/C` 数组元素描述符。
 4. **类加载为教学双亲委派（L2a）。** Bootstrap → Application：`java/*` 只由 Bootstrap 定义（引导根目录里的任意类均可加载；`java/lang/Object` 仍由 VM 合成、不落磁盘，其余 `java/lang/*`（含 `String`）与 `java/io/PrintStream` 来自 `CSG_BOOTSTRAP` 根下的真实 class 文件，源码见 `rt/`）；App 从不从 `-cp` 加载引导名。生命周期拆成 Load → Prepare（静态默认值）→ Initialize（先超类再 `<clinit>`）；符号解析仍懒（首次用时）。无完整校验器、无真实 JDK/`rt.jar`；`String` 第一阶段已是带 `char[] value` 的真实实例，但只实现少量 native 方法，完整 JDK String API 仍缺失。

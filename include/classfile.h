@@ -47,6 +47,8 @@ typedef struct {
     ExceptionEntry *exceptions;
     uint16_t exception_count;
     uint16_t signature_index; /* 可选 Signature 属性（泛型签名）；0=无 */
+    uint16_t *throws_types;   /* Exceptions 属性：CONSTANT_Class 下标数组 */
+    uint16_t throws_count;
 } MethodInfo;
 
 typedef struct {

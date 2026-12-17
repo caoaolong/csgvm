@@ -90,14 +90,28 @@ static void free_block(IrBlock *b) {
         free(b->items[i].ctor_desc);
         free(b->items[i].ctor_varargs_elem_cls);
         free(b->items[i].args);
+        free(b->items[i].label);
+        if (b->items[i].labels) {
+            for (int j = 0; j < b->items[i].label_count; j++) {
+                free(b->items[i].labels[j]);
+            }
+            free(b->items[i].labels);
+        }
         b->items[i].field_name = NULL;
         b->items[i].field_desc = NULL;
         b->items[i].ctor_owner = NULL;
         b->items[i].ctor_desc = NULL;
         b->items[i].ctor_varargs_elem_cls = NULL;
         b->items[i].args = NULL;
+        b->items[i].label = NULL;
+        b->items[i].labels = NULL;
+        b->items[i].label_count = 0;
         free_block(&b->items[i].then_block);
         free_block(&b->items[i].else_block);
+        if (b->items[i].kind == ST_FOR) {
+            free_block(&b->items[i].for_init_block);
+            free_block(&b->items[i].for_update_block);
+        }
         if (b->items[i].kind == ST_SWITCH && b->items[i].cases) {
             for (int j = 0; j < b->items[i].case_count; j++) {
                 free_block(&b->items[i].cases[j].body);
@@ -107,13 +121,21 @@ static void free_block(IrBlock *b) {
         if (b->items[i].kind == ST_TRY) {
             if (b->items[i].catches) {
                 for (int j = 0; j < b->items[i].catch_count; j++) {
-                    free(b->items[i].catches[j].type_name);
+                    for (int k = 0; k < b->items[i].catches[j].type_count; k++) {
+                        free(b->items[i].catches[j].type_names[k]);
+                    }
+                    free(b->items[i].catches[j].type_names);
                     free(b->items[i].catches[j].var_name);
                     free_block(&b->items[i].catches[j].body);
                 }
                 free(b->items[i].catches);
             }
             if (b->items[i].has_finally) free_block(&b->items[i].finally_block);
+            if (b->items[i].resources) {
+                free(b->items[i].resources);
+                b->items[i].resources = NULL;
+                b->items[i].resource_count = 0;
+            }
         }
     }
     free(b->items);
@@ -137,6 +159,10 @@ static void free_method(IrMethod *m) {
     free(m->locals.names);
     free(m->locals.types);
     free(m->locals.type_cls);
+    for (int i = 0; i < m->throws_count; i++) free(m->throws_names[i]);
+    free(m->throws_names);
+    m->throws_names = NULL;
+    m->throws_count = 0;
     for (int i = 0; i < m->stmt_count; i++) {
         free(m->stmts[i].field_name);
         free(m->stmts[i].field_desc);
@@ -145,14 +171,28 @@ static void free_method(IrMethod *m) {
         free(m->stmts[i].ctor_desc);
         free(m->stmts[i].ctor_varargs_elem_cls);
         free(m->stmts[i].args);
+        free(m->stmts[i].label);
+        if (m->stmts[i].labels) {
+            for (int j = 0; j < m->stmts[i].label_count; j++) {
+                free(m->stmts[i].labels[j]);
+            }
+            free(m->stmts[i].labels);
+        }
         m->stmts[i].field_name = NULL;
         m->stmts[i].field_desc = NULL;
         m->stmts[i].ctor_owner = NULL;
         m->stmts[i].ctor_desc = NULL;
         m->stmts[i].ctor_varargs_elem_cls = NULL;
         m->stmts[i].args = NULL;
+        m->stmts[i].label = NULL;
+        m->stmts[i].labels = NULL;
+        m->stmts[i].label_count = 0;
         free_block(&m->stmts[i].then_block);
         free_block(&m->stmts[i].else_block);
+        if (m->stmts[i].kind == ST_FOR) {
+            free_block(&m->stmts[i].for_init_block);
+            free_block(&m->stmts[i].for_update_block);
+        }
         if (m->stmts[i].kind == ST_SWITCH && m->stmts[i].cases) {
             for (int j = 0; j < m->stmts[i].case_count; j++) {
                 free_block(&m->stmts[i].cases[j].body);
@@ -162,13 +202,21 @@ static void free_method(IrMethod *m) {
         if (m->stmts[i].kind == ST_TRY) {
             if (m->stmts[i].catches) {
                 for (int j = 0; j < m->stmts[i].catch_count; j++) {
-                    free(m->stmts[i].catches[j].type_name);
+                    for (int k = 0; k < m->stmts[i].catches[j].type_count; k++) {
+                        free(m->stmts[i].catches[j].type_names[k]);
+                    }
+                    free(m->stmts[i].catches[j].type_names);
                     free(m->stmts[i].catches[j].var_name);
                     free_block(&m->stmts[i].catches[j].body);
                 }
                 free(m->stmts[i].catches);
             }
             if (m->stmts[i].has_finally) free_block(&m->stmts[i].finally_block);
+            if (m->stmts[i].resources) {
+                free(m->stmts[i].resources);
+                m->stmts[i].resources = NULL;
+                m->stmts[i].resource_count = 0;
+            }
         }
     }
     free(m->stmts);

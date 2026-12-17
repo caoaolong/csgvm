@@ -274,6 +274,9 @@ typedef enum {
     ST_ASSIGN,
     ST_IF,
     ST_WHILE,
+    ST_DO,            /* do then_block while (expr); */
+    ST_FOR,           /* for_init_block; cond; then_block; for_update_block */
+    ST_LABEL,         /* label: 语句块（非循环/switch 的可跳出标签） */
     ST_BLOCK,
     ST_EXPR,
     ST_ARRAY_STORE,   /* array[index] = expr */
@@ -282,6 +285,7 @@ typedef enum {
     ST_CTOR_CALL,     /* 构造器链：aload_0 + args + invokespecial <init> */
     ST_SWITCH,
     ST_BREAK,
+    ST_CONTINUE,      /* continue [label] */
     ST_TRY,
     ST_THROW,
     ST_MONITORENTER, /* expr：锁对象 */
@@ -295,11 +299,17 @@ typedef struct {
 } IrBlock;
 
 typedef struct {
-    char *type_name;
+    char **type_names; /* 同一 handler 的异常表类型；multi-catch 可有多个 */
+    int type_count;
     char *var_name;
     IrBlock body;
     int slot; /* catch 变量局部槽 */
 } IrCatch;
+
+typedef struct {
+    int slot;       /* 资源对象局部槽 */
+    IrExpr *init;   /* 声明的初始化表达式；is_var_ref 时 NULL */
+} IrResource;
 
 typedef struct {
     int32_t value;
@@ -336,6 +346,15 @@ struct IrStmt {
     int arg_count;
     IrBlock then_block;
     IrBlock else_block;
+    /* ST_FOR：init/update 各自成块，_then_block 为循环体 */
+    IrBlock for_init_block;
+    IrBlock for_update_block;
+    IrExpr *for_cond;
+    /* ST_BREAK / ST_CONTINUE / ST_LABEL 的目标或名称 */
+    char *label;
+    /* ST_WHILE / ST_DO / ST_FOR / ST_SWITCH 可带多个别名标签（嵌套标签） */
+    char **labels;
+    int label_count;
     /* ST_SWITCH */
     IrSwitchCase *cases;
     int case_count;
@@ -345,6 +364,9 @@ struct IrStmt {
     IrBlock finally_block; /* has_finally 时有效 */
     int has_finally;
     int finally_slot; /* has_finally：any-handler 暂存异常的局部槽 */
+    IrResource *resources; /* try-with-resources（可空） */
+    int resource_count;
+    int resource_exc_slot; /* resource any-handler 暂存异常 */
 };
 
 typedef struct {
@@ -373,10 +395,13 @@ typedef struct {
     int is_static;
     int is_abstract;  /* 1=抽象方法：没有 Code 属性 */
     int is_native;    /* 1=native 方法：ACC_NATIVE，没有 Code 属性 */
+    int scratch_slot; /* 代码生成保留的返回值暂存槽（宽 2 槽） */
     int is_synchronized; /* 1=ACC_SYNCHRONIZED；由 VM 在进出方法时加解锁 */
     int is_varargs;      /* 1=ACC_VARARGS：末参数为数组的可变参数方法 */
     int access;       /* AstAccess：写出 class 文件时的访问标志 */
     char *desc;       /* 方法描述符，Lower 按 AST 类型算好 */
+    char **throws_names; /* throws 子句声明的异常类型二进制名 */
+    int throws_count;
     IrLocals locals;
     IrStmt *stmts;
     int stmt_count;

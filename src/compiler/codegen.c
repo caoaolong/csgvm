@@ -3,15 +3,38 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef enum {
+    CG_FRAME_SWITCH,
+    CG_FRAME_WHILE,
+    CG_FRAME_DO,
+    CG_FRAME_FOR,
+    CG_FRAME_LABEL
+} CgFrameKind;
+
 typedef struct {
+    CgFrameKind kind;
+    const char **labels;
+    int label_count;
     size_t *break_patches;
     int break_n;
     int break_cap;
-} CgSwitchFrame;
+    size_t *cont_patches;
+    int cont_n;
+    int cont_cap;
+    long cont_target;  /* -1 表示 continue 目标稍后才确定 */
+} CgFrame;
 
-#define CG_SWITCH_MAX 32
-static CgSwitchFrame cg_sw_stack[CG_SWITCH_MAX];
-static int cg_sw_depth;
+#define CG_FRAME_MAX 64
+static CgFrame cg_frames[CG_FRAME_MAX];
+static int cg_frame_depth;
+
+/* try-with-resources 活跃清理栈：return/break/continue 离开时先逆序 close */
+typedef struct {
+    const IrStmt *try_stmt;
+    int frame_base; /* 进入该 TWR 时的控制帧深度 */
+} CgCleanup;
+static CgCleanup cg_cleanups[32];
+static int cg_cleanup_depth;
 
 static int g_error;
 static const char *g_src = "<input>";
@@ -582,6 +605,13 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
     for (int i = 0; i < count; i++) {
         const IrStmt *s = &stmts[i];
         int depth = cg_expr_stack(s->expr);
+        if (s->kind == ST_TRY && s->resources) {
+            for (int r = 0; r < s->resource_count; r++) {
+                int rd = cg_expr_stack(s->resources[r].init);
+                if (rd > depth) depth = rd;
+            }
+            if (depth < 2) depth = 2; /* 资源关闭路径的 load + 分支峰值 */
+        }
         if (s->kind == ST_PRINT && depth < 255) depth++;
         /* 复合赋值需要暂存目标地址/旧值并叠加右值，给一个保守上界。 */
         if (s->compound_type != TY_VOID && depth < 250) depth += 4;
@@ -637,12 +667,21 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
                 }
             }
         }
-        if (s->kind == ST_IF || s->kind == ST_WHILE || s->kind == ST_BLOCK ||
+        if (s->kind == ST_IF || s->kind == ST_WHILE || s->kind == ST_DO ||
+            s->kind == ST_FOR || s->kind == ST_BLOCK || s->kind == ST_LABEL ||
             s->kind == ST_TRY) {
             int body = cg_stmts_stack(s->then_block.items, s->then_block.count);
             int alt = cg_stmts_stack(s->else_block.items, s->else_block.count);
             if (body > depth) depth = body;
             if (alt > depth) depth = alt;
+            if (s->kind == ST_FOR) {
+                int ib = cg_stmts_stack(s->for_init_block.items,
+                                        s->for_init_block.count);
+                int ub = cg_stmts_stack(s->for_update_block.items,
+                                        s->for_update_block.count);
+                if (ib > depth) depth = ib;
+                if (ub > depth) depth = ub;
+            }
             if (s->kind == ST_TRY) {
                 for (int j = 0; j < s->catch_count; j++) {
                     int cb = cg_stmts_stack(s->catches[j].body.items, s->catches[j].body.count);
@@ -673,9 +712,77 @@ int cg_stmts_stack(const IrStmt *stmts, int count) {
     return max;
 }
 
+static int stmt_always_returns(const IrStmt *s);
+
+static int ir_block_has_break(const IrBlock *b);
+
+static int ir_stmt_has_break(const IrStmt *s) {
+    if (!s) return 0;
+    switch (s->kind) {
+        case ST_BREAK:
+            return 1;
+        case ST_IF:
+            return ir_block_has_break(&s->then_block) ||
+                   ir_block_has_break(&s->else_block);
+        case ST_WHILE:
+        case ST_DO:
+        case ST_LABEL:
+        case ST_BLOCK:
+            return ir_block_has_break(&s->then_block);
+        case ST_FOR:
+            return ir_block_has_break(&s->for_init_block) ||
+                   ir_block_has_break(&s->then_block) ||
+                   ir_block_has_break(&s->for_update_block);
+        case ST_SWITCH:
+            for (int i = 0; i < s->case_count; i++) {
+                if (ir_block_has_break(&s->cases[i].body)) return 1;
+            }
+            return 0;
+        case ST_TRY:
+            if (ir_block_has_break(&s->then_block)) return 1;
+            for (int i = 0; i < s->catch_count; i++) {
+                if (ir_block_has_break(&s->catches[i].body)) return 1;
+            }
+            return s->has_finally && ir_block_has_break(&s->finally_block);
+        default:
+            return 0;
+    }
+}
+
+static int ir_block_has_break(const IrBlock *b) {
+    if (!b) return 0;
+    for (int i = 0; i < b->count; i++) {
+        if (ir_stmt_has_break(&b->items[i])) return 1;
+    }
+    return 0;
+}
+
 static int stmt_always_returns(const IrStmt *s) {
     switch (s->kind) {
         case ST_RETURN:
+        case ST_THROW:
+            return 1;
+        case ST_TRY: {
+            int try_or_catch_abrupt =
+                cg_stmts_always_return(s->then_block.items, s->then_block.count);
+            if (try_or_catch_abrupt) {
+                for (int i = 0; i < s->catch_count; i++) {
+                    if (!cg_stmts_always_return(s->catches[i].body.items,
+                                                s->catches[i].body.count)) {
+                        try_or_catch_abrupt = 0;
+                        break;
+                    }
+                }
+            }
+            if (s->has_finally) {
+                if (try_or_catch_abrupt) return 1;
+                return cg_stmts_always_return(s->finally_block.items,
+                                              s->finally_block.count);
+            }
+            return try_or_catch_abrupt;
+        }
+        case ST_BREAK:
+        case ST_CONTINUE:
             return 1;
         case ST_IF:
             if (s->then_block.count == 0 || s->else_block.count == 0) return 0;
@@ -683,9 +790,25 @@ static int stmt_always_returns(const IrStmt *s) {
                    cg_stmts_always_return(s->else_block.items, s->else_block.count);
         case ST_BLOCK:
             return cg_stmts_always_return(s->then_block.items, s->then_block.count);
+        case ST_LABEL:
+            if (ir_block_has_break(&s->then_block)) return 0;
+            return cg_stmts_always_return(s->then_block.items, s->then_block.count);
         case ST_WHILE:
-            /* 语言目前没有 break/continue，字面 true 的循环不会走到块末尾。 */
-            if (s->expr && s->expr->kind == EX_BOOL && s->expr->u.int_value == 1) return 1;
+            if (s->expr && s->expr->kind == EX_BOOL && s->expr->u.int_value == 1)
+                return !ir_block_has_break(&s->then_block);
+            return 0;
+        case ST_DO:
+            if (ir_block_has_break(&s->then_block)) return 0;
+            if (cg_stmts_always_return(s->then_block.items, s->then_block.count))
+                return 1;
+            if (s->expr && s->expr->kind == EX_BOOL && s->expr->u.int_value == 1)
+                return 1;
+            return 0;
+        case ST_FOR:
+            if (ir_block_has_break(&s->then_block)) return 0;
+            if (!s->for_cond ||
+                (s->for_cond->kind == EX_BOOL && s->for_cond->u.int_value == 1))
+                return 1;
             return 0;
         case ST_SWITCH: {
             int has_default = 0;
@@ -701,10 +824,6 @@ static int stmt_always_returns(const IrStmt *s) {
             }
             return 1;
         }
-        case ST_BREAK:
-            return 0;
-        case ST_THROW:
-            return 1;
         default:
             return 0;
     }
@@ -1105,18 +1224,187 @@ static size_t emit_cond(Buffer *code, uint8_t op) {
     return code->len - 2;
 }
 
-static void cg_add_break_patch(Buffer *code) {
-    if (cg_sw_depth <= 0) return;
-    CgSwitchFrame *f = &cg_sw_stack[cg_sw_depth - 1];
-    size_t at = emit_cond(code, 0xa7);
-    if (f->break_n >= f->break_cap) {
-        int cap = f->break_cap ? f->break_cap * 2 : 4;
-        size_t *tmp = realloc(f->break_patches, (size_t)cap * sizeof(*tmp));
-        if (!tmp) return;
-        f->break_patches = tmp;
-        f->break_cap = cap;
+typedef struct {
+    uint16_t start;
+    uint16_t end;
+} CgRange;
+
+static void cg_range_add(CgRange **arr, int *n, int *cap,
+                         uint16_t start, uint16_t end) {
+    if (end <= start) return;
+    if (*n >= *cap) {
+        int ncap = *cap ? *cap * 2 : 4;
+        CgRange *tmp = realloc(*arr, (size_t)ncap * sizeof(*tmp));
+        if (!tmp) {
+            type_error("out of memory");
+            return;
+        }
+        *arr = tmp;
+        *cap = ncap;
     }
-    f->break_patches[f->break_n++] = at;
+    (*arr)[*n].start = start;
+    (*arr)[*n].end = end;
+    (*n)++;
+}
+
+static void patch(Buffer *code, size_t at, size_t target);
+
+static void cg_add_patch(size_t **arr, int *n, int *cap, Buffer *code) {
+    size_t at = emit_cond(code, 0xa7);
+    if (*n >= *cap) {
+        int ncap = *cap ? *cap * 2 : 4;
+        size_t *tmp = realloc(*arr, (size_t)ncap * sizeof(*tmp));
+        if (!tmp) return;
+        *arr = tmp;
+        *cap = ncap;
+    }
+    (*arr)[(*n)++] = at;
+}
+
+static void cg_push_frame(CgFrameKind kind, const char **labels, int label_count) {
+    if (cg_frame_depth >= CG_FRAME_MAX) {
+        type_error("control flow nesting too deep");
+        return;
+    }
+    CgFrame *f = &cg_frames[cg_frame_depth++];
+    memset(f, 0, sizeof(*f));
+    f->kind = kind;
+    f->cont_target = -1;
+    if (label_count > 0 && labels) {
+        f->labels = calloc((size_t)label_count, sizeof(*f->labels));
+        if (f->labels) {
+            for (int i = 0; i < label_count; i++) f->labels[i] = labels[i];
+            f->label_count = label_count;
+        }
+    }
+}
+
+static int cg_frame_has_label(const CgFrame *f, const char *label) {
+    for (int i = 0; i < f->label_count; i++) {
+        if (f->labels[i] && label && strcmp(f->labels[i], label) == 0) return 1;
+    }
+    return 0;
+}
+
+static int cg_frame_is_loop(const CgFrame *f) {
+    return f->kind == CG_FRAME_WHILE || f->kind == CG_FRAME_DO ||
+           f->kind == CG_FRAME_FOR;
+}
+
+static CgFrame *cg_find_break_frame(const char *label) {
+    for (int i = cg_frame_depth - 1; i >= 0; i--) {
+        CgFrame *f = &cg_frames[i];
+        if (label) {
+            if (cg_frame_has_label(f, label)) return f;
+        } else if (f->kind != CG_FRAME_LABEL) {
+            return f;
+        }
+    }
+    return NULL;
+}
+
+static CgFrame *cg_find_continue_frame(const char *label) {
+    for (int i = cg_frame_depth - 1; i >= 0; i--) {
+        CgFrame *f = &cg_frames[i];
+        if (!cg_frame_is_loop(f)) continue;
+        if (!label || cg_frame_has_label(f, label)) return f;
+    }
+    return NULL;
+}
+
+static void cg_emit_resource_closes(Buffer *code, const CgEnv *env,
+                                    const IrMethod *method,
+                                    const IrResource *resources, int count) {
+    (void)method;
+    for (int i = count - 1; i >= 0; i--) {
+        int slot = resources[i].slot;
+        if (slot < 0) continue;
+        emit_load(code, slot, TY_OBJECT);
+        size_t skip = emit_cond(code, 0xc6); /* ifnull */
+        emit_load(code, slot, TY_OBJECT);
+        /* 声明型资源先清空槽再调用 close：close 自身抛异常时不重复关闭；
+           Java 9 复用已有变量的资源（init==NULL）不能改写调用方变量。 */
+        if (resources[i].init) {
+            buf_u1(code, 0x01); /* aconst_null */
+            emit_store(code, slot, TY_OBJECT);
+        }
+        if (env->invoke_interface) {
+            env->invoke_interface(env->opaque, code, "java/lang/AutoCloseable",
+                                  "close", "()V", 1);
+        }
+        patch(code, skip, code->len);
+    }
+}
+
+static void cg_emit_cleanups_for_target(Buffer *code, const CgEnv *env,
+                                        const IrMethod *method, int target_idx) {
+    for (int i = cg_cleanup_depth - 1; i >= 0; i--) {
+        if (cg_cleanups[i].frame_base <= target_idx) break;
+        const IrStmt *ts = cg_cleanups[i].try_stmt;
+        cg_emit_resource_closes(code, env, method, ts->resources,
+                                ts->resource_count);
+    }
+}
+
+static void cg_emit_all_cleanups(Buffer *code, const CgEnv *env,
+                                 const IrMethod *method) {
+    for (int i = cg_cleanup_depth - 1; i >= 0; i--) {
+        const IrStmt *ts = cg_cleanups[i].try_stmt;
+        cg_emit_resource_closes(code, env, method, ts->resources,
+                                ts->resource_count);
+    }
+}
+
+static void cg_emit_break(Buffer *code, const char *label,
+                          const CgEnv *env, const IrMethod *method) {
+    CgFrame *f = cg_find_break_frame(label);
+    if (!f) {
+        type_error("break target not found");
+        return;
+    }
+    int target_idx = (int)(f - cg_frames);
+    cg_emit_cleanups_for_target(code, env, method, target_idx);
+    cg_add_patch(&f->break_patches, &f->break_n, &f->break_cap, code);
+}
+
+static void cg_emit_continue(Buffer *code, const char *label,
+                             const CgEnv *env, const IrMethod *method) {
+    CgFrame *f = cg_find_continue_frame(label);
+    if (!f) {
+        type_error("continue target not found");
+        return;
+    }
+    int target_idx = (int)(f - cg_frames);
+    cg_emit_cleanups_for_target(code, env, method, target_idx);
+    if (f->cont_target >= 0) {
+        size_t at = emit_cond(code, 0xa7);
+        patch(code, at, (size_t)f->cont_target);
+    } else {
+        cg_add_patch(&f->cont_patches, &f->cont_n, &f->cont_cap, code);
+    }
+}
+
+static void cg_resolve_continue(Buffer *code, CgFrame *f, size_t target) {
+    f->cont_target = (long)target;
+    for (int i = 0; i < f->cont_n; i++) {
+        patch(code, f->cont_patches[i], target);
+    }
+    f->cont_n = 0;
+}
+
+static void cg_pop_frame(Buffer *code, size_t exit_pc) {
+    if (cg_frame_depth <= 0) return;
+    CgFrame *f = &cg_frames[--cg_frame_depth];
+    for (int i = 0; i < f->break_n; i++) {
+        patch(code, f->break_patches[i], exit_pc);
+    }
+    for (int i = 0; i < f->cont_n; i++) {
+        patch(code, f->cont_patches[i], exit_pc);
+    }
+    free(f->break_patches);
+    free(f->cont_patches);
+    free(f->labels);
+    memset(f, 0, sizeof(*f));
 }
 
 static void patch(Buffer *code, size_t at, size_t target) {
@@ -1130,27 +1418,6 @@ static void patch_s4(Buffer *code, size_t pos, int32_t rel) {
 
 static int switch_pad_bytes(uint32_t switch_pc) {
     return (int)((4 - ((switch_pc + 1) % 4)) % 4);
-}
-
-static void cg_push_switch(void) {
-    if (cg_sw_depth < CG_SWITCH_MAX) {
-        CgSwitchFrame *f = &cg_sw_stack[cg_sw_depth++];
-        f->break_patches = NULL;
-        f->break_n = 0;
-        f->break_cap = 0;
-    }
-}
-
-static void cg_pop_switch(Buffer *code, size_t exit_pc) {
-    if (cg_sw_depth <= 0) return;
-    CgSwitchFrame *f = &cg_sw_stack[--cg_sw_depth];
-    for (int i = 0; i < f->break_n; i++) {
-        patch(code, f->break_patches[i], exit_pc);
-    }
-    free(f->break_patches);
-    f->break_patches = NULL;
-    f->break_n = 0;
-    f->break_cap = 0;
 }
 
 typedef struct {
@@ -1811,7 +2078,7 @@ static void emit_switch(const IrStmt *s, Buffer *code,
 
     emit_expr(s->expr, code, env, method);
 
-    cg_push_switch();
+    cg_push_frame(CG_FRAME_SWITCH, (const char **)s->labels, s->label_count);
 
     if (nc == 0) {
         buf_u1(code, 0x57); /* pop：仅 default 或空 switch */
@@ -1824,7 +2091,7 @@ static void emit_switch(const IrStmt *s, Buffer *code,
             }
         }
         size_t exit_pc = code->len;
-        cg_pop_switch(code, exit_pc);
+        cg_pop_frame(code, exit_pc);
         free(case_pc);
         return;
     }
@@ -1832,7 +2099,7 @@ static void emit_switch(const IrStmt *s, Buffer *code,
     SwitchKey *keys = malloc((size_t)nc * sizeof(SwitchKey));
     if (!keys) {
         type_error("out of memory");
-        cg_pop_switch(code, code->len);
+        cg_pop_frame(code, code->len);
         return;
     }
     int ki = 0;
@@ -1873,7 +2140,7 @@ static void emit_switch(const IrStmt *s, Buffer *code,
         if (!slot_at) {
             type_error("out of memory");
             free(keys);
-            cg_pop_switch(code, code->len);
+            cg_pop_frame(code, code->len);
             return;
         }
         for (int32_t s = 0; s < nslots; s++) {
@@ -1886,7 +2153,7 @@ static void emit_switch(const IrStmt *s, Buffer *code,
             free(slot_at);
             free(keys);
             type_error("out of memory");
-            cg_pop_switch(code, code->len);
+            cg_pop_frame(code, code->len);
             return;
         }
         for (int i = 0; i < ncase; i++) {
@@ -1912,7 +2179,7 @@ static void emit_switch(const IrStmt *s, Buffer *code,
                          (int32_t)((int64_t)def_pc - (int64_t)switch_pc));
             }
         }
-        cg_pop_switch(code, exit_pc);
+        cg_pop_frame(code, exit_pc);
         free(slot_at);
         free(entry_pc);
         free(keys);
@@ -1930,7 +2197,7 @@ static void emit_switch(const IrStmt *s, Buffer *code,
         free(off_at);
         free(keys);
         type_error("out of memory");
-        cg_pop_switch(code, code->len);
+        cg_pop_frame(code, code->len);
         return;
     }
     for (int i = 0; i < nc; i++) {
@@ -1946,7 +2213,7 @@ static void emit_switch(const IrStmt *s, Buffer *code,
         free(off_at);
         free(keys);
         type_error("out of memory");
-        cg_pop_switch(code, code->len);
+        cg_pop_frame(code, code->len);
         return;
     }
     for (int i = 0; i < ncase; i++) {
@@ -1960,7 +2227,7 @@ static void emit_switch(const IrStmt *s, Buffer *code,
         int idx = keys[i].index;
         patch_s4(code, off_at[i], (int32_t)((int64_t)entry_pc[idx] - (int64_t)switch_pc));
     }
-    cg_pop_switch(code, exit_pc);
+    cg_pop_frame(code, exit_pc);
     free(match_at);
     free(off_at);
     free(entry_pc);
@@ -1987,10 +2254,20 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
         }
         case ST_RETURN:
             if (!s->expr) {
+                if (cg_cleanup_depth > 0) cg_emit_all_cleanups(code, env, method);
                 buf_u1(code, 0xb1); /* void 方法直接 return */
                 break;
             }
             emit_expr(s->expr, code, env, method);
+            if (cg_cleanup_depth > 0) {
+                if (method->scratch_slot >= 0) {
+                    emit_store(code, method->scratch_slot, method->return_type);
+                    cg_emit_all_cleanups(code, env, method);
+                    emit_load(code, method->scratch_slot, method->return_type);
+                } else {
+                    cg_emit_all_cleanups(code, env, method);
+                }
+            }
             /* 引用类型返回值必须用 areturn，否则校验器判类型不符 */
             if (is_ref_type(method->return_type)) buf_u1(code, 0xb0);
             else if (method->return_type == TY_LONG) buf_u1(code, 0xad); /* lreturn */
@@ -2094,6 +2371,8 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                否则 ifeq 的目标会落在代码末尾之外。 */
             int forever = s->expr && s->expr->kind == EX_BOOL && s->expr->u.int_value == 1;
             size_t loop_start = code->len;
+            cg_push_frame(CG_FRAME_WHILE, (const char **)s->labels, s->label_count);
+            if (cg_frame_depth > 0) cg_frames[cg_frame_depth - 1].cont_target = (long)loop_start;
             size_t exit_patch = 0;
             int has_exit = 0;
             if (!forever) {
@@ -2107,6 +2386,67 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                 patch(code, back, loop_start);
             }
             if (has_exit) patch(code, exit_patch, code->len);
+            cg_pop_frame(code, code->len);
+            break;
+        }
+        case ST_DO: {
+            size_t loop_start = code->len;
+            cg_push_frame(CG_FRAME_DO, (const char **)s->labels, s->label_count);
+            emit_stmts(s->then_block.items, s->then_block.count, code, env, method);
+            int body_dies = cg_stmts_always_return(s->then_block.items,
+                                                   s->then_block.count);
+            int has_cont = cg_frame_depth > 0 && cg_frames[cg_frame_depth - 1].cont_n > 0;
+            if (!body_dies || has_cont) {
+                if (cg_frame_depth > 0) {
+                    cg_resolve_continue(code, &cg_frames[cg_frame_depth - 1], code->len);
+                }
+                size_t back = emit_branch(s->expr, 1, code, env, method);
+                patch(code, back, loop_start);
+            }
+            size_t exit_pc = code->len;
+            cg_pop_frame(code, exit_pc);
+            break;
+        }
+        case ST_FOR: {
+            emit_stmts(s->for_init_block.items, s->for_init_block.count,
+                       code, env, method);
+            size_t loop_start = code->len;
+            cg_push_frame(CG_FRAME_FOR, (const char **)s->labels, s->label_count);
+            int forever = !s->for_cond ||
+                          (s->for_cond->kind == EX_BOOL &&
+                           s->for_cond->u.int_value == 1);
+            size_t exit_patch = 0;
+            int has_exit = 0;
+            if (!forever) {
+                exit_patch = emit_branch(s->for_cond, 0, code, env, method);
+                has_exit = 1;
+            }
+            emit_stmts(s->then_block.items, s->then_block.count, code, env, method);
+            int body_dies = cg_stmts_always_return(s->then_block.items,
+                                                   s->then_block.count);
+            int has_cont = cg_frame_depth > 0 && cg_frames[cg_frame_depth - 1].cont_n > 0;
+            if (!body_dies || has_cont) {
+                if (cg_frame_depth > 0) {
+                    cg_resolve_continue(code, &cg_frames[cg_frame_depth - 1], code->len);
+                }
+                emit_stmts(s->for_update_block.items, s->for_update_block.count,
+                           code, env, method);
+                if (!cg_stmts_always_return(s->for_update_block.items,
+                                            s->for_update_block.count)) {
+                    size_t back = emit_cond(code, 0xa7);
+                    patch(code, back, loop_start);
+                }
+            }
+            if (has_exit) patch(code, exit_patch, code->len);
+            cg_pop_frame(code, code->len);
+            break;
+        }
+        case ST_LABEL: {
+            const char *lbl[1] = { s->label };
+            cg_push_frame(CG_FRAME_LABEL, lbl, s->label ? 1 : 0);
+            emit_stmts(s->then_block.items, s->then_block.count, code, env, method);
+            size_t exit_pc = code->len;
+            cg_pop_frame(code, exit_pc);
             break;
         }
         case ST_BLOCK:
@@ -2182,7 +2522,10 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             emit_switch(s, code, env, method);
             break;
         case ST_BREAK:
-            cg_add_break_patch(code);
+            cg_emit_break(code, s->label, env, method);
+            break;
+        case ST_CONTINUE:
+            cg_emit_continue(code, s->label, env, method);
             break;
         case ST_THROW:
             emit_expr(s->expr, code, env, method);
@@ -2197,9 +2540,180 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             buf_u1(code, 0xc3);
             break;
         case ST_TRY: {
+            int has_res = s->resource_count > 0;
+            if (has_res) {
+                /* Try-with-resources 降糖：资源关闭是包裹 try 体的内层 finally，
+                   必须先于用户 catch / finally 执行。
+                   布局：
+                     [预置 null][资源初始化][try 体]
+                     -> 正常路径：关闭资源、内联 finally、goto exit
+                     -> 资源异常 handler：保存异常、关闭剩余资源、athrow
+                     -> 用户 catch handlers（异常表先匹配资源 handler，再匹配 catch）
+                     -> finally any-handler（处理 catch 体异常与资源 handler 重抛）
+                     -> exit
+                   关闭例程在被调前清槽，避免 close 抛异常时重复关闭。 */
+                for (int i = 0; i < s->resource_count; i++) {
+                    if (!s->resources[i].init) continue; /* 复用已有变量：不改写原槽 */
+                    buf_u1(code, 0x01);
+                    emit_store(code, s->resources[i].slot, TY_OBJECT);
+                }
+                uint16_t outer_start = (uint16_t)code->len;
+                uint16_t res_start = outer_start;
+                for (int i = 0; i < s->resource_count; i++) {
+                    if (!s->resources[i].init) continue;
+                    emit_expr(s->resources[i].init, code, env, method);
+                    emit_store(code, s->resources[i].slot, TY_OBJECT);
+                }
+                if (cg_cleanup_depth < (int)(sizeof(cg_cleanups) / sizeof(cg_cleanups[0]))) {
+                    cg_cleanups[cg_cleanup_depth].try_stmt = s;
+                    cg_cleanups[cg_cleanup_depth].frame_base = cg_frame_depth;
+                    cg_cleanup_depth++;
+                }
+                emit_stmts(s->then_block.items, s->then_block.count, code, env, method);
+                uint16_t body_end = (uint16_t)code->len;
+                if (cg_cleanup_depth > 0) cg_cleanup_depth--;
+                int try_dies = cg_stmts_always_return(s->then_block.items, s->then_block.count);
+
+                size_t *exit_gotos = NULL;
+                int exit_goto_n = 0;
+                int exit_goto_cap = 0;
+                uint16_t res_range_end = body_end;
+
+                if (!try_dies) {
+                    /* 正常完成路径：关闭资源后再执行用户 finally */
+                    cg_emit_resource_closes(code, env, method, s->resources,
+                                            s->resource_count);
+                    res_range_end = (uint16_t)code->len;
+                    if (s->has_finally) {
+                        emit_stmts(s->finally_block.items, s->finally_block.count,
+                                   code, env, method);
+                    }
+                    if (exit_goto_n >= exit_goto_cap) {
+                        int ncap = exit_goto_cap ? exit_goto_cap * 2 : 4;
+                        size_t *tmp = realloc(exit_gotos, (size_t)ncap * sizeof(*tmp));
+                        if (!tmp) {
+                            type_error("out of memory");
+                            free(exit_gotos);
+                            break;
+                        }
+                        exit_gotos = tmp;
+                        exit_goto_cap = ncap;
+                    }
+                    exit_gotos[exit_goto_n++] = emit_cond(code, 0xa7);
+                }
+
+                /* 资源异常 handler：覆盖资源初始化 + try 体（+正常关闭段） */
+                uint16_t res_handler_pc = (uint16_t)code->len;
+                cg_exc_push(res_start, res_range_end, res_handler_pc, 0);
+                emit_store(code, s->resource_exc_slot, TY_OBJECT);
+                cg_emit_resource_closes(code, env, method, s->resources,
+                                        s->resource_count);
+                emit_load(code, s->resource_exc_slot, TY_OBJECT);
+                uint16_t rethrow_pc = (uint16_t)code->len;
+                buf_u1(code, 0xbf); /* athrow */
+                uint16_t rethrow_end = (uint16_t)code->len;
+
+                uint16_t *catch_starts = s->catch_count > 0
+                    ? calloc((size_t)s->catch_count, sizeof(uint16_t)) : NULL;
+                uint16_t *catch_ends = s->catch_count > 0
+                    ? calloc((size_t)s->catch_count, sizeof(uint16_t)) : NULL;
+                if (s->catch_count > 0 && (!catch_starts || !catch_ends)) {
+                    type_error("out of memory");
+                    free(catch_starts);
+                    free(catch_ends);
+                    free(exit_gotos);
+                    break;
+                }
+                for (int i = 0; i < s->catch_count; i++) {
+                    const IrCatch *c = &s->catches[i];
+                    uint16_t handler_pc = (uint16_t)code->len;
+                    for (int j = 0; j < c->type_count; j++) {
+                        uint16_t catch_type = 0;
+                        if (env->class_cp_index && c->type_names &&
+                            c->type_names[j]) {
+                            catch_type = env->class_cp_index(env->opaque,
+                                                             c->type_names[j]);
+                        }
+                        /* 资源初始化 / try 体 / 关闭阶段的异常都会先进入资源 handler，
+                           关闭剩余资源后统一在 rethrow_pc 重抛，再交给用户 catch。 */
+                        cg_exc_push(rethrow_pc, rethrow_end, handler_pc, catch_type);
+                    }
+                    catch_starts[i] = handler_pc;
+                    emit_store(code, c->slot, TY_OBJECT);
+                    emit_stmts(c->body.items, c->body.count, code, env, method);
+                    catch_ends[i] = (uint16_t)code->len;
+                    if (!cg_stmts_always_return(c->body.items, c->body.count)) {
+                        if (s->has_finally) {
+                            emit_stmts(s->finally_block.items, s->finally_block.count,
+                                       code, env, method);
+                        }
+                        if (exit_goto_n >= exit_goto_cap) {
+                            int ncap = exit_goto_cap ? exit_goto_cap * 2 : 4;
+                            size_t *tmp = realloc(exit_gotos, (size_t)ncap * sizeof(*tmp));
+                            if (!tmp) {
+                                type_error("out of memory");
+                                free(exit_gotos);
+                                free(catch_starts);
+                                free(catch_ends);
+                                break;
+                            }
+                            exit_gotos = tmp;
+                            exit_goto_cap = ncap;
+                        }
+                        exit_gotos[exit_goto_n++] = emit_cond(code, 0xa7);
+                    }
+                }
+                if (s->has_finally) {
+                    uint16_t any_pc = (uint16_t)code->len;
+                    /* 未被 catch 命中的资源重抛异常，以及 catch 体内部异常 */
+                    cg_exc_push(rethrow_pc, rethrow_end, any_pc, 0);
+                    for (int i = 0; i < s->catch_count; i++) {
+                        if (catch_ends && catch_ends[i] > catch_starts[i]) {
+                            cg_exc_push(catch_starts[i], catch_ends[i], any_pc, 0);
+                        }
+                    }
+                    emit_store(code, s->finally_slot, TY_OBJECT);
+                    emit_stmts(s->finally_block.items, s->finally_block.count,
+                               code, env, method);
+                    emit_load(code, s->finally_slot, TY_OBJECT);
+                    buf_u1(code, 0xbf); /* athrow */
+                }
+                size_t exit_pc = code->len;
+                for (int g = 0; g < exit_goto_n; g++) {
+                    patch(code, exit_gotos[g], exit_pc);
+                }
+                free(exit_gotos);
+                free(catch_starts);
+                free(catch_ends);
+                break;
+            }
+            CgRange *res_ranges = NULL;
+            int res_range_n = 0;
+            int res_range_cap = 0;
+            if (has_res) {
+                /* 先把所有资源槽置 null：初始化中途抛异常时，关闭例程安全跳过未赋值槽 */
+                for (int i = 0; i < s->resource_count; i++) {
+                    buf_u1(code, 0x01); /* aconst_null */
+                    emit_store(code, s->resources[i].slot, TY_OBJECT);
+                }
+            }
             uint16_t try_start = (uint16_t)code->len;
+            if (has_res) {
+                for (int i = 0; i < s->resource_count; i++) {
+                    if (!s->resources[i].init) continue; /* 复用已有变量槽 */
+                    emit_expr(s->resources[i].init, code, env, method);
+                    emit_store(code, s->resources[i].slot, TY_OBJECT);
+                }
+                if (cg_cleanup_depth < (int)(sizeof(cg_cleanups) / sizeof(cg_cleanups[0]))) {
+                    cg_cleanups[cg_cleanup_depth].try_stmt = s;
+                    cg_cleanups[cg_cleanup_depth].frame_base = cg_frame_depth;
+                    cg_cleanup_depth++;
+                }
+            }
             emit_stmts(s->then_block.items, s->then_block.count, code, env, method);
             uint16_t try_end = (uint16_t)code->len;
+            if (has_res) cg_range_add(&res_ranges, &res_range_n, &res_range_cap,
+                                      try_start, try_end);
             int try_dies = cg_stmts_always_return(s->then_block.items, s->then_block.count);
             size_t *exit_gotos = NULL;
             int exit_goto_n = 0;
@@ -2213,13 +2727,23 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                     type_error("out of memory");
                     free(catch_starts);
                     free(catch_ends);
+                    free(res_ranges);
+                    if (has_res && cg_cleanup_depth > 0) cg_cleanup_depth--;
                     break;
                 }
             }
             if (!try_dies) {
                 if (s->has_finally) {
+                    uint16_t fs = (uint16_t)code->len;
                     emit_stmts(s->finally_block.items, s->finally_block.count,
                                code, env, method);
+                    uint16_t fe = (uint16_t)code->len;
+                    if (has_res) cg_range_add(&res_ranges, &res_range_n,
+                                              &res_range_cap, fs, fe);
+                }
+                if (has_res) {
+                    cg_emit_resource_closes(code, env, method, s->resources,
+                                            s->resource_count);
                 }
                 if (exit_goto_n >= exit_goto_cap) {
                     int ncap = exit_goto_cap ? exit_goto_cap * 2 : 4;
@@ -2229,6 +2753,8 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                         free(exit_gotos);
                         free(catch_starts);
                         free(catch_ends);
+                        free(res_ranges);
+                        if (has_res && cg_cleanup_depth > 0) cg_cleanup_depth--;
                         break;
                     }
                     exit_gotos = tmp;
@@ -2239,19 +2765,35 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             for (int i = 0; i < s->catch_count; i++) {
                 const IrCatch *c = &s->catches[i];
                 uint16_t handler_pc = (uint16_t)code->len;
-                uint16_t catch_type = 0;
-                if (env->class_cp_index && c->type_name) {
-                    catch_type = env->class_cp_index(env->opaque, c->type_name);
+                /* multi-catch：同一 handler 对每个备选类型各登记一条异常表项 */
+                for (int j = 0; j < c->type_count; j++) {
+                    uint16_t catch_type = 0;
+                    if (env->class_cp_index && c->type_names &&
+                        c->type_names[j]) {
+                        catch_type = env->class_cp_index(env->opaque,
+                                                         c->type_names[j]);
+                    }
+                    cg_exc_push(try_start, try_end, handler_pc, catch_type);
                 }
-                cg_exc_push(try_start, try_end, handler_pc, catch_type);
                 catch_starts[i] = handler_pc;
                 emit_store(code, c->slot, TY_OBJECT);
                 emit_stmts(c->body.items, c->body.count, code, env, method);
                 catch_ends[i] = (uint16_t)code->len;
+                if (has_res) cg_range_add(&res_ranges, &res_range_n,
+                                          &res_range_cap, catch_starts[i],
+                                          catch_ends[i]);
                 if (!cg_stmts_always_return(c->body.items, c->body.count)) {
                     if (s->has_finally) {
+                        uint16_t fs = (uint16_t)code->len;
                         emit_stmts(s->finally_block.items, s->finally_block.count,
                                    code, env, method);
+                        uint16_t fe = (uint16_t)code->len;
+                        if (has_res) cg_range_add(&res_ranges, &res_range_n,
+                                                  &res_range_cap, fs, fe);
+                    }
+                    if (has_res) {
+                        cg_emit_resource_closes(code, env, method, s->resources,
+                                                s->resource_count);
                     }
                     if (exit_goto_n >= exit_goto_cap) {
                         int ncap = exit_goto_cap ? exit_goto_cap * 2 : 4;
@@ -2261,6 +2803,8 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                             free(exit_gotos);
                             free(catch_starts);
                             free(catch_ends);
+                            free(res_ranges);
+                            if (has_res && cg_cleanup_depth > 0) cg_cleanup_depth--;
                             break;
                         }
                         exit_gotos = tmp;
@@ -2278,16 +2822,34 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                     }
                 }
                 emit_store(code, s->finally_slot, TY_OBJECT);
+                uint16_t fs = (uint16_t)code->len;
                 emit_stmts(s->finally_block.items, s->finally_block.count,
                            code, env, method);
                 emit_load(code, s->finally_slot, TY_OBJECT);
                 buf_u1(code, 0xbf); /* athrow */
+                uint16_t fe = (uint16_t)code->len;
+                if (has_res) cg_range_add(&res_ranges, &res_range_n,
+                                          &res_range_cap, fs, fe);
+            }
+            if (has_res) {
+                uint16_t handler_pc = (uint16_t)code->len;
+                for (int i = 0; i < res_range_n; i++) {
+                    cg_exc_push(res_ranges[i].start, res_ranges[i].end,
+                                handler_pc, 0);
+                }
+                emit_store(code, s->resource_exc_slot, TY_OBJECT);
+                cg_emit_resource_closes(code, env, method, s->resources,
+                                        s->resource_count);
+                emit_load(code, s->resource_exc_slot, TY_OBJECT);
+                buf_u1(code, 0xbf); /* athrow */
+                if (cg_cleanup_depth > 0) cg_cleanup_depth--;
             }
             size_t exit_pc = code->len;
             for (int g = 0; g < exit_goto_n; g++) patch(code, exit_gotos[g], exit_pc);
             free(exit_gotos);
             free(catch_starts);
             free(catch_ends);
+            free(res_ranges);
             break;
         }
         default:
@@ -2307,6 +2869,8 @@ static void emit_stmts(const IrStmt *stmts, int count, Buffer *code,
 
 void cg_emit_stmts(const IrMethod *method, Buffer *code, const CgEnv *env) {
     if (!method) return;
+    cg_frame_depth = 0;
+    cg_cleanup_depth = 0;
     /* 构造器链（super()/this(...)）已经是 IR 里的第一条语句，这里不再插 prologue；
        这正是 javac 的做法：<init> 的字节码由 Lower 完整给出。 */
     emit_stmts(method->stmts, method->stmt_count, code, env, method);

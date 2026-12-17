@@ -362,6 +362,9 @@ typedef enum {
     AST_ST_CTOR_CALL,      /* 显式构造器调用 super(...) / this(...)，必须是构造器首句 */
     AST_ST_SWITCH,
     AST_ST_BREAK,
+    AST_ST_CONTINUE, /* continue [label] */
+    AST_ST_DO,       /* do body while (cond);：then_block + expr */
+    AST_ST_LABEL,    /* label: stmt：label + labeled_stmt */
     AST_ST_TRY,    /* try_block + catches + 可选 finally */
     AST_ST_THROW,  /* expr */
     AST_ST_SYNC    /* synchronized (expr) block：expr + then_block */
@@ -372,7 +375,8 @@ typedef struct {
     int count;
 } AstBlock;
 typedef struct {
-    char *type_name;  /* catch 类型简单名 */
+    char **type_names; /* catch 类型二进制名；multi-catch 时含多个备选 */
+    int type_count;
     char *var_name;   /* 绑定变量 */
     AstBlock body;
     int line;
@@ -387,6 +391,15 @@ typedef struct {
     int line;
     int col;
 } AstSwitchCase;
+
+typedef struct {
+    AstTypeRef type;
+    char *var_name;
+    AstExpr *init;
+    int is_var_ref; /* Java 9 try (existingVar) 资源；init=NULL */
+    int line;
+    int col;
+} AstResource;
 
 struct AstStmt {
     AstStmtKind kind;
@@ -432,7 +445,12 @@ struct AstStmt {
     int catch_count;
     AstBlock finally_block; /* has_finally 时有效 */
     int has_finally;
-    /* AST_ST_BREAK：无载荷 */
+    /* AST_ST_BREAK / AST_ST_CONTINUE / AST_ST_LABEL */
+    char *label;            /* 目标或声明的标签名；无标签跳转为 NULL */
+    AstStmt *labeled_stmt;  /* AST_ST_LABEL：被标签修饰的语句，所有权在本节点 */
+    /* AST_ST_TRY：try-with-resources 资源列表（可空） */
+    AstResource *resources;
+    int resource_count;
 };
 
 typedef struct {
@@ -455,6 +473,9 @@ typedef struct {
     int is_varargs;       /* 1=末参为 Type...（类型已是对应数组） */
     int is_synchronized;  /* 1=方法 ACC_SYNCHRONIZED */
     int access;           /* AstAccess */
+    /* throws 子句：names 为规范化后的二进制名数组，由 names 趟填充 */
+    char **throws_names;
+    int throws_count;
     /* 外部泛型方法的擦除描述符（sema 驻留字符串）；代码生成必须用它实现接口。 */
     const char *erased_desc;
     AstBlock body;

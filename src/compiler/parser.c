@@ -1413,6 +1413,25 @@ static int local_type_ahead(Parser *ps, int pos) {
     return 0;
 }
 
+/* 单语句体：if/while/for/do 的控制体既可以是块，也可以是单条语句或空语句。
+   块形式保持原有作用域；单语句包装成只含一项的块，空语句包装为空块。 */
+static AstBlock parse_body_block(Parser *ps) {
+    AstBlock b;
+    b.items = NULL;
+    b.count = 0;
+    if (cur_is(ps, "{")) return parse_block(ps);
+    if (accept(ps, ";")) return b;
+    b.items = calloc(1, sizeof(AstStmt));
+    if (!b.items) {
+        fail(ps, "out of memory");
+        return b;
+    }
+    parse_stmt(ps, &b.items[0]);
+    if (ps->failed) return b;
+    b.count = 1;
+    return b;
+}
+
 static void parse_stmt(Parser *ps, AstStmt *out) {
     memset(out, 0, sizeof(*out));
     const Token *t = cur_tok(ps);
@@ -1425,6 +1444,40 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
     }
     if (cur_is(ps, "}")) {
         fail(ps, "unexpected '}'");
+        return;
+    }
+    if (cur_is(ps, "{")) {
+        out->kind = AST_ST_BLOCK;
+        out->then_block = parse_block(ps);
+        return;
+    }
+
+    /* 标签语句：IDENT ':' statement */
+    if (ps->pos + 1 < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
+        tok_is(ps, ps->pos + 1, ":")) {
+        const char *lname = ps->t[ps->pos].text;
+        ps->pos += 2;
+        AstStmt *child = calloc(1, sizeof(AstStmt));
+        if (!child) {
+            fail(ps, "out of memory");
+            return;
+        }
+        if (accept(ps, ";")) {
+            child->kind = AST_ST_BLOCK;
+            child->line = t->line;
+            child->col = t->col;
+        } else {
+            parse_stmt(ps, child);
+            if (ps->failed) {
+                free(child->name);
+                free(child);
+                return;
+            }
+        }
+        out->kind = AST_ST_LABEL;
+        out->label = dup_text(lname);
+        out->labeled_stmt = child;
+        if (!out->label) fail(ps, "out of memory");
         return;
     }
 
@@ -1468,8 +1521,25 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
 
     if (cur_is(ps, "break")) {
         ps->pos++;
-        accept(ps, ";");
         out->kind = AST_ST_BREAK;
+        if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
+            out->label = dup_text(ps->t[ps->pos].text);
+            if (!out->label) { fail(ps, "out of memory"); return; }
+            ps->pos++;
+        }
+        if (!accept(ps, ";")) { fail(ps, "expected ';' after break"); return; }
+        return;
+    }
+
+    if (cur_is(ps, "continue")) {
+        ps->pos++;
+        out->kind = AST_ST_CONTINUE;
+        if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
+            out->label = dup_text(ps->t[ps->pos].text);
+            if (!out->label) { fail(ps, "out of memory"); return; }
+            ps->pos++;
+        }
+        if (!accept(ps, ";")) { fail(ps, "expected ';' after continue"); return; }
         return;
     }
 
@@ -1486,23 +1556,11 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         expect(ps, ")");
         out->kind = AST_ST_IF;
         out->expr = cond;
-        out->then_block = parse_block(ps);
+        out->then_block = parse_body_block(ps);
         if (ps->failed) return;
         if (accept(ps, "else")) {
-            if (cur_is(ps, "if")) {
-                AstStmt nested;
-                parse_stmt(ps, &nested);
-                if (ps->failed) return;
-                out->else_block.items = malloc(sizeof(AstStmt));
-                if (!out->else_block.items) {
-                    fail(ps, "out of memory");
-                    return;
-                }
-                out->else_block.items[0] = nested;
-                out->else_block.count = 1;
-            } else {
-                out->else_block = parse_block(ps);
-            }
+            out->else_block = parse_body_block(ps);
+            if (ps->failed) return;
         }
         return;
     }
@@ -1520,6 +1578,66 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
     if (cur_is(ps, "try")) {
         ps->pos++;
         out->kind = AST_ST_TRY;
+        if (cur_is(ps, "(")) {
+            ps->pos++;
+            int rcap = 4;
+            while (!cur_is(ps, ")") && !ps->failed) {
+                AstResource r;
+                memset(&r, 0, sizeof(r));
+                const Token *rt = cur_tok(ps);
+                r.line = rt->line;
+                r.col = rt->col;
+                /* Java 9 资源变量形式 try (r)：单个标识符后接 ')' 或 ';' */
+                if (rt->kind == TK_IDENT && ps->pos + 1 < ps->n &&
+                    (tok_is(ps, ps->pos + 1, ")") || tok_is(ps, ps->pos + 1, ";"))) {
+                    r.is_var_ref = 1;
+                    r.var_name = dup_text(rt->text);
+                    ps->pos++;
+                } else {
+                    if (cur_is(ps, "final")) ps->pos++;
+                    AstTypeRef rty;
+                    if (!parse_type(ps, &rty)) {
+                        fail(ps, "expected resource type");
+                        break;
+                    }
+                    r.type = rty;
+                    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+                        fail(ps, "expected resource variable name");
+                        break;
+                    }
+                    r.var_name = dup_text(ps->t[ps->pos].text);
+                    ps->pos++;
+                    if (!accept(ps, "=")) {
+                        fail(ps, "expected '=' in resource declaration");
+                        break;
+                    }
+                    r.init = parse_expr(ps);
+                    if (ps->failed) break;
+                }
+                if (!r.var_name) {
+                    fail(ps, "out of memory");
+                    break;
+                }
+                if (!out->resources || out->resource_count >= rcap) {
+                    rcap *= 2;
+                    AstResource *tmp = realloc(out->resources,
+                                               (size_t)rcap * sizeof(AstResource));
+                    if (!tmp) {
+                        fail(ps, "out of memory");
+                        break;
+                    }
+                    out->resources = tmp;
+                }
+                out->resources[out->resource_count++] = r;
+                if (accept(ps, ";")) continue;
+                break;
+            }
+            if (ps->failed) return;
+            if (!accept(ps, ")")) {
+                fail(ps, "expected ')' after try-with-resources");
+                return;
+            }
+        }
         out->try_block = parse_block(ps);
         if (ps->failed) return;
         int cap = 4;
@@ -1531,16 +1649,37 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         }
         while (accept(ps, "catch")) {
             expect(ps, "(");
-            AstTypeRef ty;
-            if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
-                fail(ps, "expected exception type in catch");
-                free(catches);
-                return;
+            char **ctypes = NULL;
+            int ctype_count = 0;
+            for (;;) {
+                char *ctq = parse_qualified_name(ps);
+                if (!ctq) {
+                    fail(ps, "expected exception type in catch");
+                    for (int k = 0; k < ctype_count; k++) free(ctypes[k]);
+                    free(ctypes);
+                    free(catches);
+                    return;
+                }
+                char **ctmp = realloc(ctypes,
+                                      (size_t)(ctype_count + 1) * sizeof(char *));
+                if (!ctmp) {
+                    free(ctq);
+                    fail(ps, "out of memory");
+                    for (int k = 0; k < ctype_count; k++) free(ctypes[k]);
+                    free(ctypes);
+                    free(catches);
+                    return;
+                }
+                ctypes = ctmp;
+                ctypes[ctype_count] = ctq;
+                ctype_count++;
+                if (accept(ps, "|")) continue;
+                break;
             }
-            ty = ast_ty_object(ps->t[ps->pos].text);
-            ps->pos++;
             if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
                 fail(ps, "expected catch variable name");
+                for (int k = 0; k < ctype_count; k++) free(ctypes[k]);
+                free(ctypes);
                 free(catches);
                 return;
             }
@@ -1554,17 +1693,23 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
                 AstCatch *tmp = realloc(catches, (size_t)cap * sizeof(AstCatch));
                 if (!tmp) {
                     fail(ps, "out of memory");
+                    for (int k = 0; k < ctype_count; k++) free(ctypes[k]);
+                    free(ctypes);
                     free(catches);
                     return;
                 }
                 catches = tmp;
             }
-            catches[n].type_name = dup_text(ty.cls);
+            memset(&catches[n], 0, sizeof(AstCatch));
+            catches[n].type_names = ctypes;
+            catches[n].type_count = ctype_count;
             catches[n].var_name = dup_text(vname);
             catches[n].line = cline;
             catches[n].col = ccol;
             catches[n].body = parse_block(ps);
-            if (ps->failed || !catches[n].type_name || !catches[n].var_name) {
+            if (ps->failed || !catches[n].var_name) {
+                for (int k = 0; k < ctype_count; k++) free(ctypes[k]);
+                free(ctypes);
                 free(catches);
                 return;
             }
@@ -1579,7 +1724,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
             }
             out->has_finally = 1;
         }
-        if (n == 0 && !out->has_finally) {
+        if (n == 0 && !out->has_finally && out->resource_count == 0) {
             fail(ps, "try requires catch or finally");
             free(catches);
             return;
@@ -1603,7 +1748,27 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         expect(ps, ")");
         out->kind = AST_ST_WHILE;
         out->expr = cond;
-        out->then_block = parse_block(ps);
+        out->then_block = parse_body_block(ps);
+        return;
+    }
+
+    if (cur_is(ps, "do")) {
+        ps->pos++;
+        out->kind = AST_ST_DO;
+        out->then_block = parse_body_block(ps);
+        if (ps->failed) return;
+        if (!accept(ps, "while")) {
+            fail(ps, "expected 'while' after do body");
+            return;
+        }
+        expect(ps, "(");
+        out->expr = parse_expr(ps);
+        if (ps->failed) return;
+        expect(ps, ")");
+        if (!accept(ps, ";")) {
+            fail(ps, "expected ';' after do-while");
+            return;
+        }
         return;
     }
 
@@ -1879,7 +2044,7 @@ static int parse_foreach(Parser *ps, AstStmt *out, AstTypeRef elem_ty,
     AstExpr *arr = parse_expr(ps);
     if (ps->failed || !arr) return -1;
     expect(ps, ")");
-    AstBlock user = parse_block(ps);
+    AstBlock user = parse_body_block(ps);
     if (ps->failed) return -1;
 
     char iname[32], aname[32];
@@ -2094,7 +2259,7 @@ static void parse_for(Parser *ps, AstStmt *out) {
     }
     expect(ps, ")");
 
-    AstBlock body = parse_block(ps);
+    AstBlock body = parse_body_block(ps);
     if (ps->failed) {
         if (init) {
             free(init->name);
@@ -2555,6 +2720,33 @@ static void parse_params(Parser *ps, AstMethod *m) {
     expect(ps, ")");
 }
 
+/* 方法/构造器的 throws 子句：throws Type1, Type2 */
+static void parse_throws(Parser *ps, AstMethod *m) {
+    if (!accept(ps, "throws")) return;
+    for (;;) {
+        if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+            fail(ps, "expected exception type in throws clause");
+            return;
+        }
+        char *qn = parse_qualified_name(ps);
+        if (!qn) {
+            fail(ps, "expected exception type in throws clause");
+            return;
+        }
+        char **tmp = realloc(m->throws_names,
+                             (size_t)(m->throws_count + 1) * sizeof(char *));
+        if (!tmp) {
+            free(qn);
+            fail(ps, "out of memory");
+            return;
+        }
+        m->throws_names = tmp;
+        m->throws_names[m->throws_count] = qn;
+        m->throws_count++;
+        if (!accept(ps, ",")) break;
+    }
+}
+
 /* enum E { A, B } → 自包含类：name/ordinal 字段、私有构造、静态常量、values/name/ordinal */
 static void parse_enum_body(Parser *ps, AstClass *cl) {
     char *names[64];
@@ -2803,6 +2995,8 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             ps->pos++;                    /* 构造器名 */
             parse_params(ps, m);
             if (ps->failed) break;
+            parse_throws(ps, m);
+            if (ps->failed) break;
             m->body = parse_block(ps);
             continue;
         }
@@ -2847,6 +3041,8 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             m->access = access;
 
             parse_params(ps, m);
+            if (ps->failed) break;
+            parse_throws(ps, m);
             if (ps->failed) break;
 
             /* 修饰符组合与接口成员限制（JLS 8.4.3、9.3、9.4）。

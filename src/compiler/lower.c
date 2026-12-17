@@ -498,6 +498,15 @@ static IrMethod *lower_lambda_method(Lower *L, const AstExpr *lam) {
         }
     }
 
+    /* 与普通方法一致：在 lambda 体局部槽分配前预留返回值暂存槽 */
+    int sc = locals_add_cls(L, "$retTmp", TY_LONG, NULL, lam->line, lam->col);
+    if (sc < 0) {
+        L->method = saved_method;
+        L->mark_count = saved_marks;
+        return NULL;
+    }
+    m->scratch_slot = sc;
+
     AstBlock body;
     body.items = lam->u.lambda.body_items;
     body.count = lam->u.lambda.body_count;
@@ -1119,6 +1128,19 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
     return NULL;
 }
 
+static int attach_ir_label(IrStmt *st, const char *name) {
+    char **tmp = realloc(st->labels,
+                         (size_t)(st->label_count + 1) * sizeof(*tmp));
+    if (!tmp) return -1;
+    st->labels = tmp;
+    st->labels[st->label_count] = dup_text(name);
+    if (!st->labels[st->label_count]) return -1;
+    st->label_count++;
+    return 0;
+}
+
+static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out);
+
 static int lower_for(Lower *L, const AstStmt *s, IrStmt *out) {
     /* for 自带一层作用域：循环变量在循环结束后不可见 */
     int mark = L->method->locals.count;
@@ -1127,18 +1149,19 @@ static int lower_for(Lower *L, const AstStmt *s, IrStmt *out) {
         return -1;
     }
 
-    IrBlock pre = {0};
+    IrBlock init_block = {0};
+    IrBlock update_block = {0};
     if (s->for_init) {
         IrStmt init;
         if (lower_stmt(L, s->for_init, &init) != 0) {
             scope_pop(L);
-            free(pre.items);
+            free(init_block.items);
             return -1;
         }
-        if (block_append(&pre, &init) != 0) {
+        if (block_append(&init_block, &init) != 0) {
             fail_at(L, s->line, s->col, "out of memory");
             scope_pop(L);
-            free(pre.items);
+            free(init_block.items);
             return -1;
         }
     }
@@ -1148,24 +1171,15 @@ static int lower_for(Lower *L, const AstStmt *s, IrStmt *out) {
         cond = lower_expr(L, s->for_cond);
         if (!cond) {
             scope_pop(L);
-            free(pre.items);
+            free(init_block.items);
             return -1;
         }
-    } else {
-        cond = new_ir(EX_BOOL);
-        if (!cond) {
-            fail_at(L, s->line, s->col, "out of memory");
-            scope_pop(L);
-            free(pre.items);
-            return -1;
-        }
-        cond->u.int_value = 1;
     }
 
     IrBlock body = {0};
     if (lower_block(L, &s->for_body, &body, 1) != 0) {
         scope_pop(L);
-        free(pre.items);
+        free(init_block.items);
         free(body.items);
         return -1;
     }
@@ -1174,42 +1188,30 @@ static int lower_for(Lower *L, const AstStmt *s, IrStmt *out) {
         IrStmt upd;
         if (lower_stmt(L, s->for_update, &upd) != 0) {
             scope_pop(L);
-            free(pre.items);
+            free(init_block.items);
             free(body.items);
             return -1;
         }
-        if (block_append(&body, &upd) != 0) {
+        if (block_append(&update_block, &upd) != 0) {
             fail_at(L, s->line, s->col, "out of memory");
             scope_pop(L);
-            free(pre.items);
+            free(init_block.items);
+            free(update_block.items);
             free(body.items);
             return -1;
         }
-    }
-
-    IrStmt loop;
-    memset(&loop, 0, sizeof(loop));
-    loop.slot = -1;
-    loop.kind = ST_WHILE;
-    loop.line = s->line;
-    loop.col = s->col;
-    loop.expr = cond;
-    loop.then_block = body;
-
-    if (block_append(&pre, &loop) != 0) {
-        fail_at(L, s->line, s->col, "out of memory");
-        scope_pop(L);
-        free(pre.items);
-        return -1;
     }
 
     scope_pop(L);
-    out->kind = ST_BLOCK;
+    out->kind = ST_FOR;
     out->slot = -1;
     out->line = s->line;
     out->col = s->col;
     out->expr = NULL;
-    out->then_block = pre;
+    out->for_init_block = init_block;
+    out->for_cond = cond;
+    out->for_update_block = update_block;
+    out->then_block = body;
     return 0;
 }
 
@@ -1264,6 +1266,50 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             if (lower_block(L, &s->then_block, &out->then_block, 1) != 0) return -1;
             return 0;
         }
+        case AST_ST_DO: {
+            IrExpr *cond = lower_expr(L, s->expr);
+            if (!cond) return -1;
+            out->kind = ST_DO;
+            out->expr = cond;
+            if (lower_block(L, &s->then_block, &out->then_block, 1) != 0) return -1;
+            return 0;
+        }
+        case AST_ST_LABEL: {
+            const AstStmt *ult = s->labeled_stmt;
+            while (ult && ult->kind == AST_ST_LABEL) ult = ult->labeled_stmt;
+            if (ult && (ult->kind == AST_ST_WHILE || ult->kind == AST_ST_DO ||
+                        ult->kind == AST_ST_FOR || ult->kind == AST_ST_SWITCH)) {
+                if (lower_stmt(L, s->labeled_stmt, out) != 0) return -1;
+                if (out->kind != ST_WHILE && out->kind != ST_DO &&
+                    out->kind != ST_FOR && out->kind != ST_SWITCH) {
+                    fail_at(L, s->line, s->col, "internal error: labeled target");
+                    return -1;
+                }
+                if (attach_ir_label(out, s->label) != 0) {
+                    fail_at(L, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                return 0;
+            }
+            out->kind = ST_LABEL;
+            out->label = dup_text(s->label);
+            if (!out->label) {
+                fail_at(L, s->line, s->col, "out of memory");
+                return -1;
+            }
+            {
+                IrStmt child;
+                if (lower_stmt(L, s->labeled_stmt, &child) != 0) return -1;
+                out->then_block.items = calloc(1, sizeof(IrStmt));
+                if (!out->then_block.items) {
+                    fail_at(L, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                out->then_block.items[0] = child;
+                out->then_block.count = 1;
+            }
+            return 0;
+        }
         case AST_ST_SWITCH: {
             IrExpr *sel = lower_expr(L, s->expr);
             if (!sel) return -1;
@@ -1288,6 +1334,23 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
         }
         case AST_ST_BREAK:
             out->kind = ST_BREAK;
+            if (s->label) {
+                out->label = dup_text(s->label);
+                if (!out->label) {
+                    fail_at(L, s->line, s->col, "out of memory");
+                    return -1;
+                }
+            }
+            return 0;
+        case AST_ST_CONTINUE:
+            out->kind = ST_CONTINUE;
+            if (s->label) {
+                out->label = dup_text(s->label);
+                if (!out->label) {
+                    fail_at(L, s->line, s->col, "out of memory");
+                    return -1;
+                }
+            }
             return 0;
         case AST_ST_THROW: {
             IrExpr *e = lower_expr(L, s->expr);
@@ -1349,7 +1412,65 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             return 0;
         }
         case AST_ST_TRY: {
-            if (lower_block(L, &s->try_block, &out->then_block, 1) != 0) return -1;
+            int has_res = s->resource_count > 0;
+            if (has_res) {
+                int mark = L->method->locals.count;
+                if (scope_push(L, mark) != 0) {
+                    fail_at(L, s->line, s->col, "out of memory");
+                    return -1;
+                }
+                out->resources = calloc((size_t)s->resource_count, sizeof(IrResource));
+                if (!out->resources) {
+                    fail_at(L, s->line, s->col, "out of memory");
+                    scope_pop(L);
+                    return -1;
+                }
+                out->resource_count = s->resource_count;
+                for (int i = 0; i < s->resource_count; i++) {
+                    const AstResource *r = &s->resources[i];
+                    if (r->is_var_ref) {
+                        int rslot = locals_find(&L->method->locals, r->var_name);
+                        if (rslot < 0) {
+                            fail_at(L, r->line, r->col,
+                                    "internal error: unresolved resource variable");
+                            scope_pop(L);
+                            return -1;
+                        }
+                        out->resources[i].slot = rslot;
+                        out->resources[i].init = NULL;
+                    } else {
+                        IrExpr *init = lower_expr(L, r->init);
+                        if (!init) {
+                            scope_pop(L);
+                            return -1;
+                        }
+                        IrType rty = map_type(r->type);
+                        int rslot = locals_add_cls(L, r->var_name, rty,
+                                                   dup_type_cls(r->type),
+                                                   r->line, r->col);
+                        if (rslot < 0) {
+                            scope_pop(L);
+                            return -1;
+                        }
+                        out->resources[i].slot = rslot;
+                        out->resources[i].init = init;
+                    }
+                }
+            }
+            if (lower_block(L, &s->try_block, &out->then_block, 1) != 0) {
+                if (has_res) scope_pop(L);
+                return -1;
+            }
+            if (has_res) {
+                int eslot = locals_add(L, "$resExc", TY_OBJECT, s->line, s->col);
+                if (eslot < 0) {
+                    scope_pop(L);
+                    return -1;
+                }
+                out->resource_exc_slot = eslot;
+            } else {
+                out->resource_exc_slot = -1;
+            }
             out->kind = ST_TRY;
             out->catch_count = s->catch_count;
             out->has_finally = s->has_finally;
@@ -1363,9 +1484,23 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
                 }
                 for (int i = 0; i < s->catch_count; i++) {
                     AstCatch *ac = &s->catches[i];
-                    out->catches[i].type_name = dup_text(ac->type_name);
+                    out->catches[i].type_count = ac->type_count;
+                    out->catches[i].type_names =
+                        calloc((size_t)ac->type_count, sizeof(char *));
+                    if (!out->catches[i].type_names) {
+                        fail_at(L, ac->line, ac->col, "out of memory");
+                        return -1;
+                    }
+                    for (int j = 0; j < ac->type_count; j++) {
+                        out->catches[i].type_names[j] =
+                            dup_text(ac->type_names[j]);
+                        if (!out->catches[i].type_names[j]) {
+                            fail_at(L, ac->line, ac->col, "out of memory");
+                            return -1;
+                        }
+                    }
                     out->catches[i].var_name = dup_text(ac->var_name);
-                    if (!out->catches[i].type_name || !out->catches[i].var_name) {
+                    if (!out->catches[i].var_name) {
                         fail_at(L, ac->line, ac->col, "out of memory");
                         return -1;
                     }
@@ -1393,6 +1528,7 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
                 out->finally_slot = fslot;
                 if (lower_block(L, &s->finally_block, &out->finally_block, 1) != 0) return -1;
             }
+            if (has_res) scope_pop(L);
             return 0;
         }
         case AST_ST_BLOCK: {
@@ -1691,6 +1827,22 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
         fail_at(L, am->line, am->col, "out of memory");
         return -1;
     }
+    if (am->throws_count > 0) {
+        m->throws_names = calloc((size_t)am->throws_count, sizeof(char *));
+        if (!m->throws_names) {
+            fail_at(L, am->line, am->col, "out of memory");
+            return -1;
+        }
+        for (int i = 0; i < am->throws_count; i++) {
+            const char *tn = am->throws_names[i];
+            m->throws_names[m->throws_count] = tn ? dup_text(tn) : NULL;
+            if (tn && !m->throws_names[m->throws_count]) {
+                fail_at(L, am->line, am->col, "out of memory");
+                return -1;
+            }
+            m->throws_count++;
+        }
+    }
     /* 抽象方法与 native 方法都没有方法体：连 locals 都不用建，Code 属性也不会写出 */
     if (am->is_abstract || am->is_native) return 0;
 
@@ -1756,6 +1908,12 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
 
     L->method = m;
     L->mark_count = 0;
+
+    /* 预留给 return 穿过 TWR 时暂存返回值；必须在方法体降糖前分配，
+       否则会与已经出作用域的资源槽/局部槽复用同一 slot。 */
+    int sc = locals_add_cls(L, "$retTmp", TY_LONG, NULL, am->line, am->col);
+    if (sc < 0) return -1;
+    m->scratch_slot = sc;
 
     IrBlock body = {0};
     if (lower_block(L, &am->body, &body, 1) != 0) {

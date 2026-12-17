@@ -107,12 +107,19 @@ static void free_stmt(AstStmt *s) {
     free(s->ctor_owner);
     free(s->ctor_desc);
     free(s->args);
+    free(s->label);
+    s->label = NULL;
     s->name = NULL;
     s->field_owner = NULL;
     s->field_desc = NULL;
     s->ctor_owner = NULL;
     s->ctor_desc = NULL;
     s->args = NULL;
+    if (s->kind == AST_ST_LABEL && s->labeled_stmt) {
+        free_stmt(s->labeled_stmt);
+        free(s->labeled_stmt);
+        s->labeled_stmt = NULL;
+    }
     free_block(&s->then_block);
     free_block(&s->else_block);
     if (s->kind == AST_ST_FOR) {
@@ -138,9 +145,20 @@ static void free_stmt(AstStmt *s) {
     }
     if (s->kind == AST_ST_TRY) {
         free_block(&s->try_block);
+        if (s->resources) {
+            for (int i = 0; i < s->resource_count; i++) {
+                free(s->resources[i].var_name);
+            }
+            free(s->resources);
+            s->resources = NULL;
+            s->resource_count = 0;
+        }
         if (s->catches) {
             for (int i = 0; i < s->catch_count; i++) {
-                free(s->catches[i].type_name);
+                for (int j = 0; j < s->catches[i].type_count; j++) {
+                    free(s->catches[i].type_names[j]);
+                }
+                free(s->catches[i].type_names);
                 free(s->catches[i].var_name);
                 free_block(&s->catches[i].body);
             }
@@ -158,6 +176,8 @@ static void free_method(AstMethod *m) {
     free(m->name);
     for (int i = 0; i < m->param_count; i++) free(m->params[i].name);
     free(m->params);
+    for (int i = 0; i < m->throws_count; i++) free(m->throws_names[i]);
+    free(m->throws_names);
     free_block(&m->body);
 }
 

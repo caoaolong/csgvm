@@ -1,0 +1,13 @@
+open 1
+normal body
+close 1
+normal finally
+open 2
+throw body
+close 2
+throw catch
+throw finally
+open 3
+close 3
+uncaught finally
+main caught

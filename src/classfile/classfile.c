@@ -180,13 +180,15 @@ static void emit_method(Buffer *b, uint16_t access, uint16_t name, uint16_t desc
                         uint16_t code_attr, uint16_t max_stack, uint16_t max_locals,
                         const uint8_t *code, uint16_t code_len,
                         const CgExceptionEntry *exceptions, uint16_t exception_count,
-                        uint16_t smt_attr, const uint8_t *smt, uint32_t smt_len) {
+                        uint16_t smt_attr, const uint8_t *smt, uint32_t smt_len,
+                        uint16_t exceptions_attr, const uint16_t *throws_cp,
+                        uint16_t throws_count) {
     uint32_t nested = (smt && smt_len > 0) ? (6u + smt_len) : 0;
     uint32_t exc_bytes = (uint32_t)exception_count * 8u;
     buf_u2(b, access);
     buf_u2(b, name);
     buf_u2(b, desc);
-    buf_u2(b, 1);
+    buf_u2(b, (uint16_t)(1 + (throws_count > 0 ? 1 : 0)));
     buf_u2(b, code_attr);
     buf_u4(b, 12u + code_len + exc_bytes + nested);
     buf_u2(b, max_stack);
@@ -208,15 +210,28 @@ static void emit_method(Buffer *b, uint16_t access, uint16_t name, uint16_t desc
     } else {
         buf_u2(b, 0);
     }
+    if (throws_count > 0) {
+        buf_u2(b, exceptions_attr);
+        buf_u4(b, 2u + (uint32_t)throws_count * 2u);
+        buf_u2(b, throws_count);
+        for (uint16_t i = 0; i < throws_count; i++) buf_u2(b, throws_cp[i]);
+    }
 }
 
-/* 抽象方法/接口方法：只有方法头，没有 Code 属性（JVMS 4.6） */
+/* 抽象方法/接口方法：没有 Code 属性；可带 Exceptions 属性（JVMS 4.6） */
 static void emit_method_no_code(Buffer *b, uint16_t access, uint16_t name,
-                                uint16_t desc) {
+                                uint16_t desc, uint16_t exceptions_attr,
+                                const uint16_t *throws_cp, uint16_t throws_count) {
     buf_u2(b, access);
     buf_u2(b, name);
     buf_u2(b, desc);
-    buf_u2(b, 0); /* attributes_count */
+    buf_u2(b, (uint16_t)(throws_count > 0 ? 1 : 0));
+    if (throws_count > 0) {
+        buf_u2(b, exceptions_attr);
+        buf_u4(b, 2u + (uint32_t)throws_count * 2u);
+        buf_u2(b, throws_count);
+        for (uint16_t i = 0; i < throws_count; i++) buf_u2(b, throws_cp[i]);
+    }
 }
 
 /* ---- StackMap 用的常量池适配 ---- */
@@ -1158,6 +1173,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     }
     uint16_t code_attr = cp_utf8(cp, &n, "Code");
     uint16_t smt_attr = cp_utf8(cp, &n, "StackMapTable");
+    uint16_t exceptions_attr = cp_utf8(cp, &n, "Exceptions");
     uint16_t init_name = cp_utf8(cp, &n, "<init>");
     uint16_t void_desc = cp_utf8(cp, &n, "()V");
     /* 默认构造器要调直接父类的 <init>，不是一律 Object */
@@ -1177,10 +1193,13 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     uint32_t *smt_lens = calloc((size_t)count + 1, sizeof(*smt_lens));
     CgExceptionEntry **method_exc = calloc((size_t)count + 1, sizeof(*method_exc));
     uint16_t *method_exc_n = calloc((size_t)count + 1, sizeof(*method_exc_n));
+    uint16_t **mthrows_cp = calloc((size_t)count + 1, sizeof(*mthrows_cp));
+    uint16_t *mthrows_n = calloc((size_t)count + 1, sizeof(*mthrows_n));
     if (!mname || !mdesc || !mstack || !mlocals || !codes || !smts || !smt_lens ||
-        !method_exc || !method_exc_n) {
+        !method_exc || !method_exc_n || !mthrows_cp || !mthrows_n) {
         free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
         free(smts); free(smt_lens); free(method_exc); free(method_exc_n);
+        free(mthrows_cp); free(mthrows_n);
         for (int i = 1; i < n; i++) free(cp[i].text);
         return -1;
     }
@@ -1236,6 +1255,18 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
         mname[i] = cp_utf8(cp, &n, m->name);
         mdesc[i] = cp_utf8(cp, &n, desc);
+        if (m->throws_count > 0) {
+            mthrows_cp[i] = calloc((size_t)m->throws_count, sizeof(uint16_t));
+            if (!mthrows_cp[i]) {
+                cg_error_at(m->line, m->col, "out of memory");
+                break;
+            }
+            mthrows_n[i] = (uint16_t)m->throws_count;
+            for (int j = 0; j < m->throws_count; j++) {
+                if (m->throws_names[j])
+                    mthrows_cp[i][j] = cp_class(cp, &n, m->throws_names[j]);
+            }
+        }
 
         /* 抽象方法 / native 方法都没有 Code 属性：不生成字节码，也不建 StackMapTable */
         if (m->is_abstract || m->is_native) {
@@ -1261,7 +1292,12 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
         int stack = cg_stmts_stack(m->stmts, m->stmt_count);
         /* missing return 已由 sema returns 趟拒绝 */
-        if (m->return_type == TY_VOID) buf_u1(&codes[i], 0xb1);
+        if (m->return_type == TY_VOID &&
+            !cg_stmts_always_return(m->stmts, m->stmt_count)) {
+            /* 仅在方法体存在可正常落到末尾的路径时补 return；若所有路径都
+               已 return/throw，不生成不可达字节码，避免额外 StackMap 帧要求。 */
+            buf_u1(&codes[i], 0xb1);
+        }
         if (m->name && strcmp(m->name, "<init>") == 0) {
             int loc = m->locals.max_count > m->locals.count
                           ? m->locals.max_count : m->locals.count;
@@ -1492,7 +1528,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         emit_method(out, access_bits(IR_ACCESS_PUBLIC), init_name, void_desc,
                     code_attr, 1, 1,
                     init_code, (uint16_t)sizeof(init_code), NULL, 0,
-                    smt_attr, NULL, 0);
+                    smt_attr, NULL, 0, exceptions_attr, NULL, 0);
     }
 
     for (int i = 0; i < p->method_count; i++) {
@@ -1514,19 +1550,22 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         if (p->methods[i].is_abstract) {
             /* 抽象方法只写方法头，没有 Code 属性（JVMS 4.6） */
             acc |= ACC_ABSTRACT;
-            emit_method_no_code(out, acc, mname[i], mdesc[i]);
+            emit_method_no_code(out, acc, mname[i], mdesc[i], exceptions_attr,
+                                mthrows_cp[i], mthrows_n[i]);
             continue;
         }
         if (p->methods[i].is_native) {
             /* native 方法同样只有方法头：实现不在 class 文件里（JVMS 4.6、2.6） */
             acc |= ACC_NATIVE;
-            emit_method_no_code(out, acc, mname[i], mdesc[i]);
+            emit_method_no_code(out, acc, mname[i], mdesc[i], exceptions_attr,
+                                mthrows_cp[i], mthrows_n[i]);
             continue;
         }
         emit_method(out, acc, mname[i], mdesc[i], code_attr,
                     mstack[i], mlocals[i], codes[i].data, (uint16_t)codes[i].len,
                     method_exc[i], method_exc_n[i],
-                    smt_attr, smts[i], smt_lens[i]);
+                    smt_attr, smts[i], smt_lens[i], exceptions_attr,
+                    mthrows_cp[i], mthrows_n[i]);
     }
 
     /* 类属性：只在真的用了 invokedynamic 时写 BootstrapMethods */
@@ -1555,9 +1594,11 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         buf_free(&codes[i]);
         free(smts[i]);
         free(method_exc[i]);
+        free(mthrows_cp[i]);
     }
     free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
     free(smts); free(smt_lens); free(method_exc); free(method_exc_n);
+    free(mthrows_cp); free(mthrows_n);
     for (int i = 1; i < n; i++) free(cp[i].text);
     cl_free(type_loader);
     (void)code_attr;
@@ -1610,6 +1651,19 @@ static int parse_methods(const uint8_t *d, size_t len, size_t *pos, ClassFile *c
             if (name && strcmp(name, "Signature") == 0) {
                 if (alen != 2) return -1;
                 m->signature_index = rd_u2(d + p);
+            }
+            if (name && strcmp(name, "Exceptions") == 0) {
+                if (alen < 2) return -1;
+                uint16_t tn = rd_u2(d + p);
+                if ((size_t)tn * 2 > alen - 2) return -1;
+                if (tn > 0) {
+                    m->throws_types = calloc(tn, sizeof(uint16_t));
+                    if (!m->throws_types) return -1;
+                    for (uint16_t ti = 0; ti < tn; ti++) {
+                        m->throws_types[ti] = rd_u2(d + p + 2 + (size_t)ti * 2);
+                    }
+                    m->throws_count = tn;
+                }
             }
             if (name && strcmp(name, "Code") == 0) {
                 if (alen < 12) return -1;
@@ -1894,6 +1948,7 @@ void cf_free(ClassFile *cf) {
         for (uint16_t i = 0; i < cf->methods_count; i++) {
             free(cf->methods[i].code);
             free(cf->methods[i].exceptions);
+            free(cf->methods[i].throws_types);
         }
         free(cf->methods);
     }

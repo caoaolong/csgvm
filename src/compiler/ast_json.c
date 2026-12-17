@@ -111,6 +111,12 @@ static const char *stmt_kind_name(AstStmtKind k) {
         case AST_ST_CTOR_CALL:   return "AST_ST_CTOR_CALL";
         case AST_ST_SWITCH:      return "AST_ST_SWITCH";
         case AST_ST_BREAK:       return "AST_ST_BREAK";
+        case AST_ST_CONTINUE:    return "AST_ST_CONTINUE";
+        case AST_ST_DO:          return "AST_ST_DO";
+        case AST_ST_LABEL:       return "AST_ST_LABEL";
+        case AST_ST_TRY:         return "AST_ST_TRY";
+        case AST_ST_THROW:       return "AST_ST_THROW";
+        case AST_ST_SYNC:        return "AST_ST_SYNC";
         default:                 return "UNKNOWN";
     }
 }
@@ -369,6 +375,50 @@ static cJSON *stmt_to_json(const AstStmt *s) {
             break;
         case AST_ST_BREAK:
             break;
+        case AST_ST_CONTINUE:
+            if (s->label) cJSON_AddStringToObject(o, "label", s->label);
+            break;
+        case AST_ST_DO:
+            add_item(o, "body", block_to_json(&s->then_block));
+            add_expr(o, "cond", s->expr);
+            break;
+        case AST_ST_LABEL:
+            if (s->label) cJSON_AddStringToObject(o, "label", s->label);
+            add_item(o, "stmt", s->labeled_stmt ? stmt_to_json(s->labeled_stmt) : NULL);
+            break;
+        case AST_ST_THROW:
+            add_expr(o, "expr", s->expr);
+            break;
+        case AST_ST_SYNC:
+            add_expr(o, "expr", s->expr);
+            add_item(o, "body", block_to_json(&s->then_block));
+            break;
+        case AST_ST_TRY: {
+            add_item(o, "body", block_to_json(&s->try_block));
+            cJSON *res = cJSON_CreateArray();
+            for (int i = 0; i < s->resource_count; i++) {
+                cJSON *ro = cJSON_CreateObject();
+                cJSON_AddStringToObject(ro, "name", safe(s->resources[i].var_name));
+                add_expr(ro, "init", s->resources[i].init);
+                push_item(res, ro);
+            }
+            cJSON_AddItemToObject(o, "resources", res);
+            cJSON *cs = cJSON_CreateArray();
+            for (int i = 0; i < s->catch_count; i++) {
+                cJSON *co = cJSON_CreateObject();
+                cJSON *ts = cJSON_CreateArray();
+                for (int j = 0; j < s->catches[i].type_count; j++)
+                    push_item(ts, cJSON_CreateString(safe(s->catches[i].type_names[j])));
+                cJSON_AddItemToObject(co, "types", ts);
+                cJSON_AddStringToObject(co, "name", safe(s->catches[i].var_name));
+                cJSON_AddItemToObject(co, "body", block_to_json(&s->catches[i].body));
+                push_item(cs, co);
+            }
+            cJSON_AddItemToObject(o, "catches", cs);
+            if (s->has_finally)
+                cJSON_AddItemToObject(o, "finally", block_to_json(&s->finally_block));
+            break;
+        }
         case AST_ST_SWITCH: {
             add_expr(o, "selector", s->expr);
             cJSON *cases = cJSON_CreateArray();
@@ -426,6 +476,12 @@ static cJSON *method_to_json(const AstMethod *m) {
         push_item(params, p);
     }
     cJSON_AddItemToObject(o, "params", params);
+    if (m->throws_count > 0) {
+        cJSON *ts = cJSON_CreateArray();
+        for (int i = 0; i < m->throws_count; i++)
+            push_item(ts, cJSON_CreateString(safe(m->throws_names[i])));
+        cJSON_AddItemToObject(o, "throws", ts);
+    }
 
     add_item(o, "body", block_to_json(&m->body));
     return o;

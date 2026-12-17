@@ -29,7 +29,7 @@ vm->destroy(vm);
 | 项 | csgc / csgv 行为 | 与 javac / Java 的差别 | 锁定 |
 |----|------------------|------------------------|------|
 | **ConstantValue** | **csgc** 仍不写该属性：`static final` 在 `<clinit>` 里 `putstatic`。**csgv** 在 Prepare 读取并应用 javac 的 `ConstantValue`（`I/J/F/D/String`）。 | javac 常写 `ConstantValue`；使用处或折成立即数或 `getstatic` | `diff_clinit_const`；smoke `cv_static`（javac→csgv）+ csgc 产物仍无该属性 |
-| **finally × return/break** | 带 `finally` 的 try/catch/finally 内禁止 `return`/`break`（复制块实现）。**永久简化**，不做完整 Java「穿过 finally 仍执行」语义。 | Java 允许，finally 仍执行 | `try_finally_return` / `try_finally_break` |
+| **finally × return/break** | 带 `finally` 的 try/catch/finally 内禁止 `return`/`break`/`continue`（复制块实现）。**永久简化**，不做完整 Java「穿过 finally 仍执行」语义。无用户 `finally` 的 try-with-resources 支持 `return`/`break`/`continue` 穿过并自动关闭资源。 | Java 允许，finally 仍执行 | `try_finally_return` / `try_finally_break` |
 | **覆写判定** | 同名 + 参数类型，且返回类型兼容（引用可协变；`void` 仅对 `void`） | 与 JLS 覆写返回类型规则对齐（不做 bridge） | `override_ret_bad` |
 | **assert** | 默认**始终检查**；无 `-ea` / `-da` 门控 | 需 `-ea` 才启用 | 教学简化 |
 | **enum** | 自包含 `final class` + `values`/`$ordinal`/`$name` 最小集；**不**继承 `java/lang/Enum` | 完整 JLS enum 挂 `Enum` 父类 | 半步实现；见 `enum_basic` |
@@ -68,7 +68,7 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 ### 现状
 
-已有：类/继承/接口/虚分派、`long`/`float`/`double`、一至三维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩、**`package` 声明 + JLS 简化版名称解析**、**`java/lang/*` 异常层次进 Bootstrap**、**lambda 与方法引用**（`LambdaMetafactory` + 运行时合成代理类）、**native 机制与 `System`/`PrintStream` 类文件化**（原生注册表代替 JNI）、**`String` 第一阶段对象化**（`char[] value` + `length`/`equals`/`hashCode`/`charAt`）、**标量 `char` 编译链**、**`byte/short/char` 数值宽化、常量窄化赋值、复合赋值与调用实参边界**、**基本类型 varargs**、**三元表达式数值提升、分支降级、包装/原始混合与双包装 lub 转换**、**构造器参数分支的 `uninitialized@NEW` StackMap 帧与 `<init>` 别名初始化**、**嵌套调用三元目标传播与引用汇合统一补型**、**StackMap 公共类/接口合并**、**显式包装装箱/拆箱 cast、兄弟包装不可转换检查与 JLS 组合边界**、**`++/--` 前缀后缀与字段/数组更新**、**整数/`long`/`boolean` 常量变量与 `switch` 常量标签**、**实例方法空接收者 NPE 异常化**。
+已有：类/继承/接口/虚分派、`long`/`float`/`double`、一至三维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩、**`package` 声明 + JLS 简化版名称解析**、**`java/lang/*` 异常层次进 Bootstrap**、**lambda 与方法引用**（`LambdaMetafactory` + 运行时合成代理类）、**native 机制与 `System`/`PrintStream` 类文件化**（原生注册表代替 JNI）、**`String` 第一阶段对象化**（`char[] value` + `length`/`equals`/`hashCode`/`charAt`）、**标量 `char` 编译链**、**`byte/short/char` 数值宽化、常量窄化赋值、复合赋值与调用实参边界**、**基本类型 varargs**、**三元表达式数值提升、分支降级、包装/原始混合与双包装 lub 转换**、**构造器参数分支的 `uninitialized@NEW` StackMap 帧与 `<init>` 别名初始化**、**嵌套调用三元目标传播与引用汇合统一补型**、**StackMap 公共类/接口合并**、**显式包装装箱/拆箱 cast、兄弟包装不可转换检查与 JLS 组合边界**、**`++/--` 前缀后缀与字段/数组更新**、**整数/`long`/`boolean` 常量变量与 `switch` 常量标签**、**实例方法空接收者 NPE 异常化**、**Java 语法完整性：`do-while`、`continue`、带标签 `break`/`continue`/块、单语句体、multi-catch、try-with-resources（含 Java 9 资源变量复用与关闭优先级）与 `throws`/受检异常传播检查（含外部 classfile `Exceptions` 属性）**。
 
 长期可不做满：产品级 GC、JIT、模块系统、完整反射/Unsafe、全量 `java.*`、完整字节码验证器、`jsr`/`ret` 遗产路径。
 
@@ -119,7 +119,7 @@ flowchart TB
 3. **`synchronized`**：语句块 → `monitorenter`/`monitorexit`；方法 → `ACC_SYNCHRONIZED`；csgv 单线程可重入（含异常释放锁）。
 4. **异常收口**：`finally` **永久简化**（禁止 return/break 穿过），已写入本文与 opcodes。
 
-**后置（本轮明确不做）：** 内部类、匿名类、包装类缓存与完整 `Number` 数值 API、multi-catch、try-with-resources、generics、annotation、module、record、sealed、pattern switch。
+**后置（本轮明确不做）：** 内部类、匿名类、包装类缓存与完整 `Number` 数值 API、generics、annotation、module、record、sealed、pattern switch。（multi-catch、try-with-resources 与 `throws`/受检异常基础已完成。）
 
 #### L2 — csgv 对标 JVM（运行时）
 
@@ -222,6 +222,8 @@ flowchart TB
 | **S5d-stackmap-reference-lub** | StackMap 合并器不再把两个不同 `OBJECT` 验证类型直接降为 `TOP`；类文件写出层通过同源 IR 类型表和 classpath `ClassLoader` 解析父类/直接接口，普通类沿父链找首个公共类，仅共享 `Object` 时继续选择共同接口，外部 JDK 类（如 `Integer/Long -> Number`）与同文件实现类均可生成准确汇合帧。新增 `ControlFlowMerge` smoke 并由 `java -Xverify:all` 与 csgv 双轨覆盖 | **常用类父链/单公共接口汇合已完成**；完整交叉类型与 `uninitializedThis` 全量约束仍待后续 |
 | **S5e-max-iface-array-exception** | 多接口公共类型按极大特化选择：过滤被更具体公共接口严格继承的候选，唯一极大接口进入验证帧（`P2 extends P1` 选 `P2`），多个不可比较极大接口退回 `Object`；sema 与 StackMap 同步支持数组类型 lub：数组按引用类型参与 `Object/Cloneable/Serializable` 子类型判断，`S[]/T[]` 按组件递归构造 covariant 数组类型（接口与公共父类元素精确合并），原始数组不同或维度无法对齐时回退 `Object`；异常边合并时把 handler 帧中未初始化局部槽失效为 `TOP`，并让 try/catch/finally 多路径局部接口/数组槽按新规则汇合。新增 `StackMapMerge` smoke 双轨覆盖 | **常用多接口极大特化、数组组件 lub 与异常边引用槽合并已完成**；完整多接口交叉类型（多边界表示）、数组与 `Cloneable/Serializable` 接口目标细化和 `uninitializedThis` 全量规则仍待后续 |
 | **S5f-array-ifaces-uninit-this** | 数组类型在 sema 赋值模型中直接实现 `java/io/Serializable` 与 `java/lang/Cloneable`，覆盖局部/字段/数组写入、返回、方法/构造器实参与 poly 三元目标类型推断；不同数组分支按目标接口补 `checkcast`，字段与数组写入也通过 `type_of_expected` 下传目标类型；新增内置 `rt/java/lang/Cloneable.java`，csgv 数组 `instanceof/checkcast` 同步识别两接口。StackMap 构造器入口将 `local0` 建模为 `uninitializedThis`，经 `aload/astore/dup/分支合并` 跟踪别名；`invokespecial <init>` 校验 `new` 对象类或本类/直接父类目标，初始化后统一替换局部与栈中的别名；未初始化接收者禁止普通调用与对象操作，异常边未初始化槽继续失效为 `TOP`。新增 `CtorUninit`、`ArrayInterfaces` smoke 双轨覆盖 | **数组接口赋值与构造器 uninitializedThis 常用全链路已完成**；完整多接口交叉类型表示与混合初始化路径上更细的 `flagThisUninit` 验证规则仍待后续 |
+| **Syntax-flow** | `do-while`、`continue`、带标签 `break`/`continue` 与标签块、`if/while/for/else` 单语句体；lower 保留 `ST_FOR` 独立 init/cond/update 块保证 `continue` 跳更新表达式；codegen 统一 `CgFrame` 解析多标签 break/continue patche，并扩展不可达/终止分析 | **循环与标签控制流完整常用路径已完成** | smoke `SyntaxFlow`；`for_scope`、`foreach_array`、`loop_backedge`、`loop_true_return`、`switch_break_out` |
+| **MultiCatch-TWR-Throws** | multi-catch 多异常表项共享 handler、备选公共上界与互为子类编译期拒绝；try-with-resources 支持声明资源、Java 9 资源变量复用、资源预置 null/逆序关闭/先于用户 catch·finally 关闭、`return`/`break`/`continue` 穿过内联关闭、finally 异常边帧；`throws` 解析与 classfile `Exceptions` 属性读写、受检异常传播检查（方法 throws、catch、外部 classfile 与 TWR 隐式 close），新增 `AutoCloseable`/`IOException`/`Error` 引导类 | **核心语法与常用受检异常检查已完成**；关闭异常抑制（`addSuppressed`）、资源变量 effectively final 精确诊断待后续 | smoke `MultiCatch`、`TryWithResources`、`TryWithResourcesFinally`、`TryWithResourcesVarRef`、`ThrowsChecked`；`multi_catch_related`、`throws_unreported`、`throws_not_throwable`、`twr_not_autocloseable`、`twr_unreported_close`、`twr_resource_reassign` |
 | **M5** | 选修：generics 擦除 / record / GC 或验证器 | 待定 |
 
 **硬原则**

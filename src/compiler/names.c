@@ -481,9 +481,17 @@ static void walk_stmt(Names *n, AstStmt *s) {
     if (s->for_update) walk_stmt(n, s->for_update);
     walk_block(n, &s->for_body);
     for (int i = 0; i < s->case_count; i++) walk_block(n, &s->cases[i].body);
+    for (int i = 0; i < s->resource_count; i++) {
+        if (!s->resources[i].is_var_ref) walk_type(n, &s->resources[i].type);
+        walk_expr(n, s->resources[i].init);
+    }
     walk_block(n, &s->try_block);
     for (int i = 0; i < s->catch_count; i++) {
-        if (s->catches[i].type_name) resolve_slot(n, &s->catches[i].type_name);
+        for (int j = 0; j < s->catches[i].type_count; j++) {
+            if (s->catches[i].type_names[j]) {
+                resolve_slot(n, &s->catches[i].type_names[j]);
+            }
+        }
         walk_block(n, &s->catches[i].body);
     }
     if (s->has_finally) walk_block(n, &s->finally_block);
@@ -507,6 +515,7 @@ static void walk_class(Names *n, AstClass *cl) {
     for (int i = 0; i < cl->method_count; i++) {
         AstMethod *m = &cl->methods[i];
         walk_type(n, &m->return_type);
+        for (int k = 0; k < m->throws_count; k++) resolve_slot(n, &m->throws_names[k]);
         for (int k = 0; k < m->param_count; k++) walk_type(n, &m->params[k].type);
         walk_block(n, &m->body);
     }
