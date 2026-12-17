@@ -2513,18 +2513,54 @@ static IrAnnoValue *lower_anno_value(const AstAnnoValue *v) {
     return out;
 }
 
-static int lower_anno_list(AstAnno **list, int count, IrAnno ***out_list,
-                           int *out_count) {
+static int lower_anno_list_ex(AstAnno **list, int count, IrAnno ***out_list,
+                              int *out_count, int type_context) {
     *out_list = NULL;
     *out_count = 0;
     if (!list || count <= 0) return 0;
     IrAnno **arr = calloc((size_t)count, sizeof(*arr));
     if (!arr) return -1;
     for (int i = 0; i < count; i++) {
-        IrAnno *ia = lower_one_anno(list[i]);
+        AstAnno *a = list[i];
+        if (!a) continue;
+        if (type_context ? !a->type_use : !a->decl_use) continue;
+        IrAnno *ia = lower_one_anno(a);
         if (ia) arr[(*out_count)++] = ia;
     }
     *out_list = arr;
+    return 0;
+}
+
+static int lower_anno_list(AstAnno **list, int count, IrAnno ***out_list,
+                           int *out_count) {
+    return lower_anno_list_ex(list, count, out_list, out_count, 0);
+}
+
+static int lower_type_anno_list(AstAnno **list, int count, int target_type,
+                                int target_index, IrTypeAnno **out_list,
+                                int *out_count) {
+    *out_list = NULL;
+    *out_count = 0;
+    if (!list || count <= 0) return 0;
+    int n = 0;
+    for (int i = 0; i < count; i++)
+        if (list[i] && list[i]->visibility >= 0 && list[i]->type_use) n++;
+    if (n == 0) return 0;
+    IrTypeAnno *arr = calloc((size_t)n, sizeof(*arr));
+    if (!arr) return -1;
+    int at = 0;
+    for (int i = 0; i < count; i++) {
+        AstAnno *a = list[i];
+        if (!a || a->visibility < 0 || !a->type_use) continue;
+        IrAnno *ia = lower_one_anno(a);
+        if (!ia) continue;
+        arr[at].target_type = target_type;
+        arr[at].target_index = target_index;
+        arr[at].anno = ia;
+        at++;
+    }
+    *out_list = arr;
+    *out_count = at;
     return 0;
 }
 
@@ -2623,6 +2659,10 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
             lower_anno_list(ast->fields[i].anno_list,
                             ast->fields[i].anno_count,
                             &out->fields[i].annos, &out->fields[i].anno_count);
+            lower_type_anno_list(ast->fields[i].anno_list,
+                                 ast->fields[i].anno_count, 0x13, -1,
+                                 &out->fields[i].type_annos,
+                                 &out->fields[i].type_anno_count);
             if (!out->fields[i].name) {
                 out->field_count = i;
                 free(L.marks);
@@ -2710,6 +2750,9 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
         lower_anno_list(ast->methods[i].anno_list,
                         ast->methods[i].anno_count,
                         &slot->annos, &slot->anno_count);
+        lower_type_anno_list(ast->methods[i].anno_list,
+                             ast->methods[i].anno_count, 0x14, -1,
+                             &slot->type_annos, &slot->type_anno_count);
         if (ast->methods[i].default_value)
             slot->default_value = lower_anno_value(ast->methods[i].default_value);
         for (int k = 0; k < slot->param_count &&
@@ -2718,6 +2761,24 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
                             ast->methods[i].params[k].anno_count,
                             &slot->params[k].annos,
                             &slot->params[k].anno_count);
+            IrTypeAnno *pa = NULL;
+            int pn = 0;
+            lower_type_anno_list(ast->methods[i].params[k].anno_list,
+                                 ast->methods[i].params[k].anno_count,
+                                 0x16, k, &pa, &pn);
+            if (pn > 0) {
+                IrTypeAnno *grown = realloc(slot->type_annos,
+                    (size_t)(slot->type_anno_count + pn) * sizeof(*grown));
+                if (grown) {
+                    slot->type_annos = grown;
+                    memcpy(slot->type_annos + slot->type_anno_count, pa,
+                           (size_t)pn * sizeof(*pa));
+                    slot->type_anno_count += pn;
+                    free(pa);
+                } else {
+                    free(pa);
+                }
+            }
         }
     }
 

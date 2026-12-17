@@ -1412,6 +1412,42 @@ static void anno_add_param_attrs(AnnAttrPack *pk, const IrMethod *m,
     }
 }
 
+static void typeanno_add_attrs(AnnAttrPack *pk, const IrTypeAnno *list,
+                               int count, CpItem *cp, int *n) {
+    if (!list || count <= 0) return;
+    for (int vis = 1; vis >= 0; vis--) {
+        int m = 0;
+        for (int i = 0; i < count; i++)
+            if (list[i].anno && list[i].anno->visibility == vis) m++;
+        if (m == 0) continue;
+        Buffer body;
+        buf_init(&body);
+        buf_u2(&body, (uint16_t)m);
+        for (int i = 0; i < count; i++) {
+            const IrTypeAnno *ta = &list[i];
+            if (!ta->anno || ta->anno->visibility != vis) continue;
+            buf_u1(&body, (uint8_t)ta->target_type);
+            switch (ta->target_type) {
+                case 0x16: /* formal_parameter_target */
+                    buf_u1(&body, (uint8_t)(ta->target_index & 0xff));
+                    break;
+                case 0x13: /* field_target */
+                case 0x14: /* method_return_target */
+                    break;
+                default:
+                    break;
+            }
+            buf_u1(&body, 0); /* type_path_length = 0 */
+            anno_emit_body(&body, ta->anno, cp, n);
+        }
+        annpack_add_attr(pk, cp, n,
+                         vis ? "RuntimeVisibleTypeAnnotations"
+                             : "RuntimeInvisibleTypeAnnotations",
+                         &body);
+        buf_free(&body);
+    }
+}
+
 int cf_write_program(const IrProgram *p, Buffer *out) {
     CpItem cp[CP_MAX];
     int n = 1;
@@ -1781,6 +1817,9 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                 annpack_init(&field_packs[i]);
                 anno_add_attrs(&field_packs[i], p->fields[i].annos,
                                p->fields[i].anno_count, cp, &n);
+                typeanno_add_attrs(&field_packs[i],
+                                   p->fields[i].type_annos,
+                                   p->fields[i].type_anno_count, cp, &n);
                 add_signature_attr(&field_packs[i], p->fields[i].signature,
                                    cp, &n);
             }
@@ -1796,6 +1835,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                 anno_add_attrs(&method_packs[i], m->annos, m->anno_count,
                                cp, &n);
                 anno_add_param_attrs(&method_packs[i], m, cp, &n);
+                typeanno_add_attrs(&method_packs[i], m->type_annos,
+                                   m->type_anno_count, cp, &n);
                 add_signature_attr(&method_packs[i], m->signature, cp, &n);
                 if (m->default_value) {
                     Buffer body;

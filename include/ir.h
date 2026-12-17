@@ -429,6 +429,12 @@ typedef struct IrAnno {
     int visibility;  /* 1=RuntimeVisible, 0=RuntimeInvisible, -1=不输出 */
 } IrAnno;
 
+typedef struct IrTypeAnno {
+    int target_type;   /* JVM type_annotation target_type */
+    int target_index;  /* formal parameter index / throws index */
+    IrAnno *anno;
+} IrTypeAnno;
+
 typedef struct {
     char *name;
     IrType type;
@@ -466,6 +472,8 @@ typedef struct {
     int pattern_slot_cap;
     IrAnno **annos;
     int anno_count;
+    IrTypeAnno *type_annos;
+    int type_anno_count;
     IrAnnoValue *default_value; /* @interface 元素默认值（可空） */
 } IrMethod;
 
@@ -480,6 +488,8 @@ typedef struct {
     char *signature;  /* P2.4：字段 Signature 属性文本（可空） */
     IrAnno **annos;
     int anno_count;
+    IrTypeAnno *type_annos;
+    int type_anno_count;
 } IrField;
 
 typedef struct {

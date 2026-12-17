@@ -12977,6 +12977,142 @@ static int sema_anno_elem_expected(Sema *S, AstAnno *a, const char *ename) {
     return -1;
 }
 
+static int sema_eval_anno_value_ex(Sema *S, AstAnnoValue *v, int expected);
+
+static void sema_anno_apply_targets(Sema *S, AstAnno *a) {
+    a->type_use = 0;
+    a->decl_use = 1;
+    AstClass *tc = (AstClass *)ast_find_class(S->program, a->type_name);
+    if (!tc) return;
+    AstAnno *target = NULL;
+    for (int i = 0; i < tc->anno_count; i++) {
+        AstAnno *meta = tc->anno_list[i];
+        if (meta && !strcmp(sema_anno_last_seg(meta->type_name), "Target")) {
+            target = meta;
+            break;
+        }
+    }
+    if (!target) return;
+    int saw = 0, decl = 0, type_use = 0;
+    for (int k = 0; k < target->elem_count; k++) {
+        AstAnnoValue *v = target->elems[k].value;
+        if (!v) continue;
+        AstAnnoValue *items[32];
+        int n = 0;
+        if (v->kind == 13 && v->item_count > 0) {
+            for (int j = 0; j < v->item_count && n < 32; j++)
+                if (v->items[j]) items[n++] = v->items[j];
+        } else {
+            items[n++] = v;
+        }
+        for (int j = 0; j < n; j++) {
+            const char *nm = items[j]->name;
+            if (!nm && items[j]->expr)
+                sema_anno_expr_enum_name(items[j]->expr, (char **)&nm);
+            if (!nm) continue;
+            saw = 1;
+            if (!strcmp(nm, "TYPE_USE")) type_use = 1;
+            else if (!strcmp(nm, "TYPE_PARAMETER")) {
+                /* 类型形参注解没有可挂载的字段/方法属性；不混入声明注解。 */
+            } else {
+                decl = 1;
+            }
+        }
+    }
+    if (saw) {
+        a->decl_use = decl;
+        a->type_use = type_use;
+    }
+}
+
+static const char *sema_repeatable_container(Sema *S, const AstAnno *a) {
+    AstClass *tc = (AstClass *)ast_find_class(S->program, a->type_name);
+    if (!tc) return NULL;
+    for (int i = 0; i < tc->anno_count; i++) {
+        AstAnno *meta = tc->anno_list[i];
+        if (!meta || strcmp(sema_anno_last_seg(meta->type_name), "Repeatable"))
+            continue;
+        for (int k = 0; k < meta->elem_count; k++) {
+            AstAnnoValue *v = meta->elems[k].value;
+            if (v && v->kind == 10 && v->str) return v->str;
+        }
+    }
+    return NULL;
+}
+
+static int sema_expand_repeatable(Sema *S, AstAnno ***list, int *count) {
+    if (!list || !*list || !count || *count < 2) return 0;
+    int used[64] = {0};
+    for (int i = 0; i < *count && i < 64; i++) {
+        AstAnno *first = (*list)[i];
+        if (!first || used[i] || first->visibility < 0) continue;
+        int idx[64], n = 1;
+        idx[0] = i;
+        for (int j = i + 1; j < *count && n < 64; j++) {
+            AstAnno *other = (*list)[j];
+            if (other && other->visibility >= 0 && other->type_name &&
+                first->type_name &&
+                !strcmp(other->type_name, first->type_name)) {
+                idx[n++] = j;
+            }
+        }
+        if (n < 2) continue;
+        for (int k = 0; k < n; k++) used[idx[k]] = 1;
+
+        const char *container = sema_repeatable_container(S, first);
+        if (!container) {
+            /* 外部注解的 @Repeatable 元数据暂不解析；保持既有宽松行为。 */
+            if (!ast_find_class(S->program, first->type_name)) continue;
+            fail_at(S, first->line, first->col,
+                    "repeated annotation is not marked @Repeatable");
+            return -1;
+        }
+
+        AstAnnoValue **vals = calloc((size_t)n, sizeof(*vals));
+        AstAnnoElem *elem = calloc(1, sizeof(*elem));
+        AstAnno *ca = calloc(1, sizeof(*ca));
+        if (!vals || !elem || !ca) {
+            free(vals); free(elem); free(ca);
+            fail_at(S, first->line, first->col, "out of memory");
+            return -1;
+        }
+        for (int k = 0; k < n; k++) {
+            AstAnnoValue *av = calloc(1, sizeof(*av));
+            if (!av) { fail_at(S, first->line, first->col, "out of memory"); return -1; }
+            av->kind = 12;
+            av->anno = (*list)[idx[k]];
+            vals[k] = av;
+            (*list)[idx[k]]->decl_use = 0;
+            (*list)[idx[k]]->type_use = 0;
+        }
+        elem->name = dup_text("value");
+        elem->value = calloc(1, sizeof(AstAnnoValue));
+        if (!elem->name || !elem->value) {
+            fail_at(S, first->line, first->col, "out of memory");
+            return -1;
+        }
+        elem->value->kind = 13;
+        elem->value->items = vals;
+        elem->value->item_count = n;
+        ca->type_name = dup_text(container);
+        ca->elems = elem;
+        ca->elem_count = 1;
+        ca->line = first->line;
+        ca->col = first->col;
+        ca->visibility = sema_anno_visibility(S, ca);
+        sema_anno_apply_targets(S, ca);
+
+        AstAnno **grown = realloc(*list, (size_t)(*count + 1) * sizeof(*grown));
+        if (!grown) {
+            fail_at(S, first->line, first->col, "out of memory");
+            return -1;
+        }
+        *list = grown;
+        (*list)[(*count)++] = ca;
+    }
+    return 0;
+}
+
 static int sema_eval_anno_list(Sema *S, AstAnno **list, int count) {
     for (int i = 0; i < count; i++) {
         AstAnno *a = list ? list[i] : NULL;
@@ -12991,6 +13127,7 @@ static int sema_eval_anno_list(Sema *S, AstAnno **list, int count) {
             }
         }
         if (!ok) a->visibility = -1;
+        sema_anno_apply_targets(S, a);
     }
     return 0;
 }
@@ -13767,18 +13904,33 @@ static int setup_record_class(Sema *S, AstClass *cl) {
 static int normalize_class_annos(Sema *S, AstClass *cl) {
     if (!cl) return 0;
     sema_eval_anno_list(S, cl->anno_list, cl->anno_count);
-    for (int i = 0; i < cl->field_count; i++)
+    if (sema_expand_repeatable(S, &cl->anno_list, &cl->anno_count)) return -1;
+    for (int i = 0; i < cl->field_count; i++) {
         sema_eval_anno_list(S, cl->fields[i].anno_list,
                             cl->fields[i].anno_count);
-    for (int i = 0; i < cl->record_param_count; i++)
+        if (sema_expand_repeatable(S, &cl->fields[i].anno_list,
+                                   &cl->fields[i].anno_count))
+            return -1;
+    }
+    for (int i = 0; i < cl->record_param_count; i++) {
         sema_eval_anno_list(S, cl->record_params[i].anno_list,
                             cl->record_params[i].anno_count);
+        if (sema_expand_repeatable(S, &cl->record_params[i].anno_list,
+                                   &cl->record_params[i].anno_count))
+            return -1;
+    }
     for (int i = 0; i < cl->method_count; i++) {
         AstMethod *m = &cl->methods[i];
         sema_eval_anno_list(S, m->anno_list, m->anno_count);
-        for (int k = 0; k < m->param_count; k++)
+        if (sema_expand_repeatable(S, &m->anno_list, &m->anno_count))
+            return -1;
+        for (int k = 0; k < m->param_count; k++) {
             sema_eval_anno_list(S, m->params[k].anno_list,
                                 m->params[k].anno_count);
+            if (sema_expand_repeatable(S, &m->params[k].anno_list,
+                                       &m->params[k].anno_count))
+                return -1;
+        }
         if (m->default_value)
             sema_eval_anno_value_ex(S, m->default_value,
                                     (int)m->return_type.kind);
@@ -14482,7 +14634,7 @@ int sema_analyze(AstProgram *program, const char *classpath) {
         if (pass_typecheck(&S, &program->classes[i]) != 0) goto done;
         if (pass_returns(&S, &program->classes[i]) != 0) goto done;
         S.cls = &program->classes[i];
-        normalize_class_annos(&S, &program->classes[i]);
+        if (normalize_class_annos(&S, &program->classes[i]) != 0) goto done;
     }
     setup_bridge_methods(&S, program);
     rc = S.failed ? -1 : 0;

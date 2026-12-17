@@ -534,7 +534,9 @@ struct AstAnno {
     int elem_count;
     int line;
     int col;
-    int visibility; /* sema 计算：1=RuntimeVisible, 0=RuntimeInvisible, -1=省略 */
+    int visibility; /* sema: 1 visible, 0 invisible, -1 omit */
+    int type_use;
+    int decl_use;
 };
 struct AstParam {
     char *name;
