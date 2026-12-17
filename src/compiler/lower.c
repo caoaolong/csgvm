@@ -2316,6 +2316,90 @@ static int lower_type_decls(const AstProgram *prog, IrProgram *out) {
     return 0;
 }
 
+static IrAnnoValue *lower_anno_value(const AstAnnoValue *v);
+
+static IrAnno *lower_one_anno(const AstAnno *a) {
+    if (!a || a->visibility < 0) return NULL;
+    IrAnno *out = calloc(1, sizeof(*out));
+    if (!out) return NULL;
+    size_t n = strlen(a->type_name ? a->type_name : "java/lang/Object");
+    char *desc = malloc(n + 3);
+    if (!desc) { free(out); return NULL; }
+    snprintf(desc, n + 3, "L%s;", a->type_name ? a->type_name : "java/lang/Object");
+    out->type_desc = desc;
+    out->visibility = a->visibility;
+    if (a->elem_count > 0) {
+        out->elems = calloc((size_t)a->elem_count, sizeof(*out->elems));
+        if (!out->elems) { free(desc); free(out); return NULL; }
+        for (int i = 0; i < a->elem_count; i++) {
+            IrAnnoValue *nv = lower_anno_value(a->elems[i].value);
+            if (!nv) continue;
+            out->elems[out->elem_count].name = dup_text(a->elems[i].name);
+            out->elems[out->elem_count].value = nv;
+            out->elem_count++;
+        }
+    }
+    return out;
+}
+
+static IrAnnoValue *lower_anno_value(const AstAnnoValue *v) {
+    if (!v) return NULL;
+    IrAnnoValue *out = calloc(1, sizeof(*out));
+    if (!out) return NULL;
+    switch (v->kind) {
+        case 1: out->tag = 'I'; out->i = (int32_t)v->i; break;
+        case 2: out->tag = 'J'; out->l = (int64_t)v->i; break;
+        case 3: out->tag = 'Z'; out->i = v->i ? 1 : 0; break;
+        case 4: out->tag = 'C'; out->i = (int32_t)(v->i & 0xffff); break;
+        case 5: out->tag = 'B'; out->i = (int32_t)(int8_t)v->i; break;
+        case 6: out->tag = 'S'; out->i = (int32_t)(int16_t)v->i; break;
+        case 7: out->tag = 'F'; out->f = (float)v->d; break;
+        case 8: out->tag = 'D'; out->d = v->d; break;
+        case 9: out->tag = 's'; out->str = dup_text(v->str ? v->str : ""); break;
+        case 10: out->tag = 'c'; out->str = dup_text(v->str ? v->str : "java/lang/Object"); break;
+        case 11:
+            out->tag = 'e';
+            out->str = dup_text(v->str ? v->str : "Ljava/lang/Object;");
+            out->name = dup_text(v->name ? v->name : "");
+            break;
+        case 12:
+            out->tag = '@';
+            out->anno = lower_one_anno(v->anno);
+            if (!out->anno) { free(out); return NULL; }
+            break;
+        case 13:
+            out->tag = '[';
+            if (v->item_count > 0) {
+                out->items = calloc((size_t)v->item_count, sizeof(*out->items));
+                if (!out->items) { free(out); return NULL; }
+                for (int i = 0; i < v->item_count; i++) {
+                    IrAnnoValue *it = lower_anno_value(v->items[i]);
+                    if (it) out->items[out->item_count++] = it;
+                }
+            }
+            break;
+        default:
+            free(out);
+            return NULL;
+    }
+    return out;
+}
+
+static int lower_anno_list(AstAnno **list, int count, IrAnno ***out_list,
+                           int *out_count) {
+    *out_list = NULL;
+    *out_count = 0;
+    if (!list || count <= 0) return 0;
+    IrAnno **arr = calloc((size_t)count, sizeof(*arr));
+    if (!arr) return -1;
+    for (int i = 0; i < count; i++) {
+        IrAnno *ia = lower_one_anno(list[i]);
+        if (ia) arr[(*out_count)++] = ia;
+    }
+    *out_list = arr;
+    return 0;
+}
+
 int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
     memset(out, 0, sizeof(*out));
     if (!ast) return -1;
@@ -2334,6 +2418,9 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
     /* 接口天然是抽象的（JVMS 4.1：ACC_INTERFACE 必须同时带 ACC_ABSTRACT） */
     out->is_abstract = ast->is_interface || ast->is_abstract;
     out->is_enum = ast->is_enum;
+    out->is_annotation = ast->is_annotation;
+    lower_anno_list(ast->anno_list, ast->anno_count, &out->annos,
+                    &out->anno_count);
     if (ast->outer_name && ast->enclosing_method) {
         out->enclosing_class = dup_text(ast->outer_name);
         out->enclosing_method = dup_text(ast->enclosing_method);
@@ -2375,6 +2462,9 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
             out->fields[i].is_final = ast->fields[i].is_final;
             out->fields[i].is_enum_constant = ast->fields[i].is_enum_constant;
             out->fields[i].access = ast->fields[i].access;
+            lower_anno_list(ast->fields[i].anno_list,
+                            ast->fields[i].anno_count,
+                            &out->fields[i].annos, &out->fields[i].anno_count);
             if (!out->fields[i].name) {
                 out->field_count = i;
                 free(L.marks);
@@ -2456,6 +2546,18 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
         if (lower_method(&L, ast, &ast->methods[i], slot) != 0) {
             free(L.marks);
             return -1;
+        }
+        lower_anno_list(ast->methods[i].anno_list,
+                        ast->methods[i].anno_count,
+                        &slot->annos, &slot->anno_count);
+        if (ast->methods[i].default_value)
+            slot->default_value = lower_anno_value(ast->methods[i].default_value);
+        for (int k = 0; k < slot->param_count &&
+                        k < ast->methods[i].param_count; k++) {
+            lower_anno_list(ast->methods[i].params[k].anno_list,
+                            ast->methods[i].params[k].anno_count,
+                            &slot->params[k].annos,
+                            &slot->params[k].anno_count);
         }
     }
 

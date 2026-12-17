@@ -190,11 +190,13 @@ static void emit_method(Buffer *b, uint16_t access, uint16_t name, uint16_t desc
                         uint16_t smt_attr, const uint8_t *smt, uint32_t smt_len,
                         uint16_t exceptions_attr, const uint16_t *throws_cp,
                         uint16_t throws_count, uint16_t mp_attr,
-                        const uint8_t *mp_data, uint32_t mp_len) {
+                        const uint8_t *mp_data, uint32_t mp_len,
+                        const uint8_t *extra_attrs, uint32_t extra_len,
+                        int extra_count) {
     uint32_t nested = (smt && smt_len > 0) ? (6u + smt_len) : 0;
     uint32_t exc_bytes = (uint32_t)exception_count * 8u;
     uint16_t attr_count = (uint16_t)(1 + (throws_count > 0 ? 1 : 0) +
-                                     (mp_len > 0 ? 1 : 0));
+                                     (mp_len > 0 ? 1 : 0) + extra_count);
     buf_u2(b, access);
     buf_u2(b, name);
     buf_u2(b, desc);
@@ -231,18 +233,22 @@ static void emit_method(Buffer *b, uint16_t access, uint16_t name, uint16_t desc
         buf_u4(b, mp_len);
         buf_bytes(b, mp_data, mp_len);
     }
+    if (extra_len > 0 && extra_attrs) buf_bytes(b, extra_attrs, extra_len);
 }
 
-/* 抽象方法/接口方法：没有 Code 属性；可带 Exceptions / MethodParameters 属性 */
+/* 抽象方法/接口方法：没有 Code 属性；可带 Exceptions / MethodParameters / 注解属性 */
 static void emit_method_no_code(Buffer *b, uint16_t access, uint16_t name,
                                 uint16_t desc, uint16_t exceptions_attr,
                                 const uint16_t *throws_cp, uint16_t throws_count,
                                 uint16_t mp_attr, const uint8_t *mp_data,
-                                uint32_t mp_len) {
+                                uint32_t mp_len,
+                                const uint8_t *extra_attrs, uint32_t extra_len,
+                                int extra_count) {
     buf_u2(b, access);
     buf_u2(b, name);
     buf_u2(b, desc);
-    buf_u2(b, (uint16_t)((throws_count > 0 ? 1 : 0) + (mp_len > 0 ? 1 : 0)));
+    buf_u2(b, (uint16_t)((throws_count > 0 ? 1 : 0) + (mp_len > 0 ? 1 : 0) +
+                         extra_count));
     if (throws_count > 0) {
         buf_u2(b, exceptions_attr);
         buf_u4(b, 2u + (uint32_t)throws_count * 2u);
@@ -254,6 +260,7 @@ static void emit_method_no_code(Buffer *b, uint16_t access, uint16_t name,
         buf_u4(b, mp_len);
         buf_bytes(b, mp_data, mp_len);
     }
+    if (extra_len > 0 && extra_attrs) buf_bytes(b, extra_attrs, extra_len);
 }
 
 /* ---- StackMap 用的常量池适配 ---- */
@@ -1238,6 +1245,163 @@ static int ir_has_method(const IrProgram *p, const char *name) {
     return 0;
 }
 
+/* ---------- 注解属性编码（RuntimeVisible/Invisible[Parameter]Annotations、AnnotationDefault） ---------- */
+typedef struct {
+    Buffer data;
+    int count;
+} AnnAttrPack;
+
+static void annpack_init(AnnAttrPack *pk) {
+    memset(pk, 0, sizeof(*pk));
+    buf_init(&pk->data);
+}
+
+static void annpack_free(AnnAttrPack *pk) {
+    if (pk && pk->data.data) buf_free(&pk->data);
+}
+
+static uint16_t cp_anno_int(CpItem *cp, int *n, int32_t v) {
+    return cp_add(cp, n, 3, (uint16_t)((uint32_t)v >> 16),
+                  (uint16_t)((uint32_t)v & 0xffffu), NULL);
+}
+
+static void anno_emit_body(Buffer *b, const IrAnno *a, CpItem *cp, int *n);
+
+static void anno_emit_value(Buffer *b, const IrAnnoValue *v, CpItem *cp, int *n) {
+    if (!v) return;
+    char tag = v->tag ? v->tag : 'I';
+    buf_u1(b, (uint8_t)tag);
+    switch (tag) {
+        case 'B': case 'C': case 'I': case 'S': case 'Z':
+            buf_u2(b, cp_anno_int(cp, n, v->i));
+            break;
+        case 'J':
+            buf_u2(b, cp_long(cp, n, v->l));
+            break;
+        case 'F':
+            buf_u2(b, cp_float(cp, n, v->f));
+            break;
+        case 'D':
+            buf_u2(b, cp_double(cp, n, v->d));
+            break;
+        case 's':
+            buf_u2(b, cp_utf8(cp, n, v->str ? v->str : ""));
+            break;
+        case 'e':
+            buf_u2(b, cp_utf8(cp, n, v->str ? v->str : "Ljava/lang/Object;"));
+            buf_u2(b, cp_utf8(cp, n, v->name ? v->name : ""));
+            break;
+        case 'c': {
+            const char *s = v->str ? v->str : "java/lang/Object";
+            char desc[520];
+            if (s[0] == '[' || (s[0] == 'L' && strchr(s, ';'))) {
+                snprintf(desc, sizeof(desc), "%s", s);
+            } else {
+                snprintf(desc, sizeof(desc), "L%s;", s);
+            }
+            buf_u2(b, cp_utf8(cp, n, desc));
+            break;
+        }
+        case '@':
+            anno_emit_body(b, v->anno, cp, n);
+            break;
+        case '[':
+            buf_u2(b, (uint16_t)v->item_count);
+            for (int i = 0; i < v->item_count; i++)
+                anno_emit_value(b, v->items[i], cp, n);
+            break;
+        default:
+            break;
+    }
+}
+
+static void anno_emit_body(Buffer *b, const IrAnno *a, CpItem *cp, int *n) {
+    if (!a) {
+        buf_u2(b, cp_utf8(cp, n, "Ljava/lang/Object;"));
+        buf_u2(b, 0);
+        return;
+    }
+    buf_u2(b, cp_utf8(cp, n, a->type_desc ? a->type_desc : "Ljava/lang/Object;"));
+    int pairs = 0;
+    for (int i = 0; i < a->elem_count; i++) {
+        if (a->elems[i].name && a->elems[i].value) pairs++;
+    }
+    buf_u2(b, (uint16_t)pairs);
+    for (int i = 0; i < a->elem_count; i++) {
+        if (!a->elems[i].name || !a->elems[i].value) continue;
+        buf_u2(b, cp_utf8(cp, n, a->elems[i].name));
+        anno_emit_value(b, a->elems[i].value, cp, n);
+    }
+}
+
+static void annpack_add_attr(AnnAttrPack *pk, CpItem *cp, int *n,
+                             const char *name, const Buffer *body) {
+    uint16_t ni = cp_utf8(cp, n, name);
+    buf_u2(&pk->data, ni);
+    buf_u4(&pk->data, (uint32_t)body->len);
+    buf_bytes(&pk->data, body->data, body->len);
+    pk->count++;
+}
+
+static void anno_add_attrs(AnnAttrPack *pk, IrAnno **list, int count,
+                           CpItem *cp, int *n) {
+    for (int vis = 1; vis >= 0; vis--) {
+        int m = 0;
+        for (int i = 0; i < count; i++) {
+            if (list && list[i] && list[i]->visibility == vis) m++;
+        }
+        if (m == 0) continue;
+        Buffer body;
+        buf_init(&body);
+        buf_u2(&body, (uint16_t)m);
+        for (int i = 0; i < count; i++) {
+            if (list && list[i] && list[i]->visibility == vis)
+                anno_emit_body(&body, list[i], cp, n);
+        }
+        annpack_add_attr(pk, cp, n,
+                         vis ? "RuntimeVisibleAnnotations"
+                             : "RuntimeInvisibleAnnotations",
+                         &body);
+        buf_free(&body);
+    }
+}
+
+static void anno_add_param_attrs(AnnAttrPack *pk, const IrMethod *m,
+                                 CpItem *cp, int *n) {
+    if (!m || m->param_count <= 0) return;
+    for (int vis = 1; vis >= 0; vis--) {
+        int any = 0;
+        for (int k = 0; k < m->param_count; k++) {
+            for (int i = 0; i < m->params[k].anno_count; i++) {
+                IrAnno *a = m->params[k].annos ? m->params[k].annos[i] : NULL;
+                if (a && a->visibility == vis) { any = 1; break; }
+            }
+            if (any) break;
+        }
+        if (!any) continue;
+        Buffer body;
+        buf_init(&body);
+        buf_u1(&body, (uint8_t)(m->param_count > 255 ? 255 : m->param_count));
+        for (int k = 0; k < m->param_count; k++) {
+            int c = 0;
+            for (int i = 0; i < m->params[k].anno_count; i++) {
+                IrAnno *a = m->params[k].annos ? m->params[k].annos[i] : NULL;
+                if (a && a->visibility == vis) c++;
+            }
+            buf_u2(&body, (uint16_t)c);
+            for (int i = 0; i < m->params[k].anno_count; i++) {
+                IrAnno *a = m->params[k].annos ? m->params[k].annos[i] : NULL;
+                if (a && a->visibility == vis) anno_emit_body(&body, a, cp, n);
+            }
+        }
+        annpack_add_attr(pk, cp, n,
+                         vis ? "RuntimeVisibleParameterAnnotations"
+                             : "RuntimeInvisibleParameterAnnotations",
+                         &body);
+        buf_free(&body);
+    }
+}
+
 int cf_write_program(const IrProgram *p, Buffer *out) {
     CpItem cp[CP_MAX];
     int n = 1;
@@ -1594,6 +1758,43 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
     }
 
+    /* 注解属性预编码：所有注解常量必须在写常量池前入池 */
+    AnnAttrPack class_pack;
+    annpack_init(&class_pack);
+    anno_add_attrs(&class_pack, p->annos, p->anno_count, cp, &n);
+    AnnAttrPack *field_packs = NULL;
+    if (p->field_count > 0) {
+        field_packs = calloc((size_t)p->field_count, sizeof(*field_packs));
+        if (field_packs) {
+            for (int i = 0; i < p->field_count; i++) {
+                annpack_init(&field_packs[i]);
+                anno_add_attrs(&field_packs[i], p->fields[i].annos,
+                               p->fields[i].anno_count, cp, &n);
+            }
+        }
+    }
+    AnnAttrPack *method_packs = NULL;
+    if (p->method_count > 0) {
+        method_packs = calloc((size_t)p->method_count, sizeof(*method_packs));
+        if (method_packs) {
+            for (int i = 0; i < p->method_count; i++) {
+                annpack_init(&method_packs[i]);
+                const IrMethod *m = &p->methods[i];
+                anno_add_attrs(&method_packs[i], m->annos, m->anno_count,
+                               cp, &n);
+                anno_add_param_attrs(&method_packs[i], m, cp, &n);
+                if (m->default_value) {
+                    Buffer body;
+                    buf_init(&body);
+                    anno_emit_value(&body, m->default_value, cp, &n);
+                    annpack_add_attr(&method_packs[i], cp, &n,
+                                     "AnnotationDefault", &body);
+                    buf_free(&body);
+                }
+            }
+        }
+    }
+
     /* -parameters：每个有参数的方法附带 MethodParameters 属性 */
     uint8_t **mpdata = NULL;
     uint32_t *mplen = NULL;
@@ -1662,6 +1863,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     uint16_t class_flags = (uint16_t)(p->is_public ? ACC_PUBLIC : 0);
     if (p->is_interface) {
         class_flags |= ACC_INTERFACE | ACC_ABSTRACT;
+        if (p->is_annotation) class_flags |= ACC_ANNOTATION;
     } else {
         class_flags |= ACC_SUPER;
         if (p->is_abstract) class_flags |= ACC_ABSTRACT;
@@ -1686,7 +1888,12 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         buf_u2(out, facc);
         buf_u2(out, fname[i]);
         buf_u2(out, fdesc[i]);
-        buf_u2(out, 0); /* attributes_count */
+        if (field_packs && field_packs[i].count > 0) {
+            buf_u2(out, (uint16_t)field_packs[i].count);
+            buf_bytes(out, field_packs[i].data.data, field_packs[i].data.len);
+        } else {
+            buf_u2(out, 0); /* attributes_count */
+        }
     }
     free(fname);
     free(fdesc);
@@ -1701,7 +1908,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                     code_attr, 1, 1,
                     init_code, (uint16_t)sizeof(init_code), NULL, 0,
                     smt_attr, NULL, 0, exceptions_attr, NULL, 0,
-                    mp_attr, NULL, 0);
+                    mp_attr, NULL, 0, NULL, 0, 0);
     }
 
     for (int i = 0; i < p->method_count; i++) {
@@ -1726,7 +1933,10 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             emit_method_no_code(out, acc, mname[i], mdesc[i], exceptions_attr,
                                 mthrows_cp[i], mthrows_n[i],
                                 mp_attr, mpdata ? mpdata[i] : NULL,
-                                mplen ? mplen[i] : 0);
+                                mplen ? mplen[i] : 0,
+                                method_packs ? method_packs[i].data.data : NULL,
+                                method_packs ? (uint32_t)method_packs[i].data.len : 0,
+                                method_packs ? method_packs[i].count : 0);
             continue;
         }
         if (p->methods[i].is_native) {
@@ -1735,7 +1945,10 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             emit_method_no_code(out, acc, mname[i], mdesc[i], exceptions_attr,
                                 mthrows_cp[i], mthrows_n[i],
                                 mp_attr, mpdata ? mpdata[i] : NULL,
-                                mplen ? mplen[i] : 0);
+                                mplen ? mplen[i] : 0,
+                                method_packs ? method_packs[i].data.data : NULL,
+                                method_packs ? (uint32_t)method_packs[i].data.len : 0,
+                                method_packs ? method_packs[i].count : 0);
             continue;
         }
         emit_method(out, acc, mname[i], mdesc[i], code_attr,
@@ -1744,14 +1957,17 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                     smt_attr, smts[i], smt_lens[i], exceptions_attr,
                     mthrows_cp[i], mthrows_n[i],
                     mp_attr, mpdata ? mpdata[i] : NULL,
-                    mplen ? mplen[i] : 0);
+                    mplen ? mplen[i] : 0,
+                    method_packs ? method_packs[i].data.data : NULL,
+                    method_packs ? (uint32_t)method_packs[i].data.len : 0,
+                    method_packs ? method_packs[i].count : 0);
     }
 
     /* 类属性：BootstrapMethods + nestmates（NestHost / NestMembers） */
     int class_attr_count = (cctx.boot_count > 0 ? 1 : 0) +
                            (nest_host_attr ? 1 : 0) +
                            (nest_members_attr ? 1 : 0) +
-                           (enclosing_attr ? 1 : 0);
+                           (enclosing_attr ? 1 : 0) + class_pack.count;
     buf_u2(out, (uint16_t)class_attr_count);
     if (cctx.boot_count > 0) {
         uint32_t body = 2;
@@ -1786,6 +2002,17 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         buf_u2(out, enclosing_class_idx);
         buf_u2(out, enclosing_nat_idx);
     }
+    if (class_pack.count > 0 && class_pack.data.len > 0)
+        buf_bytes(out, class_pack.data.data, class_pack.data.len);
+    if (field_packs) {
+        for (int i = 0; i < p->field_count; i++) annpack_free(&field_packs[i]);
+        free(field_packs);
+    }
+    if (method_packs) {
+        for (int i = 0; i < p->method_count; i++) annpack_free(&method_packs[i]);
+        free(method_packs);
+    }
+    annpack_free(&class_pack);
     free(nest_member_idx);
     free_boots(&cctx);
     if (mpdata) {

@@ -498,10 +498,36 @@ struct AstStmt {
 };
 
 typedef struct AstParam AstParam;
+typedef struct AstAnno AstAnno;
+typedef struct AstAnnoValue AstAnnoValue;
+typedef struct { char *name; AstAnnoValue *value; } AstAnnoElem;
+struct AstAnnoValue {
+    int kind; /* 0=RAW 表达式（待 sema 求值）, 1=INT,2=LONG,3=BOOL,4=CHAR,5=BYTE,
+                 6=SHORT,7=FLOAT,8=DOUBLE,9=STRING,10=CLASS,11=ENUM,12=ANNO,13=ARRAY */
+    AstExpr *expr;   /* RAW：源码表达式 AST */
+    char *str;       /* STRING 词法值；CLASS 二进制名；ENUM owner */
+    char *name;      /* ENUM 常量名 */
+    long long i;
+    double d;
+    int tag;         /* 数值/布尔/字符的 AstType 标签 */
+    AstAnno *anno;
+    AstAnnoValue **items;
+    int item_count;
+};
+struct AstAnno {
+    char *type_name; /* 注解类型原始点分名，如 Deprecated / a.b.C */
+    AstAnnoElem *elems;
+    int elem_count;
+    int line;
+    int col;
+    int visibility; /* sema 计算：1=RuntimeVisible, 0=RuntimeInvisible, -1=省略 */
+};
 struct AstParam {
     char *name;
     AstTypeRef type;
     char *annotations; /* P1：参数注解源码摘要（可空） */
+    AstAnno **anno_list;
+    int anno_count;
 };
 typedef struct AstClass AstClass;
 
@@ -525,6 +551,9 @@ typedef struct {
     int throws_count;
     char *type_params;    /* P1：方法/构造器泛型类型参数源码摘要（可空） */
     char *annotations;    /* P1：方法注解源码摘要（可空） */
+    AstAnno **anno_list;
+    int anno_count;
+    AstAnnoValue *default_value; /* @interface 元素默认值（可空） */
     int is_compact_ctor;  /* record 紧凑构造器 */
     /* 外部泛型方法的擦除描述符（sema 驻留字符串）；代码生成必须用它实现接口。 */
     const char *erased_desc;
@@ -541,6 +570,8 @@ typedef struct {
     int is_enum_constant; /* 1=枚举常量字段（ACC_ENUM 且 static final） */
     int access;           /* AstAccess */
     char *annotations;    /* P1：字段注解源码摘要（可空） */
+    AstAnno **anno_list;
+    int anno_count;
     AstExpr *init;        /* 可选初始化表达式 */
 } AstField;
 
@@ -556,6 +587,8 @@ struct AstClass {
     int permit_count;
     char *type_params;    /* 泛型类型参数源码摘要（可空） */
     char *annotations;    /* 类型注解源码摘要（可空） */
+    AstAnno **anno_list;
+    int anno_count;
     int is_public;
     int is_interface;     /* 1=interface 声明 */
     int is_abstract;      /* 1=abstract class 声明（接口本身天然抽象） */

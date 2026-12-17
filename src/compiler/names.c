@@ -566,6 +566,30 @@ static void walk_block(Names *n, AstBlock *b) {
     for (int i = 0; i < b->count; i++) walk_stmt(n, &b->items[i]);
 }
 
+static void walk_anno_list(Names *n, AstAnno **list, int count);
+
+static void walk_anno_value(Names *n, AstAnnoValue *v) {
+    if (!v) return;
+    if (v->kind == 0 && v->expr) {
+        walk_expr(n, v->expr);
+    } else if (v->kind == 12 && v->anno) {
+        AstAnno **one = &v->anno;
+        walk_anno_list(n, one, 1);
+    } else if (v->kind == 13) {
+        for (int i = 0; i < v->item_count; i++) walk_anno_value(n, v->items[i]);
+    }
+}
+
+static void walk_anno_list(Names *n, AstAnno **list, int count) {
+    for (int i = 0; i < count; i++) {
+        AstAnno *a = list ? list[i] : NULL;
+        if (!a) continue;
+        if (a->type_name) resolve_slot(n, &a->type_name);
+        for (int k = 0; k < a->elem_count; k++)
+            walk_anno_value(n, a->elems[k].value);
+    }
+}
+
 static void walk_class(Names *n, AstClass *cl) {
     if (!cl) return;
     if (cl->super_name) resolve_slot(n, &cl->super_name);
@@ -573,15 +597,22 @@ static void walk_class(Names *n, AstClass *cl) {
     for (int i = 0; i < cl->iface_count; i++) {
         if (cl->ifaces[i]) resolve_slot(n, &cl->ifaces[i]);
     }
+    walk_anno_list(n, cl->anno_list, cl->anno_count);
     for (int i = 0; i < cl->field_count; i++) {
         walk_type(n, &cl->fields[i].type);
         walk_expr(n, cl->fields[i].init);
+        walk_anno_list(n, cl->fields[i].anno_list, cl->fields[i].anno_count);
     }
     for (int i = 0; i < cl->method_count; i++) {
         AstMethod *m = &cl->methods[i];
         walk_type(n, &m->return_type);
         for (int k = 0; k < m->throws_count; k++) resolve_slot(n, &m->throws_names[k]);
-        for (int k = 0; k < m->param_count; k++) walk_type(n, &m->params[k].type);
+        walk_anno_list(n, m->anno_list, m->anno_count);
+        walk_anno_value(n, m->default_value);
+        for (int k = 0; k < m->param_count; k++) {
+            walk_type(n, &m->params[k].type);
+            walk_anno_list(n, m->params[k].anno_list, m->params[k].anno_count);
+        }
         walk_block(n, &m->body);
     }
 }

@@ -12034,6 +12034,328 @@ static void norm_ast_block(Sema *S, AstBlock *b, const SemTypeVar *vars, int n) 
 
 /* 澹版槑渚ф硾鍨嬬涓€姝ワ細鎶婄被/鏂规硶绫诲瀷鍙橀噺鎿﹂櫎鎴愪笂鐣岋紙榛樿 Object锛夛紝
    淇濊瘉绛惧悕/鎻忚堪绗?灞€閮ㄥ彉閲忎笌璋冪敤鍏煎鎬ф鏌ュ彲鐢ㄣ€?*/
+/* ---------- P2.2 注解语义：类型名归一后的元素值求值与保留策略 ---------- */
+
+static const char *sema_anno_last_seg(const char *s) {
+    if (!s) return "";
+    const char *p = s;
+    for (const char *q = s; *q; q++) {
+        if (*q == '/' || *q == '.') p = q + 1;
+    }
+    return p;
+}
+
+static int sema_anno_expr_enum_name(const AstExpr *e, char **out_name) {
+    if (!e) return 0;
+    if (e->kind == AST_EX_FIELD && e->u.field.name) {
+        *out_name = e->u.field.name;
+        return 1;
+    }
+    if (e->kind == AST_EX_NAME && e->u.name.name) {
+        *out_name = e->u.name.name;
+        return 1;
+    }
+    return 0;
+}
+
+static int sema_anno_visibility(Sema *S, AstAnno *a) {
+    const char *last = sema_anno_last_seg(a->type_name);
+    if (!strcmp(last, "Override") || !strcmp(last, "SuppressWarnings") ||
+        !strcmp(last, "FunctionalInterface") || !strcmp(last, "SafeVarargs")) {
+        return -1;
+    }
+    AstClass *tc = (AstClass *)ast_find_class(S->program, a->type_name);
+    if (!tc) return 1; /* 外部注解未知保留策略，按运行时可见输出 */
+    for (int i = 0; i < tc->anno_count; i++) {
+        AstAnno *meta = tc->anno_list[i];
+        if (!meta || strcmp(sema_anno_last_seg(meta->type_name), "Retention"))
+            continue;
+        for (int k = 0; k < meta->elem_count; k++) {
+            if (strcmp(meta->elems[k].name, "value") != 0) continue;
+            AstAnnoValue *v = meta->elems[k].value;
+            if (!v) continue;
+            char *nm = NULL;
+            if (v->kind == 11 && v->name) {
+                nm = v->name;
+            } else if (v->kind == 0) {
+                if (!sema_anno_expr_enum_name(v->expr, &nm)) continue;
+            } else {
+                continue;
+            }
+            if (!strcmp(nm, "SOURCE")) return -1;
+            if (!strcmp(nm, "CLASS")) return 0;
+            if (!strcmp(nm, "RUNTIME")) return 1;
+        }
+    }
+    return 0; /* 本地 @interface 默认 CLASS 保留 */
+}
+
+static int sema_eval_anno_value_ex(Sema *S, AstAnnoValue *v, int expected);
+
+static int sema_anno_array_elem_kind(int k) {
+    switch (k) {
+        case AST_TY_BYTE_ARRAY: return AST_TY_BYTE;
+        case AST_TY_CHAR_ARRAY: return AST_TY_CHAR;
+        case AST_TY_SHORT_ARRAY: return AST_TY_SHORT;
+        case AST_TY_BOOL_ARRAY: return AST_TY_BOOL;
+        case AST_TY_INT_ARRAY: return AST_TY_INT;
+        case AST_TY_LONG_ARRAY: return AST_TY_LONG;
+        case AST_TY_FLOAT_ARRAY: return AST_TY_FLOAT;
+        case AST_TY_DOUBLE_ARRAY: return AST_TY_DOUBLE;
+        default: return -1;
+    }
+}
+
+static void sema_anno_apply_expected(AstAnnoValue *v, int expected) {
+    if (!v || expected < 0) return;
+    switch (expected) {
+        case AST_TY_BYTE:
+            if (v->kind >= 1 && v->kind <= 6) {
+                v->kind = 5;
+                v->i = (int8_t)v->i;
+            }
+            break;
+        case AST_TY_SHORT:
+            if (v->kind >= 1 && v->kind <= 6) {
+                v->kind = 6;
+                v->i = (int16_t)v->i;
+            }
+            break;
+        case AST_TY_CHAR:
+            if (v->kind >= 1 && v->kind <= 6) {
+                v->kind = 4;
+                v->i = (uint16_t)v->i;
+            }
+            break;
+        case AST_TY_INT:
+            if (v->kind >= 1 && v->kind <= 6) v->kind = 1;
+            break;
+        case AST_TY_LONG:
+            if (v->kind >= 1 && v->kind <= 6) v->kind = 2;
+            break;
+        case AST_TY_FLOAT:
+            if (v->kind >= 1 && v->kind <= 6) {
+                v->d = (double)(float)v->i;
+                v->kind = 7;
+            }
+            break;
+        case AST_TY_DOUBLE:
+            if (v->kind >= 1 && v->kind <= 6) {
+                v->d = (double)v->i;
+                v->kind = 8;
+            } else if (v->kind == 7) {
+                v->kind = 8;
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+static int sema_anno_elem_expected(Sema *S, AstAnno *a, const char *ename) {
+    if (!a || !ename) return -1;
+    AstClass *tc = (AstClass *)ast_find_class(S->program, a->type_name);
+    if (!tc) return -1;
+    for (int i = 0; i < tc->method_count; i++) {
+        AstMethod *m = &tc->methods[i];
+        if (m->name && !strcmp(m->name, ename))
+            return (int)m->return_type.kind;
+    }
+    return -1;
+}
+
+static int sema_eval_anno_list(Sema *S, AstAnno **list, int count) {
+    for (int i = 0; i < count; i++) {
+        AstAnno *a = list ? list[i] : NULL;
+        if (!a) continue;
+        a->visibility = sema_anno_visibility(S, a);
+        int ok = 1;
+        for (int k = 0; k < a->elem_count; k++) {
+            int exp = sema_anno_elem_expected(S, a, a->elems[k].name);
+            if (!sema_eval_anno_value_ex(S, a->elems[k].value, exp)) {
+                ok = 0;
+                break;
+            }
+        }
+        if (!ok) a->visibility = -1;
+    }
+    return 0;
+}
+
+static int sema_enum_field_desc(Sema *S, const char *owner, const char *name,
+                                char **out_desc) {
+    if (!owner || !name) return 0;
+    AstClass *lc = (AstClass *)ast_find_class(S->program, owner);
+    if (lc) {
+        for (int i = 0; i < lc->field_count; i++) {
+            if (!strcmp(lc->fields[i].name, name) &&
+                lc->fields[i].is_enum_constant) {
+                size_t n = strlen(owner) + 3;
+                char *d = malloc(n);
+                if (!d) return 0;
+                snprintf(d, n, "L%s;", owner);
+                *out_desc = d;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    ExternalFieldHit fh;
+    if (resolve_external_field(S, owner, name, &fh) == 0) {
+        int is_enum = (fh.flags & 0x4000u) != 0;
+        char *d = is_enum && fh.desc ? dup_text(fh.desc) : NULL;
+        external_field_hit_free(&fh);
+        if (d) {
+            *out_desc = d;
+            return 1;
+        }
+    }
+    /* 平台 rt 可能缺少元注解枚举的 class 文件：按名字兜底 */
+    const char *olast = sema_anno_last_seg(owner);
+    if (!strcmp(olast, "RetentionPolicy") || !strcmp(olast, "ElementType")) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "Ljava/lang/annotation/%s;", olast);
+        *out_desc = dup_text(buf);
+        return *out_desc != NULL;
+    }
+    return 0;
+}
+
+static int sema_eval_anno_value_inner(Sema *S, AstAnnoValue *v, int expected) {
+    if (!v) return 0;
+    if (v->kind == 12) {
+        if (!v->anno) return 0;
+        AstAnno **one = &v->anno;
+        sema_eval_anno_list(S, one, 1);
+        return v->anno->visibility >= 0;
+    }
+    if (v->kind == 13) {
+        int ee = sema_anno_array_elem_kind(expected);
+        for (int i = 0; i < v->item_count; i++) {
+            if (!sema_eval_anno_value_ex(S, v->items[i], ee)) return 0;
+        }
+        return 1;
+    }
+    if (v->kind != 0 || !v->expr) return 1;
+    AstExpr *e = v->expr;
+    if (e->kind == AST_EX_CLASS_LIT && e->u.class_lit.binary_name) {
+        v->kind = 10;
+        v->str = e->u.class_lit.binary_name;
+        return 1;
+    }
+    if (e->kind == AST_EX_STRING && e->u.string) {
+        v->kind = 9;
+        v->str = e->u.string;
+        return 1;
+    }
+    if (e->kind == AST_EX_FLOAT) {
+        v->kind = 7;
+        v->d = (double)e->u.float_value;
+        return 1;
+    }
+    if (e->kind == AST_EX_DOUBLE) {
+        v->kind = 8;
+        v->d = e->u.double_value;
+        return 1;
+    }
+    if (e->kind == AST_EX_NEG && e->u.operand &&
+        e->u.operand->kind == AST_EX_FLOAT) {
+        v->kind = 7;
+        v->d = -(double)e->u.operand->u.float_value;
+        return 1;
+    }
+    if (e->kind == AST_EX_NEG && e->u.operand &&
+        e->u.operand->kind == AST_EX_DOUBLE) {
+        v->kind = 8;
+        v->d = -e->u.operand->u.double_value;
+        return 1;
+    }
+    if (resolve_expr(S, e) != 0) return 0;
+    if (e->kind == AST_EX_FIELD || e->kind == AST_EX_NAME) {
+        if (e->kind == AST_EX_FIELD && e->u.field.is_static) {
+            const char *owner = e->u.field.decl_owner;
+            if (!owner && e->u.field.object &&
+                e->u.field.object->kind == AST_EX_NAME)
+                owner = e->u.field.object->u.name.name;
+            char *desc = NULL;
+            if (sema_enum_field_desc(S, owner, e->u.field.name, &desc)) {
+                v->kind = 11;
+                v->str = desc;
+                v->name = e->u.field.name;
+                return 1;
+            }
+        }
+        if (e->kind == AST_EX_NAME && e->u.name.is_field == 1) {
+            char *desc = NULL;
+            if (sema_enum_field_desc(S, e->u.name.owner, e->u.name.name, &desc)) {
+                v->kind = 11;
+                v->str = desc;
+                v->name = e->u.name.name;
+                return 1;
+            }
+        }
+    }
+    if (e->kind == AST_EX_CHAR) {
+        ConstValue cv;
+        if (!sema_const_value(S, e, &cv) || cv.kind != CONST_INT) return 0;
+        v->kind = 4;
+        v->i = cv.i;
+        return 1;
+    }
+    if (e->kind != AST_EX_CLASS_LIT && e->kind != AST_EX_STRING) {
+        ConstValue cv;
+        if (sema_const_value(S, e, &cv)) {
+            if (cv.kind == CONST_BOOL) {
+                v->kind = 3;
+                v->i = cv.i ? 1 : 0;
+                return 1;
+            }
+            if (cv.kind == CONST_LONG) {
+                v->kind = 2;
+                v->i = cv.l;
+                return 1;
+            }
+            if (cv.kind == CONST_INT) {
+                int k = 1; /* 默认 I；按表达式类型细分 B/S/C */
+                AstTypeRef et = e->ty;
+                if (et.kind == AST_TY_BYTE) { k = 5; v->i = (int8_t)cv.i; }
+                else if (et.kind == AST_TY_SHORT) { k = 6; v->i = (int16_t)cv.i; }
+                else if (et.kind == AST_TY_CHAR) { k = 4; v->i = cv.i & 0xffff; }
+                else if (et.kind == AST_TY_LONG) { k = 2; v->i = cv.i; }
+                else v->i = cv.i;
+                v->kind = k;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int sema_eval_anno_value_ex(Sema *S, AstAnnoValue *v, int expected) {
+    int ok = sema_eval_anno_value_inner(S, v, expected);
+    if (ok && v) sema_anno_apply_expected(v, expected);
+    return ok;
+}
+
+static int normalize_class_annos(Sema *S, AstClass *cl) {
+    if (!cl) return 0;
+    sema_eval_anno_list(S, cl->anno_list, cl->anno_count);
+    for (int i = 0; i < cl->field_count; i++)
+        sema_eval_anno_list(S, cl->fields[i].anno_list,
+                            cl->fields[i].anno_count);
+    for (int i = 0; i < cl->method_count; i++) {
+        AstMethod *m = &cl->methods[i];
+        sema_eval_anno_list(S, m->anno_list, m->anno_count);
+        for (int k = 0; k < m->param_count; k++)
+            sema_eval_anno_list(S, m->params[k].anno_list,
+                                m->params[k].anno_count);
+        if (m->default_value)
+            sema_eval_anno_value_ex(S, m->default_value,
+                                    (int)m->return_type.kind);
+    }
+    return 0;
+}
+
 static void normalize_decl_generics(Sema *S, AstProgram *program) {
     SemTypeVar cvars[64];
     SemTypeVar mvars[128];
@@ -12127,6 +12449,8 @@ int sema_analyze(AstProgram *program, const char *classpath) {
         if (pass_resolve(&S, &program->classes[i]) != 0) goto done;
         if (pass_typecheck(&S, &program->classes[i]) != 0) goto done;
         if (pass_returns(&S, &program->classes[i]) != 0) goto done;
+        S.cls = &program->classes[i];
+        normalize_class_annos(&S, &program->classes[i]);
     }
     rc = S.failed ? -1 : 0;
 done:

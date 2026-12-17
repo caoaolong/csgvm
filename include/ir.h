@@ -403,10 +403,38 @@ typedef struct {
     int base;
 } IrLocals;
 
+typedef struct IrAnnoValue IrAnnoValue;
+struct IrAnnoValue {
+    char tag;      /* JVM element_value tag: B C D F I J S Z s e c @ [ */
+    char *str;     /* s: UTF8 值；e: 枚举类型描述符；c: 类二进制名 */
+    char *name;    /* e: 枚举常量名 */
+    int32_t i;
+    int64_t l;
+    float f;
+    double d;
+    struct IrAnno *anno;
+    IrAnnoValue **items;
+    int item_count;
+};
+
+typedef struct {
+    char *name;
+    IrAnnoValue *value;
+} IrAnnoElem;
+
+typedef struct IrAnno {
+    char *type_desc; /* 注解类型描述符，如 Lpkg/A; */
+    IrAnnoElem *elems;
+    int elem_count;
+    int visibility;  /* 1=RuntimeVisible, 0=RuntimeInvisible, -1=不输出 */
+} IrAnno;
+
 typedef struct {
     char *name;
     IrType type;
     char *type_cls;   /* OBJECT/REF_ARRAY* 的类或组件名 */
+    IrAnno **annos;
+    int anno_count;
 } IrParam;
 
 typedef struct {
@@ -434,6 +462,9 @@ typedef struct {
     int *pattern_slots;
     int pattern_slot_count;
     int pattern_slot_cap;
+    IrAnno **annos;
+    int anno_count;
+    IrAnnoValue *default_value; /* @interface 元素默认值（可空） */
 } IrMethod;
 
 typedef struct {
@@ -444,6 +475,8 @@ typedef struct {
     int is_enum_constant; /* ACC_ENUM：枚举常量字段 */
     int access;       /* AstAccess */
     char *desc;       /* 字段描述符 */
+    IrAnno **annos;
+    int anno_count;
 } IrField;
 
 typedef struct {
@@ -475,6 +508,9 @@ typedef struct {
     char *enclosing_class;
     char *enclosing_method;
     char *enclosing_desc;
+    int is_annotation; /* 1=@interface：ACC_ANNOTATION */
+    IrAnno **annos;
+    int anno_count;
 } IrProgram;
 
 IrExpr *ir_alloc_expr();

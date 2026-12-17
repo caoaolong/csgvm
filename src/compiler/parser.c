@@ -57,6 +57,9 @@ static AstTypeRef type_with_dims(AstTypeRef base, int dims);
 static int accept_ellipsis(Parser *ps);
 static AstTypeRef type_as_array1(AstTypeRef elem);
 static void parse_enum_body(Parser *ps, AstClass *cl);
+static void fail(Parser *ps, const char *msg);
+static int accept(Parser *ps, const char *s);
+static void expect(Parser *ps, const char *s);
 static int expr_dotted_name(AstExpr *e, char **out);
 static int arrow_at(const Parser *ps, int pos);
 static int parse_type_header(Parser *ps, AstClass *cl, int kind,
@@ -162,6 +165,133 @@ static int skip_annotations(Parser *ps) {
         if (cur_is(ps, "(")) skip_parens(ps);
     }
     return 1;
+}
+
+static AstAnnoValue *parse_anno_value(Parser *ps);
+static AstAnno *parse_one_anno(Parser *ps);
+static AstAnno **parse_annos_both(Parser *ps, char **out_text, int *out_count) {
+    AstAnno **list = NULL;
+    int count = 0;
+    int start = ps->pos;
+    while (cur_is(ps, "@") && !tok_is(ps, ps->pos + 1, "interface")) {
+        AstAnno *a = parse_one_anno(ps);
+        if (!a) break;
+        AstAnno **nl = realloc(list, (size_t)(count + 1) * sizeof(*nl));
+        if (!nl) { fail(ps, "out of memory"); return NULL; }
+        list = nl;
+        list[count++] = a;
+    }
+    if (out_count) *out_count = count;
+    if (out_text)
+        *out_text = count > 0 ? tokens_text(ps->t, start, ps->pos) : NULL;
+    return list;
+}
+
+static AstAnnoValue *parse_anno_value(Parser *ps) {
+    if (ps->pos >= ps->n) { fail(ps, "expected annotation value"); return NULL; }
+    if (cur_is(ps, "@")) {
+        AstAnno *a = parse_one_anno(ps);
+        if (!a) return NULL;
+        AstAnnoValue *v = calloc(1, sizeof(*v));
+        if (!v) { fail(ps, "out of memory"); return NULL; }
+        v->kind = 12;
+        v->anno = a;
+        return v;
+    }
+    if (cur_is(ps, "{")) {
+        ps->pos++;
+        AstAnnoValue *v = calloc(1, sizeof(*v));
+        if (!v) { fail(ps, "out of memory"); return NULL; }
+        v->kind = 13;
+        while (!ps->failed && ps->pos < ps->n && !cur_is(ps, "}")) {
+            AstAnnoValue *it = parse_anno_value(ps);
+            if (!it) return NULL;
+            AstAnnoValue **ni = realloc(v->items,
+                                        (size_t)(v->item_count + 1) * sizeof(*ni));
+            if (!ni) { fail(ps, "out of memory"); return NULL; }
+            v->items = ni;
+            v->items[v->item_count++] = it;
+            if (accept(ps, ",")) {
+                if (cur_is(ps, "}")) break;
+                continue;
+            }
+            break;
+        }
+        expect(ps, "}");
+        return v;
+    }
+    int line = ps->t[ps->pos].line, col = ps->t[ps->pos].col;
+    AstExpr *e = parse_expr(ps);
+    if (!e) { fail(ps, "expected annotation value"); return NULL; }
+    e->line = line;
+    e->col = col;
+    AstAnnoValue *v = calloc(1, sizeof(*v));
+    if (!v) { fail(ps, "out of memory"); return NULL; }
+    v->kind = 0;
+    v->expr = e;
+    return v;
+}
+
+static AstAnno *parse_one_anno(Parser *ps) {
+    const Token *at = &ps->t[ps->pos];
+    if (!accept(ps, "@")) { fail(ps, "expected '@'"); return NULL; }
+    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) {
+        fail(ps, "expected annotation type");
+        return NULL;
+    }
+    size_t cap = 64, at_len = 0;
+    char *name = calloc(cap, 1);
+    if (!name) { fail(ps, "out of memory"); return NULL; }
+    for (;;) {
+        if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) break;
+        const char *seg = ps->t[ps->pos].text;
+        size_t n = strlen(seg);
+        if (at_len + n + 2 > cap) {
+            cap = (at_len + n + 2) * 2;
+            char *nb = realloc(name, cap);
+            if (!nb) { free(name); fail(ps, "out of memory"); return NULL; }
+            name = nb;
+        }
+        if (at_len > 0) name[at_len++] = '.';
+        memcpy(name + at_len, seg, n);
+        at_len += n;
+        name[at_len] = 0;
+        ps->pos++;
+        if (!cur_is(ps, ".") || ps->pos + 1 >= ps->n ||
+            ps->t[ps->pos + 1].kind != TK_IDENT)
+            break;
+        ps->pos++;
+    }
+    AstAnno *a = calloc(1, sizeof(*a));
+    if (!a) { free(name); fail(ps, "out of memory"); return NULL; }
+    a->type_name = name;
+    a->line = at->line;
+    a->col = at->col;
+    if (accept(ps, "(")) {
+        while (!ps->failed && ps->pos < ps->n && !cur_is(ps, ")")) {
+            char *ename = NULL;
+            if (ps->t[ps->pos].kind == TK_IDENT &&
+                tok_is(ps, ps->pos + 1, "=")) {
+                ename = dup_text(ps->t[ps->pos].text);
+                ps->pos += 2;
+            } else {
+                ename = dup_text("value");
+            }
+            AstAnnoValue *val = parse_anno_value(ps);
+            if (!ename || !val) { free(ename); break; }
+            AstAnnoElem *ne = realloc(a->elems,
+                                      (size_t)(a->elem_count + 1) * sizeof(*ne));
+            if (!ne) { free(ename); fail(ps, "out of memory"); break; }
+            a->elems = ne;
+            a->elems[a->elem_count].name = ename;
+            a->elems[a->elem_count].value = val;
+            a->elem_count++;
+            if (accept(ps, ",")) continue;
+            break;
+        }
+        expect(ps, ")");
+    }
+    return a;
 }
 
 /* 取可带泛型实参的类型名（点分），调用方 free；`cls` 只保留点分原始名，
@@ -3416,7 +3546,10 @@ static void parse_params(Parser *ps, AstMethod *m) {
             return;
         }
         int pstart = ps->pos;
-        char *pann = skip_annotations_text(ps);
+        int pcount = 0;
+        AstAnno **plist = NULL;
+        char *pann = NULL;
+        plist = parse_annos_both(ps, &pann, &pcount);
         while (cur_is(ps, "final")) ps->pos++;
         (void)pstart;
         AstTypeRef type;
@@ -3463,6 +3596,8 @@ static void parse_params(Parser *ps, AstMethod *m) {
         np->name = dup_text(pname);
         np->type = type;
         np->annotations = pann;
+        np->anno_list = plist;
+        np->anno_count = pcount;
         if (!np->name) { free(pann); fail(ps, "out of memory"); return; }
         m->param_count++;
         if (is_va) m->is_varargs = 1;
@@ -3883,6 +4018,11 @@ static int parse_type_header(Parser *ps, AstClass *cl, int kind,
     cl->is_record = kind == DECL_RECORD;
     cl->is_annotation = kind == DECL_ANNOTATION;
     if (kind == DECL_INTERFACE || kind == DECL_ANNOTATION) cl->is_abstract = 1;
+    if (kind == DECL_ANNOTATION &&
+        add_iface_name(cl, "java/lang/annotation/Annotation") != 0) {
+        fail(ps, "out of memory");
+        return 0;
+    }
     if (kind == DECL_RECORD) { /* record 头部由组件列表构成 */ }
 
     if (cur_is(ps, "<")) {
@@ -3961,7 +4101,8 @@ static int parse_type_header(Parser *ps, AstClass *cl, int kind,
 }
 
 /* 成员位置出现的嵌套类型声明：当前位置在 class/interface/enum/record/@interface */
-static void parse_nested_type_decl(Parser *ps, int kind, int is_static) {
+static void parse_nested_type_decl(Parser *ps, int kind, int is_static,
+                                   AstAnno **alist, int acount) {
     ps->pos++; /* class/interface/enum/record 或 '@'（@interface 时先吃 @） */
     if (kind == DECL_ANNOTATION) {
         if (!cur_is(ps, "interface")) {
@@ -3984,6 +4125,8 @@ static void parse_nested_type_decl(Parser *ps, int kind, int is_static) {
     child->is_nested = 1;
     child->is_static_nested = is_static;
     if (!parse_type_header(ps, child, kind, child->name, child->line, child->col)) return;
+    child->anno_list = alist;
+    child->anno_count = acount;
     AstClass *outer = ps->current_class;
     ps->pos++; /* '{' */
     ps->current_class = child;
@@ -4017,7 +4160,10 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
     while (!ps->failed && ps->pos < ps->n && !cur_is(ps, "}")) {
         if (accept(ps, ";")) continue;
         int before = ps->pos;
-        char *anns = skip_annotations_text(ps);
+        int acount = 0;
+        AstAnno **alist = NULL;
+        char *anns = NULL;
+        alist = parse_annos_both(ps, &anns, &acount);
         int is_static = 0;
         int is_abstract = 0;
         int is_default = 0;
@@ -4036,7 +4182,7 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
         /* 成员嵌套类型 */
         if (cur_is(ps, "@") && tok_is(ps, ps->pos + 1, "interface")) {
             free(anns);
-            parse_nested_type_decl(ps, DECL_ANNOTATION, 1);
+            parse_nested_type_decl(ps, DECL_ANNOTATION, 1, alist, acount);
             continue;
         }
         if (cur_is(ps, "class") || cur_is(ps, "interface") ||
@@ -4046,7 +4192,7 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             else if (cur_is(ps, "enum")) kind = DECL_ENUM;
             else if (cur_is(ps, "record")) kind = DECL_RECORD;
             free(anns);
-            parse_nested_type_decl(ps, kind, is_static);
+            parse_nested_type_decl(ps, kind, is_static, alist, acount);
             continue;
         }
 
@@ -4111,6 +4257,8 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             m->is_ctor = 1;
             m->access = access;
             m->annotations = anns;
+            m->anno_list = alist;
+            m->anno_count = acount;
             m->type_params = type_params;
             m->is_compact_ctor = compact_ctor;
             ps->pos++; /* 构造器名 */
@@ -4169,6 +4317,8 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             m->is_synchronized = is_synchronized;
             m->access = access;
             m->annotations = anns;
+            m->anno_list = alist;
+            m->anno_count = acount;
             m->type_params = type_params;
             anns = NULL;
             type_params = NULL;
@@ -4188,15 +4338,8 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             /* 注解类型元素默认值：String value() default "x"; */
             if (cl->is_annotation && cur_is(ps, "default")) {
                 ps->pos++;
-                if (cur_is(ps, "@")) {
-                    skip_annotations(ps);
-                } else if (cur_is(ps, "{")) {
-                    AstExpr *dv = parse_array_init(ps);
-                    if (ps->failed || !dv) break;
-                } else {
-                    AstExpr *dv = parse_expr(ps);
-                    if (ps->failed || !dv) break;
-                }
+                m->default_value = parse_anno_value(ps);
+                if (ps->failed || !m->default_value) break;
                 m->is_abstract = 1;
                 expect(ps, ";");
                 continue;
@@ -4326,6 +4469,8 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             f->is_final = cl->is_interface ? 1 : is_final;
             f->access = access;
             f->annotations = anns;
+            f->anno_list = alist;
+            f->anno_count = acount;
             anns = NULL;
             f->init = NULL;
             if (accept(ps, "=")) {
@@ -4543,7 +4688,10 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
     while (ps.pos < n && t[ps.pos].kind != TK_EOF && !ps.failed) {
         if (accept(&ps, ";")) continue;
         int before = ps.pos;
-        char *anns = skip_annotations_text(&ps);
+        int ccount = 0;
+        AstAnno **clist = NULL;
+        char *anns = NULL;
+        clist = parse_annos_both(&ps, &anns, &ccount);
         int is_public = 0, is_abstract = 0, is_final = 0, is_sealed = 0;
         for (;;) {
             skip_annotations(&ps);
@@ -4629,6 +4777,8 @@ int parse_program(const Token *t, int n, const char *src_name, AstProgram *p) {
         cl->is_abstract = cl->is_abstract || is_abstract;
         cl->is_sealed = is_sealed;
         cl->annotations = anns;
+        cl->anno_list = clist;
+        cl->anno_count = ccount;
         p->class_count++;
 
         /* 匹配类体花括号，保存起止位置 */

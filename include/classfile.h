@@ -16,6 +16,7 @@
 #define ACC_VARARGS       0x0080u /* 方法：可变参数（末参为数组） */
 #define ACC_NATIVE    0x0100u /* 方法：实现不在 class 文件里，由 VM 的原生注册表提供 */
 #define ACC_INTERFACE 0x0200u
+#define ACC_ANNOTATION 0x2000u
 #define ACC_ABSTRACT  0x0400u
 
 typedef struct {
