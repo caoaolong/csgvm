@@ -1343,6 +1343,16 @@ static void annpack_add_attr(AnnAttrPack *pk, CpItem *cp, int *n,
     pk->count++;
 }
 
+static void add_signature_attr(AnnAttrPack *pk, const char *sig,
+                               CpItem *cp, int *n) {
+    if (!sig || !sig[0]) return;
+    Buffer body;
+    buf_init(&body);
+    buf_u2(&body, cp_utf8(cp, n, sig));
+    annpack_add_attr(pk, cp, n, "Signature", &body);
+    buf_free(&body);
+}
+
 static void anno_add_attrs(AnnAttrPack *pk, IrAnno **list, int count,
                            CpItem *cp, int *n) {
     for (int vis = 1; vis >= 0; vis--) {
@@ -1762,6 +1772,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     AnnAttrPack class_pack;
     annpack_init(&class_pack);
     anno_add_attrs(&class_pack, p->annos, p->anno_count, cp, &n);
+    add_signature_attr(&class_pack, p->signature, cp, &n);
     AnnAttrPack *field_packs = NULL;
     if (p->field_count > 0) {
         field_packs = calloc((size_t)p->field_count, sizeof(*field_packs));
@@ -1770,6 +1781,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                 annpack_init(&field_packs[i]);
                 anno_add_attrs(&field_packs[i], p->fields[i].annos,
                                p->fields[i].anno_count, cp, &n);
+                add_signature_attr(&field_packs[i], p->fields[i].signature,
+                                   cp, &n);
             }
         }
     }
@@ -1783,6 +1796,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                 anno_add_attrs(&method_packs[i], m->annos, m->anno_count,
                                cp, &n);
                 anno_add_param_attrs(&method_packs[i], m, cp, &n);
+                add_signature_attr(&method_packs[i], m->signature, cp, &n);
                 if (m->default_value) {
                     Buffer body;
                     buf_init(&body);
@@ -1816,6 +1830,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                     anno_add_attrs(&rec_comp_packs[i],
                                    p->record_components[i].annos,
                                    p->record_components[i].anno_count, cp, &n);
+                    add_signature_attr(&rec_comp_packs[i],
+                                       p->record_components[i].signature, cp, &n);
                 }
             }
         }
@@ -1964,6 +1980,10 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         }
         if (p->methods[i].is_varargs) {
             acc |= ACC_VARARGS;
+        }
+        if (p->methods[i].is_bridge) {
+            acc |= 0x0040u; /* ACC_BRIDGE */
+            acc |= 0x1000u; /* ACC_SYNTHETIC */
         }
         if (p->methods[i].is_abstract) {
             /* 抽象方法只写方法头，没有 Code 属性（JVMS 4.6） */

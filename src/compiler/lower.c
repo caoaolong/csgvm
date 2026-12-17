@@ -1413,8 +1413,135 @@ static int lower_foreach(Lower *L, const AstStmt *s, IrStmt *out) {
     if (!arr_e) return -1;
     AstTypeRef arr_ty = s->expr ? s->expr->ty : ast_ty_builtin(AST_TY_OBJECT);
     if (!ast_ty_is_array(arr_ty)) {
-        fail_at(L, s->line, s->col, "for-each currently supports arrays only");
-        return -1;
+        if (arr_ty.kind != AST_TY_OBJECT) {
+            fail_at(L, s->line, s->col, "for-each requires an array or Iterable expression");
+            return -1;
+        }
+        /* Iterable 迭代协议：Iterator it = src.iterator(); while (it.hasNext()) { T v = (T) it.next(); body } */
+        char itn[32];
+        snprintf(itn, sizeof(itn), "$feIt%d", L->temp_counter++);
+        int it_slot = locals_add_cls(L, itn, TY_OBJECT, "java/util/Iterator", s->line, s->col);
+        if (it_slot < 0) return -1;
+
+        IrExpr *it_decl = new_ir(EX_CALL);
+        if (!it_decl) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+        it_decl->u.call.owner = dup_text("java/lang/Iterable");
+        it_decl->u.call.decl_owner = dup_text("java/lang/Iterable");
+        it_decl->u.call.name = dup_text("iterator");
+        it_decl->u.call.desc = dup_text("()Ljava/util/Iterator;");
+        it_decl->u.call.receiver = arr_e;
+        it_decl->u.call.invoke_kind = IR_CALL_INTERFACE;
+        it_decl->u.call.owner_iface = 1;
+        it_decl->u.call.varargs_pack_from = -1;
+
+        IrStmt *decl_it = alloc_ir_stmt(ST_DECL, s->line, s->col);
+        if (!decl_it || !it_decl->u.call.owner || !it_decl->u.call.name ||
+            !it_decl->u.call.desc) {
+            fail_at(L, s->line, s->col, "out of memory");
+            return -1;
+        }
+        decl_it->slot = it_slot;
+        decl_it->type = TY_OBJECT;
+        decl_it->expr = it_decl;
+
+        IrExpr *has_next = new_ir(EX_CALL);
+        if (!has_next) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+        has_next->u.call.owner = dup_text("java/util/Iterator");
+        has_next->u.call.decl_owner = dup_text("java/util/Iterator");
+        has_next->u.call.name = dup_text("hasNext");
+        has_next->u.call.desc = dup_text("()Z");
+        has_next->u.call.receiver = make_local_expr(it_slot, TY_OBJECT);
+        has_next->u.call.invoke_kind = IR_CALL_INTERFACE;
+        has_next->u.call.owner_iface = 1;
+        has_next->u.call.varargs_pack_from = -1;
+        if (!has_next->u.call.receiver || !has_next->u.call.name ||
+            !has_next->u.call.desc) {
+            fail_at(L, s->line, s->col, "out of memory");
+            return -1;
+        }
+
+        IrType elem_ir = map_type(s->type);
+        const char *vcls = NULL;
+        if (s->type.kind == AST_TY_OBJECT || s->type.kind == AST_TY_REF_ARRAY ||
+            s->type.kind == AST_TY_REF_ARRAY2 || s->type.kind == AST_TY_REF_ARRAY3) {
+            vcls = s->type.cls;
+        }
+        int var_slot = locals_add_cls(L, s->name, elem_ir, vcls, s->line, s->col);
+        if (var_slot < 0) return -1;
+
+        IrExpr *next_call = new_ir(EX_CALL);
+        if (!next_call) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+        next_call->u.call.owner = dup_text("java/util/Iterator");
+        next_call->u.call.decl_owner = dup_text("java/util/Iterator");
+        next_call->u.call.name = dup_text("next");
+        next_call->u.call.desc = dup_text("()Ljava/lang/Object;");
+        next_call->u.call.receiver = make_local_expr(it_slot, TY_OBJECT);
+        next_call->u.call.invoke_kind = IR_CALL_INTERFACE;
+        next_call->u.call.owner_iface = 1;
+        next_call->u.call.varargs_pack_from = -1;
+        if (!next_call->u.call.receiver || !next_call->u.call.name ||
+            !next_call->u.call.desc) {
+            fail_at(L, s->line, s->col, "out of memory");
+            return -1;
+        }
+        IrExpr *next_val = next_call;
+        if (vcls) {
+            IrExpr *cast = new_ir(EX_CAST);
+            if (!cast) {
+                fail_at(L, s->line, s->col, "out of memory");
+                return -1;
+            }
+            cast->u.typeop.operand = next_call;
+            cast->u.typeop.type_name = dup_text(vcls);
+            cast->u.typeop.slot = -1;
+            if (!cast->u.typeop.type_name) {
+                fail_at(L, s->line, s->col, "out of memory");
+                return -1;
+            }
+            next_val = cast;
+        }
+        IrStmt *decl_var = alloc_ir_stmt(ST_DECL, s->line, s->col);
+        if (!decl_var) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+        decl_var->slot = var_slot;
+        decl_var->type = elem_ir;
+        decl_var->expr = next_val;
+
+        IrBlock user_body;
+        if (lower_block(L, &s->then_block, &user_body, 1) != 0) return -1;
+        IrBlock loop_body;
+        loop_body.items = calloc((size_t)user_body.count + 1, sizeof(IrStmt));
+        if (!loop_body.items) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+        loop_body.items[0] = *decl_var;
+        free(decl_var);
+        for (int i = 0; i < user_body.count; i++) loop_body.items[i + 1] = user_body.items[i];
+        loop_body.count = user_body.count + 1;
+        free(user_body.items);
+
+        IrStmt *while_st = alloc_ir_stmt(ST_WHILE, s->line, s->col);
+        if (!while_st) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+        while_st->slot = -1;
+        while_st->type = TY_VOID;
+        while_st->compound_op = -1;
+        while_st->compound_type = TY_VOID;
+        while_st->expr = has_next;
+        while_st->then_block = loop_body;
+
+        IrBlock items_blk;
+        items_blk.items = calloc(2, sizeof(IrStmt));
+        if (!items_blk.items) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+        items_blk.items[0] = *decl_it;
+        items_blk.items[1] = *while_st;
+        items_blk.count = 2;
+        free(decl_it);
+        free(while_st);
+
+        out->kind = ST_BLOCK;
+        out->slot = -1;
+        out->type = TY_VOID;
+        out->compound_op = -1;
+        out->compound_type = TY_VOID;
+        out->then_block = items_blk;
+        return 0;
     }
     IrType arr_ir = map_type(arr_ty);
     const char *cls = NULL;
@@ -2155,6 +2282,7 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
     m->is_native = am->is_native;
     m->is_synchronized = am->is_synchronized;
     m->is_varargs = am->is_varargs;
+    m->is_bridge = am->is_bridge;
     m->access = am->access;
     m->desc = build_method_desc(am);
     if (!m->desc) {
@@ -2422,6 +2550,7 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
     out->is_annotation = ast->is_annotation;
     out->is_record = ast->is_record;
     out->is_sealed = ast->is_sealed;
+    if (ast->generic_sig) out->signature = dup_text(ast->generic_sig);
     if (ast->is_record && ast->record_param_count > 0) {
         out->record_components = calloc((size_t)ast->record_param_count,
                                         sizeof(*out->record_components));
@@ -2430,6 +2559,8 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
             IrRecordComponent *rc = &out->record_components[i];
             rc->name = dup_text(ast->record_params[i].name);
             rc->desc = dup_desc(ast->record_params[i].type);
+            if (ast->record_params[i].type.sig)
+                rc->signature = dup_text(ast->record_params[i].type.sig);
             lower_anno_list(ast->record_params[i].anno_list,
                             ast->record_params[i].anno_count,
                             &rc->annos, &rc->anno_count);
@@ -2483,6 +2614,8 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
             out->fields[i].name = dup_text(ast->fields[i].name);
             out->fields[i].type = map_type(ast->fields[i].type);
             out->fields[i].desc = dup_desc(ast->fields[i].type);
+            if (ast->fields[i].type.sig)
+                out->fields[i].signature = dup_text(ast->fields[i].type.sig);
             out->fields[i].is_static = ast->fields[i].is_static;
             out->fields[i].is_final = ast->fields[i].is_final;
             out->fields[i].is_enum_constant = ast->fields[i].is_enum_constant;
@@ -2572,6 +2705,8 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
             free(L.marks);
             return -1;
         }
+        if (ast->methods[i].generic_sig)
+            slot->signature = dup_text(ast->methods[i].generic_sig);
         lower_anno_list(ast->methods[i].anno_list,
                         ast->methods[i].anno_count,
                         &slot->annos, &slot->anno_count);

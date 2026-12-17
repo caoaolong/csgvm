@@ -192,6 +192,8 @@ if (Test-Path -LiteralPath $RtRoot -PathType Container) {
     # 然后 PrintStream 先于 System。
     $rtFirst = @(
         'java\io\Serializable.java',
+        'java\util\Iterator.java',
+        'java\lang\Iterable.java',
         'java\lang\Number.java',
         'java\lang\Throwable.java', 'java\lang\Exception.java',
         'java\lang\RuntimeException.java', 'java\lang\IllegalArgumentException.java',

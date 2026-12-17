@@ -3,6 +3,7 @@
 #include "compiler.h"
 #include "loader.h"
 #include <stdarg.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -406,8 +407,65 @@ static void resolve_slot(Names *n, char **slot) {
 /* cls 字段同时承载「类名」和「数组描述符」，交给 resolve_any 分派。
    注意：AstTypeRef.cls 是「借用」语义——它可能直接指向类声明的名字或词法记号文本，
    所以这里只换成新的二进制名，不释放旧串（旧串归其所有者管理）。 */
+static int names_ident_char(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
+
+/* 解析泛型实参文本里的类型名；TypeVar/关键字解析不到时原样保留。 */
+static void walk_type_args_text(Names *n, const char **slot) {
+    if (!slot || !*slot) return;
+    const char *s = *slot;
+    size_t cap = strlen(s) * 2 + 32, at = 0;
+    char *out = malloc(cap);
+    if (!out) return;
+    for (size_t i = 0; s[i];) {
+        unsigned char c = (unsigned char)s[i];
+        if (isalpha(c) || c == '_' || c == '$') {
+            size_t st = i;
+            while (s[i] && names_ident_char((unsigned char)s[i])) i++;
+            /* 允许点分限定名（已由 parser 统一为点分形式） */
+            while (s[i] == '.' && isalpha((unsigned char)s[i + 1])) {
+                i++;
+                while (s[i] && names_ident_char((unsigned char)s[i])) i++;
+            }
+            size_t len = i - st;
+            char tok[512];
+            if (len >= sizeof(tok)) len = sizeof(tok) - 1;
+            memcpy(tok, s + st, len);
+            tok[len] = 0;
+            const char *repl = tok;
+            if (strcmp(tok, "extends") != 0 && strcmp(tok, "super") != 0) {
+                char *bin = resolve_any(n, tok);
+                if (bin) repl = bin;
+            }
+            size_t rl = strlen(repl);
+            if (at + rl + 1 > cap) {
+                cap = (at + rl + 1) * 2;
+                char *nb = realloc(out, cap);
+                if (!nb) { free(out); return; }
+                out = nb;
+            }
+            memcpy(out + at, repl, rl);
+            at += rl;
+            continue;
+        }
+        if (at + 2 > cap) {
+            cap = (at + 2) * 2;
+            char *nb = realloc(out, cap);
+            if (!nb) { free(out); return; }
+            out = nb;
+        }
+        out[at++] = s[i++];
+    }
+    out[at] = 0;
+    *slot = out;
+}
+
 static void walk_type(Names *n, AstTypeRef *t) {
-    if (!t || !t->cls) return;
+    if (!t) return;
+    if (t->type_args) walk_type_args_text(n, &t->type_args);
+    if (!t->cls) return;
     char *bin = resolve_any(n, t->cls);
     if (!bin) return;
     if (strcmp(t->cls, bin) == 0) {
@@ -473,6 +531,8 @@ static void walk_expr(Names *n, AstExpr *e) {
             break;
         case AST_EX_NEW_OBJECT:
             if (e->u.new_object.cls) resolve_slot(n, &e->u.new_object.cls);
+            if (e->u.new_object.type_args)
+                walk_type_args_text(n, &e->u.new_object.type_args);
             walk_args(n, e->u.new_object.args, e->u.new_object.arg_count);
             break;
         case AST_EX_NEW_ARRAY:
@@ -599,9 +659,105 @@ static void walk_anno_list(Names *n, AstAnno **list, int count) {
     }
 }
 
+/* 解析类型参数声明里的上界类名（跳过已声明的类型变量名）。 */
+static void resolve_type_params_text(Names *n, char **slot) {
+    if (!slot || !*slot) return;
+    const char *s = *slot;
+    char vars[32][64];
+    int vn = 0;
+    /* 收集 <T, U extends X & Y> 中的 T / U */
+    const char *p = strchr(s, '<');
+    if (!p) return;
+    p++;
+    int depth = 0;
+    int at_start = 1;
+    while (*p && (depth > 0 || *p != '>')) {
+        if (*p == '<') { depth++; p++; at_start = 0; continue; }
+        if (*p == '>') { depth--; p++; continue; }
+        if (depth == 0 && (*p == ',' || *p == ' ' || *p == '\t')) {
+            if (*p == ',') at_start = 1;
+            p++;
+            continue;
+        }
+        if (depth == 0 && at_start && names_ident_char((unsigned char)*p)) {
+            int k = 0;
+            while (*p && names_ident_char((unsigned char)*p)) {
+                if (vn < 32 && k < 63) vars[vn][k++] = *p;
+                p++;
+            }
+            if (vn < 32 && k > 0) {
+                vars[vn][k] = 0;
+                vn++;
+            }
+            at_start = 0;
+            continue;
+        }
+        p++;
+    }
+    size_t cap = strlen(s) * 2 + 32, at = 0;
+    char *out = malloc(cap);
+    if (!out) return;
+    for (const char *q = s; *q;) {
+        unsigned char c = (unsigned char)*q;
+        if (isalpha(c) || c == '_' || c == '$') {
+            const char *st = q;
+            while (*q && names_ident_char((unsigned char)*q)) q++;
+            while (*q == '.' && isalpha((unsigned char)q[1])) {
+                q++;
+                while (*q && names_ident_char((unsigned char)*q)) q++;
+            }
+            size_t len = (size_t)(q - st);
+            char tok[512];
+            if (len >= sizeof(tok)) len = sizeof(tok) - 1;
+            memcpy(tok, st, len);
+            tok[len] = 0;
+            int is_var = 0;
+            for (int vi = 0; vi < vn; vi++)
+                if (strcmp(vars[vi], tok) == 0) { is_var = 1; break; }
+            const char *repl = tok;
+            if (!is_var && strcmp(tok, "extends") != 0 && strcmp(tok, "super") != 0) {
+                char *bin = resolve_any(n, tok);
+                if (bin) repl = bin;
+            }
+            size_t rl = strlen(repl);
+            if (at + rl + 1 > cap) {
+                cap = (at + rl + 1) * 2;
+                char *nb = realloc(out, cap);
+                if (!nb) { free(out); return; }
+                out = nb;
+            }
+            memcpy(out + at, repl, rl);
+            at += rl;
+            continue;
+        }
+        if (at + 2 > cap) {
+            cap = (at + 2) * 2;
+            char *nb = realloc(out, cap);
+            if (!nb) { free(out); return; }
+            out = nb;
+        }
+        out[at++] = *q++;
+    }
+    out[at] = 0;
+    *slot = out;
+}
+
 static void walk_class(Names *n, AstClass *cl) {
     if (!cl) return;
+    resolve_type_params_text(n, &cl->type_params);
     if (cl->super_name) resolve_slot(n, &cl->super_name);
+    if (cl->super_args) {
+        const char *ta = cl->super_args;
+        walk_type_args_text(n, &ta);
+        cl->super_args = (char *)ta;
+    }
+    for (int i = 0; i < cl->iface_count; i++) {
+        if (cl->iface_args && cl->iface_args[i]) {
+            const char *ta = cl->iface_args[i];
+            walk_type_args_text(n, &ta);
+            cl->iface_args[i] = (char *)ta;
+        }
+    }
     if (cl->outer_name) resolve_slot(n, &cl->outer_name);
     for (int i = 0; i < cl->iface_count; i++) {
         if (cl->ifaces[i]) resolve_slot(n, &cl->ifaces[i]);
@@ -622,6 +778,7 @@ static void walk_class(Names *n, AstClass *cl) {
     }
     for (int i = 0; i < cl->method_count; i++) {
         AstMethod *m = &cl->methods[i];
+        resolve_type_params_text(n, &m->type_params);
         walk_type(n, &m->return_type);
         for (int k = 0; k < m->throws_count; k++) resolve_slot(n, &m->throws_names[k]);
         walk_anno_list(n, m->anno_list, m->anno_count);

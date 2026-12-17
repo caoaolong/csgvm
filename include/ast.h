@@ -83,6 +83,9 @@ typedef struct {
     /* 可选的 JVM Signature 类型串（可能含已替换的泛型实参）；
        同样借用 sema 驻留字符串，不负责释放。 */
     const char *sig;
+    /* P2.4：泛型引用类型的实参文本（如 "String,? extends Number"）。
+       由 parser 收集、names 解析类名，sema 统一构造成 sig。 */
+    const char *type_args;
     /* 教学切片：该形参是否来自 extends/无界通配符捕获类型变量，
        此时除 null 外不能向该写入位置传值。 */
     int wildcard_write_denied;
@@ -97,6 +100,7 @@ static inline AstTypeRef ast_ty_builtin(AstType kind) {
     t.kind = kind;
     t.cls = NULL;
     t.sig = NULL;
+    t.type_args = NULL;
     t.wildcard_write_denied = 0;
     t.capture_variance = 0;
     t.capture_arg_index = -1;
@@ -108,6 +112,7 @@ static inline AstTypeRef ast_ty_object(const char *cls) {
     t.kind = AST_TY_OBJECT;
     t.cls = cls;
     t.sig = NULL;
+    t.type_args = NULL;
     t.wildcard_write_denied = 0;
     t.capture_variance = 0;
     t.capture_arg_index = -1;
@@ -122,6 +127,7 @@ static inline AstTypeRef ast_ty_ref_array(const char *comp_cls, int dims2) {
     else t.kind = AST_TY_REF_ARRAY;
     t.cls = comp_cls;
     t.sig = NULL;
+    t.type_args = NULL;
     t.wildcard_write_denied = 0;
     t.capture_variance = 0;
     t.capture_arg_index = -1;
@@ -302,6 +308,7 @@ struct AstExpr {
         } new_array;
         struct {
             char *cls;        /* 被实例化的类 */
+            const char *type_args; /* P2.4：new Foo<...>() 的泛型实参源码文本 */
             char *desc;       /* 构造器描述符，sema 按实参选定后填写 */
             AstExpr **args;
             int arg_count;
@@ -557,11 +564,13 @@ typedef struct {
     char **throws_names;
     int throws_count;
     char *type_params;    /* P1：方法/构造器泛型类型参数源码摘要（可空） */
+    const char *generic_sig;    /* P2.4：JVM 方法 Signature（可空） */
     char *annotations;    /* P1：方法注解源码摘要（可空） */
     AstAnno **anno_list;
     int anno_count;
     AstAnnoValue *default_value; /* @interface 元素默认值（可空） */
     int is_compact_ctor;  /* record 紧凑构造器 */
+    int is_bridge;        /* P2.4：编译器合成的桥方法 */
     /* 外部泛型方法的擦除描述符（sema 驻留字符串）；代码生成必须用它实现接口。 */
     const char *erased_desc;
     AstBlock body;
@@ -588,11 +597,14 @@ struct AstClass {
     char *name;           /* 二进制名（本工程没有包，等同于简单名） */
     const char *src_name; /* 声明所在源文件（模块批编译时用于诊断定位，借用） */
     char *super_name;     /* class 的 extends；NULL 表示 java/lang/Object */
+    char *super_args;     /* P2.4：extends 的泛型实参源码（可空） */
     char **ifaces;        /* class 的 implements / interface 的 extends 列表 */
+    char **iface_args;    /* P2.4：与 ifaces 对齐的泛型实参（元素可空） */
     int iface_count;
     char **permit_names;  /* sealed permits 列表 */
     int permit_count;
     char *type_params;    /* 泛型类型参数源码摘要（可空） */
+    const char *generic_sig;    /* P2.4：JVM 类 Signature（可空） */
     char *annotations;    /* 类型注解源码摘要（可空） */
     AstAnno **anno_list;
     int anno_count;

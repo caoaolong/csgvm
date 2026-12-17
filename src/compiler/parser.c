@@ -337,6 +337,144 @@ static char *parse_type_name_raw(Parser *ps) {
     return buf;
 }
 
+/* P2.4：把类型实参/类型参数源码整理成无空白文本，供 names 解析类名、
+   sema 构造 JVM Signature。 */
+static void sb_push(char **buf, size_t *len, size_t *cap, const char *s) {
+    if (!s) return;
+    size_t n = strlen(s);
+    if (*len + n + 1 > *cap) {
+        *cap = (*len + n + 1) * 2;
+        char *nb = realloc(*buf, *cap);
+        if (!nb) return;
+        *buf = nb;
+    }
+    memcpy(*buf + *len, s, n + 1);
+    *len += n;
+}
+static void sb_pushc(char **buf, size_t *len, size_t *cap, char c) {
+    char t[2] = { c, 0 };
+    sb_push(buf, len, cap, t);
+}
+
+static char *parse_type_arg_source(Parser *ps);
+static char *parse_type_args_text(Parser *ps);
+static char *parse_type_name_parts(Parser *ps, char **out_args);
+
+static char *parse_type_arg_source(Parser *ps) {
+    skip_annotations(ps);
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    if (accept(ps, "?")) {
+        sb_pushc(&buf, &len, &cap, '?');
+        if (accept(ps, "extends")) {
+            sb_push(&buf, &len, &cap, " extends ");
+            char *t = parse_type_arg_source(ps);
+            if (t) { sb_push(&buf, &len, &cap, t); free(t); }
+        } else if (accept(ps, "super")) {
+            sb_push(&buf, &len, &cap, " super ");
+            char *t = parse_type_arg_source(ps);
+            if (t) { sb_push(&buf, &len, &cap, t); free(t); }
+        }
+        if (!buf) return dup_text("?");
+        return buf;
+    }
+    const char *kw = NULL;
+    if (accept(ps, "boolean")) kw = "boolean";
+    else if (accept(ps, "byte")) kw = "byte";
+    else if (accept(ps, "short")) kw = "short";
+    else if (accept(ps, "char")) kw = "char";
+    else if (accept(ps, "int")) kw = "int";
+    else if (accept(ps, "long")) kw = "long";
+    else if (accept(ps, "float")) kw = "float";
+    else if (accept(ps, "double")) kw = "double";
+    if (kw) {
+        sb_push(&buf, &len, &cap, kw);
+    } else {
+        char *args = NULL;
+        char *nm = parse_type_name_parts(ps, &args);
+        if (!nm) { free(buf); return NULL; }
+        sb_push(&buf, &len, &cap, nm);
+        free(nm);
+        if (args) {
+            sb_pushc(&buf, &len, &cap, '<');
+            sb_push(&buf, &len, &cap, args);
+            sb_pushc(&buf, &len, &cap, '>');
+            free(args);
+        }
+    }
+    for (;;) {
+        skip_annotations(ps);
+        if (!cur_is(ps, "[")) break;
+        int save = ps->pos;
+        ps->pos++;
+        skip_annotations(ps);
+        if (!accept(ps, "]")) { ps->pos = save; break; }
+        sb_push(&buf, &len, &cap, "[]");
+    }
+    if (!buf) return dup_text("Object");
+    return buf;
+}
+
+static char *parse_type_args_text(Parser *ps) {
+    if (!accept(ps, "<")) return NULL;
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    for (;;) {
+        while (ps->pos < ps->n && cur_is(ps, ",")) ps->pos++;
+        if (cur_is(ps, ">")) { ps->pos++; break; }
+        char *one = parse_type_arg_source(ps);
+        if (!one) {
+            fail(ps, "expected type argument");
+            free(buf);
+            return NULL;
+        }
+        sb_push(&buf, &len, &cap, one);
+        free(one);
+        if (accept(ps, ",")) {
+            sb_pushc(&buf, &len, &cap, ',');
+            continue;
+        }
+        if (accept(ps, ">")) break;
+        fail(ps, "expected '>' after type arguments");
+        free(buf);
+        return NULL;
+    }
+    if (!buf) return dup_text("");
+    return buf;
+}
+
+static char *parse_type_name_parts(Parser *ps, char **out_args) {
+    if (out_args) *out_args = NULL;
+    skip_annotations(ps);
+    if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) return NULL;
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    for (;;) {
+        if (ps->pos >= ps->n || ps->t[ps->pos].kind != TK_IDENT) break;
+        if (len > 0) sb_pushc(&buf, &len, &cap, '.');
+        sb_push(&buf, &len, &cap, ps->t[ps->pos].text);
+        ps->pos++;
+        skip_annotations(ps);
+        if (cur_is(ps, "<")) {
+            char *args = parse_type_args_text(ps);
+            if (!args) { free(buf); return NULL; }
+            if (out_args) {
+                free(*out_args);
+                *out_args = args;
+            } else free(args);
+            skip_annotations(ps);
+        }
+        if (cur_is(ps, ".") && ps->pos + 1 < ps->n &&
+            ps->t[ps->pos + 1].kind == TK_IDENT) {
+            ps->pos++;
+            continue;
+        }
+        break;
+    }
+    if (!buf) return NULL;
+    return buf;
+}
+
 /* instanceof / 强转右侧的类型名：本单元类、String/Object、单类型 import 的简单名 */
 static int parser_is_type_name(const Parser *ps, const char *name) {
     static const char *const implicit_java_lang[] = {
@@ -993,6 +1131,7 @@ static AstExpr *parse_primary(Parser *ps) {
         if (cur_is(ps, "<")) skip_angle_tokens(ps);
         AstTypeRef base = ast_ty_builtin(AST_TY_VOID);
         char *cls_name = NULL;
+        char *cls_targs = NULL;
         if (accept(ps, "int")) base = ast_ty_builtin(AST_TY_INT);
         else if (accept(ps, "long")) base = ast_ty_builtin(AST_TY_LONG);
         else if (accept(ps, "float")) base = ast_ty_builtin(AST_TY_FLOAT);
@@ -1010,14 +1149,17 @@ static AstExpr *parse_primary(Parser *ps) {
             base = ast_ty_object("java/lang/Object");
             ps->pos++;
         } else {
-            cls_name = parse_type_name_raw(ps);
+            cls_name = parse_type_name_parts(ps, &cls_targs);
             if (!cls_name) {
+                free(cls_targs);
                 fail(ps, "array element type must be int, long, float, double, byte, char, short, String, Object, or a class");
                 return NULL;
             }
             base = ast_ty_object(cls_name);
         }
         if (cur_is(ps, "[")) {
+            free(cls_targs);
+            cls_targs = NULL;
             AstExpr *sizes[3] = {NULL, NULL, NULL};
             int dims = 0;
             int saw_empty = 0;
@@ -1077,6 +1219,8 @@ static AstExpr *parse_primary(Parser *ps) {
             mark_pos(e, t);
             e->ty = ast_ty_object(cls_name);
             e->u.new_object.cls = cls_name;
+            e->u.new_object.type_args = cls_targs;
+            cls_targs = NULL;
             if (parse_arg_list(ps, &e->u.new_object.args,
                                &e->u.new_object.arg_count) != 0) {
                 return NULL;
@@ -1092,6 +1236,7 @@ static AstExpr *parse_primary(Parser *ps) {
             return e;
         }
         if (cls_name) free(cls_name);
+        free(cls_targs);
         fail(ps, "expected '(' or '[' in creation expression");
         return NULL;
     }
@@ -2894,6 +3039,17 @@ static int parse_foreach(Parser *ps, AstStmt *out, AstTypeRef elem_ty,
     AstBlock user = parse_body_block(ps);
     if (ps->failed) return -1;
 
+    /* 统一保留为 AST_ST_FOREACH：语义阶段根据迭代表达式类型区分数组与 Iterable。 */
+    out->kind = AST_ST_FOREACH;
+    out->type = elem_ty;
+    out->name = dup_text(var_name);
+    out->expr = arr;
+    out->then_block = user;
+    out->line = var_tok->line;
+    out->col = var_tok->col;
+    if (!out->name) fail(ps, "out of memory");
+    return 0;
+
     char iname[32], aname[32];
     int id = g_foreach_id++;
     snprintf(iname, sizeof(iname), "$fe_i%d", id);
@@ -3856,13 +4012,15 @@ static int parse_type(Parser *ps, AstTypeRef *out) {
     else if (accept(ps, "Object")) { base = ast_ty_object("java/lang/Object"); }
     else if (accept(ps, "var")) { base = ast_ty_object("var"); }
     else if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT) {
-        char *q = parse_type_name_raw(ps);
-        if (!q) return 0;
+        char *targs = NULL;
+        char *q = parse_type_name_parts(ps, &targs);
+        if (!q) { free(targs); return 0; }
         int found = 0;
         const AstClass *cl = ast_find_class(ps->p, q);
         if (cl && cl->name && strcmp(cl->name, q) == 0) { found = 1; }
         if (!found && !strcmp(q, "java/lang/Object")) base = ast_ty_object("java/lang/Object");
         else base = ast_ty_object(q);
+        base.type_args = targs;
     } else {
         return 0;
     }
@@ -4436,9 +4594,11 @@ static int parse_type_header(Parser *ps, AstClass *cl, int kind,
         if (kind == DECL_INTERFACE) {
             if (parse_iface_list(ps, cl) != 0) return 0;
         } else if (kind == DECL_CLASS) {
-            char *sup = parse_type_name_raw(ps);
-            if (!sup) { fail(ps, "expected superclass type"); return 0; }
+            char *sargs = NULL;
+            char *sup = parse_type_name_parts(ps, &sargs);
+            if (!sup) { free(sargs); fail(ps, "expected superclass type"); return 0; }
             cl->super_name = sup;
+            cl->super_args = sargs;
         } else {
             fail(ps, "expected '{'");
             return 0;
@@ -4898,14 +5058,25 @@ static int parse_iface_list(Parser *ps, AstClass *cl) {
     while (!ps->failed && ps->pos < ps->n) {
         skip_annotations(ps);
         if (cur_is(ps, "{") || cur_is(ps, "permits")) break;
-        char *qn = parse_type_name_raw(ps);
-        if (!qn) break;
+        char *args = NULL;
+        char *qn = parse_type_name_parts(ps, &args);
+        if (!qn) { free(args); break; }
         if (add_iface_name(cl, qn) != 0) {
             free(qn);
+            free(args);
             fail(ps, "out of memory");
             return -1;
         }
         free(qn);
+        if (args) {
+            char **na = calloc((size_t)cl->iface_count, sizeof(char *));
+            if (!na) { free(args); fail(ps, "out of memory"); return -1; }
+            for (int k = 0; k < cl->iface_count - 1; k++)
+                na[k] = cl->iface_args ? cl->iface_args[k] : NULL;
+            free(cl->iface_args);
+            cl->iface_args = na;
+            cl->iface_args[cl->iface_count - 1] = args;
+        }
         any = 1;
         if (!accept(ps, ",")) break;
     }

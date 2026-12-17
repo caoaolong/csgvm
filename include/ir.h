@@ -450,8 +450,10 @@ typedef struct {
     int scratch_slot; /* 代码生成保留的返回值暂存槽（宽 2 槽） */
     int is_synchronized; /* 1=ACC_SYNCHRONIZED；由 VM 在进出方法时加解锁 */
     int is_varargs;      /* 1=ACC_VARARGS：末参数为数组的可变参数方法 */
+    int is_bridge;       /* P2.4：ACC_BRIDGE | ACC_SYNTHETIC */
     int access;       /* AstAccess：写出 class 文件时的访问标志 */
     char *desc;       /* 方法描述符，Lower 按 AST 类型算好 */
+    char *signature;  /* P2.4：JVM Signature 属性文本（可空） */
     char **throws_names; /* throws 子句声明的异常类型二进制名 */
     int throws_count;
     IrLocals locals;
@@ -475,6 +477,7 @@ typedef struct {
     int is_enum_constant; /* ACC_ENUM：枚举常量字段 */
     int access;       /* AstAccess */
     char *desc;       /* 字段描述符 */
+    char *signature;  /* P2.4：字段 Signature 属性文本（可空） */
     IrAnno **annos;
     int anno_count;
 } IrField;
@@ -490,6 +493,7 @@ typedef struct {
 typedef struct {
     char *name;
     char *desc;
+    char *signature; /* P2.4：Record 组件 Signature（可空） */
     IrAnno **annos;
     int anno_count;
 } IrRecordComponent;
@@ -505,6 +509,7 @@ typedef struct {
     int is_interface; /* 1=接口：ACC_INTERFACE | ACC_ABSTRACT，方法默认抽象 */
     int is_abstract;  /* 1=抽象类：ACC_ABSTRACT */
     int is_enum;      /* 1=枚举类：ACC_ENUM */
+    char *signature;  /* P2.4：类 Signature 属性文本（可空） */
     IrField *fields;
     int field_count;
     IrMethod *methods;
