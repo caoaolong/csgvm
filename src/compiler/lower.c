@@ -14,6 +14,8 @@ typedef struct {
     IrProgram *program;   /* 用于追加 lambda 合成方法 */
     int method_cap;
     int lambda_counter;
+    int temp_counter;
+    int cur_switch_slot;
 } Lower;
 
 static IrExpr *lower_expr(Lower *L, const AstExpr *e);
@@ -567,6 +569,57 @@ static int collect_lambda_captures(Lower *L, const AstExpr *lam, IrExpr ***out,
     return 0;
 }
 
+static IrExpr *lower_array_init_expr(Lower *L, const AstExpr *e, AstTypeRef arr_ty) {
+    int rank = 0;
+    AstTypeRef cur = arr_ty;
+    while (ast_ty_is_array(cur)) {
+        rank++;
+        cur = ast_ty_element(cur);
+        if (rank > 3) {
+            fail_at(L, e->line, e->col, "array initializer deeper than 3 dimensions");
+            return NULL;
+        }
+    }
+    if (rank == 0) {
+        fail_at(L, e->line, e->col, "array initializer requires array type");
+        return NULL;
+    }
+    IrExpr *n = new_ir(EX_ARRAY_INIT);
+    if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+    n->u.array_init.elem_type = map_type(cur);
+    n->u.array_init.elem_cls = NULL;
+    if (cur.kind == AST_TY_STRING) {
+        n->u.array_init.elem_cls = dup_text("java/lang/String");
+    } else if (cur.kind == AST_TY_OBJECT && cur.cls) {
+        n->u.array_init.elem_cls = dup_text(cur.cls);
+    }
+    if ((cur.kind == AST_TY_STRING || cur.kind == AST_TY_OBJECT) &&
+        !n->u.array_init.elem_cls) {
+        fail_at(L, e->line, e->col, "out of memory");
+        return NULL;
+    }
+    n->u.array_init.rank = rank;
+    n->u.array_init.count = e->u.array_init.count;
+    if (e->u.array_init.count > 0) {
+        n->u.array_init.items =
+            calloc((size_t)e->u.array_init.count, sizeof(IrExpr *));
+        if (!n->u.array_init.items) {
+            fail_at(L, e->line, e->col, "out of memory");
+            return NULL;
+        }
+        AstTypeRef inner_ty = ast_ty_element(arr_ty);
+        for (int i = 0; i < e->u.array_init.count; i++) {
+            const AstExpr *item = e->u.array_init.items[i];
+            IrExpr *li = (item && item->kind == AST_EX_ARRAY_INIT)
+                             ? lower_array_init_expr(L, item, inner_ty)
+                             : lower_expr(L, item);
+            if (!li) return NULL;
+            n->u.array_init.items[i] = li;
+        }
+    }
+    return n;
+}
+
 static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
     if (!e || L->failed) return NULL;
     switch (e->kind) {
@@ -960,6 +1013,9 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             return n;
         }
         case AST_EX_NEW_ARRAY: {
+            if (e->u.new_array.init) {
+                return lower_array_init_expr(L, e->u.new_array.init, e->ty);
+            }
             IrExpr *size = lower_expr(L, e->u.new_array.size);
             if (!size) return NULL;
             IrExpr *size2 = NULL;
@@ -988,6 +1044,97 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             n->u.new_array.size2 = size2;
             n->u.new_array.size3 = size3;
             n->u.new_array.dims = e->u.new_array.dims;
+            return n;
+        }
+        case AST_EX_ARRAY_INIT: {
+            return lower_array_init_expr(L, e, e->ty);
+        }
+        case AST_EX_ASSIGN: {
+            IrExpr *target = lower_expr(L, e->u.assign.lhs);
+            if (!target) return NULL;
+            IrExpr *value = lower_expr(L, e->u.assign.rhs);
+            if (!value) return NULL;
+            IrExpr *n = new_ir(EX_ASSIGN);
+            if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            n->u.assign.target = target;
+            n->u.assign.value = value;
+            n->u.assign.type = map_type(e->ty);
+            n->u.assign.compound_type =
+                e->u.assign.compound ? map_type(e->u.assign.compound_type) : TY_VOID;
+            n->u.assign.compound_op =
+                e->u.assign.compound ? (int)map_bin(e->u.assign.op) : -1;
+            return n;
+        }
+        case AST_EX_SWITCH: {
+            const AstStmt *sw = e->u.switch_expr.stmt;
+            if (!sw || sw->kind != AST_ST_SWITCH) {
+                fail_at(L, e->line, e->col, "invalid switch expression");
+                return NULL;
+            }
+            IrExpr *sel = lower_expr(L, sw->expr);
+            if (!sel) return NULL;
+            char nm[32];
+            snprintf(nm, sizeof(nm), "$swres%d", L->temp_counter++);
+            int slot = locals_add(L, nm, map_type(e->ty), e->line, e->col);
+            if (slot < 0) return NULL;
+            int old_slot = L->cur_switch_slot;
+            L->cur_switch_slot = slot;
+            IrStmt *irs = calloc(1, sizeof(IrStmt));
+            if (!irs) {
+                L->cur_switch_slot = old_slot;
+                fail_at(L, e->line, e->col, "out of memory");
+                return NULL;
+            }
+            irs->kind = ST_SWITCH;
+            irs->slot = -1;
+            irs->compound_op = -1;
+            irs->compound_type = TY_VOID;
+            irs->line = sw->line;
+            irs->col = sw->col;
+            irs->expr = sel;
+            int total_cases = 0;
+            for (int i = 0; i < sw->case_count; i++) {
+                const AstSwitchCase *ac = &sw->cases[i];
+                total_cases += ac->is_default ? 1
+                    : (ac->label_count > 0 ? ac->label_count : 1);
+            }
+            irs->case_count = 0;
+            if (total_cases > 0) {
+                irs->cases = calloc((size_t)total_cases, sizeof(IrSwitchCase));
+                if (!irs->cases) {
+                    L->cur_switch_slot = old_slot;
+                    fail_at(L, e->line, e->col, "out of memory");
+                    return NULL;
+                }
+            }
+            for (int i = 0; i < sw->case_count; i++) {
+                const AstSwitchCase *ac = &sw->cases[i];
+                IrBlock body;
+                if (lower_block(L, &ac->body, &body, 1) != 0) {
+                    L->cur_switch_slot = old_slot;
+                    return NULL;
+                }
+                int nlab = ac->is_default ? 1
+                    : (ac->label_count > 0 ? ac->label_count : 1);
+                for (int k = 0; k < nlab; k++) {
+                    IrSwitchCase *ic = &irs->cases[irs->case_count++];
+                    ic->is_default = ac->is_default;
+                    if (ac->is_default) {
+                        ic->value = 0;
+                    } else if (ac->label_values) {
+                        ic->value = ac->label_values[k];
+                    } else {
+                        ic->value = ac->value;
+                    }
+                    ic->body = body;
+                }
+            }
+            L->cur_switch_slot = old_slot;
+            IrExpr *n = new_ir(EX_SWITCH);
+            if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+            n->u.switch_expr.stmt = irs;
+            n->u.switch_expr.slot = slot;
+            n->u.switch_expr.type = map_type(e->ty);
             return n;
         }
         case AST_EX_ARRAY_LOAD: {
@@ -1123,12 +1270,6 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             }
             return n;
         }
-    case AST_EX_ARRAY_INIT:
-        case AST_EX_SWITCH:
-        case AST_EX_ASSIGN:
-            /* P1 仅完成语法与 AST；这些节点的语义/降级在 P2.6 等切片实现。 */
-            fail_at(L, e->line, e->col, "P1 expression not yet lowered");
-            return NULL;
     }
     fail_at(L, e->line, e->col, "unsupported expression");
     return NULL;
@@ -1218,6 +1359,151 @@ static int lower_for(Lower *L, const AstStmt *s, IrStmt *out) {
     out->for_cond = cond;
     out->for_update_block = update_block;
     out->then_block = body;
+    return 0;
+}
+
+static IrStmt *alloc_ir_stmt(IrStmtKind kind, int line, int col) {
+    IrStmt *st = calloc(1, sizeof(IrStmt));
+    if (!st) return NULL;
+    st->kind = kind;
+    st->slot = -1;
+    st->compound_op = -1;
+    st->compound_type = TY_VOID;
+    st->line = line;
+    st->col = col;
+    return st;
+}
+
+static IrExpr *make_local_expr(int slot, IrType type) {
+    IrExpr *e = new_ir(EX_LOCAL);
+    if (!e) return NULL;
+    e->u.slot = slot;
+    e->local_type = type;
+    return e;
+}
+
+static IrExpr *make_int_expr(int value) {
+    IrExpr *e = new_ir(EX_INT);
+    if (!e) return NULL;
+    e->u.int_value = value;
+    return e;
+}
+
+static int lower_foreach(Lower *L, const AstStmt *s, IrStmt *out) {
+    IrExpr *arr_e = lower_expr(L, s->expr);
+    if (!arr_e) return -1;
+    AstTypeRef arr_ty = s->expr ? s->expr->ty : ast_ty_builtin(AST_TY_OBJECT);
+    if (!ast_ty_is_array(arr_ty)) {
+        fail_at(L, s->line, s->col, "for-each currently supports arrays only");
+        return -1;
+    }
+    IrType arr_ir = map_type(arr_ty);
+    const char *cls = NULL;
+    if (arr_ty.kind == AST_TY_OBJECT || arr_ty.kind == AST_TY_REF_ARRAY ||
+        arr_ty.kind == AST_TY_REF_ARRAY2 || arr_ty.kind == AST_TY_REF_ARRAY3) {
+        cls = arr_ty.cls;
+    }
+    char an[32], in[32];
+    snprintf(an, sizeof(an), "$feArr%d", L->temp_counter++);
+    snprintf(in, sizeof(in), "$feIdx%d", L->temp_counter++);
+    int arr_slot = locals_add_cls(L, an, arr_ir, cls, s->line, s->col);
+    if (arr_slot < 0) return -1;
+    int idx_slot = locals_add(L, in, TY_INT, s->line, s->col);
+    if (idx_slot < 0) return -1;
+
+    IrStmt *decl_arr = alloc_ir_stmt(ST_DECL, s->line, s->col);
+    IrStmt *decl_idx = alloc_ir_stmt(ST_DECL, s->line, s->col);
+    if (!decl_arr || !decl_idx) {
+        fail_at(L, s->line, s->col, "out of memory");
+        return -1;
+    }
+    decl_arr->slot = arr_slot;
+    decl_arr->type = arr_ir;
+    decl_arr->expr = arr_e;
+    decl_idx->slot = idx_slot;
+    decl_idx->type = TY_INT;
+    decl_idx->expr = make_int_expr(0);
+    if (!decl_idx->expr) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+
+    IrExpr *arr_cond = make_local_expr(arr_slot, arr_ir);
+    IrExpr *len_e = new_ir(EX_ARRAY_LENGTH);
+    IrExpr *idx_c = make_local_expr(idx_slot, TY_INT);
+    IrExpr *idx_c2 = make_local_expr(idx_slot, TY_INT);
+    IrExpr *cmp = new_ir(EX_CMP);
+    if (!arr_cond || !len_e || !idx_c || !idx_c2 || !cmp) {
+        fail_at(L, s->line, s->col, "out of memory");
+        return -1;
+    }
+    len_e->u.operand = arr_cond;
+    cmp->u.cmp.op = CMP_LT;
+    cmp->u.cmp.lhs = idx_c;
+    cmp->u.cmp.rhs = len_e;
+    cmp->u.cmp.is_ref = 0;
+
+    IrBlock init_block;
+    init_block.items = calloc(2, sizeof(IrStmt));
+    if (!init_block.items) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+    init_block.count = 2;
+    init_block.items[0] = *decl_arr;
+    init_block.items[1] = *decl_idx;
+    free(decl_arr);
+    free(decl_idx);
+
+    IrType elem_ir = map_type(s->type);
+    const char *vcls = NULL;
+    if (s->type.kind == AST_TY_OBJECT || s->type.kind == AST_TY_REF_ARRAY ||
+        s->type.kind == AST_TY_REF_ARRAY2 || s->type.kind == AST_TY_REF_ARRAY3) {
+        vcls = s->type.cls;
+    }
+    int var_slot = locals_add_cls(L, s->name, elem_ir, vcls, s->line, s->col);
+    if (var_slot < 0) return -1;
+    IrExpr *arr_b = make_local_expr(arr_slot, arr_ir);
+    IrExpr *idx_b = make_local_expr(idx_slot, TY_INT);
+    IrExpr *load = new_ir(EX_ARRAY_LOAD);
+    if (!arr_b || !idx_b || !load) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+    load->u.at.array = arr_b;
+    load->u.at.index = idx_b;
+    IrStmt *decl_var = alloc_ir_stmt(ST_DECL, s->line, s->col);
+    if (!decl_var) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+    decl_var->slot = var_slot;
+    decl_var->type = elem_ir;
+    decl_var->expr = load;
+
+    IrBlock user_body;
+    if (lower_block(L, &s->then_block, &user_body, 1) != 0) return -1;
+    IrBlock loop_body;
+    loop_body.items = calloc((size_t)user_body.count + 1, sizeof(IrStmt));
+    if (!loop_body.items) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+    loop_body.items[0] = *decl_var;
+    free(decl_var);
+    for (int i = 0; i < user_body.count; i++) loop_body.items[i + 1] = user_body.items[i];
+    loop_body.count = user_body.count + 1;
+    free(user_body.items);
+
+    IrExpr *idx_u = make_local_expr(idx_slot, TY_INT);
+    IrExpr *one = make_int_expr(1);
+    IrExpr *add = new_ir(EX_BIN);
+    IrStmt *upd = alloc_ir_stmt(ST_ASSIGN, s->line, s->col);
+    if (!idx_u || !one || !add || !upd) { fail_at(L, s->line, s->col, "out of memory"); return -1; }
+    add->u.bin.op = OP_ADD;
+    add->u.bin.lhs = idx_u;
+    add->u.bin.rhs = one;
+    upd->slot = idx_slot;
+    upd->type = TY_INT;
+    upd->expr = add;
+    IrBlock update_block;
+    update_block.items = upd;
+    update_block.count = 1;
+
+    out->kind = ST_FOR;
+    out->slot = -1;
+    out->type = TY_VOID;
+    out->compound_op = -1;
+    out->compound_type = TY_VOID;
+    out->for_init_block = init_block;
+    out->for_cond = cmp;
+    out->then_block = loop_body;
+    out->for_update_block = update_block;
     return 0;
 }
 
@@ -1709,11 +1995,24 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             out->expr = value;
             return 0;
         }
-    case AST_ST_YIELD:
+    case AST_ST_YIELD: {
+            if (L->cur_switch_slot < 0) {
+                fail_at(L, s->line, s->col, "yield outside switch expression");
+                return -1;
+            }
+            IrExpr *e = lower_expr(L, s->expr);
+            if (!e) return -1;
+            out->kind = ST_YIELD;
+            out->slot = L->cur_switch_slot;
+            out->type = map_type(s->expr->ty);
+            out->expr = e;
+            return 0;
+        }
         case AST_ST_FOREACH:
+            return lower_foreach(L, s, out);
         case AST_ST_LOCAL_CLASS:
-            /* P1 仅完成语法与 AST；这些语句的语义/降级在 P2 切片实现。 */
-            fail_at(L, s->line, s->col, "P1 statement not yet lowered");
+            fail_at(L, s->line, s->col,
+                    "local/nested class compilation is not yet supported");
             return -1;
     }
     fail_at(L, s->line, s->col, "unsupported statement");

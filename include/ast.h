@@ -319,6 +319,7 @@ struct AstExpr {
             AstExpr *lhs, *rhs;
             int compound;   /* 0='='；1=复合赋值，op 给出对应二元运算 */
             AstBinOp op;
+            AstTypeRef compound_type; /* 复合运算提升后的类型（sema 填写） */
         } assign;           /* AST_EX_ASSIGN */
         struct {
             AstExpr *object;
@@ -424,6 +425,7 @@ struct AstSwitchCase {
     int label_count;
     int arrow;           /* 1=case ... -> 形式（body 为表达式语句/yield/块） */
     int32_t value;       /* sema 求值后的 int case 标签；default 不用 */
+    int32_t *label_values; /* 多标签 case 逐个求值后的值（与 labels 平行） */
     int is_default;      /* 1=default 臂 */
     AstBlock body;       /* 该标签后的语句，直到下一个 case/default/} */
     int line;

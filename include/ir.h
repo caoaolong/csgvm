@@ -21,6 +21,9 @@ typedef enum {
     EX_COND,          /* u.cond：条件与两个分支，结果类型为 cond.type */
     EX_INCDEC,        /* u.incdec：左值读改写与前缀/后缀结果 */
     EX_NEW_ARRAY,     /* u.new_array：elem_type + size */
+    EX_ARRAY_INIT,    /* u.array_init：{ ... } 数组初始化器 */
+    EX_ASSIGN,        /* u.assign：赋值表达式（结果留在栈上） */
+    EX_SWITCH,        /* u.switch_expr：switch 表达式，结果存入局部槽后读回 */
     EX_ARRAY_LOAD,    /* u.at：array[index] */
     EX_ARRAY_LENGTH,  /* u.operand：array，结果为 int */
     EX_STATIC,        /* 本类静态字段读取：u.field.object == NULL */
@@ -229,6 +232,7 @@ struct IrExpr {
             IrExpr *size2; /* 矩形第二维；锯齿为 NULL */
             IrExpr *size3; /* 矩形第三维；不足三维或该维锯齿为 NULL */
             int dims;      /* 结果数组维度：1..3（含锯齿） */
+            IrExpr *init;  /* 非空：`new T[]{...}` 的初始化器表达式 */
         } new_array;
         struct { IrExpr *array; IrExpr *index; } at;
         struct { IrExpr *operand; char *type_name; } typeop; /* INSTANCEOF / CAST */
@@ -255,7 +259,26 @@ struct IrExpr {
             char *desc;     /* 字段擦除描述符 */
             char *checkcast_cls; /* 泛型字段细化后读取补的 checkcast */
         } field;
-        struct {            /* EX_NEW：被实例化的类与构造器实参 */
+        struct {
+            IrType elem_type;
+            char *elem_cls;
+            int rank;
+            IrExpr **items;
+            int count;
+        } array_init;
+        struct {
+            IrExpr *target;
+            IrExpr *value;
+            IrType type;
+            IrType compound_type;
+            int compound_op;
+        } assign;
+        struct {
+            struct IrStmt *stmt;
+            int slot;
+            IrType type;
+        } switch_expr;
+        struct {
             char *cls;      /* 被实例化的类名 */
             char *desc;     /* 构造器描述符，sema 按实参选定 */
             IrExpr **args;
@@ -282,6 +305,7 @@ typedef enum {
     ST_ARRAY_STORE,   /* array[index] = expr */
     ST_STATIC_STORE,  /* 本类静态字段写入：field_name + expr */
     ST_FIELD_STORE,   /* 实例字段写入：object + field_name + expr */
+    ST_YIELD,         /* switch 表达式 yield：expr 存入 slot 并跳到 switch 出口 */
     ST_CTOR_CALL,     /* 构造器链：aload_0 + args + invokespecial <init> */
     ST_SWITCH,
     ST_BREAK,

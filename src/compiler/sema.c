@@ -80,6 +80,8 @@ typedef struct {
     int scratch_cap;
     int switch_depth;
     int loop_depth;
+    int switch_expr_depth;
+    AstTypeRef switch_yield_type;
     struct {
         const char *name;
         int is_loop;
@@ -5885,6 +5887,49 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             e->u.field.decl_owner = dup_text(fr.owner->name);
             return 0;
         }
+        case AST_EX_ASSIGN: {
+            AstExpr *lhs = e->u.assign.lhs;
+            if (resolve_expr(S, lhs) != 0) return -1;
+            if (lhs->kind == AST_EX_NAME && lhs->u.name.is_field == 0) {
+                int idx = locals_find(&S->locals, lhs->u.name.name);
+                if (idx >= 0) {
+                    if (S->locals.finals[idx]) {
+                        fail_at(S, e->line, e->col,
+                                "cannot assign a value to final variable");
+                        return -1;
+                    }
+                    note_local_assign(S, idx);
+                }
+            } else if (lhs->kind == AST_EX_NAME && S->cls) {
+                FieldRef fr;
+                if (field_lookup(S, S->cls->name, lhs->u.name.name, &fr)) {
+                    if (check_final_field_write(S, e->line, e->col, &fr) != 0)
+                        return -1;
+                }
+            } else if (lhs->kind == AST_EX_FIELD && lhs->u.field.is_static &&
+                       lhs->u.field.decl_owner) {
+                FieldRef fr;
+                if (class_index(S, lhs->u.field.decl_owner) >= 0 &&
+                    field_lookup(S, lhs->u.field.decl_owner,
+                                 lhs->u.field.name, &fr)) {
+                    if (check_final_field_write(S, e->line, e->col, &fr) != 0)
+                        return -1;
+                }
+            }
+            if (resolve_expr(S, e->u.assign.rhs) != 0) return -1;
+            return 0;
+        }
+        case AST_EX_ARRAY_INIT:
+            for (int i = 0; i < e->u.array_init.count; i++) {
+                if (resolve_expr(S, e->u.array_init.items[i]) != 0) return -1;
+            }
+            return 0;
+        case AST_EX_SWITCH: {
+            S->switch_expr_depth++;
+            int rc = resolve_stmt(S, e->u.switch_expr.stmt);
+            S->switch_expr_depth--;
+            return rc;
+        }
         case AST_EX_NEG:
         case AST_EX_BITNOT:
         case AST_EX_NOT:
@@ -6001,11 +6046,14 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             return 0;
         }
         case AST_EX_NEW_ARRAY:
-            if (resolve_expr(S, e->u.new_array.size) != 0) return -1;
+            if (e->u.new_array.size &&
+                resolve_expr(S, e->u.new_array.size) != 0) return -1;
             if (e->u.new_array.size2 &&
                 resolve_expr(S, e->u.new_array.size2) != 0) return -1;
             if (e->u.new_array.size3 &&
                 resolve_expr(S, e->u.new_array.size3) != 0) return -1;
+            if (e->u.new_array.init &&
+                resolve_expr(S, e->u.new_array.init) != 0) return -1;
             /* 结果类型与 type_of 对齐，供后续字段/调用解析 */
             {
                 int d = e->u.new_array.dims;
@@ -6298,7 +6346,14 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             if (resolve_expr(S, s->expr) != 0) return -1;
             S->switch_depth++;
             for (int i = 0; i < s->case_count; i++) {
-                if (s->cases[i].label &&
+                for (int k = 0; k < s->cases[i].label_count; k++) {
+                    if (s->cases[i].labels && s->cases[i].labels[k] &&
+                        resolve_expr(S, s->cases[i].labels[k]) != 0) {
+                        S->switch_depth--;
+                        return -1;
+                    }
+                }
+                if (!s->cases[i].labels && s->cases[i].label &&
                     resolve_expr(S, s->cases[i].label) != 0) {
                     S->switch_depth--;
                     return -1;
@@ -6310,6 +6365,32 @@ static int resolve_stmt(Sema *S, AstStmt *s) {
             }
             S->switch_depth--;
             return 0;
+        case AST_ST_YIELD:
+            if (S->switch_expr_depth <= 0) {
+                fail_at(S, s->line, s->col, "yield outside switch expression");
+                return -1;
+            }
+            return resolve_expr(S, s->expr);
+        case AST_ST_FOREACH: {
+            if (resolve_expr(S, s->expr) != 0) return -1;
+            if (scope_push(S, S->locals.count) != 0) {
+                fail_at(S, s->line, s->col, "out of memory");
+                return -1;
+            }
+            if (locals_add(S, s->name, s->type, s->line, s->col) < 0) {
+                scope_pop(S);
+                return -1;
+            }
+            S->loop_depth++;
+            int rc = resolve_block(S, &s->then_block, 1);
+            S->loop_depth--;
+            scope_pop(S);
+            return rc;
+        }
+        case AST_ST_LOCAL_CLASS:
+            fail_at(S, s->line, s->col,
+                    "local/nested class compilation is not yet supported");
+            return -1;
         case AST_ST_IF:
             if (resolve_expr(S, s->expr) != 0) return -1;
             if (resolve_block(S, &s->then_block, 1) != 0) return -1;
@@ -8099,12 +8180,138 @@ static AstTypeRef type_of_poly_cond(Sema *S, AstExpr *e, AstTypeRef expected) {
     return expected;
 }
 
+static AstTypeRef switch_join_type(Sema *S, AstTypeRef a, AstTypeRef b) {
+    if (a.kind == AST_TY_VOID) return b;
+    if (b.kind == AST_TY_VOID) return a;
+    if (ty_same(a, b)) return a;
+    int ac = numeric_category(a), bc = numeric_category(b);
+    if (ac >= 0 && bc >= 0 && a.kind != AST_TY_BOOL && b.kind != AST_TY_BOOL) {
+        int m = ac > bc ? ac : bc;
+        if (m == 3) return ast_ty_builtin(AST_TY_DOUBLE);
+        if (m == 2) return ast_ty_builtin(AST_TY_FLOAT);
+        if (m == 1) return ast_ty_builtin(AST_TY_LONG);
+        return ast_ty_builtin(AST_TY_INT);
+    }
+    if (!is_ref_type(a)) a = boxed_type_ref(a);
+    if (!is_ref_type(b)) b = boxed_type_ref(b);
+    if (a.kind == AST_TY_VOID || b.kind == AST_TY_VOID)
+        return ast_ty_object("java/lang/Object");
+    if (ty_same(a, b)) return a;
+    AstTypeRef lub = reference_lub_type(S, a, b);
+    if (lub.kind != AST_TY_VOID) return lub;
+    if (a.kind == AST_TY_STRING && b.kind == AST_TY_STRING)
+        return ast_ty_builtin(AST_TY_STRING);
+    return ast_ty_object("java/lang/Object");
+}
+
+static int scan_switch_yields(Sema *S, const AstStmt *s, AstTypeRef *res, int *has) {
+    if (!s || S->failed) return 0;
+    switch (s->kind) {
+        case AST_ST_YIELD: {
+            AstTypeRef t = type_of(S, s->expr);
+            if (S->failed) return -1;
+            *res = switch_join_type(S, *res, t);
+            *has = 1;
+            return 0;
+        }
+        case AST_ST_BLOCK:
+            for (int i = 0; i < s->then_block.count; i++) {
+                if (scan_switch_yields(S, &s->then_block.items[i], res, has) != 0)
+                    return -1;
+            }
+            return 0;
+        case AST_ST_IF:
+            for (int i = 0; i < s->then_block.count; i++)
+                if (scan_switch_yields(S, &s->then_block.items[i], res, has) != 0)
+                    return -1;
+            for (int i = 0; i < s->else_block.count; i++)
+                if (scan_switch_yields(S, &s->else_block.items[i], res, has) != 0)
+                    return -1;
+            return 0;
+        case AST_ST_WHILE:
+        case AST_ST_DO:
+            for (int i = 0; i < s->then_block.count; i++)
+                if (scan_switch_yields(S, &s->then_block.items[i], res, has) != 0)
+                    return -1;
+            return 0;
+        case AST_ST_FOR:
+            for (int i = 0; i < s->for_body.count; i++)
+                if (scan_switch_yields(S, &s->for_body.items[i], res, has) != 0)
+                    return -1;
+            return 0;
+        case AST_ST_SWITCH:
+            for (int i = 0; i < s->case_count; i++) {
+                for (int j = 0; j < s->cases[i].body.count; j++)
+                    if (scan_switch_yields(S, &s->cases[i].body.items[j], res, has) != 0)
+                        return -1;
+            }
+            return 0;
+        case AST_ST_LABEL:
+            return s->labeled_stmt
+                       ? scan_switch_yields(S, s->labeled_stmt, res, has) : 0;
+        case AST_ST_TRY:
+            for (int i = 0; i < s->try_block.count; i++)
+                if (scan_switch_yields(S, &s->try_block.items[i], res, has) != 0)
+                    return -1;
+            for (int i = 0; i < s->catch_count; i++)
+                for (int j = 0; j < s->catches[i].body.count; j++)
+                    if (scan_switch_yields(S, &s->catches[i].body.items[j], res, has) != 0)
+                        return -1;
+            if (s->has_finally)
+                for (int i = 0; i < s->finally_block.count; i++)
+                    if (scan_switch_yields(S, &s->finally_block.items[i], res, has) != 0)
+                        return -1;
+            return 0;
+        default:
+            return 0;
+    }
+}
+
+static AstTypeRef type_of_expected(Sema *S, AstExpr *e, AstTypeRef expected);
+
+/* 按目标数组类型检查 { ... }：元素按目标组件类型传播（支持嵌套初始化器）。 */
+static AstTypeRef type_array_init(Sema *S, AstExpr *e, AstTypeRef expected) {
+    if (!e || e->kind != AST_EX_ARRAY_INIT) return ast_ty_builtin(AST_TY_VOID);
+    if (!ast_ty_is_array(expected)) {
+        fail_at(S, e->line, e->col, "array initializer requires array target type");
+        return ast_ty_builtin(AST_TY_VOID);
+    }
+    AstTypeRef elem = ast_ty_element(expected);
+    for (int i = 0; i < e->u.array_init.count; i++) {
+        AstExpr *item = e->u.array_init.items[i];
+        if (!item) continue;
+        if (item->kind == AST_EX_ARRAY_INIT) {
+            if (!ast_ty_is_array(elem)) {
+                fail_at(S, item->line, item->col,
+                        "nested array initializer requires array element type");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            if (type_array_init(S, item, elem).kind == AST_TY_VOID && S->failed)
+                return ast_ty_builtin(AST_TY_VOID);
+            continue;
+        }
+        AstTypeRef got = type_of_expected(S, item, elem);
+        if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+        if (!ty_assignable(S, elem, got)) {
+            fail_at(S, item->line, item->col,
+                    "incompatible element type in array initializer");
+            return ast_ty_builtin(AST_TY_VOID);
+        }
+        if (adapt_assignment_expr(S, &e->u.array_init.items[i], elem, 0) != 0)
+            return ast_ty_builtin(AST_TY_VOID);
+    }
+    e->ty = expected;
+    return expected;
+}
+
 static AstTypeRef type_of_expected(Sema *S, AstExpr *e, AstTypeRef expected) {
     if (!e || S->failed) return ast_ty_builtin(AST_TY_VOID);
     if (e->kind == AST_EX_LAMBDA) return type_lambda(S, e, expected);
     if (e->kind == AST_EX_METHOD_REF) return type_method_ref(S, e, expected);
     if (e->kind == AST_EX_COND && expected.kind != AST_TY_VOID)
         return type_of_poly_cond(S, e, expected);
+    if (e->kind == AST_EX_ARRAY_INIT)
+        return type_array_init(S, e, expected);
     return type_of(S, e);
 }
 
@@ -9019,26 +9226,28 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             return e->ty;
         }
         case AST_EX_NEW_ARRAY: {
-            AstTypeRef size_ty = type_of(S, e->u.new_array.size);
-            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
-            if (size_ty.kind != AST_TY_INT) {
-                fail_at(S, e->line, e->col, "array size must be int");
-                return ast_ty_builtin(AST_TY_VOID);
-            }
-            if (e->u.new_array.size2) {
-                AstTypeRef s2 = type_of(S, e->u.new_array.size2);
+            if (!e->u.new_array.init) {
+                AstTypeRef size_ty = type_of(S, e->u.new_array.size);
                 if (S->failed) return ast_ty_builtin(AST_TY_VOID);
-                if (s2.kind != AST_TY_INT) {
+                if (size_ty.kind != AST_TY_INT) {
                     fail_at(S, e->line, e->col, "array size must be int");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
-            }
-            if (e->u.new_array.size3) {
-                AstTypeRef s3 = type_of(S, e->u.new_array.size3);
-                if (S->failed) return ast_ty_builtin(AST_TY_VOID);
-                if (s3.kind != AST_TY_INT) {
-                    fail_at(S, e->line, e->col, "array size must be int");
-                    return ast_ty_builtin(AST_TY_VOID);
+                if (e->u.new_array.size2) {
+                    AstTypeRef s2 = type_of(S, e->u.new_array.size2);
+                    if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+                    if (s2.kind != AST_TY_INT) {
+                        fail_at(S, e->line, e->col, "array size must be int");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                }
+                if (e->u.new_array.size3) {
+                    AstTypeRef s3 = type_of(S, e->u.new_array.size3);
+                    if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+                    if (s3.kind != AST_TY_INT) {
+                        fail_at(S, e->line, e->col, "array size must be int");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
                 }
             }
             int d = e->u.new_array.dims;
@@ -9098,7 +9307,138 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     fail_at(S, e->line, e->col, "unsupported array element type");
                     return ast_ty_builtin(AST_TY_VOID);
             }
+            if (e->u.new_array.init) {
+                if (type_array_init(S, e->u.new_array.init, e->ty).kind == AST_TY_VOID &&
+                    S->failed)
+                    return ast_ty_builtin(AST_TY_VOID);
+            }
             return e->ty;
+        }
+        case AST_EX_ARRAY_INIT:
+            fail_at(S, e->line, e->col,
+                    "array initializer requires an array target type");
+            return ast_ty_builtin(AST_TY_VOID);
+        case AST_EX_ASSIGN: {
+            AstExpr *lhs = e->u.assign.lhs;
+            if (!lhs || (lhs->kind != AST_EX_NAME && lhs->kind != AST_EX_FIELD &&
+                         lhs->kind != AST_EX_ARRAY_LOAD)) {
+                fail_at(S, e->line, e->col, "invalid assignment target");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            AstTypeRef lt = type_of(S, lhs);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            AstExpr **rhs = &e->u.assign.rhs;
+            if (e->u.assign.compound) {
+                AstTypeRef ct = ast_ty_builtin(AST_TY_VOID);
+                if (prepare_compound_rhs(S, lt, rhs, e->u.assign.op,
+                                         e->line, e->col, &ct) != 0)
+                    return ast_ty_builtin(AST_TY_VOID);
+                e->u.assign.compound_type = ct;
+            } else {
+                AstTypeRef got = type_of_expected(S, *rhs, lt);
+                if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+                if (!ty_assignable(S, lt, got)) {
+                    fail_at(S, e->line, e->col, "assignment type mismatch");
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+                if (adapt_assignment_expr(S, rhs, lt, 0) != 0)
+                    return ast_ty_builtin(AST_TY_VOID);
+            }
+            e->ty = lt;
+            return e->ty;
+        }
+        case AST_EX_SWITCH: {
+            AstStmt *sw = e->u.switch_expr.stmt;
+            if (!sw || sw->kind != AST_ST_SWITCH) {
+                fail_at(S, e->line, e->col, "invalid switch expression");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            AstTypeRef st = type_of(S, sw->expr);
+            if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (!is_int_type(st)) {
+                fail_at(S, sw->line, sw->col, "switch selector must be int");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            int seen[256];
+            int seen_n = 0;
+            for (int i = 0; i < sw->case_count; i++) {
+                AstSwitchCase *c = &sw->cases[i];
+                if (c->arrow && c->body.count == 1 &&
+                    c->body.items[0].kind == AST_ST_EXPR) {
+                    c->body.items[0].kind = AST_ST_YIELD;
+                }
+                if (c->is_default) continue;
+                int nlab = c->label_count > 0 ? c->label_count : 1;
+                free(c->label_values);
+                c->label_values = NULL;
+                if (nlab > 1) {
+                    c->label_values = calloc((size_t)nlab, sizeof(int32_t));
+                    if (!c->label_values) {
+                        fail_at(S, sw->line, sw->col, "out of memory");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                }
+                for (int k = 0; k < nlab; k++) {
+                    AstExpr *label = (c->label_count > 0 && c->labels)
+                                         ? c->labels[k] : c->label;
+                    if (!label) continue;
+                    type_of(S, label);
+                    if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+                    ConstValue cv;
+                    if (!sema_const_value(S, label, &cv) || cv.kind != CONST_INT) {
+                        fail_at(S, label->line, label->col,
+                                "case label must be a constant int expression");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    for (int z = 0; z < seen_n; z++) {
+                        if (seen[z] == cv.i) {
+                            fail_at(S, label->line, label->col,
+                                    "duplicate case label");
+                            return ast_ty_builtin(AST_TY_VOID);
+                        }
+                    }
+                    if (seen_n >= (int)(sizeof(seen) / sizeof(seen[0]))) {
+                        fail_at(S, label->line, label->col,
+                                "too many case labels in switch expression");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    seen[seen_n++] = cv.i;
+                    if (c->label_values) c->label_values[k] = cv.i;
+                    c->value = cv.i;
+                }
+            }
+            AstTypeRef res = ast_ty_builtin(AST_TY_VOID);
+            int has_yield = 0;
+            for (int i = 0; i < sw->case_count; i++) {
+                for (int j = 0; j < sw->cases[i].body.count; j++) {
+                    if (scan_switch_yields(S, &sw->cases[i].body.items[j],
+                                           &res, &has_yield) != 0)
+                        return ast_ty_builtin(AST_TY_VOID);
+                }
+            }
+            if (!has_yield || res.kind == AST_TY_VOID) {
+                fail_at(S, e->line, e->col,
+                        "switch expression has no yield value");
+                return ast_ty_builtin(AST_TY_VOID);
+            }
+            AstTypeRef saved_type = S->switch_yield_type;
+            int saved_depth = S->switch_expr_depth;
+            S->switch_yield_type = res;
+            S->switch_expr_depth = saved_depth + 1;
+            S->switch_depth++;
+            for (int i = 0; i < sw->case_count; i++) {
+                if (typecheck_block(S, &sw->cases[i].body, 1) != 0) {
+                    S->switch_depth--;
+                    S->switch_expr_depth = saved_depth;
+                    S->switch_yield_type = saved_type;
+                    return ast_ty_builtin(AST_TY_VOID);
+                }
+            }
+            S->switch_depth--;
+            S->switch_expr_depth = saved_depth;
+            S->switch_yield_type = saved_type;
+            e->ty = res;
+            return res;
         }
         case AST_EX_ARRAY_LOAD: {
             AstTypeRef arr = type_of(S, e->u.at.array);
@@ -9726,6 +10066,53 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             control_label_pop(S);
             return rc;
         }
+        case AST_ST_YIELD: {
+            if (S->switch_expr_depth <= 0) {
+                fail_at(S, s->line, s->col, "yield outside switch expression");
+                return -1;
+            }
+            AstTypeRef want = S->switch_yield_type;
+            AstTypeRef got = type_of_expected(S, s->expr, want);
+            if (S->failed) return -1;
+            if (!ty_assignable(S, want, got)) {
+                fail_at(S, s->line, s->col, "yield value type mismatch");
+                return -1;
+            }
+            if (adapt_assignment_expr(S, &s->expr, want, 0) != 0) return -1;
+            return 0;
+        }
+        case AST_ST_FOREACH: {
+            AstTypeRef arr = type_of(S, s->expr);
+            if (S->failed) return -1;
+            if (!ast_ty_is_array(arr)) {
+                fail_at(S, s->line, s->col,
+                        "for-each currently supports array expressions only");
+                return -1;
+            }
+            AstTypeRef elem = ast_ty_element(arr);
+            if (!ty_same(s->type, elem)) {
+                fail_at(S, s->line, s->col,
+                        "for-each variable type must match array element type");
+                return -1;
+            }
+            if (scope_push(S, S->locals.count) != 0) {
+                fail_at(S, s->line, s->col, "out of memory");
+                return -1;
+            }
+            if (locals_add(S, s->name, s->type, s->line, s->col) < 0) {
+                scope_pop(S);
+                return -1;
+            }
+            S->loop_depth++;
+            int rc = typecheck_block(S, &s->then_block, 1);
+            S->loop_depth--;
+            scope_pop(S);
+            return rc;
+        }
+        case AST_ST_LOCAL_CLASS:
+            fail_at(S, s->line, s->col,
+                    "local/nested class compilation is not yet supported");
+            return -1;
         case AST_ST_SWITCH: {
             AstTypeRef st = type_of(S, s->expr);
             if (S->failed) return -1;

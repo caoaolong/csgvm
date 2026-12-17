@@ -22,6 +22,9 @@ typedef struct {
     int cont_n;
     int cont_cap;
     long cont_target;  /* -1 表示 continue 目标稍后才确定 */
+    size_t *yield_patches;
+    int yield_n;
+    int yield_cap;
 } CgFrame;
 
 #define CG_FRAME_MAX 64
@@ -106,6 +109,58 @@ static int is_ref_type(IrType type) {
     return type == TY_STRING || type == TY_OBJECT || ir_is_array(type);
 }
 
+static IrType cg_array_type_of(IrType elem, const char *elem_cls, int dims) {
+    if (dims >= 3) {
+        switch (elem) {
+            case TY_INT: return TY_INT_ARRAY3;
+            case TY_LONG: return TY_LONG_ARRAY3;
+            case TY_FLOAT: return TY_FLOAT_ARRAY3;
+            case TY_DOUBLE: return TY_DOUBLE_ARRAY3;
+            case TY_BYTE: return TY_BYTE_ARRAY3;
+            case TY_CHAR: return TY_CHAR_ARRAY3;
+            case TY_SHORT: return TY_SHORT_ARRAY3;
+            case TY_STRING: return TY_STRING_ARRAY3;
+            case TY_OBJECT:
+                if (elem_cls && strcmp(elem_cls, "java/lang/String") == 0)
+                    return TY_STRING_ARRAY3;
+                return TY_REF_ARRAY3;
+            default: return TY_STRING_ARRAY3;
+        }
+    }
+    if (dims >= 2) {
+        switch (elem) {
+            case TY_INT: return TY_INT_ARRAY2;
+            case TY_LONG: return TY_LONG_ARRAY2;
+            case TY_FLOAT: return TY_FLOAT_ARRAY2;
+            case TY_DOUBLE: return TY_DOUBLE_ARRAY2;
+            case TY_BYTE: return TY_BYTE_ARRAY2;
+            case TY_CHAR: return TY_CHAR_ARRAY2;
+            case TY_SHORT: return TY_SHORT_ARRAY2;
+            case TY_STRING: return TY_STRING_ARRAY2;
+            case TY_OBJECT:
+                if (elem_cls && strcmp(elem_cls, "java/lang/String") == 0)
+                    return TY_STRING_ARRAY2;
+                return TY_REF_ARRAY2;
+            default: return TY_STRING_ARRAY2;
+        }
+    }
+    switch (elem) {
+        case TY_INT: return TY_INT_ARRAY;
+        case TY_LONG: return TY_LONG_ARRAY;
+        case TY_FLOAT: return TY_FLOAT_ARRAY;
+        case TY_DOUBLE: return TY_DOUBLE_ARRAY;
+        case TY_BYTE: return TY_BYTE_ARRAY;
+        case TY_CHAR: return TY_CHAR_ARRAY;
+        case TY_SHORT: return TY_SHORT_ARRAY;
+        case TY_STRING: return TY_STRING_ARRAY;
+        case TY_OBJECT:
+            if (elem_cls && strcmp(elem_cls, "java/lang/String") == 0)
+                return TY_STRING_ARRAY;
+            return TY_REF_ARRAY;
+        default: return TY_STRING_ARRAY;
+    }
+}
+
 IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *method) {
     if (!e) return TY_VOID;
     switch (e->kind) {
@@ -155,58 +210,17 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
         case EX_LOCAL:
             return e->local_type;   /* 解析期已确定 */
         case EX_NEW_ARRAY:
-            if (e->u.new_array.dims >= 3) {
-                switch (e->u.new_array.elem_type) {
-                    case TY_INT: return TY_INT_ARRAY3;
-                    case TY_LONG: return TY_LONG_ARRAY3;
-                    case TY_FLOAT: return TY_FLOAT_ARRAY3;
-                    case TY_DOUBLE: return TY_DOUBLE_ARRAY3;
-                    case TY_BYTE: return TY_BYTE_ARRAY3;
-                    case TY_CHAR: return TY_CHAR_ARRAY3;
-                    case TY_SHORT: return TY_SHORT_ARRAY3;
-                    case TY_STRING: return TY_STRING_ARRAY3;
-                    case TY_OBJECT:
-                        if (e->u.new_array.elem_cls &&
-                            strcmp(e->u.new_array.elem_cls, "java/lang/String") == 0)
-                            return TY_STRING_ARRAY3;
-                        return TY_REF_ARRAY3;
-                    default: return TY_STRING_ARRAY3;
-                }
-            }
-            if (e->u.new_array.dims >= 2) {
-                switch (e->u.new_array.elem_type) {
-                    case TY_INT: return TY_INT_ARRAY2;
-                    case TY_LONG: return TY_LONG_ARRAY2;
-                    case TY_FLOAT: return TY_FLOAT_ARRAY2;
-                    case TY_DOUBLE: return TY_DOUBLE_ARRAY2;
-                    case TY_BYTE: return TY_BYTE_ARRAY2;
-                    case TY_CHAR: return TY_CHAR_ARRAY2;
-                    case TY_SHORT: return TY_SHORT_ARRAY2;
-                    case TY_STRING: return TY_STRING_ARRAY2;
-                    case TY_OBJECT:
-                        if (e->u.new_array.elem_cls &&
-                            strcmp(e->u.new_array.elem_cls, "java/lang/String") == 0)
-                            return TY_STRING_ARRAY2;
-                        return TY_REF_ARRAY2;
-                    default: return TY_STRING_ARRAY2;
-                }
-            }
-            switch (e->u.new_array.elem_type) {
-                case TY_INT: return TY_INT_ARRAY;
-                case TY_LONG: return TY_LONG_ARRAY;
-                case TY_FLOAT: return TY_FLOAT_ARRAY;
-                case TY_DOUBLE: return TY_DOUBLE_ARRAY;
-                case TY_BYTE: return TY_BYTE_ARRAY;
-                case TY_CHAR: return TY_CHAR_ARRAY;
-                case TY_SHORT: return TY_SHORT_ARRAY;
-                case TY_STRING: return TY_STRING_ARRAY;
-                case TY_OBJECT:
-                    if (e->u.new_array.elem_cls &&
-                        strcmp(e->u.new_array.elem_cls, "java/lang/String") == 0)
-                        return TY_STRING_ARRAY;
-                    return TY_REF_ARRAY;
-                default: return TY_STRING_ARRAY;
-            }
+            return cg_array_type_of(e->u.new_array.elem_type,
+                                    e->u.new_array.elem_cls,
+                                    e->u.new_array.dims);
+        case EX_ARRAY_INIT:
+            return cg_array_type_of(e->u.array_init.elem_type,
+                                    e->u.array_init.elem_cls,
+                                    e->u.array_init.rank);
+        case EX_ASSIGN:
+            return e->u.assign.type;
+        case EX_SWITCH:
+            return e->u.switch_expr.type;
         case EX_ARRAY_LOAD:
             /* 非数组时返回 TY_VOID，由生成阶段报错 */
             return ir_element_type(cg_expr_type(e->u.at.array, program, method));
@@ -406,6 +420,12 @@ static int rough_result_slots(const IrExpr *e) {
             return ir_type_slots(e->u.cond.type);
         case EX_INCDEC:
             return ir_type_slots(e->u.incdec.var_type);
+        case EX_ASSIGN:
+            return ir_type_slots(e->u.assign.type);
+        case EX_SWITCH:
+            return ir_type_slots(e->u.switch_expr.type);
+        case EX_ARRAY_INIT:
+            return 1;
         case EX_CAST:
             if (e->u.typeop.type_name &&
                 (strcmp(e->u.typeop.type_name, "long") == 0 ||
@@ -486,6 +506,35 @@ int cg_expr_stack(const IrExpr *e) {
             int need = base + slots + 4;
             if (need > 255) need = 255;
             return need > slots ? need : slots;
+        }
+        case EX_ARRAY_INIT: {
+            int max = 1;
+            for (int i = 0; i < e->u.array_init.count; i++) {
+                int d = cg_expr_stack(e->u.array_init.items[i]);
+                int need = d > 253 ? 255 : d + 3;
+                if (need > max) max = need;
+            }
+            return max;
+        }
+        case EX_ASSIGN: {
+            int tdepth = 4;
+            const IrExpr *tg = e->u.assign.target;
+            if (tg) {
+                if (tg->kind == EX_FIELD) tdepth = cg_expr_stack(tg->u.field.object) + 4;
+                else if (tg->kind == EX_ARRAY_LOAD) {
+                    tdepth = cg_expr_stack(tg->u.at.array) +
+                             cg_expr_stack(tg->u.at.index) + 8;
+                }
+            }
+            int vd = cg_expr_stack(e->u.assign.value) + tdepth;
+            if (tdepth > 255) tdepth = 255;
+            if (vd > 255) vd = 255;
+            return tdepth > vd ? tdepth : vd;
+        }
+        case EX_SWITCH: {
+            int d = e->u.switch_expr.stmt ? cg_expr_stack(e->u.switch_expr.stmt->expr) : 0;
+            int out = rough_result_slots(e);
+            return (d > out ? d : out) + 2;
         }
         case EX_CALL: {
             int max = e->u.call.receiver ? cg_expr_stack(e->u.call.receiver) : 0;
@@ -1027,6 +1076,8 @@ static uint8_t dcmp_opcode(IrCmpOp op) {
 }
 
 static void emit_expr(const IrExpr *e, Buffer *code, const CgEnv *env, const IrMethod *method);
+static void emit_switch(const IrStmt *s, Buffer *code,
+                        const CgEnv *env, const IrMethod *method);
 
 /* 发出方法/构造器实参；pack >= 0 时把 pack 之后的松散 varargs 实参装进数组。 */
 static void emit_call_args(const IrExpr *const *args, int argc, int pack,
@@ -1218,6 +1269,148 @@ static void emit_incdec_expr(const IrExpr *e, Buffer *code,
     type_error("unsupported increment target");
 }
 
+static int cg_ir_ref_type(IrType t) {
+    return t == TY_STRING || t == TY_OBJECT || ir_is_array(t);
+}
+
+static uint8_t elem_load_op_for(IrType t) {
+    if (t == TY_LONG) return 0x2f;
+    if (t == TY_FLOAT) return 0x30;
+    if (t == TY_DOUBLE) return 0x31;
+    if (t == TY_BYTE) return 0x33;
+    if (t == TY_CHAR) return 0x34;
+    if (t == TY_SHORT) return 0x35;
+    if (cg_ir_ref_type(t)) return 0x32; /* aaload */
+    return 0x2e; /* iaload */
+}
+
+static uint8_t elem_store_op_for(IrType t) {
+    if (t == TY_LONG) return 0x50;
+    if (t == TY_FLOAT) return 0x51;
+    if (t == TY_DOUBLE) return 0x52;
+    if (t == TY_BYTE || t == TY_BOOL) return 0x54; /* bastore */
+    if (t == TY_CHAR) return 0x55;
+    if (t == TY_SHORT) return 0x56;
+    if (cg_ir_ref_type(t)) return 0x53; /* aastore */
+    return 0x4f; /* iastore */
+}
+
+static void emit_array_init_expr(const IrExpr *e, Buffer *code,
+                                 const CgEnv *env, const IrMethod *method) {
+    int rank = e->u.array_init.rank;
+    int count = e->u.array_init.count;
+    if (env->push_int) env->push_int(env->opaque, count, code);
+    if (env->new_array) {
+        env->new_array(env->opaque, code, e->u.array_init.elem_type,
+                       e->u.array_init.elem_cls, 1, rank);
+    }
+    uint8_t store_op;
+    if (rank > 1) store_op = 0x53; /* aastore：子元素是内层数组 */
+    else store_op = elem_store_op_for(e->u.array_init.elem_type);
+    for (int i = 0; i < count; i++) {
+        buf_u1(code, 0x59); /* dup 数组引用 */
+        env->push_int(env->opaque, i, code);
+        emit_expr(e->u.array_init.items[i], code, env, method);
+        buf_u1(code, store_op);
+    }
+}
+
+static void emit_assign_expr(const IrExpr *e, Buffer *code,
+                             const CgEnv *env, const IrMethod *method) {
+    const IrExpr *target = e->u.assign.target;
+    IrType type = e->u.assign.type;
+    IrType ct = e->u.assign.compound_type;
+    int compound = ct != TY_VOID;
+    int op = e->u.assign.compound_op;
+    int wide = (type == TY_LONG || type == TY_DOUBLE);
+
+    if (!target) { type_error("assignment missing target"); return; }
+
+    if (target->kind == EX_LOCAL) {
+        if (compound) {
+            emit_load(code, target->u.slot, type);
+            emit_numeric_conversion(code, type, ct);
+            emit_expr(e->u.assign.value, code, env, method);
+            emit_compound_alu(code, op, ct);
+            emit_numeric_conversion(code, ct, type);
+        } else {
+            emit_expr(e->u.assign.value, code, env, method);
+        }
+        buf_u1(code, wide ? 0x5c : 0x59); /* dup / dup2 留下结果值 */
+        emit_store(code, target->u.slot, type);
+        return;
+    }
+
+    if (target->kind == EX_STATIC) {
+        const char *owner = target->u.field.owner ? target->u.field.owner
+                                                  : env->program->class_name;
+        const char *name = target->u.field.name;
+        const char *desc = target->u.field.desc
+                               ? target->u.field.desc
+                               : field_desc(env->program, type);
+        if (compound) {
+            env->getstatic_field(env->opaque, code, owner, name, desc);
+            emit_numeric_conversion(code, type, ct);
+            emit_expr(e->u.assign.value, code, env, method);
+            emit_compound_alu(code, op, ct);
+            emit_numeric_conversion(code, ct, type);
+        } else {
+            emit_expr(e->u.assign.value, code, env, method);
+        }
+        buf_u1(code, wide ? 0x5c : 0x59);
+        env->putstatic_field(env->opaque, code, owner, name, desc);
+        return;
+    }
+
+    if (target->kind == EX_FIELD) {
+        const IrExpr *obj = target->u.field.object;
+        const char *owner = target->u.field.owner ? target->u.field.owner
+                                                  : env->program->class_name;
+        const char *name = target->u.field.name;
+        const char *desc = target->u.field.desc
+                               ? target->u.field.desc
+                               : field_desc(env->program, type);
+        emit_expr(obj, code, env, method);
+        if (compound) {
+            buf_u1(code, 0x59); /* dup objectref */
+            env->getfield(env->opaque, code, owner, name, desc);
+            emit_numeric_conversion(code, type, ct);
+            emit_expr(e->u.assign.value, code, env, method);
+            emit_compound_alu(code, op, ct);
+            emit_numeric_conversion(code, ct, type);
+        } else {
+            emit_expr(e->u.assign.value, code, env, method);
+        }
+        /* [O,V] -> [V,O,V]，putfield 消费 O,V，最下方保留表达式结果。 */
+        buf_u1(code, wide ? 0x5d : 0x5a); /* dup2_x1 / dup_x1 */
+        env->putfield(env->opaque, code, owner, name, desc);
+        return;
+    }
+
+    if (target->kind == EX_ARRAY_LOAD) {
+        emit_expr(target->u.at.array, code, env, method);
+        emit_expr(target->u.at.index, code, env, method);
+        uint8_t load_op = elem_load_op_for(type);
+        uint8_t store_op = elem_store_op_for(type);
+        if (compound) {
+            buf_u1(code, 0x5c); /* dup2：复制 arrayref + index */
+            buf_u1(code, load_op);
+            emit_numeric_conversion(code, type, ct);
+            emit_expr(e->u.assign.value, code, env, method);
+            emit_compound_alu(code, op, ct);
+            emit_numeric_conversion(code, ct, type);
+        } else {
+            emit_expr(e->u.assign.value, code, env, method);
+        }
+        /* [A,I,V] -> [V,A,I,V]，xastore 消费 A,I,V，最下方保留结果。 */
+        buf_u1(code, wide ? 0x5e : 0x5b); /* dup2_x2 / dup_x2 */
+        buf_u1(code, store_op);
+        return;
+    }
+
+    type_error("unsupported assignment target");
+}
+
 static size_t emit_cond(Buffer *code, uint8_t op) {
     buf_u1(code, op);
     buf_u2(code, 0);
@@ -1401,8 +1594,12 @@ static void cg_pop_frame(Buffer *code, size_t exit_pc) {
     for (int i = 0; i < f->cont_n; i++) {
         patch(code, f->cont_patches[i], exit_pc);
     }
+    for (int i = 0; i < f->yield_n; i++) {
+        patch(code, f->yield_patches[i], exit_pc);
+    }
     free(f->break_patches);
     free(f->cont_patches);
+    free(f->yield_patches);
     free(f->labels);
     memset(f, 0, sizeof(*f));
 }
@@ -1854,6 +2051,31 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             }
             break;
         }
+        case EX_ASSIGN:
+            emit_assign_expr(e, code, env, method);
+            break;
+        case EX_ARRAY_INIT:
+            emit_array_init_expr(e, code, env, method);
+            break;
+        case EX_SWITCH: {
+            const IrStmt *sw = e->u.switch_expr.stmt;
+            IrStmt tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            tmp.kind = ST_SWITCH;
+            tmp.slot = -1;
+            tmp.compound_op = -1;
+            tmp.compound_type = TY_VOID;
+            if (sw) {
+                tmp.expr = sw->expr;
+                tmp.cases = sw->cases;
+                tmp.case_count = sw->case_count;
+                tmp.labels = sw->labels;
+                tmp.label_count = sw->label_count;
+            }
+            emit_switch(&tmp, code, env, method);
+            emit_load(code, e->u.switch_expr.slot, e->u.switch_expr.type);
+            break;
+        }
         case EX_NEW_ARRAY: {
             emit_expr(e->u.new_array.size, code, env, method);
             int alloc_dims = 1;
@@ -2288,6 +2510,23 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                 emit_expr(s->expr, code, env, method);
             }
             emit_store(code, s->slot, s->type);
+            break;
+        }
+        case ST_YIELD: {
+            emit_expr(s->expr, code, env, method);
+            emit_store(code, s->slot, s->type);
+            CgFrame *yf = NULL;
+            for (int i = cg_frame_depth - 1; i >= 0; i--) {
+                if (cg_frames[i].kind == CG_FRAME_SWITCH) {
+                    yf = &cg_frames[i];
+                    break;
+                }
+            }
+            if (!yf) {
+                type_error("yield outside switch expression");
+                break;
+            }
+            cg_add_patch(&yf->yield_patches, &yf->yield_n, &yf->yield_cap, code);
             break;
         }
         case ST_STATIC_STORE: {

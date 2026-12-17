@@ -153,6 +153,7 @@ static void free_stmt(AstStmt *s) {
     if (s->kind == AST_ST_SWITCH && s->cases) {
         for (int i = 0; i < s->case_count; i++) {
             free(s->cases[i].labels);
+            free(s->cases[i].label_values);
             free_block(&s->cases[i].body);
         }
         free(s->cases);
