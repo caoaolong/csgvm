@@ -35,9 +35,34 @@ static int cg_frame_depth;
 typedef struct {
     const IrStmt *try_stmt;
     int frame_base; /* 进入该 TWR 时的控制帧深度 */
+    int nest;       /* 嵌套序号：与 finally 清理统一比较内外层 */
 } CgCleanup;
 static CgCleanup cg_cleanups[32];
 static int cg_cleanup_depth;
+
+/* try/finally（含 synchronized 降糖）的 return/break/continue 越过 finally：
+   在转移点记下待续转移并跳转到本 try 的 finally 副本桩，由桩执行 finally 后
+   继续向更外层展开。桩位于本 try 异常处理器范围之外，finally 抛出的异常
+   只由外层处理器接管，不会被本 try 的 catch/finally 重复捕获。 */
+typedef struct CgPendingExit {
+    int xkind;      /* 0=return 1=break 2=continue */
+    int target_idx; /* break/continue 目标控制帧下标 */
+    const char *label;
+    int below_nest; /* 本 finally 的嵌套序号：继续展开只看更外层 */
+    size_t patch;   /* 跳转到桩的 goto 占位 */
+    struct CgPendingExit *next;
+} CgPendingExit;
+
+typedef struct {
+    const IrStmt *try_stmt;
+    int frame_base;
+    int nest;
+    int inactive; /* 正在发射本 finally 体：其中的转移不再触发自身 */
+    CgPendingExit *pending;
+} CgFinally;
+static CgFinally cg_fins[32];
+static int cg_fin_depth;
+static int cg_nest_seq;
 
 static int g_error;
 static const char *g_src = "<input>";
@@ -1529,24 +1554,10 @@ static void cg_emit_resource_closes(Buffer *code, const CgEnv *env,
     }
 }
 
-static void cg_emit_cleanups_for_target(Buffer *code, const CgEnv *env,
-                                        const IrMethod *method, int target_idx) {
-    for (int i = cg_cleanup_depth - 1; i >= 0; i--) {
-        if (cg_cleanups[i].frame_base <= target_idx) break;
-        const IrStmt *ts = cg_cleanups[i].try_stmt;
-        cg_emit_resource_closes(code, env, method, ts->resources,
-                                ts->resource_count);
-    }
-}
-
-static void cg_emit_all_cleanups(Buffer *code, const CgEnv *env,
-                                 const IrMethod *method) {
-    for (int i = cg_cleanup_depth - 1; i >= 0; i--) {
-        const IrStmt *ts = cg_cleanups[i].try_stmt;
-        cg_emit_resource_closes(code, env, method, ts->resources,
-                                ts->resource_count);
-    }
-}
+enum { CG_XFER_RETURN = 0, CG_XFER_BREAK = 1, CG_XFER_CONTINUE = 2 };
+static void cg_emit_transfer(Buffer *code, const CgEnv *env,
+                             const IrMethod *method, int xkind,
+                             int target_idx, const char *label, int below_nest);
 
 static void cg_emit_break(Buffer *code, const char *label,
                           const CgEnv *env, const IrMethod *method) {
@@ -1556,8 +1567,8 @@ static void cg_emit_break(Buffer *code, const char *label,
         return;
     }
     int target_idx = (int)(f - cg_frames);
-    cg_emit_cleanups_for_target(code, env, method, target_idx);
-    cg_add_patch(&f->break_patches, &f->break_n, &f->break_cap, code);
+    cg_emit_transfer(code, env, method, CG_XFER_BREAK, target_idx, label,
+                     0x7fffffff);
 }
 
 static void cg_emit_continue(Buffer *code, const char *label,
@@ -1568,13 +1579,8 @@ static void cg_emit_continue(Buffer *code, const char *label,
         return;
     }
     int target_idx = (int)(f - cg_frames);
-    cg_emit_cleanups_for_target(code, env, method, target_idx);
-    if (f->cont_target >= 0) {
-        size_t at = emit_cond(code, 0xa7);
-        patch(code, at, (size_t)f->cont_target);
-    } else {
-        cg_add_patch(&f->cont_patches, &f->cont_n, &f->cont_cap, code);
-    }
+    cg_emit_transfer(code, env, method, CG_XFER_CONTINUE, target_idx, label,
+                     0x7fffffff);
 }
 
 static void cg_resolve_continue(Buffer *code, CgFrame *f, size_t target) {
@@ -2335,6 +2341,94 @@ static size_t emit_branch(const IrExpr *cond, int when_true, Buffer *code,
 static void emit_stmts(const IrStmt *stmts, int count, Buffer *code,
                        const CgEnv *env, const IrMethod *method);
 
+static void cg_emit_return_op(Buffer *code, const IrMethod *method) {
+    if (method->return_type == TY_VOID) {
+        buf_u1(code, 0xb1);
+        return;
+    }
+    if (method->scratch_slot >= 0)
+        emit_load(code, method->scratch_slot, method->return_type);
+    if (is_ref_type(method->return_type)) buf_u1(code, 0xb0);
+    else if (method->return_type == TY_LONG) buf_u1(code, 0xad);
+    else if (method->return_type == TY_FLOAT) buf_u1(code, 0xae);
+    else if (method->return_type == TY_DOUBLE) buf_u1(code, 0xaf);
+    else buf_u1(code, 0xac);
+}
+
+/* 按嵌套由内到外执行离开当前语句所需的清理（TWR 关闭 / finally 或同步块退出），
+   最后完成 return/break/continue。finally 先跳转到延迟桩，再把续转移交给桩。 */
+static void cg_emit_transfer(Buffer *code, const CgEnv *env,
+                             const IrMethod *method, int xkind,
+                             int target_idx, const char *label,
+                             int below_nest) {
+    int best_nest = -1;
+    int best_kind = 0; /* 1=TWR close 2=finally */
+    int best_idx = -1;
+    for (int i = 0; i < cg_cleanup_depth; i++) {
+        CgCleanup *c = &cg_cleanups[i];
+        if (c->nest >= below_nest) continue;
+        if (xkind != CG_XFER_RETURN && !(c->frame_base > target_idx)) continue;
+        if (c->nest > best_nest) {
+            best_nest = c->nest;
+            best_kind = 1;
+            best_idx = i;
+        }
+    }
+    for (int i = 0; i < cg_fin_depth; i++) {
+        CgFinally *f = &cg_fins[i];
+        if (f->inactive || f->nest >= below_nest) continue;
+        if (xkind != CG_XFER_RETURN && !(f->frame_base > target_idx)) continue;
+        if (f->nest > best_nest) {
+            best_nest = f->nest;
+            best_kind = 2;
+            best_idx = i;
+        }
+    }
+    if (best_kind == 1) {
+        const IrStmt *ts = cg_cleanups[best_idx].try_stmt;
+        cg_emit_resource_closes(code, env, method, ts->resources,
+                                ts->resource_count);
+        cg_emit_transfer(code, env, method, xkind, target_idx, label,
+                         best_nest);
+        return;
+    }
+    if (best_kind == 2) {
+        CgFinally *f = &cg_fins[best_idx];
+        size_t at = emit_cond(code, 0xa7);
+        CgPendingExit *p = calloc(1, sizeof(*p));
+        if (!p) {
+            type_error("out of memory");
+            return;
+        }
+        p->xkind = xkind;
+        p->target_idx = target_idx;
+        p->label = label;
+        p->below_nest = best_nest;
+        p->patch = at;
+        p->next = f->pending;
+        f->pending = p;
+        return;
+    }
+    if (xkind == CG_XFER_RETURN) {
+        cg_emit_return_op(code, method);
+        return;
+    }
+    if (target_idx < 0 || target_idx >= cg_frame_depth) {
+        type_error(xkind == CG_XFER_BREAK ? "break target not found"
+                                          : "continue target not found");
+        return;
+    }
+    CgFrame *tf = &cg_frames[target_idx];
+    if (xkind == CG_XFER_BREAK) {
+        cg_add_patch(&tf->break_patches, &tf->break_n, &tf->break_cap, code);
+    } else if (tf->cont_target >= 0) {
+        size_t at = emit_cond(code, 0xa7);
+        patch(code, at, (size_t)tf->cont_target);
+    } else {
+        cg_add_patch(&tf->cont_patches, &tf->cont_n, &tf->cont_cap, code);
+    }
+}
+
 static void emit_switch(const IrStmt *s, Buffer *code,
                         const CgEnv *env, const IrMethod *method) {
     const IrSwitchCase *cases = s->cases;
@@ -2527,26 +2621,35 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
         }
         case ST_RETURN:
             if (!s->expr) {
-                if (cg_cleanup_depth > 0) cg_emit_all_cleanups(code, env, method);
-                buf_u1(code, 0xb1); /* void 方法直接 return */
+                if (cg_cleanup_depth > 0 || cg_fin_depth > 0) {
+                    cg_emit_transfer(code, env, method, CG_XFER_RETURN, -1,
+                                     NULL, 0x7fffffff);
+                } else {
+                    buf_u1(code, 0xb1); /* void 方法直接 return */
+                }
                 break;
             }
             emit_expr(s->expr, code, env, method);
-            if (cg_cleanup_depth > 0) {
+            if (cg_cleanup_depth > 0 || cg_fin_depth > 0) {
                 if (method->scratch_slot >= 0) {
-                    emit_store(code, method->scratch_slot, method->return_type);
-                    cg_emit_all_cleanups(code, env, method);
-                    emit_load(code, method->scratch_slot, method->return_type);
+                    emit_store(code, method->scratch_slot,
+                               method->return_type);
+                    cg_emit_transfer(code, env, method, CG_XFER_RETURN, -1,
+                                     NULL, 0x7fffffff);
                 } else {
-                    cg_emit_all_cleanups(code, env, method);
+                    buf_u1(code, 0xb1);
                 }
+            } else if (is_ref_type(method->return_type)) {
+                buf_u1(code, 0xb0);
+            } else if (method->return_type == TY_LONG) {
+                buf_u1(code, 0xad); /* lreturn */
+            } else if (method->return_type == TY_FLOAT) {
+                buf_u1(code, 0xae); /* freturn */
+            } else if (method->return_type == TY_DOUBLE) {
+                buf_u1(code, 0xaf); /* dreturn */
+            } else {
+                buf_u1(code, 0xac); /* ireturn */
             }
-            /* 引用类型返回值必须用 areturn，否则校验器判类型不符 */
-            if (is_ref_type(method->return_type)) buf_u1(code, 0xb0);
-            else if (method->return_type == TY_LONG) buf_u1(code, 0xad); /* lreturn */
-            else if (method->return_type == TY_FLOAT) buf_u1(code, 0xae); /* freturn */
-            else if (method->return_type == TY_DOUBLE) buf_u1(code, 0xaf); /* dreturn */
-            else buf_u1(code, 0xac); /* ireturn */
             break;
         case ST_DECL:
         case ST_ASSIGN: {
@@ -2858,6 +2961,7 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                 if (cg_cleanup_depth < (int)(sizeof(cg_cleanups) / sizeof(cg_cleanups[0]))) {
                     cg_cleanups[cg_cleanup_depth].try_stmt = s;
                     cg_cleanups[cg_cleanup_depth].frame_base = cg_frame_depth;
+                    cg_cleanups[cg_cleanup_depth].nest = ++cg_nest_seq;
                     cg_cleanup_depth++;
                 }
                 emit_stmts(s->then_block.items, s->then_block.count, code, env, method);
@@ -2981,6 +3085,16 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             CgRange *res_ranges = NULL;
             int res_range_n = 0;
             int res_range_cap = 0;
+            int fin_idx = -1;
+            if (s->has_finally &&
+                cg_fin_depth < (int)(sizeof(cg_fins) / sizeof(cg_fins[0]))) {
+                fin_idx = cg_fin_depth++;
+                cg_fins[fin_idx].try_stmt = s;
+                cg_fins[fin_idx].frame_base = cg_frame_depth;
+                cg_fins[fin_idx].nest = ++cg_nest_seq;
+                cg_fins[fin_idx].inactive = 0;
+                cg_fins[fin_idx].pending = NULL;
+            }
             if (has_res) {
                 /* 先把所有资源槽置 null：初始化中途抛异常时，关闭例程安全跳过未赋值槽 */
                 for (int i = 0; i < s->resource_count; i++) {
@@ -2998,6 +3112,7 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                 if (cg_cleanup_depth < (int)(sizeof(cg_cleanups) / sizeof(cg_cleanups[0]))) {
                     cg_cleanups[cg_cleanup_depth].try_stmt = s;
                     cg_cleanups[cg_cleanup_depth].frame_base = cg_frame_depth;
+                    cg_cleanups[cg_cleanup_depth].nest = ++cg_nest_seq;
                     cg_cleanup_depth++;
                 }
             }
@@ -3026,8 +3141,10 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             if (!try_dies) {
                 if (s->has_finally) {
                     uint16_t fs = (uint16_t)code->len;
+                    if (fin_idx >= 0) cg_fins[fin_idx].inactive = 1;
                     emit_stmts(s->finally_block.items, s->finally_block.count,
                                code, env, method);
+                    if (fin_idx >= 0) cg_fins[fin_idx].inactive = 0;
                     uint16_t fe = (uint16_t)code->len;
                     if (has_res) cg_range_add(&res_ranges, &res_range_n,
                                               &res_range_cap, fs, fe);
@@ -3076,8 +3193,10 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                 if (!cg_stmts_always_return(c->body.items, c->body.count)) {
                     if (s->has_finally) {
                         uint16_t fs = (uint16_t)code->len;
+                        if (fin_idx >= 0) cg_fins[fin_idx].inactive = 1;
                         emit_stmts(s->finally_block.items, s->finally_block.count,
                                    code, env, method);
+                        if (fin_idx >= 0) cg_fins[fin_idx].inactive = 0;
                         uint16_t fe = (uint16_t)code->len;
                         if (has_res) cg_range_add(&res_ranges, &res_range_n,
                                                   &res_range_cap, fs, fe);
@@ -3114,13 +3233,43 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                 }
                 emit_store(code, s->finally_slot, TY_OBJECT);
                 uint16_t fs = (uint16_t)code->len;
+                if (fin_idx >= 0) cg_fins[fin_idx].inactive = 1;
                 emit_stmts(s->finally_block.items, s->finally_block.count,
                            code, env, method);
-                emit_load(code, s->finally_slot, TY_OBJECT);
-                buf_u1(code, 0xbf); /* athrow */
+                if (fin_idx >= 0) cg_fins[fin_idx].inactive = 0;
+                /* finally 自身总是 return/throw 时，重新抛出原异常的指令不可达；
+                   留下这段无前驱的代码会在无条件转移后形成没有 StackMap 帧的
+                   基本块，被 HotSpot 校验器拒绝（JVMS 4.10.1.6）。 */
+                if (!cg_stmts_always_return(s->finally_block.items,
+                                            s->finally_block.count)) {
+                    emit_load(code, s->finally_slot, TY_OBJECT);
+                    buf_u1(code, 0xbf); /* athrow */
+                }
                 uint16_t fe = (uint16_t)code->len;
                 if (has_res) cg_range_add(&res_ranges, &res_range_n,
                                           &res_range_cap, fs, fe);
+            }
+            if (fin_idx >= 0) {
+                CgPendingExit *pending = NULL;
+                if (cg_fin_depth > fin_idx) {
+                    cg_fin_depth = fin_idx;
+                    pending = cg_fins[fin_idx].pending;
+                    cg_fins[fin_idx].pending = NULL;
+                }
+                for (CgPendingExit *px = pending; px;) {
+                    CgPendingExit *nx = px->next;
+                    patch(code, px->patch, code->len);
+                    emit_stmts(s->finally_block.items, s->finally_block.count,
+                               code, env, method);
+                    if (!cg_stmts_always_return(s->finally_block.items,
+                                                s->finally_block.count)) {
+                        cg_emit_transfer(code, env, method, px->xkind,
+                                         px->target_idx, px->label,
+                                         px->below_nest);
+                    }
+                    free(px);
+                    px = nx;
+                }
             }
             if (has_res) {
                 uint16_t handler_pc = (uint16_t)code->len;
@@ -3169,6 +3318,8 @@ void cg_emit_stmts(const IrMethod *method, Buffer *code, const CgEnv *env) {
     if (!method) return;
     cg_frame_depth = 0;
     cg_cleanup_depth = 0;
+    cg_fin_depth = 0;
+    cg_nest_seq = 0;
     /* 构造器链（super()/this(...)）已经是 IR 里的第一条语句，这里不再插 prologue；
        这正是 javac 的做法：<init> 的字节码由 Lower 完整给出。 */
     if (method->name && strcmp(method->name, "<init>") == 0 &&

@@ -1258,6 +1258,7 @@ static AstExpr *parse_lambda(Parser *ps) {
         ret->expr = value;
         e->u.lambda.body_items = ret;
         e->u.lambda.body_count = 1;
+        e->u.lambda.expr_body = 1;
     }
     /* 目标类型转换 lambda：(Type) x -> ... 由 cast 外层包裹，这里不变 */
     (void)start;
@@ -4449,7 +4450,7 @@ static void parse_enum_body(Parser *ps, AstClass *cl) {
     for (int i = 0; i < nconst; i++) {
         AstField *f = &fields[i];
         f->name = names[i]; /* 所有权转移 */
-        f->type = ast_ty_object(cl->name);
+        f->type = ast_ty_object(dup_text(cl->name));
         f->is_static = 1;
         f->is_final = 1;
         f->is_enum_constant = 1;
@@ -4486,7 +4487,7 @@ static void parse_enum_body(Parser *ps, AstClass *cl) {
     AstMethod *mv = &methods[0];
     memset(mv, 0, sizeof(*mv));
     mv->name = dup_text("values");
-    mv->return_type = ast_ty_ref_array(cl->name, 0);
+    mv->return_type = ast_ty_ref_array(dup_text(cl->name), 0);
     mv->is_static = 1;
     mv->access = AST_ACCESS_PUBLIC;
     mv->line = cl->line;
@@ -4496,14 +4497,14 @@ static void parse_enum_body(Parser *ps, AstClass *cl) {
         AstStmt *st = calloc((size_t)ns, sizeof(AstStmt));
         if (!st) { fail(ps, "out of memory"); return; }
         st[0].kind = AST_ST_DECL;
-        st[0].type = ast_ty_ref_array(cl->name, 0);
+        st[0].type = ast_ty_ref_array(dup_text(cl->name), 0);
         st[0].name = dup_text("$va");
         {
             AstExpr *na = new_node(AST_EX_NEW_ARRAY);
             AstExpr *sz = new_node(AST_EX_INT);
             if (!na || !sz || !st[0].name) { fail(ps, "out of memory"); return; }
             sz->u.int_value = nconst;
-            na->u.new_array.elem_type = ast_ty_object(cl->name);
+            na->u.new_array.elem_type = ast_ty_object(dup_text(cl->name));
             na->u.new_array.size = sz;
             na->u.new_array.dims = 1;
             st[0].expr = na;
@@ -4534,7 +4535,7 @@ static void parse_enum_body(Parser *ps, AstClass *cl) {
     AstMethod *mvo = &methods[1];
     memset(mvo, 0, sizeof(*mvo));
     mvo->name = dup_text("valueOf");
-    mvo->return_type = ast_ty_object(cl->name);
+    mvo->return_type = ast_ty_object(dup_text(cl->name));
     mvo->is_static = 1;
     mvo->access = AST_ACCESS_PUBLIC;
     mvo->line = cl->line;
@@ -4609,6 +4610,14 @@ static void parse_enum_body(Parser *ps, AstClass *cl) {
     ps->pos = members_pos;
     if (!ps->failed && !cur_is(ps, "}")) parse_class_body(ps, cl);
     if (ps->failed) return;
+
+    /* JLS 8.9：含 abstract 方法的枚举隐式 abstract（各常量类体负责实现）；
+       常量类体作为匿名子类单独接受抽象方法检查。 */
+    if (cl->is_enum) {
+        for (int i = 0; i < cl->method_count; i++) {
+            if (cl->methods[i].is_abstract) { cl->is_abstract = 1; break; }
+        }
+    }
 
     /* 构造器变换：追加隐式 (String $enumName, int $enumOrdinal) 前置参数，
        并在首句调用 super($enumName, $enumOrdinal)。无用户构造器时合成默认构造器。 */
@@ -4813,7 +4822,8 @@ static int parse_type_header(Parser *ps, AstClass *cl, int kind,
 
 /* 成员位置出现的嵌套类型声明：当前位置在 class/interface/enum/record/@interface */
 static void parse_nested_type_decl(Parser *ps, int kind, int is_static,
-                                   int is_final, AstAnno **alist, int acount) {
+                                   int is_final, int is_abstract,
+                                   AstAnno **alist, int acount) {
     ps->pos++; /* class/interface/enum/record 或 '@'（@interface 时先吃 @） */
     if (kind == DECL_ANNOTATION) {
         if (!cur_is(ps, "interface")) {
@@ -4837,6 +4847,7 @@ static void parse_nested_type_decl(Parser *ps, int kind, int is_static,
     child->is_static_nested = is_static;
     child->is_final = is_final || kind == DECL_RECORD;
     if (!parse_type_header(ps, child, kind, child->name, child->line, child->col)) return;
+    child->is_abstract = child->is_abstract || is_abstract;
     child->anno_list = alist;
     child->anno_count = acount;
     AstClass *outer = ps->current_class;
@@ -4891,10 +4902,11 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             parse_block(ps);
             continue;
         }
-        /* 成员嵌套类型 */
+        /* 成员嵌套类型；接口的成员类型隐式 public static（JLS 9.5），
+           成员枚举/记录/接口/注解类型隐式 static（JLS 8.5.1 / 8.9 / 8.10）。 */
         if (cur_is(ps, "@") && tok_is(ps, ps->pos + 1, "interface")) {
             free(anns);
-            parse_nested_type_decl(ps, DECL_ANNOTATION, 1, 0, alist, acount);
+            parse_nested_type_decl(ps, DECL_ANNOTATION, 1, 0, 1, alist, acount);
             continue;
         }
         if (cur_is(ps, "class") || cur_is(ps, "interface") ||
@@ -4903,8 +4915,11 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
             if (cur_is(ps, "interface")) kind = DECL_INTERFACE;
             else if (cur_is(ps, "enum")) kind = DECL_ENUM;
             else if (cur_is(ps, "record")) kind = DECL_RECORD;
+            int nested_static = is_static || cl->is_interface ||
+                                kind != DECL_CLASS;
             free(anns);
-            parse_nested_type_decl(ps, kind, is_static, is_final, alist, acount);
+            parse_nested_type_decl(ps, kind, nested_static, is_final,
+                                   is_abstract, alist, acount);
             continue;
         }
 
@@ -5247,13 +5262,22 @@ static int parse_iface_list(Parser *ps, AstClass *cl) {
             return -1;
         }
         free(qn);
+        if (cl->iface_args) {
+            char **grown = realloc(cl->iface_args,
+                                   (size_t)cl->iface_count * sizeof(char *));
+            if (!grown) { free(args); fail(ps, "out of memory"); return -1; }
+            cl->iface_args = grown;
+            cl->iface_args[cl->iface_count - 1] = NULL;
+        }
         if (args) {
-            char **na = calloc((size_t)cl->iface_count, sizeof(char *));
-            if (!na) { free(args); fail(ps, "out of memory"); return -1; }
-            for (int k = 0; k < cl->iface_count - 1; k++)
-                na[k] = cl->iface_args ? cl->iface_args[k] : NULL;
-            free(cl->iface_args);
-            cl->iface_args = na;
+            if (!cl->iface_args) {
+                cl->iface_args = calloc((size_t)cl->iface_count, sizeof(char *));
+                if (!cl->iface_args) {
+                    free(args);
+                    fail(ps, "out of memory");
+                    return -1;
+                }
+            }
             cl->iface_args[cl->iface_count - 1] = args;
         }
         any = 1;

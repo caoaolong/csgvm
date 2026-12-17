@@ -402,6 +402,19 @@ int compile_module(const char *src_root, const char *out_dir,
     }
     names_set_module_classes(mod_names, mod_count);
 
+    /* 模块内全部 AST 类声明（借用各单元数组，合并前有效）：供继承链遍历
+       跨源文件查找父类/父接口及继承的嵌套成员类型。 */
+    AstClass **mod_decls = calloc((size_t)(total_classes ? total_classes : 1),
+                                  sizeof(*mod_decls));
+    int mod_decl_count = 0;
+    if (mod_decls) {
+        for (int i = 0; i < parsed; i++) {
+            for (int c = 0; c < units[i]->class_count; c++)
+                mod_decls[mod_decl_count++] = &units[i]->classes[c];
+        }
+        names_set_module_decls(mod_decls, mod_decl_count);
+    }
+
     const char *user_cp = (classpath && classpath[0]) ? classpath : ".";
     size_t cp_need = strlen(user_cp) + strlen(out_dir) + 2;
     char *effective_cp = malloc(cp_need);
@@ -409,6 +422,7 @@ int compile_module(const char *src_root, const char *out_dir,
         names_clear_module_classes();
         for (int i = 0; i < mod_count; i++) free(mod_names[i]);
         free(mod_names);
+        free(mod_decls);
         for (int i = 0; i < parsed; i++) ast_free(units[i]);
         free(units);
         for (int i = 0; i < files.count; i++) free(files.items[i]);
@@ -418,13 +432,31 @@ int compile_module(const char *src_root, const char *out_dir,
     snprintf(effective_cp, cp_need, "%s;%s", user_cp, out_dir);
 
     int rc = 0;
+    int progress = getenv("CSGC_PROGRESS") != NULL;
+    if (progress)
+        fprintf(stderr, "csgc[progress]: parsed %d files, %d classes\n",
+                parsed, total_classes);
+    /* 头部预解析：先拿到所有模块类的父类/接口二进制名，完整解析阶段才能
+       沿模块内继承链查找继承的嵌套类型。 */
     for (int i = 0; i < parsed && rc == 0; i++) {
+        if (resolve_unit_names_headers(units[i], effective_cp) != 0) rc = -1;
+    }
+    for (int i = 0; i < parsed && rc == 0; i++) {
+        if (progress && (i % 25 == 0 || i + 1 == parsed)) {
+            fprintf(stderr, "csgc[progress]: resolve names %d/%d\n", i, parsed);
+            fflush(stderr);
+        }
         if (resolve_unit_names(units[i], effective_cp) != 0) rc = -1;
+    }
+    if (progress) {
+        fprintf(stderr, "csgc[progress]: names resolved rc=%d\n", rc);
+        fflush(stderr);
     }
     if (rc != 0) {
         names_clear_module_classes();
         for (int i = 0; i < mod_count; i++) free(mod_names[i]);
         free(mod_names);
+        free(mod_decls);
         free(effective_cp);
         for (int i = 0; i < parsed; i++) ast_free(units[i]);
         free(units);
@@ -468,7 +500,16 @@ int compile_module(const char *src_root, const char *out_dir,
             free_unit_shell(pr);
             units[i] = NULL;
         }
+        if (progress) {
+            fprintf(stderr, "csgc[progress]: sema start (%d classes)\n",
+                    combined.class_count);
+            fflush(stderr);
+        }
         if (sema_analyze(&combined, effective_cp) != 0) rc = -1;
+        if (progress) {
+            fprintf(stderr, "csgc[progress]: sema done rc=%d\n", rc);
+            fflush(stderr);
+        }
     }
 
     if (rc == 0) {
@@ -477,6 +518,11 @@ int compile_module(const char *src_root, const char *out_dir,
         else {
             for (int ci = 0; ci < combined.class_count && rc == 0; ci++) {
                 const AstClass *cl = &combined.classes[ci];
+                if (progress && (ci % 25 == 0 || ci + 1 == combined.class_count)) {
+                    fprintf(stderr, "csgc[progress]: lower/write %d/%d %s\n",
+                            ci, combined.class_count, cl->name ? cl->name : "?");
+                    fflush(stderr);
+                }
                 IrProgram program;
                 memset(&program, 0, sizeof(program));
                 rc = lower_program(&combined, cl, &program);
@@ -513,6 +559,7 @@ int compile_module(const char *src_root, const char *out_dir,
     names_clear_module_classes();
     for (int i = 0; i < mod_count; i++) free(mod_names[i]);
     free(mod_names);
+    free(mod_decls);
     free(effective_cp);
     free(units);
     for (int i = 0; i < files.count; i++) free(files.items[i]);

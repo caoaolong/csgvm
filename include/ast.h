@@ -350,6 +350,7 @@ struct AstExpr {
             AstTypeRef ret_type;  /* 语义返回类型（lower 生成 lambda 方法） */
             AstTypeRef inferred_ret; /* 从 return 表达式收集的实际返回类型 */
             int has_inferred_ret;
+            int expr_body;        /* 1=表达式体 lambda（值兼容或 void 兼容） */
             char **cap_names;     /* 捕获的局部变量名；"this" 表示外围实例 */
             AstTypeRef *cap_types;
             int cap_count;

@@ -34,7 +34,12 @@ typedef struct {
     int root_count;
 } CpCache;
 
-static CpCache g_cp;
+#define CP_CACHE_SLOTS 4
+static CpCache g_cp_slots[CP_CACHE_SLOTS];
+static unsigned g_cp_stamp[CP_CACHE_SLOTS];
+static int g_cp_active = -1;
+static CpCache *g_cp = NULL;
+static unsigned g_cp_tick = 0;
 
 static char *cp_strdup(const char *s) {
     if (!s) return NULL;
@@ -223,31 +228,74 @@ static void cp_root_add_path(CpCache *c, const char *path) {
     cp_root_add_archive(c, path);
 }
 
-static void cp_cache_clear_locked(void) {
-    if (g_cp.roots) {
-        for (int i = 0; i < g_cp.root_count; i++) {
-            CpRoot *r = &g_cp.roots[i];
+static void cp_cache_free_one(CpCache *c) {
+    if (!c) return;
+    if (c->roots) {
+        for (int i = 0; i < c->root_count; i++) {
+            CpRoot *r = &c->roots[i];
             free(r->path);
             if (r->entries) {
                 for (int k = 0; k < r->entry_count; k++) free(r->entries[k].name);
                 free(r->entries);
             }
         }
-        free(g_cp.roots);
+        free(c->roots);
     }
-    free(g_cp.classpath);
-    memset(&g_cp, 0, sizeof(g_cp));
+    free(c->classpath);
+    memset(c, 0, sizeof(*c));
+}
+
+static void cp_cache_clear_locked(void) {
+    for (int i = 0; i < CP_CACHE_SLOTS; i++) {
+        cp_cache_free_one(&g_cp_slots[i]);
+        g_cp_stamp[i] = 0;
+    }
+    g_cp_active = -1;
+    g_cp_tick = 0;
+    g_cp = NULL;
 }
 
 void cp_cache_clear(void) {
     cp_cache_clear_locked();
 }
 
+/* 多槽缓存：名称解析会在平台根与用户 classpath（含数百 jar）之间交替查询，
+   单槽缓存会每次失效并反复重读全部归档。按 classpath 字符串保留最近使用项。 */
 static void cp_prepare(const char *classpath) {
     const char *cp = (classpath && classpath[0]) ? classpath : ".";
-    if (g_cp.classpath && strcmp(g_cp.classpath, cp) == 0) return;
-    cp_cache_clear_locked();
-    g_cp.classpath = cp_strdup(cp);
+    if (g_cp_active >= 0 && g_cp_slots[g_cp_active].classpath &&
+        strcmp(g_cp_slots[g_cp_active].classpath, cp) == 0) {
+        g_cp_stamp[g_cp_active] = ++g_cp_tick;
+        g_cp = &g_cp_slots[g_cp_active];
+        return;
+    }
+    for (int i = 0; i < CP_CACHE_SLOTS; i++) {
+        if (g_cp_slots[i].classpath &&
+            strcmp(g_cp_slots[i].classpath, cp) == 0) {
+            g_cp_active = i;
+            g_cp_stamp[i] = ++g_cp_tick;
+            g_cp = &g_cp_slots[i];
+            return;
+        }
+    }
+    int slot = -1;
+    unsigned oldest = (unsigned)-1;
+    for (int i = 0; i < CP_CACHE_SLOTS; i++) {
+        if (!g_cp_slots[i].classpath) {
+            slot = i;
+            break;
+        }
+        if (g_cp_stamp[i] < oldest) {
+            oldest = g_cp_stamp[i];
+            slot = i;
+        }
+    }
+    if (slot < 0) slot = 0;
+    cp_cache_free_one(&g_cp_slots[slot]);
+    g_cp_active = slot;
+    g_cp_stamp[slot] = ++g_cp_tick;
+    g_cp = &g_cp_slots[slot];
+    g_cp->classpath = cp_strdup(cp);
     const char *p = cp;
     while (*p) {
         while (*p && is_cp_sep(cp, p)) p++;
@@ -261,7 +309,7 @@ static void cp_prepare(const char *classpath) {
         if (n >= sizeof(buf)) continue;
         memcpy(buf, start, n);
         buf[n] = 0;
-        cp_root_add_path(&g_cp, buf);
+        cp_root_add_path(g_cp, buf);
     }
 }
 
@@ -659,8 +707,8 @@ static int cp_extract_entry(const char *archive_path, const CpZipEntry *e,
 int cp_has_class(const char *classpath, const char *binary_name) {
     if (!binary_name || !binary_name[0]) return 0;
     cp_prepare(classpath);
-    for (int i = 0; i < g_cp.root_count; i++) {
-        CpRoot *r = &g_cp.roots[i];
+    for (int i = 0; i < g_cp->root_count; i++) {
+        CpRoot *r = &g_cp->roots[i];
         if (!r->is_archive) {
             char path[1024];
             int n = snprintf(path, sizeof(path), "%s%c%s.class", r->path,
@@ -681,8 +729,8 @@ int cp_read_class(const char *classpath, const char *binary_name,
                   uint8_t **out, size_t *out_len) {
     if (!binary_name || !binary_name[0] || !out) return -1;
     cp_prepare(classpath);
-    for (int i = 0; i < g_cp.root_count; i++) {
-        CpRoot *r = &g_cp.roots[i];
+    for (int i = 0; i < g_cp->root_count; i++) {
+        CpRoot *r = &g_cp->roots[i];
         if (!r->is_archive) {
             char path[1024];
             int n = snprintf(path, sizeof(path), "%s%c%s.class", r->path,
@@ -710,8 +758,8 @@ int cp_has_package(const char *classpath, const char *binary_name) {
     char prefix[1024];
     int pn = snprintf(prefix, sizeof(prefix), "%s/", binary_name);
     if (pn <= 0 || (size_t)pn >= sizeof(prefix)) return 0;
-    for (int i = 0; i < g_cp.root_count; i++) {
-        CpRoot *r = &g_cp.roots[i];
+    for (int i = 0; i < g_cp->root_count; i++) {
+        CpRoot *r = &g_cp->roots[i];
         if (!r->is_archive) {
             char path[1024];
             int n = snprintf(path, sizeof(path), "%s%c%s", r->path,

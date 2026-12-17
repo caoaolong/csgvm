@@ -2,6 +2,7 @@
 #include "classpath.h"
 #include "compiler.h"
 #include "loader.h"
+#include "classfile.h"
 #include <stdarg.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -30,6 +31,7 @@ typedef struct {
     OndemandImport *ondemands;
     int ondemand_count;
     int failed;
+    const AstClass *cur_cls; /* 当前正在遍历的类，用于继承嵌套成员类型解析 */
 } Names;
 
 static char *dup_text(const char *s) {
@@ -58,15 +60,24 @@ static int replace_name(Names *n, char **slot, char *new_name) {
 
 static char **g_module_classes;
 static int g_module_class_count;
+static AstClass **g_module_decls;
+static int g_module_decl_count;
 
 void names_set_module_classes(char **binary_names, int count) {
     g_module_classes = binary_names;
     g_module_class_count = count;
 }
 
+void names_set_module_decls(AstClass **classes, int count) {
+    g_module_decls = classes;
+    g_module_decl_count = count;
+}
+
 void names_clear_module_classes(void) {
     g_module_classes = NULL;
     g_module_class_count = 0;
+    g_module_decls = NULL;
+    g_module_decl_count = 0;
 }
 
 static int module_has_class(const char *binary_name) {
@@ -265,6 +276,150 @@ static int build_import_tables(Names *n, const AstProgram *program) {
     return 0;
 }
 
+static AstClass *find_class_decl_in(AstClass *classes, int count,
+                                    const char *name) {
+    if (!classes) return NULL;
+    for (int i = 0; i < count; i++) {
+        AstClass *c = &classes[i];
+        if (!c->name) continue;
+        if (strcmp(c->name, name) == 0) return c;
+        const char *slash = strrchr(name, '/');
+        if (slash && strcmp(c->name, slash + 1) == 0) return c;
+    }
+    return NULL;
+}
+
+static AstClass *find_local_class_decl(Names *n, const char *name) {
+    if (!n || !name || !name[0]) return NULL;
+    AstClass *hit = NULL;
+    if (n->prog)
+        hit = find_class_decl_in(n->prog->classes, n->prog->class_count, name);
+    if (!hit && g_module_decls) {
+        for (int i = 0; i < g_module_decl_count; i++) {
+            AstClass *c = g_module_decls[i];
+            if (!c || !c->name) continue;
+            if (strcmp(c->name, name) == 0) return c;
+            const char *slash = strrchr(name, '/');
+            if (slash && strcmp(c->name, slash + 1) == 0) return c;
+        }
+    }
+    return hit;
+}
+
+/* 读取外部类 class 文件的直接父类与接口名（内部二进制形式）。 */
+static int names_external_supers(Names *n, const char *owner,
+                                 char *super_out, size_t scap,
+                                 char ifaces[][256], int *icount, int cap) {
+    if (super_out && scap) super_out[0] = 0;
+    if (icount) *icount = 0;
+    if (!n || !owner || !has_slash(owner)) return 0;
+    size_t len = 0;
+    uint8_t *bytes = NULL;
+    if (cp_read_class(n->boot, owner, &bytes, &len) != 0 || !bytes) {
+        free(bytes);
+        bytes = NULL;
+        if (cp_read_class(n->cp, owner, &bytes, &len) != 0 || !bytes) {
+            free(bytes);
+            return 0;
+        }
+    }
+    ClassFile cf;
+    memset(&cf, 0, sizeof(cf));
+    if (cf_read(bytes, len, &cf) != 0) {
+        free(bytes);
+        return 0;
+    }
+    free(bytes);
+    if (cf.super_class > 0 && cf.super_class < cf.cp_count) {
+        const CpEntry *e = &cf.cp[cf.super_class];
+        if (e->tag == 7) {
+            const char *sn = cf_utf8(&cf, e->u.class_ref.name_index);
+            if (sn && super_out && strlen(sn) < scap) {
+                strcpy(super_out, sn);
+            }
+        }
+    }
+    for (uint16_t i = 0; icount && i < cf.interfaces_count && *icount < cap; i++) {
+        uint16_t idx = cf.interfaces[i];
+        if (idx == 0 || idx >= cf.cp_count) continue;
+        const CpEntry *e = &cf.cp[idx];
+        if (e->tag != 7) continue;
+        const char *in = cf_utf8(&cf, e->u.class_ref.name_index);
+        if (in && strlen(in) < 256) {
+            strcpy(ifaces[(*icount)++], in);
+        }
+    }
+    cf_free(&cf);
+    return 1;
+}
+
+/* 在 owner 自身或继承链上查找嵌套成员类型 name（返回 owner$name 二进制名）。 */
+static char *inherited_member_walk(Names *n, const char *owner, const char *name,
+                                   int depth) {
+    if (!n || !owner || !owner[0] || !name || !name[0] || depth > 16)
+        return NULL;
+    char cand[512];
+    int clen = snprintf(cand, sizeof(cand), "%s$%s", owner, name);
+    if (clen > 0 && (size_t)clen < sizeof(cand)) {
+        if (file_exists(n->boot, cand) || file_exists(n->cp, cand) ||
+            module_has_class(cand))
+            return dup_text(cand);
+    }
+    AstClass *lc = find_local_class_decl(n, owner);
+    if (lc) {
+        if (lc->super_name && strcmp(lc->super_name, owner) != 0) {
+            char *hit = inherited_member_walk(n, lc->super_name, name, depth + 1);
+            if (hit) return hit;
+        }
+        for (int i = 0; lc->ifaces && i < lc->iface_count; i++) {
+            if (!lc->ifaces[i] || strcmp(lc->ifaces[i], owner) == 0) continue;
+            char *hit = inherited_member_walk(n, lc->ifaces[i], name, depth + 1);
+            if (hit) return hit;
+        }
+        return NULL;
+    }
+    if (!has_slash(owner)) return NULL;
+    char sup[256];
+    char ifaces[32][256];
+    int ic = 0;
+    if (!names_external_supers(n, owner, sup, sizeof(sup), ifaces, &ic, 32))
+        return NULL;
+    if (sup[0] && strcmp(sup, owner) != 0) {
+        char *hit = inherited_member_walk(n, sup, name, depth + 1);
+        if (hit) return hit;
+    }
+    for (int i = 0; i < ic; i++) {
+        if (!ifaces[i][0] || strcmp(ifaces[i], owner) == 0) continue;
+        char *hit = inherited_member_walk(n, ifaces[i], name, depth + 1);
+        if (hit) return hit;
+    }
+    return NULL;
+}
+
+static char *inherited_for_local_class(Names *n, const AstClass *cl,
+                                       const char *name, int depth) {
+    if (!cl || depth > 8) return NULL;
+    if (cl->super_name) {
+        char *hit = inherited_member_walk(n, cl->super_name, name, 0);
+        if (hit) return hit;
+    }
+    for (int i = 0; cl->ifaces && i < cl->iface_count; i++) {
+        if (!cl->ifaces[i]) continue;
+        char *hit = inherited_member_walk(n, cl->ifaces[i], name, 0);
+        if (hit) return hit;
+    }
+    if (cl->outer_name) {
+        AstClass *oc = find_local_class_decl(n, cl->outer_name);
+        if (oc) return inherited_for_local_class(n, oc, name, depth + 1);
+    }
+    return NULL;
+}
+
+static char *resolve_inherited_member(Names *n, const char *name) {
+    if (!n || !n->cur_cls || !name || !name[0]) return NULL;
+    return inherited_for_local_class(n, n->cur_cls, name, 0);
+}
+
 /* 简单名 → 二进制名；命中返回新分配的字符串，未命中返回 NULL（保留原名）。
    JLS 6.5.5.1 的教学子集顺序：
    本单元声明 → 单类型导入 → 同包 → 按需导入（含隐式 java.lang）→ 默认包。 */
@@ -349,6 +504,10 @@ static char *resolve_simple(Names *n, const char *name) {
     }
     if (hit) return hit;
 
+    /* 3.5) 当前类/外层类及其父类、父接口继承的嵌套成员类型 */
+    char *inh = resolve_inherited_member(n, name);
+    if (inh) return inh;
+
     /* 4) 默认包（兼容未命名的既有用例） */
     if (file_exists(n->cp, name)) return dup_text(name);
     return NULL;
@@ -400,6 +559,25 @@ static char *resolve_any(Names *n, const char *name) {
         if (file_exists(n->boot, buf) || file_exists(n->cp, buf)) return dup_text(buf);
         char *mixed = resolve_dotted_class(n, name);
         if (mixed) return mixed;
+        /* 简单名起头的嵌套限定名（`Binder.Context` / `Map.Entry`）：
+           先按当前单元规则解析前缀类型，再接 '$' 嵌套段。 */
+        const char *last = strrchr(name, '.');
+        if (last && last != name) {
+            char head[512];
+            size_t hl = (size_t)(last - name);
+            if (hl < sizeof(head)) {
+                memcpy(head, name, hl);
+                head[hl] = 0;
+                char *hb = resolve_any(n, head);
+                if (hb) {
+                    char full[512];
+                    snprintf(full, sizeof(full), "%s$%s", hb, last + 1);
+                    free(hb);
+                    if (file_exists(n->boot, full) || file_exists(n->cp, full))
+                        return dup_text(full);
+                }
+            }
+        }
         /* 源码嵌套类型在符号表中可能整体使用 '$' 连接限定名。 */
         k = 0;
         for (const char *q = name; *q && k + 1 < sizeof(buf); q++) {
@@ -774,6 +952,10 @@ static void resolve_type_params_text(Names *n, char **slot) {
 
 static void walk_class(Names *n, AstClass *cl) {
     if (!cl) return;
+    const AstClass *prev_cls = n->cur_cls;
+    n->cur_cls = NULL;
+    if (cl->outer_name) resolve_slot(n, &cl->outer_name);
+    n->cur_cls = cl;
     resolve_type_params_text(n, &cl->type_params);
     if (cl->super_name) resolve_slot(n, &cl->super_name);
     if (cl->super_args) {
@@ -787,9 +969,6 @@ static void walk_class(Names *n, AstClass *cl) {
             walk_type_args_text(n, &ta);
             cl->iface_args[i] = (char *)ta;
         }
-    }
-    if (cl->outer_name) resolve_slot(n, &cl->outer_name);
-    for (int i = 0; i < cl->iface_count; i++) {
         if (cl->ifaces[i]) resolve_slot(n, &cl->ifaces[i]);
     }
     for (int i = 0; i < cl->permit_count; i++) {
@@ -819,9 +998,24 @@ static void walk_class(Names *n, AstClass *cl) {
         }
         walk_block(n, &m->body);
     }
+    n->cur_cls = prev_cls;
 }
 
-int resolve_unit_names(AstProgram *program, const char *classpath) {
+static void walk_class_headers(Names *n, AstClass *cl) {
+    if (!cl) return;
+    const AstClass *prev_cls = n->cur_cls;
+    n->cur_cls = NULL;
+    if (cl->outer_name) resolve_slot(n, &cl->outer_name);
+    n->cur_cls = cl;
+    if (cl->super_name) resolve_slot(n, &cl->super_name);
+    for (int i = 0; i < cl->iface_count; i++) {
+        if (cl->ifaces[i]) resolve_slot(n, &cl->ifaces[i]);
+    }
+    n->cur_cls = prev_cls;
+}
+
+static int resolve_unit_names_impl(AstProgram *program, const char *classpath,
+                                   int headers_only) {
     if (!program) return -1;
     Names n;
     memset(&n, 0, sizeof(n));
@@ -833,9 +1027,12 @@ int resolve_unit_names(AstProgram *program, const char *classpath) {
     if (program->class_count > 0) {
         n.decl = calloc((size_t)program->class_count, sizeof(*n.decl));
         if (!n.decl) return -1;
-        /* 存副本：下面会把类声明的名字改写成二进制名，简单名表要保持原样 */
+        /* 存副本：下面会把类声明的名字改写成二进制名，简单名表要保持原样。
+           头部预解析可能已经给类名加过包名，这里只取最后一段保持简单名。 */
         for (int i = 0; i < program->class_count; i++) {
-            n.decl[i] = dup_text(program->classes[i].name);
+            const char *nm = program->classes[i].name;
+            const char *sl = nm ? strrchr(nm, '/') : NULL;
+            n.decl[i] = dup_text(sl ? sl + 1 : nm);
             if (n.decl[i]) n.decl_count++;
         }
     }
@@ -851,7 +1048,10 @@ int resolve_unit_names(AstProgram *program, const char *classpath) {
        AstClass.name（parser 里 ast_ty_object(cl->name)），引用没换完就改名字
        会让这些借用变成悬垂指针。 */
     for (int i = 0; i < program->class_count && !n.failed; i++) {
-        walk_class(&n, &program->classes[i]);
+        if (headers_only)
+            walk_class_headers(&n, &program->classes[i]);
+        else
+            walk_class(&n, &program->classes[i]);
     }
     for (int i = 0; i < program->class_count && !n.failed; i++) {
         AstClass *cl = &program->classes[i];
@@ -870,6 +1070,14 @@ int resolve_unit_names(AstProgram *program, const char *classpath) {
     free(n.decl);
     free_import_tables(&n);
     if (n.failed) return -1;
-    program->names_resolved = 1;
+    if (!headers_only) program->names_resolved = 1;
     return 0;
+}
+
+int resolve_unit_names(AstProgram *program, const char *classpath) {
+    return resolve_unit_names_impl(program, classpath, 0);
+}
+
+int resolve_unit_names_headers(AstProgram *program, const char *classpath) {
+    return resolve_unit_names_impl(program, classpath, 1);
 }

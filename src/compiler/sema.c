@@ -93,6 +93,9 @@ typedef struct {
         int count;
     } try_ctx[32];
     int try_depth;
+    /* lambda 体的受检异常上下文：目标 SAM 的 throws 子句（JLS 15.27.2） */
+    char **lambda_throws_names;
+    int lambda_throws_count;
     int failed;
     /* lambda 鎹曡幏鍒嗘瀽锛歜ody resolve 鏃惰褰曟瘡涓€灞?lambda 鐨勫鍥村眬閮ㄥ彉閲?*/
     struct {
@@ -1148,7 +1151,8 @@ static int access_allowed(const Sema *S, int access, const char *decl_cls) {
         case AST_ACCESS_PROTECTED:
             return same_package(use_cls, decl_cls) ||
                    class_is_sub(S, class_index(S, use_cls), class_index(S, decl_cls)) ||
-                   class_chain_has((Sema *)S, use_cls, decl_cls);
+                   class_chain_has((Sema *)S, use_cls, decl_cls) ||
+                   binary_is_subtype_named(S, use_cls, decl_cls, 0);
         case AST_ACCESS_PACKAGE:
         default:
             return same_package(use_cls, decl_cls);
@@ -2363,6 +2367,40 @@ typedef struct {
     char desc[192];
 } SamShape;
 
+/* 接口里声明的 default/private 等非抽象实例方法：会覆盖父接口同名同描述符的抽象方法，
+   收集 SAM 方法时必须据此过滤父接口方法（如 ThrowingSupplier<T> 的 default get() 覆盖
+   Supplier<T>.get()）。 */
+typedef struct {
+    char name[64];
+    char desc[1024]; /* 外部接口类的 Signature 可能很长，避免截断 descriptors */
+} ConcreteSig;
+
+static int cf_collect_concrete_sigs(const ClassFile *cf, ConcreteSig *out,
+                                    int max) {
+    int n = 0;
+    for (uint16_t i = 0; i < cf->methods_count && n < max; i++) {
+        const MethodInfo *mi = &cf->methods[i];
+        if (mi->access_flags & ACC_ABSTRACT) continue;
+        if (mi->access_flags & ACC_STATIC) continue;
+        const char *mn = cf_utf8(cf, mi->name_index);
+        const char *md = cf_utf8(cf, mi->desc_index);
+        if (!mn || !md || mn[0] == '<') continue;
+        snprintf(out[n].name, sizeof(out[n].name), "%s", mn);
+        snprintf(out[n].desc, sizeof(out[n].desc), "%s", md);
+        n++;
+    }
+    return n;
+}
+
+static int concrete_sig_matches(const ConcreteSig *cs, int n,
+                                const char *name, const char *desc) {
+    for (int i = 0; i < n; i++) {
+        if (strcmp(cs[i].name, name) == 0 && strcmp(cs[i].desc, desc) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 static void ext_sam_shape_walk(const Sema *S, const char *cls, SamShape *out,
                                int *count, int max, int depth) {
     if (!cls || !cls[0] || depth > 16) return;
@@ -2394,6 +2432,9 @@ static void ext_sam_shape_walk(const Sema *S, const char *cls, SamShape *out,
             (*count)++;
         }
     }
+    int base_count = *count;
+    ConcreteSig concrete[32];
+    int nconcrete = cf_collect_concrete_sigs(&cf, concrete, 32);
     char sup[256];
     sup[0] = 0;
     if (cf.super_class && cf.super_class < cf.cp_count) {
@@ -2425,6 +2466,17 @@ static void ext_sam_shape_walk(const Sema *S, const char *cls, SamShape *out,
             ext_sam_shape_walk(S, inames[k], out, count, max, depth + 1);
     }
     free(inames);
+    if (nconcrete > 0 && *count > base_count) {
+        int w = base_count;
+        for (int k = base_count; k < *count; k++) {
+            if (concrete_sig_matches(concrete, nconcrete, out[k].name,
+                                     out[k].desc))
+                continue;
+            if (w != k) out[w] = out[k];
+            w++;
+        }
+        *count = w;
+    }
 }
 
 /* 返回 SAM 形参数（>=0）；-1=确定不是函数式接口；-2=无法判定（读不到类）。 */
@@ -2457,8 +2509,50 @@ static int poly_target_sam_arity(const Sema *S, const char *cls) {
     return sam_desc_arity(sigs[0].desc);
 }
 
+/* 目标函数式接口 SAM 的返回类型是否为 void；-1 表示无法判定。 */
+static int poly_target_sam_is_void(const Sema *S, const char *cls) {
+    if (!cls || !cls[0]) return -1;
+    int ci = class_index(S, cls);
+    if (ci >= 0) {
+        if (!class_is_interface(S, ci)) return -1;
+        const AstMethod *sams[4];
+        int n = 0;
+        if (sam_collect((Sema *)S, ci, sams, &n, 4, 0) != 0) return -1;
+        if (n != 1) return -1;
+        return sams[0]->return_type.kind == AST_TY_VOID;
+    }
+    uint8_t *data = NULL;
+    size_t len = 0;
+    if (cp_read_class(S->classpath, cls, &data, &len) != 0) return -1;
+    ClassFile cf;
+    memset(&cf, 0, sizeof(cf));
+    int rc = cf_read(data, len, &cf);
+    free(data);
+    if (rc != 0) return -1;
+    int is_iface = (cf.access_flags & ACC_INTERFACE) ? 1 : 0;
+    cf_free(&cf);
+    if (!is_iface) return -1;
+    SamShape sigs[8];
+    int n = 0;
+    ext_sam_shape_walk(S, cls, sigs, &n, 8, 0);
+    if (n != 1) return -1;
+    const char *rp = strrchr(sigs[0].desc, ')');
+    if (!rp) return -1;
+    return rp[1] == 'V';
+}
+
+static int block_always_returns(const AstBlock *b);
+
+static int lambda_is_stmt_expr(const AstExpr *e) {
+    if (!e) return 0;
+    return e->kind == AST_EX_CALL || e->kind == AST_EX_ASSIGN ||
+           e->kind == AST_EX_INCDEC || e->kind == AST_EX_NEW_OBJECT;
+}
+
 /* 未定目标的 lambda/方法引用作为重载候选实参：形参须为函数式接口，
-   lambda 形参数还要与 SAM 一致（诊断由选定后的目标绑定负责）。 */
+   lambda 形参数还要与 SAM 一致（诊断由选定后的目标绑定负责）。
+   另外按 JLS 15.27.2 区分 void 兼容 / 值兼容：块体含 return expr 只能配
+   非 void SAM；void 目标要求语句表达式或 block 内无值 return。 */
 static int poly_lookup_compatible(const Sema *S, AstTypeRef dst,
                                   const AstExpr *arg) {
     if (!is_poly_expr(arg) || arg->ty.kind != AST_TY_VOID) return 1;
@@ -2468,6 +2562,44 @@ static int poly_lookup_compatible(const Sema *S, AstTypeRef dst,
     if (arity < 0) return 0;
     if (arg->kind == AST_EX_LAMBDA && arg->u.lambda.param_count != arity)
         return 0;
+    if (arg->kind == AST_EX_LAMBDA) {
+        int sam_void = poly_target_sam_is_void(S, dst.cls);
+        if (sam_void >= 0) {
+            const AstExpr *lam = arg;
+            int value_ret = 0;
+            int enters = lam->u.lambda.expr_body ? 0 : 1;
+            if (lam->u.lambda.expr_body) {
+                value_ret = 1;
+            } else {
+                for (int bi = 0; bi < lam->u.lambda.body_count; bi++) {
+                    const AstStmt *st = &lam->u.lambda.body_items[bi];
+                    if (st->kind == AST_ST_RETURN && st->expr) {
+                        value_ret = 1;
+                        break;
+                    }
+                }
+            }
+            if (sam_void) {
+                if (lam->u.lambda.expr_body) {
+                    if (lam->u.lambda.body_count == 1 &&
+                        lam->u.lambda.body_items[0].kind == AST_ST_RETURN &&
+                        !lambda_is_stmt_expr(
+                            lam->u.lambda.body_items[0].expr))
+                        return 0;
+                } else if (value_ret) {
+                    return 0;
+                }
+                (void)enters;
+            } else {
+                if (!lam->u.lambda.expr_body && !value_ret) {
+                    AstBlock blk;
+                    blk.items = lam->u.lambda.body_items;
+                    blk.count = lam->u.lambda.body_count;
+                    if (!block_always_returns(&blk)) return 0;
+                }
+            }
+        }
+    }
     return 1;
 }
 
@@ -2496,6 +2628,45 @@ static int cond_branches_applicable(const Sema *S, AstTypeRef dst,
 }
 
 /* 瀹炲弬鑳藉惁绮剧‘鍖归厤褰㈠弬琛紙涓暟鐩稿悓锛泇arargs 鏈弬鍙负鏁扮粍鏁翠綋浼犲叆锛?*/
+/* 方法签名文本中是否把方法自身声明的类型变量用于该形参类型。 */
+static int method_param_has_formal_var(const AstMethod *m, const char *sig) {
+    if (!m || !m->generic_sig || !sig || m->generic_sig[0] != '<') return 0;
+    const char *p = m->generic_sig + 1;
+    while (*p && *p != '>') {
+        if (!(isalpha((unsigned char)*p) || *p == '_' || *p == '$')) {
+            p++;
+            continue;
+        }
+        const char *ns = p;
+        while (isalnum((unsigned char)*p) || *p == '_' || *p == '$') p++;
+        if (*p != ':') continue;
+        size_t n = (size_t)(p - ns);
+        if (n > 0 && n < 64) {
+            char needle[80];
+            needle[0] = 'T';
+            memcpy(needle + 1, ns, n);
+            needle[n + 1] = ';';
+            needle[n + 2] = 0;
+            if (strstr(sig, needle)) return 1;
+        }
+    }
+    return 0;
+}
+
+/* 泛型方法的重载适用性：形参签名含方法自身类型变量时，实参只需与原始
+   外层类型兼容（具体绑定留给选中后的 local_generic_apply_method 校验）。 */
+static int method_param_var_applicable(const Sema *S, const AstMethod *m,
+                                       AstTypeRef dst, AstTypeRef src) {
+    if (!dst.sig || !method_param_has_formal_var(m, dst.sig)) return 0;
+    if (dst.kind == AST_TY_OBJECT && dst.cls) {
+        if (src.kind == AST_TY_OBJECT && src.cls)
+            return class_name_is_sub(S, src.cls, dst.cls);
+        if (src.kind == AST_TY_STRING)
+            return class_name_is_sub(S, "java/lang/String", dst.cls);
+    }
+    return 0;
+}
+
 static int params_applicable(const Sema *S, const AstMethod *m, AstExpr **args,
                              int argc) {
     if (m->param_count != argc) return 0;
@@ -2511,7 +2682,9 @@ static int params_applicable(const Sema *S, const AstMethod *m, AstExpr **args,
             if (!cond_branches_applicable(S, m->params[i].type, args[i])) return 0;
             continue;
         }
-        if (!invocation_arg_compatible(S, m->params[i].type, args[i]->ty)) return 0;
+        if (!invocation_arg_compatible(S, m->params[i].type, args[i]->ty) &&
+            !method_param_var_applicable(S, m, m->params[i].type, args[i]->ty))
+            return 0;
     }
     return 1;
 }
@@ -2532,7 +2705,9 @@ static int params_applicable_varargs_pack(const Sema *S, const AstMethod *m,
             if (!cond_branches_applicable(S, m->params[i].type, args[i])) return 0;
             continue;
         }
-        if (!invocation_arg_compatible(S, m->params[i].type, args[i]->ty)) return 0;
+        if (!invocation_arg_compatible(S, m->params[i].type, args[i]->ty) &&
+            !method_param_var_applicable(S, m, m->params[i].type, args[i]->ty))
+            return 0;
     }
     AstTypeRef arr = m->params[fixed].type;
     if (argc == m->param_count && args[fixed] &&
@@ -2575,6 +2750,13 @@ static int lookup_walk(const Sema *S, int ci, const char *name, AstExpr **args,
             hit = params_applicable_varargs_pack(S, m, args, argc);
         else if (mode == LOOK_ARITY) hit = (m->param_count == argc);
         else hit = 1;
+        if (getenv("CSGC_DEBUG_ARGS") && name && strcmp(name, "bind") == 0)
+            fprintf(stderr,
+                    "LOOK mode=%d cls=%s hit=%d m=%s pc=%d p1(k=%d cls=%s sig=%s)\n",
+                    mode, cl->name ? cl->name : "?", hit, m->name ? m->name : "?",
+                    m->param_count, m->param_count > 1 ? (int)m->params[1].type.kind : -1,
+                    m->param_count > 1 && m->params[1].type.cls ? m->params[1].type.cls : "-",
+                    m->param_count > 1 && m->params[1].type.sig ? m->params[1].type.sig : "-");
         if (hit) {
             if (out) {
                 out->method = m;
@@ -2916,7 +3098,26 @@ static int generic_impl_compatible(const AstMethod *m, const AstMethod *req) {
     return 1;
 }
 
+/* 任何类都从 java/lang/Object 继承 public 的 equals/hashCode/toString，
+   它们可以充当接口里同名同签名抽象方法的具体实现（JLS 9.4.3.4 / 8.1.1.1）。 */
+static int object_public_method_matches(const AstMethod *m) {
+    if (!m || !m->name) return 0;
+    char rb[64], pb[128];
+    const char *rd = ty_desc(m->return_type, rb, sizeof(rb));
+    if (strcmp(m->name, "toString") == 0 && m->param_count == 0)
+        return rd && strcmp(rd, "Ljava/lang/String;") == 0;
+    if (strcmp(m->name, "hashCode") == 0 && m->param_count == 0)
+        return rd && strcmp(rd, "I") == 0;
+    if (strcmp(m->name, "equals") == 0 && m->param_count == 1) {
+        const char *pd = ty_desc(m->params[0].type, pb, sizeof(pb));
+        return rd && strcmp(rd, "Z") == 0 && pd &&
+               strcmp(pd, "Ljava/lang/Object;") == 0;
+    }
+    return 0;
+}
+
 static int has_concrete_impl(const Sema *S, int ci, const AstMethod *req) {
+    if (object_public_method_matches(req)) return 1;
     int guard = 0;
     for (int c = ci; c >= 0 && guard++ <= S->class_count; c = S->classes[c].super) {
         const AstClass *cl = S->classes[c].decl;
@@ -2934,6 +3135,30 @@ static int has_concrete_impl(const Sema *S, int ci, const AstMethod *req) {
 static int check_one_abstract(Sema *S, int ci, const AstClass *decl,
                               const AstMethod *req) {
     if (has_concrete_impl(S, ci, req)) return 0;
+    if (getenv("CSGC_DEBUG_IMPL")) {
+        fprintf(stderr, "DEBUG_IMPL class=%s req=%s pc=%d\n",
+                S->classes[ci].decl->name, req->name, req->param_count);
+        for (int k = 0; k < req->param_count; k++) {
+            const AstTypeRef *t = &req->params[k].type;
+            fprintf(stderr, "  REQ[%d] kind=%d cls=%s sig=%s\n", k, t->kind,
+                    t->cls ? t->cls : "(null)", t->sig ? t->sig : "(null)");
+        }
+        for (int c = ci, g = 0; c >= 0 && g < 8; c = S->classes[c].super, g++) {
+            const AstClass *cl = S->classes[c].decl;
+            for (int i = 0; i < cl->method_count; i++) {
+                const AstMethod *m = &cl->methods[i];
+                if (!m->name || strcmp(m->name, req->name) != 0) continue;
+                fprintf(stderr, "  CAND cls=%s pc=%d static=%d abs=%d\n",
+                        cl->name, m->param_count, m->is_static, m->is_abstract);
+                for (int k = 0; k < m->param_count; k++) {
+                    const AstTypeRef *t = &m->params[k].type;
+                    fprintf(stderr, "    M[%d] kind=%d cls=%s sig=%s\n", k,
+                            t->kind, t->cls ? t->cls : "(null)",
+                            t->sig ? t->sig : "(null)");
+                }
+            }
+        }
+    }
     char sig[160];
     method_sig_text(req, sig, sizeof(sig));
     char msg[352];
@@ -3122,24 +3347,11 @@ static int check_field_table(Sema *S, AstClass *cl) {
             }
         }
         if (cl->is_record) continue;
-        for (int j = 0; j < cl->method_count; j++) {
-            if (strcmp(cl->methods[j].name, f->name) == 0) {
-                fail_at(S, f->line, f->col, "field conflicts with method name");
-                return -1;
-            }
-        }
+        /* Java 中字段与方法分属不同命名空间（JLS 6.5.7），允许同名；
+           SpringApplication 的字段 logStartupInfo 与 logStartupInfo(boolean)
+           就是实际用例。 */
     }
-    for (int i = 0; i < cl->method_count; i++) {
-        if (cl->is_record) break;
-        for (int j = 0; j < cl->field_count; j++) {
-            if (strcmp(cl->fields[j].name, cl->methods[i].name) == 0) {
-                fail_at(S, cl->methods[i].line, cl->methods[i].col,
-                        "method conflicts with field name");
-                return -1;
-            }
-        }
-    }
-    /* 鍚屽悕鍚屽弬鏁扮殑鏂规硶锛堝惈鏋勯€犲櫒閲嶈浇锛変笉鑳介噸澶嶅畾涔?*/
+    /* 同名同参数的方法（含构造器重载）不能重复定义 */
     for (int i = 0; i < cl->method_count; i++) {
         for (int j = 0; j < i; j++) {
             const AstMethod *a = &cl->methods[i];
@@ -4579,6 +4791,9 @@ typedef struct {
 
 static int sema_parse_type_vars(Sema *S, const char *text, SemTypeVar *out,
                                 int max);
+static int sema_collect_class_vars(Sema *S, const AstClass *cl,
+                                   SemTypeVar *out, int max);
+static void infer_local_erasure_map(Sema *S, ExtTypeMap *out);
 static int sig_from_source(Sema *S, const char **pp, const SemTypeVar *vars,
                            int n, char *out, size_t cap, size_t *used);
 static int sema_parse_src_arg_types(Sema *S, const char *text,
@@ -4766,6 +4981,26 @@ static int generic_sig_ref_subtype(const Sema *S, const char *sub,
         sub++;
         super++;
     }
+    /* 类型变量签名（TX;）的上界信息不在签名文本里：按擦除上界 Object 判定
+       TX <: Object；同名类型变量彼此视为同一类型（如 Comparator<? super E>
+       接受 Comparator<Object> 时 TE <: Ljava/lang/Object;）。 */
+    if (*sub == 'T') {
+        char vsub[64], vsup[64];
+        if (!generic_sig_var_name(sub, vsub, sizeof(vsub))) return 0;
+        if (*super == 'T') {
+            if (!generic_sig_var_name(super, vsup, sizeof(vsup))) return 0;
+            return strcmp(vsub, vsup) == 0;
+        }
+        if (*super == 'L') {
+            char raw[256];
+            const char *a = NULL, *ae = NULL;
+            if (!generic_sig_class_parts(super, raw, sizeof(raw), &a, &ae, NULL))
+                return 0;
+            return strcmp(raw, "java/lang/Object") == 0;
+        }
+        return 0;
+    }
+    if (*super == 'T') return 0;
     if (*sub != *super) return 0;
 
     if (*sub == 'L') {
@@ -4966,7 +5201,7 @@ static int generic_sig_emit(const char *p,
                             const ExtTypeMap *class_map,
                             const ExtTypeMap *method_map,
                             char *buf, size_t cap, size_t *len,
-                            const char **next) {
+                            const char **next, int in_args) {
     if (!p || !buf || cap == 0 || !len) return 0;
 
     if (*p == 'T') {
@@ -4985,6 +5220,34 @@ static int generic_sig_emit(const char *p,
             } else if (var->type.kind == AST_TY_OBJECT && var->type.cls) {
                 snprintf(class_buf, sizeof(class_buf), "L%s;", var->type.cls);
                 replacement = class_buf;
+            } else {
+                char dbuf[320];
+                const char *d = ty_desc(var->type, dbuf, sizeof(dbuf));
+                if (d) {
+                    snprintf(class_buf, sizeof(class_buf), "%s", d);
+                    replacement = class_buf;
+                }
+            }
+        }
+        char wild_buf[1100];
+        if (in_args && var && var->resolved == 1 && var->wildcard) {
+            /* 使用点已写出通配符时，捕获变量自身的通配符不能再叠加一层，
+               否则会生成 `? super ? extends String` 这类非法签名（JVMS 4.7.9.1
+               只接受一层 +/-）：此时只保留捕获变量的类型边界参与包含关系检查。
+               捕获身份仍由 generic_param_capture_info 单独记录。 */
+            int outer_wild = *len > 0 &&
+                             (buf[*len - 1] == '+' || buf[*len - 1] == '-');
+            if (outer_wild) {
+                if (replacement[0] == '+' || replacement[0] == '-')
+                    replacement++;
+                else if (replacement[0] == '*')
+                    replacement = "Ljava/lang/Object;";
+            } else if (var->wildcard == '*') {
+                replacement = "*";
+            } else if (var->wildcard == '+' || var->wildcard == '-') {
+                snprintf(wild_buf, sizeof(wild_buf), "%c%s", var->wildcard,
+                         replacement);
+                replacement = wild_buf;
             }
         }
         size_t n = strlen(replacement);
@@ -5022,7 +5285,7 @@ static int generic_sig_emit(const char *p,
                 }
                 const char *after = NULL;
                 if (!generic_sig_emit(q, class_map, method_map,
-                                      buf, cap, len, &after) || !after)
+                                      buf, cap, len, &after, 1) || !after)
                     return 0;
                 q = after;
                 if (q < args_end && *q == ',') {
@@ -5051,7 +5314,7 @@ static int generic_sig_emit(const char *p,
         buf[(*len)++] = '[';
         buf[*len] = 0;
         return generic_sig_emit(p + 1, class_map, method_map,
-                               buf, cap, len, next);
+                               buf, cap, len, next, in_args);
     }
 
     if (*p) {
@@ -5131,7 +5394,7 @@ static int generic_sig_parse_type(Sema *S, const char *p,
     const char *sig_next = NULL;
     if (generic_sig_emit(p, class_map, method_map,
                          substituted, sizeof(substituted), &sig_len,
-                         &sig_next) &&
+                         &sig_next, 0) &&
         sig_len > 0 && (!next || sig_next == cursor)) {
         out->sig = sema_intern(S, substituted);
     }
@@ -5144,12 +5407,25 @@ static int ext_generic_formal_names(Sema *S, const char *owner,
     ClassFile cf;
     uint8_t *bytes = NULL;
     memset(&cf, 0, sizeof(cf));
-    if (ext_read_class(S, owner, &cf, &bytes) != 0) return 0;
-    const char *sig = cf.signature_index ? cf_utf8(&cf, cf.signature_index) : NULL;
-    int n = sig ? generic_sig_collect_formals(sig, formals) : 0;
-    cf_free(&cf);
-    free(bytes);
-    return n;
+    if (ext_read_class(S, owner, &cf, &bytes) == 0) {
+        const char *sig = cf.signature_index ? cf_utf8(&cf, cf.signature_index) : NULL;
+        int n = sig ? generic_sig_collect_formals(sig, formals) : 0;
+        cf_free(&cf);
+        free(bytes);
+        return n;
+    }
+    /* 本单元正在编译的本地类没有 .class 可读：用源码类型参数表作为形参名。 */
+    int ci = class_index(S, owner);
+    if (ci >= 0) {
+        const AstClass *cl = S->classes[ci].decl;
+        SemTypeVar vars[64];
+        int n = cl ? sema_collect_class_vars(S, cl, vars, 64) : 0;
+        for (int i = 0; i < n; i++)
+            ext_map_put(S, formals, vars[i].name,
+                        ast_ty_object(vars[i].erasure), 0);
+        return n;
+    }
+    return 0;
 }
 
 static void ext_generic_bind_actuals(Sema *S, const char *args,
@@ -5291,6 +5567,131 @@ static int ext_generic_map_walk(Sema *S, const char *current,
     return found;
 }
 
+/* 源码风格类型实参串（类 super_args / iface_args）按上下文 class_map 解析。 */
+static int sema_parse_src_args_ctx(Sema *S, const char *text,
+                                   const SemTypeVar *vars, int vn,
+                                   const ExtTypeMap *ctx,
+                                   AstTypeRef *out, int max) {
+    if (!text || !out || max <= 0) return 0;
+    int n = 0;
+    const char *p = text;
+    while (*p && n < max) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        const char *st = p;
+        int depth = 0;
+        while (*p) {
+            if (*p == '<') depth++;
+            else if (*p == '>') depth--;
+            else if (*p == ',' && depth <= 0) break;
+            p++;
+        }
+        char seg[512];
+        size_t len = (size_t)(p - st);
+        if (len >= sizeof(seg)) len = sizeof(seg) - 1;
+        memcpy(seg, st, len);
+        seg[len] = 0;
+        const char *q = seg;
+        char sbuf[512];
+        size_t used = 0;
+        sbuf[0] = 0;
+        if (!sig_from_source(S, &q, vars, vn, sbuf, sizeof(sbuf), &used))
+            break;
+        memset(&out[n], 0, sizeof(out[n]));
+        if (!generic_sig_parse_type(S, sbuf, ctx, NULL, &out[n], NULL))
+            break;
+        if (out[n].cls) out[n].cls = sema_intern(S, out[n].cls);
+        n++;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == ',') p++;
+    }
+    return n;
+}
+
+/* 本地类视图到父类/接口的泛型映射：super_args/iface_args 是源码风格文本，
+   需按当前 class_map 解析后绑定到父类的形参表，再沿继承图继续走。 */
+static int local_generic_map_walk(Sema *S, const char *current,
+                                  const char *wanted_decl,
+                                  const ExtTypeMap *current_map, int depth,
+                                  ExtTypeMap *out) {
+    if (!current || !wanted_decl || depth > 32) return 0;
+    if (strcmp(current, wanted_decl) == 0) {
+        *out = *current_map;
+        return 1;
+    }
+    int ci = class_index(S, current);
+    if (ci < 0) return 0;
+    const AstClass *cl = S->classes[ci].decl;
+    if (!cl) return 0;
+    SemTypeVar cvars[64];
+    int cn = sema_collect_class_vars(S, cl, cvars, 64);
+    ExtTypeMap child = *current_map;
+
+    int found = 0;
+    if (cl->super_name && cl->super_name[0]) {
+        ExtTypeMap smap;
+        memset(&smap, 0, sizeof(smap));
+        if (cl->super_args && cl->super_args[0]) {
+            ExtTypeMap formals;
+            memset(&formals, 0, sizeof(formals));
+            if (ext_generic_formal_names(S, cl->super_name, &formals) &&
+                formals.count > 0) {
+                AstTypeRef actuals[32];
+                memset(actuals, 0, sizeof(actuals));
+                int an = sema_parse_src_args_ctx(S, cl->super_args, cvars, cn,
+                                                 &child, actuals, 32);
+                for (int i = 0; i < formals.count; i++) {
+                    AstTypeRef at = (i < an)
+                        ? actuals[i]
+                        : ast_ty_object(sema_intern(S, "java/lang/Object"));
+                    ext_map_put(S, &smap, formals.items[i].name, at, 1);
+                }
+            }
+        }
+        if (class_index(S, cl->super_name) >= 0) {
+            if (local_generic_map_walk(S, cl->super_name, wanted_decl,
+                                       &smap, depth + 1, out))
+                found = 1;
+        } else if (ext_generic_map_walk(S, cl->super_name, wanted_decl,
+                                        &smap, depth + 1, out)) {
+            found = 1;
+        }
+    }
+    for (int i = 0; !found && i < cl->iface_count; i++) {
+        const char *iname = cl->ifaces ? cl->ifaces[i] : NULL;
+        if (!iname || !iname[0]) continue;
+        ExtTypeMap imap;
+        memset(&imap, 0, sizeof(imap));
+        const char *itext = cl->iface_args ? cl->iface_args[i] : NULL;
+        if (itext && itext[0]) {
+            ExtTypeMap formals;
+            memset(&formals, 0, sizeof(formals));
+            if (ext_generic_formal_names(S, iname, &formals) &&
+                formals.count > 0) {
+                AstTypeRef actuals[32];
+                memset(actuals, 0, sizeof(actuals));
+                int an = sema_parse_src_args_ctx(S, itext, cvars, cn,
+                                                 &child, actuals, 32);
+                for (int k = 0; k < formals.count; k++) {
+                    AstTypeRef at = (k < an)
+                        ? actuals[k]
+                        : ast_ty_object(sema_intern(S, "java/lang/Object"));
+                    ext_map_put(S, &imap, formals.items[k].name, at, 1);
+                }
+            }
+        }
+        if (class_index(S, iname) >= 0) {
+            if (local_generic_map_walk(S, iname, wanted_decl, &imap,
+                                       depth + 1, out))
+                found = 1;
+        } else if (ext_generic_map_walk(S, iname, wanted_decl, &imap,
+                                        depth + 1, out)) {
+            found = 1;
+        }
+    }
+    return found;
+}
+
 static int ext_generic_decl_map_with_sig(Sema *S, const char *view_owner,
                                          const char *view_sig,
                                          const char *decl_owner,
@@ -5305,7 +5706,9 @@ static int ext_generic_decl_map_with_sig(Sema *S, const char *view_owner,
         if (generic_sig_class_parts(view_sig, raw, sizeof(raw), &args,
                                     &args_end, NULL) &&
             strcmp(raw, view_owner) == 0) {
-            ext_generic_bind_actuals(S, args, args_end, NULL,
+            ExtTypeMap caller_map;
+            infer_local_erasure_map(S, &caller_map);
+            ext_generic_bind_actuals(S, args, args_end, &caller_map,
                                      view_owner, out);
         }
     }
@@ -5314,6 +5717,9 @@ static int ext_generic_decl_map_with_sig(Sema *S, const char *view_owner,
         return 1;
 
     ExtTypeMap initial = *out;
+    if (class_index(S, view_owner) >= 0)
+        return local_generic_map_walk(S, view_owner, decl_owner, &initial, 0,
+                                      out);
     return ext_generic_map_walk(S, view_owner, decl_owner, &initial, 0, out);
 }
 
@@ -5434,6 +5840,12 @@ static AstTypeRef ext_generic_field_type(Sema *S, const char *view_owner,
 }
 
 /* 娉涘瀷鏂规硶绛惧悕鏇挎崲锛氬厛鎺ㄦ柇鏂规硶鑷湁绫诲瀷鍙橀噺锛屽啀鍙犲姞澹版槑绫荤殑绫诲瀷瀹炲弬銆?   鎿﹂櫎鎻忚堪绗︿粛鐢ㄤ簬鏂规硶瑙ｆ瀽鍜屽瓧鑺傜爜锛涜繖閲屽彧缁嗗寲 sema 绫诲瀷銆?*/
+static void infer_local_erasure_map(Sema *S, ExtTypeMap *out);
+static int infer_match_seg(Sema *S, const char *p, const char *pe,
+                           const char *s, const char *se,
+                           const ExtTypeMap *class_map, ExtTypeMap *method_map,
+                           const ExtTypeMap *caller_map, int depth);
+
 static void ext_generic_apply_method_ex(Sema *S, const ExternalMethodHit *hit,
                                         const char *view_owner,
                                         const char *view_sig,
@@ -5485,6 +5897,7 @@ static void ext_generic_apply_method_ex(Sema *S, const ExternalMethodHit *hit,
         p = generic_sig_skip_type(p);
     }
     if (*p != ')' || n != m->param_count) return;
+    const char *params_end = p;
     p++;
 
     for (int i = 0; i < n && i < argc; i++) {
@@ -5519,6 +5932,55 @@ static void ext_generic_apply_method_ex(Sema *S, const ExternalMethodHit *hit,
                        ((old_cls == new_cls) ||
                         (old_cls && new_cls && strcmp(old_cls, new_cls) == 0));
             if (!same) bound->resolved = 2;
+        }
+    }
+
+    /* 嵌套类型实参推断：形参 List<T> / Class<T> / Map<K,V> 等经实参签名递归
+       匹配绑定方法类型变量；直接形参 T 的绑定仍由上面的快路径完成。 */
+    if (method_map.count > 0) {
+        ExtTypeMap caller_map;
+        infer_local_erasure_map(S, &caller_map);
+        for (int i = 0; i < n && i < argc; i++) {
+            const char *pv = param_sig[i];
+            const char *pve = (i + 1 < n) ? param_sig[i + 1] : params_end;
+            if (hit->is_varargs && i == n - 1) {
+                if (*pv != '[') continue;
+                /* 单实参既可能是 T[] 整体（argc==n）也可能是单个元素
+                   （Arrays.asList(x)）：只有实参本身是数组类型时才保留
+                   [T 形参，否则按元素剥离一层数组做 T 推断。 */
+                int arg_is_array =
+                    argc == n && args[i] &&
+                    ast_ty_element(args[i]->ty).kind != AST_TY_VOID;
+                if (argc != n || !arg_is_array) pv++;
+            }
+            AstExpr *arg = args[i];
+            if (!arg || !arg->ty.kind || arg->ty.kind == AST_TY_VOID) continue;
+            char abuf[1024];
+            const char *asig = NULL;
+            if (arg->ty.sig && arg->ty.sig[0]) {
+                asig = arg->ty.sig;
+            } else if (build_type_sig(S, &arg->ty, NULL, 0, abuf,
+                                      sizeof(abuf)) && abuf[0]) {
+                asig = abuf;
+            }
+            if (!asig || !asig[0]) continue;
+            const char *ae = asig + strlen(asig);
+            infer_match_seg(S, pv, pve, asig, ae, &class_map, &method_map,
+                            &caller_map, 0);
+        }
+    }
+
+    /* forced 变量由 lambda/方法引用返回类型反向推出，是具体类型；不能再被
+       实参签名里的通配符改写，否则返回签名会泄漏 ? extends/? super。 */
+    if (forced && method_map.count > 0) {
+        for (int fi = 0; fi < forced->count; fi++) {
+            for (int mi = 0; mi < method_map.count; mi++) {
+                if (strcmp(method_map.items[mi].name,
+                           forced->items[fi].name) == 0) {
+                    method_map.items[mi].wildcard = 0;
+                    break;
+                }
+            }
         }
     }
 
@@ -5739,32 +6201,47 @@ static void local_build_owner_map(Sema *S, const AstClass *owner,
     memset(map, 0, sizeof(*map));
     if (!owner) return;
     SemTypeVar ivars[64];
-    int in = sema_parse_type_vars(S, owner->type_params, ivars, 64);
+    int in = sema_collect_class_vars(S, owner, ivars, 64);
     for (int i = 0; i < in; i++)
         ext_map_put(S, map, ivars[i].name,
-                    ast_ty_object(ivars[i].erasure), 0);
+                    ast_ty_object(ivars[i].erasure), 1);
     if (in <= 0) return;
     if (recv_sig && recv_sig[0]) {
         char raw[256];
         const char *a = NULL, *ae = NULL;
         if (generic_sig_class_parts(recv_sig, raw, sizeof(raw), &a, &ae, NULL) &&
             a && ae) {
+            /* 接收者类型实参里的调用方类型变量（如 <S> S f(Box<S> b) 的 S）
+               需保留为类型变量签名，不能当成未知 Object。 */
+            ExtTypeMap caller_map;
+            infer_local_erasure_map(S, &caller_map);
             const char *p = a;
             for (int i = 0; i < in && p < ae; i++) {
-                const char *next = generic_sig_skip_type(p);
+                const char *next = generic_arg_skip(p);
                 if (!next || next <= p) break;
+                char wild = 0;
+                const char *sp = p;
+                if (*sp == '*') { wild = '*'; sp++; }
+                else if (*sp == '+' || *sp == '-') wild = *sp++;
                 char seg[512];
-                size_t len = (size_t)(next - p);
+                size_t len = (sp < next) ? (size_t)(next - sp) : 0;
                 if (len >= sizeof(seg)) len = sizeof(seg) - 1;
-                memcpy(seg, p, len);
+                memcpy(seg, sp, len);
                 seg[len] = 0;
                 AstTypeRef at;
-                if (generic_sig_parse_type(S, seg, NULL, NULL, &at, NULL)) {
+                if (wild == '*') {
+                    at = ast_ty_object(sema_intern(S, "java/lang/Object"));
+                    map->items[i].type = at;
+                    map->items[i].resolved = 1;
+                    map->items[i].wildcard = '*';
+                } else if (generic_sig_parse_type(S, seg, &caller_map, NULL,
+                                                  &at, NULL)) {
                     map->items[i].type = at;
                     if (map->items[i].type.cls)
                         map->items[i].type.cls =
                             sema_intern(S, map->items[i].type.cls);
                     map->items[i].resolved = 1;
+                    if (wild) map->items[i].wildcard = wild;
                 }
                 p = next;
             }
@@ -5773,7 +6250,7 @@ static void local_build_owner_map(Sema *S, const AstClass *owner,
     }
     if (owner_args_text && owner_args_text[0]) {
         SemTypeVar cvars[64];
-        int cn = subcl ? sema_parse_type_vars(S, subcl->type_params, cvars, 64) : 0;
+        int cn = subcl ? sema_collect_class_vars(S, subcl, cvars, 64) : 0;
         AstTypeRef actuals[32];
         memset(actuals, 0, sizeof(actuals));
         int an = sema_parse_src_arg_types(S, owner_args_text, cvars, cn,
@@ -5800,6 +6277,348 @@ static AstTypeRef local_subst_decl_type(Sema *S, const AstTypeRef *ty,
     return *ty;
 }
 
+/* ---------- 本地泛型方法实参推断（嵌套类型变量匹配） ----------
+   把形参签名（如 Ljava/util/List<TT;>;）与实参签名（如
+   Ljava/util/ArrayList<Ljava/lang/String;>;）递归匹配，经父类/接口视图
+   抽取各层类型实参，给方法自身类型变量绑定实际类型。 */
+/* 把调用方的类型变量表示为「擦除类 + 保留 TT; 签名」：方法实参推断遇到调用方
+   类型变量（如 <T> f(Class<T>) 内转发 f(type)）时应绑定到该变量本身而非其
+   Object 擦除，否则嵌套泛型实参会因不变性失配。 */
+static AstTypeRef infer_var_ref(Sema *S, const char *name,
+                                const char *erasure) {
+    AstTypeRef t = ast_ty_object(
+        sema_intern(S, erasure && erasure[0] ? erasure : "java/lang/Object"));
+    char sbuf[96];
+    snprintf(sbuf, sizeof(sbuf), "T%s;", name);
+    t.sig = sema_intern(S, sbuf);
+    return t;
+}
+
+static void infer_local_erasure_map(Sema *S, ExtTypeMap *out) {
+    memset(out, 0, sizeof(*out));
+    SemTypeVar vars[64];
+    int vn = 0;
+    if (S->cls)
+        vn = sema_collect_class_vars(S, S->cls, vars, 64);
+    for (int i = 0; i < vn; i++)
+        ext_map_put(S, out, vars[i].name,
+                    infer_var_ref(S, vars[i].name, vars[i].erasure), 1);
+    if (S->method && S->method->type_params) {
+        SemTypeVar mvars[64];
+        int mn = sema_parse_type_vars(S, S->method->type_params, mvars, 64);
+        for (int i = 0; i < mn; i++) {
+            if (!ext_map_find(out, mvars[i].name))
+                ext_map_put(S, out, mvars[i].name,
+                            infer_var_ref(S, mvars[i].name, mvars[i].erasure), 1);
+        }
+    }
+}
+
+static const char *infer_sig_type_end(const char *p, const char *end) {
+    if (!p || p >= end) return p;
+    if (*p == '+' || *p == '-') {
+        p++;
+        if (p >= end) return p;
+    }
+    if (*p == '*') return p + 1;
+    while (p < end && *p == '[') p++;
+    if (p >= end) return p;
+    if (*p == 'T') {
+        while (p < end && *p != ';') p++;
+        return p < end ? p + 1 : p;
+    }
+    if (*p == 'L') {
+        int angle = 0;
+        p++;
+        while (p < end) {
+            if (*p == '<') angle++;
+            else if (*p == '>') angle--;
+            else if (*p == ';' && angle == 0) return p + 1;
+            p++;
+        }
+        return p;
+    }
+    return p + 1;
+}
+
+static int infer_split_class(const char *p, const char *end,
+                             char *raw, size_t rawcap,
+                             const char **ab, const char **ae) {
+    if (!p || p >= end || *p != 'L') return 0;
+    const char *q = p + 1;
+    while (q < end && *q != '<' && *q != ';') q++;
+    size_t n = (size_t)(q - p - 1);
+    if (n >= rawcap) n = rawcap - 1;
+    memcpy(raw, p + 1, n);
+    raw[n] = 0;
+    *ab = *ae = NULL;
+    if (q < end && *q == '<') {
+        int depth = 1;
+        const char *a = q + 1;
+        q++;
+        while (q < end && depth > 0) {
+            if (*q == '<') depth++;
+            else if (*q == '>') depth--;
+            if (depth == 0) break;
+            q++;
+        }
+        if (depth != 0) return 0;
+        *ab = a;
+        *ae = q;
+    }
+    return 1;
+}
+
+/* 计算 src 视图（如 ArrayList<String>）映射到 target 父类/接口后的参数化签名。 */
+static int infer_src_view_sig(Sema *S, const char *src_owner,
+                              const char *src_sig, const char *target,
+                              char *out, size_t cap) {
+    if (!S || !src_owner || !target || !out || cap == 0) return 0;
+    if (strcmp(src_owner, target) == 0) {
+        if (src_sig && src_sig[0]) snprintf(out, cap, "%s", src_sig);
+        else snprintf(out, cap, "L%s;", target);
+        return 1;
+    }
+    char full[1024];
+    if (src_sig && src_sig[0]) snprintf(full, sizeof(full), "%s", src_sig);
+    else snprintf(full, sizeof(full), "L%s;", src_owner);
+    ExtTypeMap mapped;
+    memset(&mapped, 0, sizeof(mapped));
+    if (!ext_generic_decl_map_with_sig(S, src_owner, full, target, &mapped)) {
+        if (class_name_is_sub(S, src_owner, target)) {
+            snprintf(out, cap, "L%s;", target);
+            return 1;
+        }
+        return 0;
+    }
+    ExtTypeMap formals;
+    memset(&formals, 0, sizeof(formals));
+    int fn = ext_generic_formal_names(S, target, &formals);
+    int n = snprintf(out, cap, "L%s", target);
+    if (n < 0 || (size_t)n + 2 >= cap) return 0;
+    size_t pos = (size_t)n;
+    if (fn <= 0) {
+        out[pos++] = ';';
+        out[pos] = 0;
+        return 1;
+    }
+    out[pos++] = '<';
+    out[pos] = 0;
+    for (int i = 0; i < fn; i++) {
+        const ExtTypeVar *v = ext_map_find(&mapped, formals.items[i].name);
+        char vbuf[1100];
+        vbuf[0] = 0;
+        if (!v || v->resolved != 1 ||
+            (v->wildcard != '*' && !v->type.sig && !v->type.cls)) {
+            snprintf(vbuf, sizeof(vbuf), "*");
+        } else if (v->wildcard == '*') {
+            snprintf(vbuf, sizeof(vbuf), "*");
+        } else {
+            char tbuf[1024];
+            const char *ts = NULL;
+            if (v->type.sig && v->type.sig[0]) ts = v->type.sig;
+            else if (build_type_sig(S, &v->type, NULL, 0, tbuf, sizeof(tbuf)) &&
+                     tbuf[0])
+                ts = tbuf;
+            if (!ts) ts = "Ljava/lang/Object;";
+            if (v->wildcard == '+' || v->wildcard == '-')
+                snprintf(vbuf, sizeof(vbuf), "%c%s", v->wildcard, ts);
+            else
+                snprintf(vbuf, sizeof(vbuf), "%s", ts);
+        }
+        size_t vl = strlen(vbuf);
+        if (pos + vl + 2 >= cap) return 0;
+        memcpy(out + pos, vbuf, vl);
+        pos += vl;
+        out[pos] = 0;
+    }
+    if (pos + 2 >= cap) return 0;
+    out[pos++] = '>';
+    out[pos++] = ';';
+    out[pos] = 0;
+    return 1;
+}
+
+static int infer_parse_seg(Sema *S, const char *s, const char *se,
+                           const ExtTypeMap *caller_map, AstTypeRef *out) {
+    if (!s || s >= se) return 0;
+    if (*s == '+' || *s == '-') {
+        s++;
+        if (s >= se) return 0;
+    }
+    if (*s == '*') return 0;
+    char buf[512];
+    size_t n = (size_t)(se - s);
+    if (n >= sizeof(buf)) return 0;
+    memcpy(buf, s, n);
+    buf[n] = 0;
+    const char *nxt = NULL;
+    if (!generic_sig_parse_type(S, buf, caller_map, NULL, out, &nxt)) return 0;
+    return nxt && *nxt == 0;
+}
+
+static void infer_bind_var(Sema *S, ExtTypeMap *method_map, const char *var,
+                           AstTypeRef at, const ExtTypeMap *class_map,
+                           char wildcard) {
+    if (!S || !method_map || !var || !var[0]) return;
+    if (class_map && ext_map_find(class_map, var)) return;
+    if (!is_ref_type(at)) at = boxed_type_ref(at);
+    if (!is_ref_type(at) || (at.kind == AST_TY_OBJECT && !at.cls)) return;
+    ExtTypeVar *mv = NULL;
+    for (int i = 0; i < method_map->count; i++) {
+        if (strcmp(method_map->items[i].name, var) == 0) {
+            mv = &method_map->items[i];
+            break;
+        }
+    }
+    if (!mv) {
+        ext_map_put(S, method_map, var, at, 1);
+        for (int i = 0; i < method_map->count; i++) {
+            if (strcmp(method_map->items[i].name, var) == 0) {
+                mv = &method_map->items[i];
+                break;
+            }
+        }
+    }
+    if (!mv) return;
+    if (mv->resolved == 0) {
+        mv->type = at;
+        if (mv->type.cls) mv->type.cls = sema_intern(S, mv->type.cls);
+        mv->resolved = 1;
+    }
+    if (wildcard && mv->wildcard == 0) mv->wildcard = wildcard;
+}
+
+static int infer_match_seg(Sema *S, const char *p, const char *pe,
+                           const char *s, const char *se,
+                           const ExtTypeMap *class_map, ExtTypeMap *method_map,
+                           const ExtTypeMap *caller_map, int depth);
+static int infer_match_args(Sema *S, const char *p, const char *pe,
+                            const char *s, const char *se,
+                            const ExtTypeMap *class_map, ExtTypeMap *method_map,
+                            const ExtTypeMap *caller_map, int depth);
+
+static int infer_match_args(Sema *S, const char *p, const char *pe,
+                            const char *s, const char *se,
+                            const ExtTypeMap *class_map, ExtTypeMap *method_map,
+                            const ExtTypeMap *caller_map, int depth) {
+    const char *pp = p, *ss = s;
+    while (pp && pp < pe) {
+        while (pp < pe && *pp == ',') pp++;
+        if (pp >= pe) break;
+        while (ss < se && *ss == ',') ss++;
+        if (ss >= se) return 0;
+        const char *pn = infer_sig_type_end(pp, pe);
+        const char *sn = infer_sig_type_end(ss, se);
+        if (pn <= pp || sn <= ss) return 0;
+        if (*pp != '*') {
+            if (!infer_match_seg(S, pp, pn, ss, sn, class_map, method_map,
+                                 caller_map, depth + 1))
+                return 0;
+        }
+        pp = pn;
+        ss = sn;
+    }
+    return 1;
+}
+
+static int infer_match_seg(Sema *S, const char *p, const char *pe,
+                           const char *s, const char *se,
+                           const ExtTypeMap *class_map, ExtTypeMap *method_map,
+                           const ExtTypeMap *caller_map, int depth) {
+    if (!p || !s || p >= pe || s >= se || depth > 24) return 0;
+    if (*p == '+' || *p == '-') {
+        p++;
+        if (p >= pe) return 0;
+    }
+    char src_wild = 0;
+    if (*s == '+' || *s == '-') {
+        src_wild = *s;
+        s++;
+        if (s >= se) return 0;
+    }
+    if (*s == '*') {
+        if (*p == 'T') {
+            char var[64];
+            int k = 0;
+            const char *q = p + 1;
+            while (q < pe && *q != ';' && k < (int)sizeof(var) - 1)
+                var[k++] = *q++;
+            var[k] = 0;
+            if (k > 0) {
+                AstTypeRef obj = ast_ty_object("java/lang/Object");
+                infer_bind_var(S, method_map, var, obj, class_map, '*');
+            }
+        }
+        return 1;
+    }
+    if (*p == 'T') {
+        char var[64];
+        int k = 0;
+        const char *q = p + 1;
+        while (q < pe && *q != ';' && k < (int)sizeof(var) - 1) var[k++] = *q++;
+        var[k] = 0;
+        if (k == 0) return 0;
+        AstTypeRef at;
+        if (infer_parse_seg(S, s, se, caller_map, &at))
+            infer_bind_var(S, method_map, var, at, class_map, src_wild);
+        return 1;
+    }
+    if (*p == '[') {
+        if (*s != '[') return 0;
+        return infer_match_seg(S, p + 1, pe, s + 1, se, class_map, method_map,
+                               caller_map, depth + 1);
+    }
+    if (*p == 'L') {
+        char praw[256], sraw[256];
+        const char *pab = NULL, *pae = NULL, *sab = NULL, *sae = NULL;
+        if (!infer_split_class(p, pe, praw, sizeof(praw), &pab, &pae)) return 1;
+        if (!pab || !pae || pab >= pae) return 1; /* 形参无类型实参：无需推断 */
+        if (*s != 'L') return 0;
+        if (!infer_split_class(s, se, sraw, sizeof(sraw), &sab, &sae)) return 0;
+        const char *ab = NULL, *ae = NULL;
+        if (strcmp(praw, sraw) == 0) {
+            ab = sab;
+            ae = sae;
+        } else {
+            char sfull[1024];
+            size_t sl = (size_t)(se - s);
+            if (sl >= sizeof(sfull)) return 0;
+            memcpy(sfull, s, sl);
+            sfull[sl] = 0;
+            char view[2048];
+            if (!infer_src_view_sig(S, sraw, sfull, praw, view, sizeof(view)))
+                return 0;
+            const char *vend = view + strlen(view);
+            char vraw[256];
+            const char *vab = NULL, *vae = NULL;
+            if (!infer_split_class(view, vend, vraw, sizeof(vraw), &vab, &vae))
+                return 0;
+            if (strcmp(vraw, praw) != 0) return 0;
+            ab = vab;
+            ae = vae;
+        }
+        if (!ab || !ae || ab >= ae) return 0;
+        return infer_match_args(S, pab, pae, ab, ae, class_map, method_map,
+                                caller_map, depth + 1);
+    }
+    return 1;
+}
+
+/* 计算接收者类型（recv_cls + recv_sig）视角下某声明类 target 的参数化签名视图，
+   供 local_generic_apply_method / local_generic_infer_poly_returns 的 view_sig 使用。
+   需涵盖本地类继承本地类、本地类继承外部类等跨继承层级的类型实参映射。 */
+static const char *local_receiver_view_sig(Sema *S, const char *recv_cls,
+                                           const char *recv_sig,
+                                           const char *target,
+                                           char *buf, size_t cap) {
+    if (!recv_cls || !recv_cls[0] || !target || !target[0] || !buf || cap == 0)
+        return recv_sig;
+    if (infer_src_view_sig(S, recv_cls, recv_sig, target, buf, cap))
+        return buf;
+    return recv_sig;
+}
+
 static int local_generic_apply_method(Sema *S, const AstClass *cl,
                                       const char *view_sig,
                                       AstExpr **args, int argc,
@@ -5819,34 +6638,44 @@ static int local_generic_apply_method(Sema *S, const AstClass *cl,
     ExtTypeMap class_map;
     memset(&class_map, 0, sizeof(class_map));
     SemTypeVar cvars[64];
-    int cn = cl ? sema_parse_type_vars(S, cl->type_params, cvars, 64) : 0;
+    int cn = cl ? sema_collect_class_vars(S, cl, cvars, 64) : 0;
     for (int i = 0; i < cn; i++)
         ext_map_put(S, &class_map, cvars[i].name,
-                    ast_ty_object(cvars[i].erasure), 0);
+                    ast_ty_object(cvars[i].erasure), 1);
     if (view_sig && view_sig[0] && cn > 0) {
         char raw[256];
         const char *a = NULL, *ae = NULL;
         if (generic_sig_class_parts(view_sig, raw, sizeof(raw), &a, &ae, NULL) &&
             a && ae) {
+            ExtTypeMap caller_map;
+            infer_local_erasure_map(S, &caller_map);
             const char *p = a;
             for (int i = 0; i < cn && p < ae; i++) {
-                const char *next = generic_sig_skip_type(p);
+                const char *next = generic_arg_skip(p);
                 if (!next || next <= p) break;
+                char wild = 0;
+                const char *sp = p;
+                if (*sp == '*') { wild = '*'; sp++; }
+                else if (*sp == '+' || *sp == '-') wild = *sp++;
                 char seg[512];
-                size_t len = (size_t)(next - p);
+                size_t len = (sp < next) ? (size_t)(next - sp) : 0;
                 if (len >= sizeof(seg)) len = sizeof(seg) - 1;
-                memcpy(seg, p, len);
+                memcpy(seg, sp, len);
                 seg[len] = 0;
                 AstTypeRef at;
-                if (generic_sig_parse_type(S, seg, NULL, NULL, &at, NULL)) {
+                if (wild == '*') {
+                    at = ast_ty_object(sema_intern(S, "java/lang/Object"));
+                    class_map.items[i].type = at;
+                    class_map.items[i].resolved = 1;
+                    class_map.items[i].wildcard = '*';
+                } else if (generic_sig_parse_type(S, seg, &caller_map, NULL,
+                                                  &at, NULL)) {
                     class_map.items[i].type = at;
                     if (class_map.items[i].type.cls)
                         class_map.items[i].type.cls =
                             sema_intern(S, class_map.items[i].type.cls);
                     class_map.items[i].resolved = 1;
-                    if (seg[0] == '+') class_map.items[i].wildcard = '+';
-                    else if (seg[0] == '-') class_map.items[i].wildcard = '-';
-                    else if (seg[0] == '*') class_map.items[i].wildcard = '*';
+                    if (wild) class_map.items[i].wildcard = wild;
                 }
                 p = next;
             }
@@ -5887,36 +6716,53 @@ static int local_generic_apply_method(Sema *S, const AstClass *cl,
         p = generic_sig_skip_type(p);
     }
     if (*p != ')' || pn != decl->param_count) return 0;
+    const char *params_end = p;
     p++;
-    for (int i = 0; i < pn && i < argc; i++) {
-        char var[64];
-        const char *pv = param_sig[i];
+    ExtTypeMap caller_map;
+    infer_local_erasure_map(S, &caller_map);
+    for (int i = 0; i < argc; i++) {
+        int pi = i < pn ? i : pn - 1;
+        if (pn <= 0) break;
+        if (i >= pn && !decl->is_varargs) break;
+        const char *pv = param_sig[pi];
+        const char *pve = (pi + 1 < pn) ? param_sig[pi + 1] : params_end;
         int varargs_elem = 0;
-        if (decl->is_varargs && i == decl->param_count - 1 &&
-            argc != decl->param_count && *pv == '[') {
-            pv++;
-            varargs_elem = 1;
-        }
-        if (!generic_sig_var_name(pv, var, sizeof(var))) continue;
-        if (ext_map_find(&class_map, var)) continue;
-        if (!args[i] || !args[i]->ty.kind) continue;
-        if (!varargs_elem && *pv == '[') continue;
-        ExtTypeVar *mv = NULL;
-        for (int z = 0; z < method_map.count; z++)
-            if (strcmp(method_map.items[z].name, var) == 0) {
-                mv = &method_map.items[z];
-                break;
+        if (decl->is_varargs && pi == pn - 1) {
+            if (*pv != '[') continue;
+            int arg_is_array =
+                argc == pn && args[i] &&
+                ast_ty_element(args[i]->ty).kind != AST_TY_VOID;
+            if (argc != pn || !arg_is_array) {
+                pv++;
+                varargs_elem = 1;
             }
-        if (mv && mv->resolved == 1) continue;
-        AstTypeRef at = args[i]->ty;
-        if (!is_ref_type(at)) at = boxed_type_ref(at);
-        if (!is_ref_type(at) || (at.kind == AST_TY_OBJECT && !at.cls)) continue;
-        if (mv) {
-            mv->type = at;
-            if (mv->type.cls) mv->type.cls = sema_intern(S, mv->type.cls);
-            mv->resolved = 1;
-        } else {
-            ext_map_put(S, &method_map, var, at, 1);
+        }
+        (void)varargs_elem;
+        AstExpr *arg = args[i];
+        if (!arg || !arg->ty.kind) continue;
+        if (arg->ty.kind == AST_TY_VOID) continue;
+        char abuf[1024];
+        const char *asig = NULL;
+        if (arg->ty.sig && arg->ty.sig[0]) {
+            asig = arg->ty.sig;
+        } else if (build_type_sig(S, &arg->ty, NULL, 0, abuf, sizeof(abuf)) &&
+                   abuf[0]) {
+            asig = abuf;
+        }
+        if (!asig || !asig[0]) continue;
+        const char *ae = asig + strlen(asig);
+        infer_match_seg(S, pv, pve, asig, ae, &class_map, &method_map,
+                        &caller_map, 0);
+    }
+    if (forced && method_map.count > 0) {
+        for (int fi = 0; fi < forced->count; fi++) {
+            for (int mi = 0; mi < method_map.count; mi++) {
+                if (strcmp(method_map.items[mi].name,
+                           forced->items[fi].name) == 0) {
+                    method_map.items[mi].wildcard = 0;
+                    break;
+                }
+            }
         }
     }
     for (int i = 0; i < pn && i < out->param_count; i++) {
@@ -5937,6 +6783,24 @@ static int local_generic_apply_method(Sema *S, const AstClass *cl,
     AstTypeRef ret;
     if (generic_sig_parse_type(S, p, &class_map, &method_map, &ret, NULL))
         out->return_type = ret;
+    /* throws 子句里的类型变量按推断结果/擦除替换（如 <T,X extends Throwable> ... throws X
+       调用处由 lambda 返回推出 X=IllegalStateException 后不再视为受检异常）。 */
+    if (decl->throws_count > 0) {
+        char **tn = calloc((size_t)decl->throws_count, sizeof(char *));
+        if (tn) {
+            for (int i = 0; i < decl->throws_count; i++) {
+                const char *orig = decl->throws_names ? decl->throws_names[i] : NULL;
+                if (!orig) { tn[i] = NULL; continue; }
+                const ExtTypeVar *mv = ext_map_find(&method_map, orig);
+                if (!mv) mv = ext_map_find(&class_map, orig);
+                if (mv && mv->resolved == 1 && mv->type.cls && mv->type.cls[0])
+                    tn[i] = (char *)sema_intern(S, mv->type.cls);
+                else
+                    tn[i] = (char *)orig;
+            }
+            out->throws_names = tn;
+        }
+    }
     return 0;
 }
 
@@ -6025,10 +6889,10 @@ static void local_generic_infer_poly_returns(Sema *S, const AstClass *cl,
     memset(&class_map, 0, sizeof(class_map));
     if (cl) {
         SemTypeVar cvars[64];
-        int cn = sema_parse_type_vars(S, cl->type_params, cvars, 64);
+        int cn = sema_collect_class_vars(S, cl, cvars, 64);
         for (int i = 0; i < cn; i++)
             ext_map_put(S, &class_map, cvars[i].name,
-                        ast_ty_object(cvars[i].erasure), 0);
+                        ast_ty_object(cvars[i].erasure), 1);
     }
 
     ExtTypeMap forced;
@@ -6089,6 +6953,7 @@ static void local_generic_infer_poly_returns(Sema *S, const AstClass *cl,
                                    &next_m, &forced) != 0)
         return;
     free(m->params);
+    free(m->throws_names);
     *m = next_m;
     for (int i = 0; i < poly_count; i++) {
         AstTypeRef ret;
@@ -6286,6 +7151,9 @@ static int ext_iface_collect_abstract(Sema *S, const char *iface, int depth,
         (*count)++;
     }
 
+    int base_count = *count;
+    ConcreteSig concrete[32];
+    int nconcrete = cf_collect_concrete_sigs(&cf, concrete, 32);
     char (*parents)[256] = NULL;
     int n = (int)cf.interfaces_count;
     if (n > 0) {
@@ -6315,10 +7183,306 @@ static int ext_iface_collect_abstract(Sema *S, const char *iface, int depth,
         }
     }
     free(parents);
+    if (nconcrete > 0 && *count > base_count) {
+        int w = base_count;
+        for (int k = base_count; k < *count; k++) {
+            ExtIfaceReq *r = &(*reqs)[k];
+            if (concrete_sig_matches(concrete, nconcrete, r->name, r->desc)) {
+                ext_iface_req_free(r);
+                continue;
+            }
+            if (w != k) (*reqs)[w] = *r;
+            w++;
+        }
+        *count = w;
+    }
     return 0;
 }
 
 /* 澶栭儴鎺ュ彛涔嬮棿鐨?extends 瀛愮被鍨嬪垽鏂紙鍙湅鎺ュ彛缁ф壙鍥撅級銆?*/
+/* 将外部接口的方法泛型签名按接口类型实参替换后生成描述符，供抽象方法实现检查。 */
+static int ext_iface_desc_from_sig(Sema *S, const char *msig,
+                                   const ExtTypeMap *map,
+                                   char *out, size_t cap) {
+    if (!S || !msig || !map || !out || cap == 0) return 0;
+    const char *p = msig;
+    if (*p == '<') {
+        int depth = 0;
+        p++;
+        while (*p) {
+            if (*p == '<') depth++;
+            else if (*p == '>') {
+                if (depth == 0) { p++; break; }
+                depth--;
+            }
+            p++;
+        }
+    }
+    if (*p != '(') return 0;
+    p++;
+    size_t used = 0;
+    if (used + 2 >= cap) return 0;
+    out[used++] = '(';
+    while (*p && *p != ')') {
+        AstTypeRef t;
+        const char *nxt = NULL;
+        if (!generic_sig_parse_type(S, p, map, NULL, &t, &nxt)) return 0;
+        if (!nxt || nxt <= p) return 0;
+        p = nxt;
+        char tb[128];
+        const char *d = ty_desc(t, tb, sizeof(tb));
+        if (!d) return 0;
+        size_t dl = strlen(d);
+        if (used + dl + 2 >= cap) return 0;
+        memcpy(out + used, d, dl);
+        used += dl;
+    }
+    if (*p != ')') return 0;
+    p++;
+    AstTypeRef ret;
+    const char *nxt = NULL;
+    if (!generic_sig_parse_type(S, p, map, NULL, &ret, &nxt)) return 0;
+    char tb[128];
+    const char *rd = ty_desc(ret, tb, sizeof(tb));
+    if (!rd) return 0;
+    size_t dl = strlen(rd);
+    if (used + dl + 2 >= cap) return 0;
+    out[used++] = ')';
+    memcpy(out + used, rd, dl);
+    used += dl;
+    out[used] = 0;
+    return 1;
+}
+
+/* 由实现类的 implements 接口泛型实参文本构造接口形参表绑定。 */
+static int ext_iface_args_map(Sema *S, const AstClass *impl_cl,
+                              const char *iface, const char *args_text,
+                              ExtTypeMap *out) {
+    memset(out, 0, sizeof(*out));
+    if (!S || !iface || !args_text || !args_text[0]) return 0;
+    ExtTypeMap formals;
+    memset(&formals, 0, sizeof(formals));
+    if (!ext_generic_formal_names(S, iface, &formals) || formals.count <= 0)
+        return 0;
+    SemTypeVar cvars[128];
+    memset(cvars, 0, sizeof(cvars));
+    int cn = impl_cl ? sema_collect_class_vars(S, impl_cl, cvars, 128) : 0;
+    AstTypeRef actuals[32];
+    memset(actuals, 0, sizeof(actuals));
+    int an = sema_parse_src_arg_types(S, args_text, cvars, cn, actuals, 32);
+    if (an <= 0) return 0;
+    for (int i = 0; i < formals.count; i++) {
+        AstTypeRef at = (i < an) ? actuals[i]
+                                 : ast_ty_object(sema_intern(S, "java/lang/Object"));
+        ext_map_put(S, out, formals.items[i].name, at, 1);
+    }
+    return 1;
+}
+
+static int ext_iface_collect_abstract_map(Sema *S, const char *iface,
+                                          const ExtTypeMap *class_map,
+                                          int has_map, int depth,
+                                          const char *root,
+                                          ExtIfaceReq **reqs, int *count, int *cap);
+
+static int ext_iface_collect_abstract_typed(Sema *S, const char *iface,
+                                            const char *args_text,
+                                            const AstClass *impl_cl,
+                                            int depth, const char *root,
+                                            ExtIfaceReq **reqs, int *count,
+                                            int *cap) {
+    ExtTypeMap map;
+    memset(&map, 0, sizeof(map));
+    int has = 0;
+    if (args_text && args_text[0])
+        has = ext_iface_args_map(S, impl_cl, iface, args_text, &map);
+    return ext_iface_collect_abstract_map(S, iface, &map, has, depth, root,
+                                          reqs, count, cap);
+}
+
+static int ext_iface_collect_abstract_map(Sema *S, const char *iface,
+                                          const ExtTypeMap *class_map,
+                                          int has_map, int depth,
+                                          const char *root,
+                                          ExtIfaceReq **reqs, int *count, int *cap) {
+    if (depth > 32 || !iface) return 0;
+    ClassFile cf;
+    uint8_t *bytes = NULL;
+    if (ext_read_class(S, iface, &cf, &bytes) != 0) return 0;
+
+    for (uint16_t i = 0; i < cf.methods_count; i++) {
+        const MethodInfo *mi = &cf.methods[i];
+        if (!(mi->access_flags & ACC_ABSTRACT) || (mi->access_flags & ACC_STATIC))
+            continue;
+        const char *nm = cf_utf8(&cf, mi->name_index);
+        const char *ds = cf_utf8(&cf, mi->desc_index);
+        if (!nm || !ds || nm[0] == '<') continue;
+        char spec[1024];
+        const char *use_ds = ds;
+        if (has_map && mi->signature_index) {
+            const char *msig = cf_utf8(&cf, mi->signature_index);
+            if (msig && ext_iface_desc_from_sig(S, msig, class_map,
+                                                spec, sizeof(spec)))
+                use_ds = spec;
+        }
+        if (ext_iface_req_contains(*reqs, *count, iface, nm, use_ds)) continue;
+        if (*count >= *cap) {
+            int ncap = *cap ? *cap * 2 : 8;
+            ExtIfaceReq *nreq = realloc(*reqs, (size_t)ncap * sizeof(*nreq));
+            if (!nreq) {
+                cf_free(&cf);
+                free(bytes);
+                return -1;
+            }
+            *reqs = nreq;
+            *cap = ncap;
+        }
+        ExtIfaceReq *r = &(*reqs)[*count];
+        memset(r, 0, sizeof(*r));
+        r->root = dup_text(root);
+        r->owner = dup_text(iface);
+        r->name = dup_text(nm);
+        r->desc = dup_text(use_ds);
+        if (!r->root || !r->owner || !r->name || !r->desc) {
+            ext_iface_req_free(r);
+            cf_free(&cf);
+            free(bytes);
+            return -1;
+        }
+        (*count)++;
+    }
+
+    char view_sig[1024];
+    view_sig[0] = 0;
+    {
+        const char *csig = cf.signature_index ? cf_utf8(&cf, cf.signature_index) : NULL;
+        ExtTypeMap formals;
+        memset(&formals, 0, sizeof(formals));
+        int fn = csig ? generic_sig_collect_formals(csig, &formals) : 0;
+        if (has_map && csig && fn > 0) {
+            size_t pos = 0;
+            int ok = 1;
+            int w = snprintf(view_sig, sizeof(view_sig), "L%s", iface);
+            if (w < 0 || (size_t)w + 2 >= sizeof(view_sig)) ok = 0;
+            else {
+                pos = (size_t)w;
+                view_sig[pos++] = '<';
+                view_sig[pos] = 0;
+                for (int i = 0; i < fn; i++) {
+                    const ExtTypeVar *v =
+                        ext_map_find(class_map, formals.items[i].name);
+                    char vbuf[1100];
+                    vbuf[0] = 0;
+                    if (v && v->resolved == 1 &&
+                        (v->type.sig || v->type.cls)) {
+                        char tb[1024];
+                        const char *ts = NULL;
+                        if (v->type.sig && v->type.sig[0]) ts = v->type.sig;
+                        else if (build_type_sig(S, &v->type, NULL, 0,
+                                                tb, sizeof(tb)) && tb[0])
+                            ts = tb;
+                        if (!ts) ts = "Ljava/lang/Object;";
+                        if (v->wildcard == '+' || v->wildcard == '-')
+                            snprintf(vbuf, sizeof(vbuf), "%c%s", v->wildcard, ts);
+                        else
+                            snprintf(vbuf, sizeof(vbuf), "%s", ts);
+                    } else {
+                        snprintf(vbuf, sizeof(vbuf), "*");
+                    }
+                    size_t vl = strlen(vbuf);
+                    if (pos + vl + 2 >= sizeof(view_sig)) { ok = 0; break; }
+                    memcpy(view_sig + pos, vbuf, vl);
+                    pos += vl;
+                    view_sig[pos] = 0;
+                }
+                if (ok) {
+                    view_sig[pos++] = '>';
+                    view_sig[pos++] = ';';
+                    view_sig[pos] = 0;
+                }
+            }
+            if (!ok) view_sig[0] = 0;
+        } else {
+            snprintf(view_sig, sizeof(view_sig), "L%s;", iface);
+        }
+    }
+
+    int base_count = *count;
+    ConcreteSig concrete[32];
+    int nconcrete = 0;
+    for (uint16_t i = 0; i < cf.methods_count && nconcrete < 32; i++) {
+        const MethodInfo *mi = &cf.methods[i];
+        if (mi->access_flags & ACC_ABSTRACT) continue;
+        if (mi->access_flags & ACC_STATIC) continue;
+        const char *mn = cf_utf8(&cf, mi->name_index);
+        const char *md = cf_utf8(&cf, mi->desc_index);
+        if (!mn || !md || mn[0] == '<') continue;
+        char spec2[1024];
+        const char *use_md = md;
+        if (has_map && mi->signature_index) {
+            const char *msig2 = cf_utf8(&cf, mi->signature_index);
+            if (msig2 && ext_iface_desc_from_sig(S, msig2, class_map,
+                                                 spec2, sizeof(spec2)))
+                use_md = spec2;
+        }
+        snprintf(concrete[nconcrete].name, sizeof(concrete[nconcrete].name),
+                 "%s", mn);
+        snprintf(concrete[nconcrete].desc, sizeof(concrete[nconcrete].desc),
+                 "%s", use_md);
+        nconcrete++;
+    }
+    char (*parents)[256] = NULL;
+    int n = (int)cf.interfaces_count;
+    if (n > 0) {
+        parents = calloc((size_t)n, sizeof(*parents));
+        if (!parents) {
+            cf_free(&cf);
+            free(bytes);
+            return -1;
+        }
+        for (int i = 0; i < n; i++) {
+            const char *p = cf_cp_class_name_at(&cf, cf.interfaces[i]);
+            if (p) {
+                strncpy(parents[i], p, sizeof(parents[i]) - 1);
+                parents[i][sizeof(parents[i]) - 1] = 0;
+            }
+        }
+    }
+    cf_free(&cf);
+    free(bytes);
+
+    for (int i = 0; i < n; i++) {
+        if (!parents[i][0]) continue;
+        ExtTypeMap pmap;
+        memset(&pmap, 0, sizeof(pmap));
+        int phas = 0;
+        if (view_sig[0] &&
+            ext_generic_decl_map_with_sig(S, iface, view_sig, parents[i], &pmap))
+            phas = 1;
+        if (ext_iface_collect_abstract_map(S, parents[i], &pmap, phas,
+                                           depth + 1, root, reqs, count,
+                                           cap) != 0) {
+            free(parents);
+            return -1;
+        }
+    }
+    free(parents);
+    if (nconcrete > 0 && *count > base_count) {
+        int w = base_count;
+        for (int k = base_count; k < *count; k++) {
+            ExtIfaceReq *r = &(*reqs)[k];
+            if (concrete_sig_matches(concrete, nconcrete, r->name, r->desc)) {
+                ext_iface_req_free(r);
+                continue;
+            }
+            if (w != k) (*reqs)[w] = *r;
+            w++;
+        }
+        *count = w;
+    }
+    return 0;
+}
+
 static int ext_iface_is_subtype(Sema *S, const char *sub, const char *sup,
                                 int depth) {
     if (depth > 32 || !sub || !sup) return 0;
@@ -6610,8 +7774,10 @@ static int check_external_iface_impls(Sema *S, int ci) {
         for (int j = 0; j < k->iface_count; j++) {
             const char *iname = k->ifaces[j];
             if (!iname || class_index(S, iname) >= 0) continue;
-            if (ext_iface_collect_abstract(S, iname, 0, iname, &reqs,
-                                          &count, &cap) != 0 ||
+            const char *iargs = (k->iface_args && k->iface_args[j])
+                                    ? k->iface_args[j] : NULL;
+            if (ext_iface_collect_abstract_typed(S, iname, iargs, k, 0, iname,
+                                                 &reqs, &count, &cap) != 0 ||
                 ext_iface_collect_defaults(S, iname, 0, &defs,
                                            &dcount, &dcap) != 0) {
                 fail_at(S, cl->line, cl->col, "out of memory");
@@ -6883,11 +8049,35 @@ static const char *sema_lookup_imported_type(Sema *S, const char *simple,
         const char *dot = strrchr(im->name, '.');
         const char *last = dot ? dot + 1 : im->name;
         if (strcmp(last, simple) != 0) continue;
-        size_t k = 0;
-        for (const char *q = im->name; *q && k + 1 < cap; q++)
-            buf[k++] = (*q == '.') ? '/' : *q;
-        buf[k] = 0;
-        if (cp_has_class(S->classpath, buf)) return buf;
+        size_t ilen = strlen(im->name);
+        size_t cut = ilen;
+        while (cut > 0) {
+            size_t p = cut;
+            while (p > 0 && im->name[p - 1] != '.') p--;
+            if (p == 0) break;
+            size_t dot = p - 1;
+            size_t k = 0;
+            int ok = 1;
+            for (size_t j = 0; j < ilen; j++) {
+                char ch;
+                if (j == dot)
+                    ch = '/';
+                else if (j > dot)
+                    ch = (im->name[j] == '.') ? '$' : im->name[j];
+                else
+                    ch = (im->name[j] == '.') ? '/' : im->name[j];
+                if (k + 1 >= cap) {
+                    ok = 0;
+                    break;
+                }
+                buf[k++] = ch;
+            }
+            if (ok) {
+                buf[k] = 0;
+                if (cp_has_class(S->classpath, buf)) return buf;
+            }
+            cut = dot;
+        }
     }
     for (int i = 0; i < p->import_count; i++) {
         const AstImport *im = &p->imports[i];
@@ -6907,7 +8097,117 @@ static const char *sema_lookup_imported_type(Sema *S, const char *simple,
     return NULL;
 }
 
-/* 绠€鍗曞悕鏄惁鍙綋浣滀粬绫婚潤鎬佽皟鐢ㄧ殑闄愬畾鍚嶏紙Util.foo锛?*/
+/* 在 owner 自身或其继承链（含本地/外部父类与接口）上查找嵌套成员类型
+   simple（如继承自 AbstractAotProcessor 的 Settings）。命中返回 1 并写入 out。 */
+static int sema_inherited_member_walk(Sema *S, const char *owner,
+                                      const char *simple, int depth,
+                                      char *out, size_t cap) {
+    if (!S || !owner || !owner[0] || !simple || !simple[0] || depth > 16)
+        return 0;
+    char cand[512];
+    int n = snprintf(cand, sizeof(cand), "%s$%s", owner, simple);
+    if (n > 0 && (size_t)n < sizeof(cand) &&
+        cp_has_class(S->classpath, cand)) {
+        if (out && cap) snprintf(out, cap, "%s", cand);
+        return 1;
+    }
+    int ci = class_index(S, owner);
+    if (ci >= 0 && ci < S->class_count) {
+        const AstClass *lc = S->classes[ci].decl;
+        if (!lc) return 0;
+        if (lc->super_name && strcmp(lc->super_name, owner) != 0 &&
+            sema_inherited_member_walk(S, lc->super_name, simple, depth + 1,
+                                       out, cap))
+            return 1;
+        for (int i = 0; lc->ifaces && i < lc->iface_count; i++) {
+            if (!lc->ifaces[i] || strcmp(lc->ifaces[i], owner) == 0) continue;
+            if (sema_inherited_member_walk(S, lc->ifaces[i], simple, depth + 1,
+                                           out, cap))
+                return 1;
+        }
+        return 0;
+    }
+    if (!strchr(owner, '/')) return 0;
+    uint8_t *bytes = NULL;
+    size_t len = 0;
+    if (cp_read_class(S->classpath, owner, &bytes, &len) != 0 || !bytes) {
+        free(bytes);
+        return 0;
+    }
+    ClassFile cf;
+    memset(&cf, 0, sizeof(cf));
+    if (cf_read(bytes, len, &cf) != 0) {
+        free(bytes);
+        return 0;
+    }
+    free(bytes);
+    char sup[256];
+    sup[0] = 0;
+    if (cf.super_class > 0 && cf.super_class < cf.cp_count &&
+        cf.cp[cf.super_class].tag == 7) {
+        const char *sn = cf_utf8(&cf, cf.cp[cf.super_class].u.class_ref.name_index);
+        if (sn) snprintf(sup, sizeof(sup), "%s", sn);
+    }
+    char ifaces[32][256];
+    int ic = 0;
+    for (uint16_t i = 0; i < cf.interfaces_count && ic < 32; i++) {
+        uint16_t idx = cf.interfaces[i];
+        if (!idx || idx >= cf.cp_count || cf.cp[idx].tag != 7) continue;
+        const char *in = cf_utf8(&cf, cf.cp[idx].u.class_ref.name_index);
+        if (in) snprintf(ifaces[ic++], sizeof(ifaces[0]), "%s", in);
+    }
+    cf_free(&cf);
+    if (sup[0] && strcmp(sup, owner) != 0 &&
+        sema_inherited_member_walk(S, sup, simple, depth + 1, out, cap))
+        return 1;
+    for (int i = 0; i < ic; i++) {
+        if (ifaces[i][0] && strcmp(ifaces[i], owner) == 0) continue;
+        if (sema_inherited_member_walk(S, ifaces[i], simple, depth + 1,
+                                       out, cap))
+            return 1;
+    }
+    return 0;
+}
+
+static int sema_lookup_inherited_member_type(Sema *S, const char *simple,
+                                             char *out, size_t cap) {
+    if (!S || !S->cls || !simple || strchr(simple, '/') || strchr(simple, '.'))
+        return 0;
+    const AstClass *cl = S->cls;
+    for (int depth = 0; cl && depth < 8; depth++) {
+        if (cl->super_name &&
+            sema_inherited_member_walk(S, cl->super_name, simple, 0, out, cap))
+            return 1;
+        for (int i = 0; cl->ifaces && i < cl->iface_count; i++) {
+            if (cl->ifaces[i] &&
+                sema_inherited_member_walk(S, cl->ifaces[i], simple, 0, out,
+                                           cap))
+                return 1;
+        }
+        if (!cl->outer_name) break;
+        int oi = class_index(S, cl->outer_name);
+        cl = (oi >= 0) ? S->classes[oi].decl : NULL;
+    }
+    return 0;
+}
+
+/* 当前编译单元的包前缀（二进制形式 a/b）；--module 合并程序后
+   program->pkg 为 NULL，改由当前类的二进制名截取。 */
+static const char *sema_current_pkg(Sema *S, char *buf, size_t cap) {
+    if (!S) return NULL;
+    if (S->program && S->program->pkg && S->program->pkg[0])
+        return S->program->pkg;
+    if (!buf || cap == 0 || !S->cls || !S->cls->name) return NULL;
+    const char *sl = strrchr(S->cls->name, '/');
+    if (!sl) return NULL;
+    size_t n = (size_t)(sl - S->cls->name);
+    if (n >= cap) return NULL;
+    memcpy(buf, S->cls->name, n);
+    buf[n] = 0;
+    return buf;
+}
+
+/* 简单名是否是外部类静态调用的限定名（Util.foo）？*/
 static int try_external_static_call(Sema *S, AstExpr *e) {
     if (!e || e->kind != AST_EX_CALL || !e->u.call.receiver ||
         e->u.call.owner) {
@@ -6924,9 +8224,26 @@ static int try_external_static_call(Sema *S, AstExpr *e) {
     }
     char resolved[512];
     if (!cp_has_class(S->classpath, owner)) {
+        /* 同包类：当前包下的简单名（如 javaTemplates 生成的
+           SpringBootVersion）优先于 import / java.lang 查找。 */
+        char pkg[384];
+        const char *pk = sema_current_pkg(S, pkg, sizeof(pkg));
+        if (pk && !strchr(owner, '/') && !strchr(owner, '.')) {
+            int n = snprintf(resolved, sizeof(resolved), "%s/%s", pk, owner);
+            if (n > 0 && (size_t)n < sizeof(resolved) &&
+                cp_has_class(S->classpath, resolved))
+                owner = resolved;
+        }
+    }
+    if (!cp_has_class(S->classpath, owner)) {
         const char *b = sema_lookup_imported_type(S, owner, resolved,
                                                   sizeof(resolved));
         if (b) owner = b;
+    }
+    if (!cp_has_class(S->classpath, owner)) {
+        if (sema_lookup_inherited_member_type(S, owner, resolved,
+                                              sizeof(resolved)))
+            owner = resolved;
     }
     if (!cp_has_class(S->classpath, owner)) return 0;
     e->u.call.owner = dup_text(owner);
@@ -6936,6 +8253,54 @@ static int try_external_static_call(Sema *S, AstExpr *e) {
     }
     e->u.call.receiver = NULL;
     return 1;
+}
+
+/* 类型字面量的类型：Class<?> 之外保留 Class<T> 的泛型签名（S.class →
+   Ljava/lang/Class<LS;>;），供泛型方法实参推断与赋值兼容性使用。 */
+static AstTypeRef class_literal_type(Sema *S, const char *name) {
+    const char *arg = NULL;
+    char refbuf[320];
+    if (!name || !name[0]) {
+        return ast_ty_object("java/lang/Class");
+    }
+    if (name[0] == '[') {
+        arg = name;
+    } else if (!strchr(name, '/') && name[1] == 0) {
+        switch (name[0]) {
+            case 'I': arg = "Ljava/lang/Integer;"; break;
+            case 'J': arg = "Ljava/lang/Long;"; break;
+            case 'F': arg = "Ljava/lang/Float;"; break;
+            case 'D': arg = "Ljava/lang/Double;"; break;
+            case 'Z': arg = "Ljava/lang/Boolean;"; break;
+            case 'B': arg = "Ljava/lang/Byte;"; break;
+            case 'C': arg = "Ljava/lang/Character;"; break;
+            case 'S': arg = "Ljava/lang/Short;"; break;
+            case 'V': arg = "Ljava/lang/Void;"; break;
+            default: break;
+        }
+    }
+    if (!arg) {
+        snprintf(refbuf, sizeof(refbuf), "L%s;", name);
+        arg = refbuf;
+    }
+    char sig[640];
+    int n = snprintf(sig, sizeof(sig), "Ljava/lang/Class<%s>;", arg);
+    AstTypeRef t = ast_ty_object("java/lang/Class");
+    if (n > 0 && (size_t)n < sizeof(sig)) t.sig = sema_intern(S, sig);
+    return t;
+}
+
+static const char *local_external_super_name(Sema *S, const char *cls_name);
+
+/* 本地类的字段查找沿本地继承链未命中时，到链顶的外部父类继续查找
+   （如 BootstrapContextClosedEvent 继承外部 ApplicationEvent 访问其
+   protected source 字段）。 */
+static int resolve_local_external_field(Sema *S, const char *cls,
+                                        const char *name,
+                                        ExternalFieldHit *out) {
+    const char *ext = local_external_super_name(S, cls);
+    if (!ext) return 1;
+    return resolve_external_field(S, ext, name, out);
 }
 
 static AstExpr *synthetic_this_expr(Sema *S, int line, int col) {
@@ -7005,6 +8370,15 @@ static int is_checked_exception_type(Sema *S, AstTypeRef t) {
 /* 寮傚父鏄惁琚綋鍓嶆柟娉?throws 瀛愬彞鎴栧灞?try 鐨勬煇涓?catch 鍚告敹銆?*/
 static int exception_handled_type(Sema *S, AstTypeRef ex) {
     if (ex.kind != AST_TY_OBJECT || !ex.cls) return 1;
+    char exvar[64];
+    int has_exvar = ex.sig && generic_sig_var_name(ex.sig, exvar,
+                                                   sizeof(exvar));
+    if (has_exvar && S->method) {
+        for (int i = 0; i < S->method->throws_count; i++) {
+            const char *tn = S->method->throws_names[i];
+            if (tn && strcmp(tn, exvar) == 0) return 1;
+        }
+    }
     for (int ti = S->try_depth - 1; ti >= 0; ti--) {
         const AstCatch *cs = S->try_ctx[ti].catches;
         int n = S->try_ctx[ti].count;
@@ -7023,6 +8397,11 @@ static int exception_handled_type(Sema *S, AstTypeRef ex) {
             if (!tn) continue;
             if (binary_is_subtype_named(S, ex.cls, tn, 0)) return 1;
         }
+    }
+    for (int i = 0; i < S->lambda_throws_count; i++) {
+        const char *tn = S->lambda_throws_names[i];
+        if (!tn) continue;
+        if (binary_is_subtype_named(S, ex.cls, tn, 0)) return 1;
     }
     return 0;
 }
@@ -7094,6 +8473,82 @@ static int type_is_autocloseable(Sema *S, AstTypeRef t) {
 
 static int resolve_stmt(Sema *S, AstStmt *s);
 static int resolve_block(Sema *S, AstBlock *b, int push_scope);
+
+/* 将表达式位置的限定类型名链（Outer / Outer.Inner）解析为二进制类名；
+   基名被局部变量或字段遮蔽时不视为类型。成功返回 malloc 字符串，否则 NULL。 */
+static char *resolve_type_qualifier_chain(Sema *S, const AstExpr *q) {
+    if (!S || !q) return NULL;
+    if (q->kind == AST_EX_NAME) {
+        const char *nm = q->u.name.name;
+        if (!nm || !nm[0]) return NULL;
+        if (locals_find(&S->locals, nm) >= 0) return NULL;
+        if (S->cls && S->cls->name) {
+            FieldRef fr;
+            if (field_lookup(S, S->cls->name, nm, &fr)) return NULL;
+        }
+        if (strchr(nm, '/')) {
+            if (class_index(S, nm) >= 0 || cp_has_class(S->classpath, nm))
+                return dup_text(nm);
+            return NULL;
+        }
+        char buf[512];
+        const char *pk = sema_current_pkg(S, buf, sizeof(buf));
+        char pkg_buf[512];
+        if (pk && pk[0]) {
+            int n = snprintf(pkg_buf, sizeof(pkg_buf), "%s/%s", pk, nm);
+            if (n > 0 && (size_t)n < sizeof(pkg_buf) &&
+                class_index(S, pkg_buf) >= 0)
+                return dup_text(pkg_buf);
+        }
+        if (class_index(S, nm) >= 0) return dup_text(nm);
+        char cp_buf[512];
+        const char *imp = sema_lookup_imported_type(S, nm, cp_buf, sizeof(cp_buf));
+        if (imp) return dup_text(imp);
+        if (cp_has_class(S->classpath, nm)) return dup_text(nm);
+        if (pk && pk[0]) {
+            int n = snprintf(pkg_buf, sizeof(pkg_buf), "%s/%s", pk, nm);
+            if (n > 0 && (size_t)n < sizeof(pkg_buf) &&
+                cp_has_class(S->classpath, pkg_buf))
+                return dup_text(pkg_buf);
+        }
+        /* 模块内唯一简单名（跨包引用经 import 已先命中；这里兜底同单元类） */
+        const char *matched = NULL;
+        for (int i = 0; i < S->class_count; i++) {
+            const AstClass *d = S->classes[i].decl;
+            if (!d || !d->name || d->is_local || d->is_anonymous) continue;
+            const char *sl = strrchr(d->name, '/');
+            const char *simple = sl ? sl + 1 : d->name;
+            if (strcmp(simple, nm) == 0) {
+                if (matched && strcmp(matched, d->name) != 0) {
+                    matched = NULL;
+                    break;
+                }
+                matched = d->name;
+            }
+        }
+        if (matched) return dup_text(matched);
+        return NULL;
+    }
+    if (q->kind == AST_EX_FIELD && q->u.field.object && q->u.field.name) {
+        char *base = resolve_type_qualifier_chain(S, q->u.field.object);
+        if (!base) return NULL;
+        size_t need = strlen(base) + strlen(q->u.field.name) + 2;
+        char *full = malloc(need);
+        if (!full) {
+            free(base);
+            return NULL;
+        }
+        snprintf(full, need, "%s$%s", base, q->u.field.name);
+        if (class_index(S, full) >= 0 || cp_has_class(S->classpath, full)) {
+            free(base);
+            return full;
+        }
+        free(full);
+        free(base);
+        return NULL;
+    }
+    return NULL;
+}
 
 static int resolve_expr(Sema *S, AstExpr *e) {
     if (!e || S->failed) return S->failed ? -1 : 0;
@@ -7238,7 +8693,7 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 fail_at(S, e->line, e->col, "out of memory");
                 return -1;
             }
-            e->ty = ast_ty_object("java/lang/Class");
+            e->ty = class_literal_type(S, out);
             return 0;
         }
         case AST_EX_CAST: {
@@ -7277,6 +8732,14 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 lambda_note_local(S, idx);
                 return 0;
             }
+            /* 实例字段初始化表达式里的 this（如 new 内部类时插入的外层实例实参） */
+            if (e->u.name.name && strcmp(e->u.name.name, "this") == 0 &&
+                S->in_instance_field_init && S->cls && S->cls->name) {
+                e->u.name.is_field = 0;
+                e->ty = ast_ty_object(S->cls->name);
+                lambda_note_this(S);
+                return 0;
+            }
             FieldRef fr;
             if (!field_lookup(S, S->cls->name, e->u.name.name, &fr)) {
                 /* 闈?static 鎴愬憳鍐呴儴绫伙細鎸夎瘝娉曞灞傜被鏌ユ壘瀛楁锛屾敼鍐欎负
@@ -7287,6 +8750,22 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                     !ac->is_static_nested) {
                     FieldRef ofr;
                     if (field_lookup(S, ac->outer_name, e->u.name.name, &ofr)) {
+                        if (ofr.field->is_static) {
+                            /* 外层 static 字段按限定静态字段访问（Outer.FIELD），
+                               不能改写成 this.this$0.FIELD（那会被判「静态字段通过实例访问」）。 */
+                            if (access_check(S, ofr.field->access,
+                                             ofr.owner->name, e->u.name.name,
+                                             e->line, e->col) != 0)
+                                return -1;
+                            e->u.name.is_field = 1;
+                            e->u.name.owner = dup_text(ofr.owner->name);
+                            if (!e->u.name.owner) {
+                                fail_at(S, e->line, e->col, "out of memory");
+                                return -1;
+                            }
+                            e->ty = ofr.field->type;
+                            return 0;
+                        }
                         char *fname = e->u.name.name; /* 杞Щ缁欏灞傚瓧娈佃闂?*/
                         AstExpr *th = ast_alloc_expr();
                         AstExpr *o = ast_alloc_expr();
@@ -7314,6 +8793,42 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                         return 0;
                     }
                 }
+                /* 成员/静态嵌套类按词法外层链访问外层类的静态字段
+                   （如 SpringApplicationBannerPrinterRuntimeHints 引用外层
+                   DEFAULT_BANNER_LOCATION）。非静态外层字段需要外部实例，
+                   仍走上面的 this$0 改写或报错。 */
+                {
+                    const AstClass *oc = S->cls;
+                    int guard = 0;
+                    while (oc && oc->outer_name && guard++ < 8) {
+                        FieldRef ofr;
+                        if (field_lookup(S, oc->outer_name, e->u.name.name,
+                                         &ofr)) {
+                            if (!ofr.field->is_static) break;
+                            if (access_check(S, ofr.field->access,
+                                             ofr.owner->name, e->u.name.name,
+                                             e->line, e->col) != 0)
+                                return -1;
+                            e->u.name.is_field = 1;
+                            e->u.name.owner = dup_text(ofr.owner->name);
+                            if (!e->u.name.owner) {
+                                fail_at(S, e->line, e->col, "out of memory");
+                                return -1;
+                            }
+                            e->ty = ofr.field->type;
+                            return 0;
+                        }
+                        int oi = class_index(S, oc->outer_name);
+                        oc = (oi >= 0) ? S->classes[oi].decl : NULL;
+                    }
+                }
+                if (getenv("CSGC_DEBUG_NAME"))
+                    fprintf(stderr,
+                            "DEBUG_NAME class=%s method=%s expr=%s line=%d col=%d\n",
+                            S->cls && S->cls->name ? S->cls->name : "?",
+                            S->method && S->method->name ? S->method->name : "?",
+                            e->u.name.name ? e->u.name.name : "?", e->line,
+                            e->col);
                 fail_at(S, e->line, e->col, "undeclared variable");
                 return -1;
             }
@@ -7459,8 +8974,155 @@ static int resolve_expr(Sema *S, AstExpr *e) {
             return 0;
         }
         case AST_EX_FIELD: {
+            /* 限定 this：Outer.this（解析器把 `.this` 构造成字段访问）。
+               当前类自身等价于 this；词法外层类改写为 this.this$0... 链。 */
+            if (e->u.field.name && strcmp(e->u.field.name, "this") == 0 &&
+                e->u.field.object &&
+                e->u.field.object->kind != AST_EX_SUPER) {
+                char *qcls = resolve_type_qualifier_chain(S, e->u.field.object);
+                if (!qcls) {
+                    fail_at(S, e->line, e->col,
+                            "unknown enclosing class for qualified this");
+                    return -1;
+                }
+                if (S->cls && S->cls->name &&
+                    strcmp(S->cls->name, qcls) == 0) {
+                    char *lit = e->u.field.name;
+                    e->kind = AST_EX_NAME;
+                    e->u.name.name = lit;
+                    e->u.name.is_field = 0;
+                    e->u.name.owner = NULL;
+                    free(qcls);
+                    return resolve_expr(S, e);
+                }
+                int hops = 0;
+                const AstClass *cur = S->cls;
+                while (cur && cur->name && strcmp(cur->name, qcls) != 0) {
+                    FieldRef tf;
+                    if (!cur->outer_name ||
+                        !field_lookup(S, cur->name, "this$0", &tf)) {
+                        cur = NULL;
+                        break;
+                    }
+                    int oi = class_index(S, cur->outer_name);
+                    cur = (oi >= 0) ? S->classes[oi].decl : NULL;
+                    hops++;
+                    if (hops > 16) { cur = NULL; break; }
+                }
+                if (!cur || !cur->name || strcmp(cur->name, qcls) != 0 ||
+                    hops <= 0) {
+                    free(qcls);
+                    fail_at(S, e->line, e->col,
+                            "qualified this requires an enclosing class");
+                    return -1;
+                }
+                free(qcls);
+                AstExpr *base = ast_alloc_expr();
+                if (!base) {
+                    fail_at(S, e->line, e->col, "out of memory");
+                    return -1;
+                }
+                base->kind = AST_EX_NAME;
+                base->line = e->line;
+                base->col = e->col;
+                base->u.name.name = dup_text("this");
+                if (!base->u.name.name) {
+                    fail_at(S, e->line, e->col, "out of memory");
+                    return -1;
+                }
+                AstExpr *link = base;
+                for (int i = 0; i < hops; i++) {
+                    AstExpr *node;
+                    if (i == hops - 1) {
+                        node = e;
+                    } else {
+                        node = ast_alloc_expr();
+                        if (!node) {
+                            fail_at(S, e->line, e->col, "out of memory");
+                            return -1;
+                        }
+                        node->line = e->line;
+                        node->col = e->col;
+                    }
+                    node->kind = AST_EX_FIELD;
+                    node->u.field.object = link;
+                    node->u.field.name = dup_text("this$0");
+                    node->u.field.is_static = 0;
+                    node->u.field.decl_owner = NULL;
+                    node->u.field.desc = NULL;
+                    if (!node->u.field.name) {
+                        fail_at(S, e->line, e->col, "out of memory");
+                        return -1;
+                    }
+                    link = node;
+                }
+                return resolve_expr(S, e);
+            }
             /* Type.NAME锛氶檺瀹氱被鍨嬪悕璁块棶闈欐€佸瓧娈碉紙鎺ュ彛甯搁噺涔熸槸杩欐潯璺級 */
             AstExpr *obj = e->u.field.object;
+            /* 嵌套类型限定名：Banner.Mode.CONSOLE（QualifiedType.StaticField）。 */
+            if (obj && obj->kind == AST_EX_FIELD) {
+                char *qowner = resolve_type_qualifier_chain(S, obj);
+                if (qowner) {
+                    int qci = class_index(S, qowner);
+                    if (qci >= 0) {
+                        FieldRef qfr;
+                        if (field_lookup(S, qowner, e->u.field.name, &qfr) &&
+                            qfr.field->is_static) {
+                            if (access_check(S, qfr.field->access, qfr.owner->name,
+                                             e->u.field.name, e->line, e->col) != 0) {
+                                free(qowner);
+                                return -1;
+                            }
+                            e->u.field.is_static = 1;
+                            free(e->u.field.decl_owner);
+                            e->u.field.decl_owner = dup_text(qfr.owner->name);
+                            if (!e->u.field.decl_owner) {
+                                free(qowner);
+                                fail_at(S, e->line, e->col, "out of memory");
+                                return -1;
+                            }
+                            e->ty = qfr.field->type;
+                            free(qowner);
+                            return 0;
+                        }
+                    } else {
+                        ExternalFieldHit qfh;
+                        if (resolve_external_field(S, qowner, e->u.field.name,
+                                                   &qfh) == 0) {
+                            if (!qfh.is_static) {
+                                external_field_hit_free(&qfh);
+                                free(qowner);
+                                fail_at(S, e->line, e->col,
+                                        "unknown static field");
+                                return -1;
+                            }
+                            if (access_check(S, qfh.access, qfh.decl_owner,
+                                             e->u.field.name, e->line, e->col) != 0) {
+                                external_field_hit_free(&qfh);
+                                free(qowner);
+                                return -1;
+                            }
+                            e->u.field.is_static = 1;
+                            e->ty = ext_generic_field_type(S, qowner, NULL, &qfh);
+                            free(e->u.field.decl_owner);
+                            free(e->u.field.desc);
+                            e->u.field.decl_owner = dup_text(qfh.decl_owner);
+                            e->u.field.desc = dup_text(qfh.desc);
+                            external_field_hit_free(&qfh);
+                            free(qowner);
+                            if (!e->u.field.decl_owner) {
+                                fail_at(S, e->line, e->col, "out of memory");
+                                return -1;
+                            }
+                            return 0;
+                        }
+                    }
+                    free(qowner);
+                    fail_at(S, e->line, e->col, "unknown static field");
+                    return -1;
+                }
+            }
             if (obj && obj->kind == AST_EX_NAME && obj->u.name.name &&
                 locals_find(&S->locals, obj->u.name.name) < 0 &&
                 class_index(S, obj->u.name.name) >= 0) {
@@ -7564,6 +9226,29 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                 return 0;
             }
             if (ot.kind != AST_TY_OBJECT || !field_lookup(S, ot.cls, e->u.field.name, &fr)) {
+                ExternalFieldHit efh;
+                if (ot.kind == AST_TY_OBJECT && ot.cls &&
+                    resolve_local_external_field(S, ot.cls, e->u.field.name,
+                                                 &efh) == 0) {
+                    if (efh.is_static) {
+                        external_field_hit_free(&efh);
+                        fail_at(S, e->line, e->col,
+                                "static field accessed through instance");
+                        return -1;
+                    }
+                    if (access_check(S, efh.access, efh.decl_owner,
+                                     e->u.field.name, e->line, e->col) != 0) {
+                        external_field_hit_free(&efh);
+                        return -1;
+                    }
+                    e->ty = ext_generic_field_type(S, efh.decl_owner, NULL, &efh);
+                    free(e->u.field.decl_owner);
+                    free(e->u.field.desc);
+                    e->u.field.decl_owner = dup_text(efh.decl_owner);
+                    e->u.field.desc = dup_text(efh.desc);
+                    external_field_hit_free(&efh);
+                    return 0;
+                }
                 char msg[160];
                 snprintf(msg, sizeof(msg), "unknown instance field '%s'",
                          e->u.field.name ? e->u.field.name : "?");
@@ -7646,6 +9331,21 @@ static int resolve_expr(Sema *S, AstExpr *e) {
         case AST_EX_INCDEC:
             return resolve_expr(S, e->u.incdec.operand);
         case AST_EX_CALL:
+            if (getenv("CSGC_DEBUG_NAME"))
+                fprintf(stderr,
+                        "DEBUG_CALL line=%d recv=%p rkind=%d rname=%s rfield=%d owner=%s pkg=%s\n",
+                        e->line, (void *)e->u.call.receiver,
+                        e->u.call.receiver ? (int)e->u.call.receiver->kind : -1,
+                        (e->u.call.receiver &&
+                         e->u.call.receiver->kind == AST_EX_NAME &&
+                         e->u.call.receiver->u.name.name)
+                            ? e->u.call.receiver->u.name.name
+                            : "-",
+                        e->u.call.receiver && e->u.call.receiver->kind == AST_EX_NAME
+                            ? e->u.call.receiver->u.name.is_field
+                            : -1,
+                        e->u.call.owner ? e->u.call.owner : "-",
+                        (S->program && S->program->pkg) ? S->program->pkg : "-");
             if (e->u.call.receiver) {
                 int unit = try_unit_static_call(S, e);
                 if (unit < 0) return -1;
@@ -7731,6 +9431,17 @@ static int resolve_expr(Sema *S, AstExpr *e) {
                     }
                 }
             } else if (e->u.method_ref.receiver) {
+                AstExpr *rq = e->u.method_ref.receiver;
+                if (rq->kind == AST_EX_FIELD) {
+                    char *qcls = resolve_type_qualifier_chain(S, rq);
+                    if (qcls) {
+                        free(e->u.method_ref.type_name);
+                        e->u.method_ref.type_name = qcls;
+                        e->u.method_ref.is_type = 1;
+                        e->u.method_ref.receiver = NULL;
+                        return 0;
+                    }
+                }
                 if (resolve_expr(S, e->u.method_ref.receiver) != 0) return -1;
                 AstExpr *recv = e->u.method_ref.receiver;
                 if (recv->kind == AST_EX_NAME && recv->u.name.name) {
@@ -8455,6 +10166,26 @@ static int check_args_against(Sema *S, AstExpr **args, int arg_count,
         fail_at(S, line, col, "wrong number of arguments");
         return -1;
     }
+    if (getenv("CSGC_DEBUG_ARGS")) {
+        fprintf(stderr, "DEBUG_ARGS line=%d col=%d callee=%s pc=%d ac=%d\n",
+                line, col, callee->name ? callee->name : "?", callee->param_count,
+                arg_count);
+        for (int i = 0; i < callee->param_count; i++) {
+            char db[128];
+            const AstTypeRef *t = &callee->params[i].type;
+            fprintf(stderr, "  P[%d] kind=%d cls=%s sig=%s desc=%s\n", i, t->kind,
+                    t->cls ? t->cls : "(null)", t->sig ? t->sig : "(null)",
+                    ty_desc(*t, db, sizeof(db)) ? db : "?");
+        }
+        for (int i = 0; i < arg_count; i++) {
+            char db[128];
+            const AstTypeRef *t = args[i] ? &args[i]->ty : NULL;
+            fprintf(stderr, "  A[%d] kind=%d cls=%s sig=%s desc=%s\n", i,
+                    t ? (int)t->kind : -1, t && t->cls ? t->cls : "(null)",
+                    t && t->sig ? t->sig : "(null)",
+                    t && ty_desc(*t, db, sizeof(db)) ? db : "?");
+        }
+    }
     fail_at(S, line, col, "argument type mismatch");
     return -1;
 }
@@ -8569,6 +10300,11 @@ static int apply_external_inherited_call(Sema *S, AstExpr *e,
             return -1;
         }
         if (implicit_this) {
+            if (getenv("CSGC_DEBUG_NAME"))
+                fprintf(stderr, "SYNTH_THIS1 cls=%s method=%s call=%s line=%d\n",
+                        S->cls && S->cls->name ? S->cls->name : "?",
+                        S->method && S->method->name ? S->method->name : "?",
+                        e->u.call.name ? e->u.call.name : "?", e->line);
             e->u.call.receiver = synthetic_this_expr(S, e->line, e->col);
             if (!e->u.call.receiver) {
                 external_method_hit_free(&hit);
@@ -8594,7 +10330,11 @@ static int apply_external_inherited_call(Sema *S, AstExpr *e,
     const char *recv_sig = (e->u.call.receiver && e->u.call.receiver->ty.sig)
                                ? e->u.call.receiver->ty.sig
                                : NULL;
-    ext_generic_apply_method(S, &hit, lookup_owner, recv_sig,
+    /* 以接收者静态类型作为泛型视图：本地类需沿其 super_args/iface_args
+       映射到外部父类/接口，否则父类类型变量会退化为擦除 Object。 */
+    const char *view_owner = (ref_owner && ref_owner[0]) ? ref_owner
+                                                         : lookup_owner;
+    ext_generic_apply_method(S, &hit, view_owner, recv_sig,
                              e->u.call.args, e->u.call.arg_count, &tmp);
     if (check_call_args(S, e, &tmp) != 0) {
         free(tmp.params);
@@ -8607,7 +10347,7 @@ static int apply_external_inherited_call(Sema *S, AstExpr *e,
         external_method_hit_free(&hit);
         return -1;
     }
-    ext_generic_infer_poly_returns(S, &hit, lookup_owner, recv_sig,
+    ext_generic_infer_poly_returns(S, &hit, view_owner, recv_sig,
                                    e->u.call.args, e->u.call.arg_count, &tmp);
     call_set_varargs_pack(S, e, &tmp);
     e->ty = tmp.return_type;
@@ -8949,7 +10689,7 @@ static const AstMethod *sam_find_subst(Sema *S, AstTypeRef iface, AstExpr *at,
     if (ci < 0 || !S->classes[ci].decl) return sam;
     const AstClass *decl = S->classes[ci].decl;
     SemTypeVar ivars[64];
-    int in = sema_parse_type_vars(S, decl->type_params, ivars, 64);
+    int in = sema_collect_class_vars(S, decl, ivars, 64);
     if (in <= 0) return sam;
     char raw[256];
     const char *args = NULL, *args_end = NULL;
@@ -9106,6 +10846,19 @@ static int ext_sam_load(Sema *S, AstTypeRef expected, AstExpr *at,
         fail_at(S, at->line, at->col, "out of memory");
         goto fail;
     }
+    if (mi->throws_count > 0) {
+        out->hit.throws_names =
+            calloc((size_t)mi->throws_count, sizeof(char *));
+        if (out->hit.throws_names) {
+            for (uint16_t ti = 0; ti < mi->throws_count; ti++) {
+                const char *en = cf_cp_class_name_at(&cf, mi->throws_types[ti]);
+                out->hit.throws_names[ti] = en ? dup_text(en) : NULL;
+            }
+            out->hit.throws_count = mi->throws_count;
+            out->method.throws_names = out->hit.throws_names;
+            out->method.throws_count = out->hit.throws_count;
+        }
+    }
     out->loaded = 1;
     cf_free(&cf);
     free(bytes);
@@ -9120,6 +10873,18 @@ static int ext_sam_load(Sema *S, AstTypeRef expected, AstExpr *at,
         ExtTypeMap map;
         ext_generic_decl_map_with_sig(S, expected.cls, expected.sig,
                                       out->hit.decl_owner, &map);
+        if (getenv("CSGC_DEBUG_NAME"))
+            fprintf(stderr,
+                    "EXT_SAM cls=%s sig=%s cv=%d cai=%d decl=%s hsig=%s mapn=%d v0=%s w=%c vt=%s vs=%s\n",
+                    expected.cls ? expected.cls : "-",
+                    expected.sig ? expected.sig : "-",
+                    (int)expected.capture_variance, expected.capture_arg_index,
+                    out->hit.decl_owner ? out->hit.decl_owner : "-",
+                    out->hit.signature ? out->hit.signature : "-", map.count,
+                    map.count > 0 ? map.items[0].name : "-",
+                    map.count > 0 ? map.items[0].wildcard : '0',
+                    map.count > 0 && map.items[0].type.cls ? map.items[0].type.cls : "-",
+                    map.count > 0 && map.items[0].type.sig ? map.items[0].type.sig : "-");
         const char *p = generic_sig_skip_formals(out->hit.signature);
         if (*p == '(') p++;
         for (int i = 0; i < out->method.param_count && p && *p != ')'; i++) {
@@ -9142,8 +10907,15 @@ static int ext_sam_load(Sema *S, AstTypeRef expected, AstExpr *at,
             }
             if (!variance || i >= out->method.param_count) continue;
 
+            /* 通配符来自接收者类型实参的捕获（如 superStringBox() 上调用
+               consumeNow 时 AGenericConsumer<CAP super String>）：SAM 形参是
+               捕获变量，lambda 体内只能按上界 Object 使用，方法引用也必须
+               接受 Object；直接写在目标类型上的 ? super X 则按 ground target
+               type 取 X（JLS 9.9），不能一并降成 Object。 */
+            int captured = v && expected.capture_arg_index >= 0 &&
+                           (v - map.items) == expected.capture_arg_index;
             out->method.params[i].type.capture_variance = variance;
-            if (variance == '-' || variance == '*') {
+            if (captured && (variance == '-' || variance == '*')) {
                 AstTypeRef upper =
                     ast_ty_object(sema_intern(S, "java/lang/Object"));
                 upper.capture_variance = variance;
@@ -9268,14 +11040,29 @@ static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
     AstTypeRef saved_join = S->lambda_join_ret;
     int saved_lambda_has = S->lambda_has_return;
     int saved_collect = S->lambda_return_collect;
+    char **saved_lthrows = S->lambda_throws_names;
+    int saved_lthrows_n = S->lambda_throws_count;
     S->ret_override = sam->return_type;
     S->has_ret_override = 1;
     S->lambda_join_ret = ast_ty_builtin(AST_TY_VOID);
     S->lambda_has_return = 0;
     S->lambda_return_collect = 1;
+    S->lambda_throws_names = sam->throws_names;
+    S->lambda_throws_count = sam->throws_count;
     AstBlock body;
     body.items = e->u.lambda.body_items;
     body.count = e->u.lambda.body_count;
+    /* 表达式体 lambda 在 void 目标下按 void 兼容处理（JLS 15.27.2）：
+       () -> list.add(x) 是语句表达式，不是 return 一个值。 */
+    if (sam->return_type.kind == AST_TY_VOID && e->u.lambda.expr_body &&
+        body.count == 1 && body.items[0].kind == AST_ST_RETURN &&
+        body.items[0].expr &&
+        (body.items[0].expr->kind == AST_EX_CALL ||
+         body.items[0].expr->kind == AST_EX_ASSIGN ||
+         body.items[0].expr->kind == AST_EX_INCDEC ||
+         body.items[0].expr->kind == AST_EX_NEW_OBJECT)) {
+        body.items[0].kind = AST_ST_EXPR;
+    }
     int rc = typecheck_block(S, &body, 0);
     if (rc == 0 && sam->return_type.kind != AST_TY_VOID &&
         !block_always_returns(&body)) {
@@ -9289,6 +11076,8 @@ static AstTypeRef type_lambda(Sema *S, AstExpr *e, AstTypeRef expected) {
     S->lambda_join_ret = saved_join;
     S->lambda_has_return = saved_lambda_has;
     S->lambda_return_collect = saved_collect;
+    S->lambda_throws_names = saved_lthrows;
+    S->lambda_throws_count = saved_lthrows_n;
     scope_pop(S);
     if (rc != 0) {
         ext_sam_free(&ext_sam);
@@ -9413,6 +11202,16 @@ static int ext_method_ref_match(Sema *S, const char *owner, const char *name,
         }
     }
 
+    if (getenv("CSGC_DEBUG_NAME") && name && strcmp(name, "addLast") == 0)
+        fprintf(stderr,
+                "EXT_MREF owner=%s desc=%s ok=%d impl_p0(k=%d cls=%s sig=%s) sam_n=%d sam_p0(k=%d cls=%s sig=%s cv=%d)\n",
+                owner, desc, ok, m.param_count > 0 ? (int)m.params[0].type.kind : -1,
+                m.param_count > 0 && m.params[0].type.cls ? m.params[0].type.cls : "-",
+                m.param_count > 0 && m.params[0].type.sig ? m.params[0].type.sig : "-",
+                sam->param_count, sam->param_count > 0 ? (int)sam->params[0].type.kind : -1,
+                sam->param_count > 0 && sam->params[0].type.cls ? sam->params[0].type.cls : "-",
+                sam->param_count > 0 && sam->params[0].type.sig ? sam->params[0].type.sig : "-",
+                sam->param_count > 0 ? (int)sam->params[0].type.capture_variance : 0);
     if (!ok) {
         free(m.name);
         free(m.params);
@@ -9683,9 +11482,8 @@ static AstTypeRef type_external_method_ref(Sema *S, AstExpr *e,
         }
     }
 
-    if (!ty_assignable(S, sam->return_type, hit.method.return_type) &&
-        !(sam->return_type.kind == AST_TY_VOID &&
-          hit.method.return_type.kind == AST_TY_VOID)) {
+    if (sam->return_type.kind != AST_TY_VOID &&
+        !ty_assignable(S, sam->return_type, hit.method.return_type)) {
         fail_at(S, e->line, e->col,
                 "method reference return type does not match functional interface");
         ext_method_ref_hit_free(&hit);
@@ -9853,10 +11651,8 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
         }
     }
 
-    if (!e->u.method_ref.is_ctor &&
-        !ty_assignable(S, sam->return_type, impl->return_type) &&
-        !(sam->return_type.kind == AST_TY_VOID &&
-          impl->return_type.kind == AST_TY_VOID)) {
+    if (!e->u.method_ref.is_ctor && sam->return_type.kind != AST_TY_VOID &&
+        !ty_assignable(S, sam->return_type, impl->return_type)) {
         fail_at(S, e->line, e->col,
                 "method reference return type does not match functional interface");
         free(owner_bin);
@@ -10297,7 +12093,13 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 if (e->u.new_object.type_args && e->u.new_object.type_args[0]) {
                     e->ty.type_args = e->u.new_object.type_args;
                     char sbuf[1024];
-                    if (build_type_sig(S, &e->ty, NULL, 0,
+                    /* new Foo<T>(...) 的显式类型实参按当前词法类的类型变量解析：
+                       否则 build_type_sig 会把类型变量 T 写成类类型 LT;，导致
+                       Iterator<T> <- Foo<T> 的父类视图检查把它们当成不同类型。 */
+                    SemTypeVar tvars[128];
+                    int tvn = S->cls ? sema_collect_class_vars(S, S->cls,
+                                                               tvars, 128) : 0;
+                    if (build_type_sig(S, &e->ty, tvars, tvn,
                                        sbuf, sizeof(sbuf)) && sbuf[0])
                         e->ty.sig = sema_intern(S, sbuf);
                 }
@@ -10366,6 +12168,24 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             }
             FieldRef fr;
             if (ot.kind != AST_TY_OBJECT || !field_lookup(S, ot.cls, e->u.field.name, &fr)) {
+                ExternalFieldHit efh;
+                if (ot.kind == AST_TY_OBJECT && ot.cls &&
+                    resolve_local_external_field(S, ot.cls, e->u.field.name,
+                                                 &efh) == 0) {
+                    if (efh.is_static) {
+                        external_field_hit_free(&efh);
+                        fail_at(S, e->line, e->col,
+                                "static field accessed through instance");
+                        return ast_ty_builtin(AST_TY_VOID);
+                    }
+                    e->ty = ext_generic_field_type(S, efh.decl_owner, NULL, &efh);
+                    free(e->u.field.decl_owner);
+                    free(e->u.field.desc);
+                    e->u.field.decl_owner = dup_text(efh.decl_owner);
+                    e->u.field.desc = dup_text(efh.desc);
+                    external_field_hit_free(&efh);
+                    return e->ty;
+                }
                 char msg[160];
                 snprintf(msg, sizeof(msg), "unknown instance field '%s'",
                          e->u.field.name ? e->u.field.name : "?");
@@ -10384,7 +12204,13 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
         case AST_EX_NAME: {
             if (e->u.name.is_field == 1 || e->u.name.is_field == 2) {
                 FieldRef fr;
-                if (!field_lookup(S, S->cls->name, e->u.name.name, &fr)) {
+                /* 静态字段可能属于词法外层类（成员/静态嵌套类引用外层常量），
+                   resolve 阶段已把声明类记在 owner；实例字段属于当前类。 */
+                const char *lookup_cls =
+                    (e->u.name.is_field == 1 && e->u.name.owner)
+                        ? e->u.name.owner
+                        : S->cls->name;
+                if (!field_lookup(S, lookup_cls, e->u.name.name, &fr)) {
                     fail_at(S, e->line, e->col, "undeclared variable");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
@@ -10407,6 +12233,12 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             }
             int idx = locals_find(&S->locals, e->u.name.name);
             if (idx < 0) {
+                if (e->u.name.name &&
+                    strcmp(e->u.name.name, "this") == 0 &&
+                    S->in_instance_field_init && S->cls && S->cls->name) {
+                    e->ty = ast_ty_object(S->cls->name);
+                    return e->ty;
+                }
                 fail_at(S, e->line, e->col, "undeclared variable");
                 return ast_ty_builtin(AST_TY_VOID);
             }
@@ -10835,7 +12667,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                         gtmp_used = 1;
                     }
                     if (check_call_args(S, e, callee) != 0) {
-                        if (gtmp_used) free(gtmp.params);
+                        if (gtmp_used) { free(gtmp.params); free(gtmp.throws_names); }
                         return ast_ty_builtin(AST_TY_VOID);
                     }
                     if (gtmp_used)
@@ -10843,22 +12675,22 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                                                          e->u.call.args,
                                                          e->u.call.arg_count,
                                                          mr.method, &gtmp);
-                    if (check_ast_method_throws(S, mr.method, e->line, e->col) != 0) {
-                        if (gtmp_used) free(gtmp.params);
+                    if (check_ast_method_throws(S, callee, e->line, e->col) != 0) {
+                        if (gtmp_used) { free(gtmp.params); free(gtmp.throws_names); }
                         return ast_ty_builtin(AST_TY_VOID);
                     }
                     call_set_varargs_pack(S, e, callee);
                     e->u.call.decl_owner = dup_text(mr.owner->name);
                     e->u.call.desc = build_ast_descriptor(S, mr.method);
                     if (!e->u.call.decl_owner || !e->u.call.desc) {
-                        if (gtmp_used) free(gtmp.params);
+                        if (gtmp_used) { free(gtmp.params); free(gtmp.throws_names); }
                         fail_at(S, e->line, e->col, "out of memory");
                         return ast_ty_builtin(AST_TY_VOID);
                     }
                     e->u.call.invoke_kind = AST_CALL_STATIC;
                     e->u.call.owner_iface = S->classes[oi].decl->is_interface;
                     e->ty = callee->return_type;
-                    if (gtmp_used) free(gtmp.params);
+                    if (gtmp_used) { free(gtmp.params); free(gtmp.throws_names); }
                     return e->ty;
                 }
                 /* classpath 涓婄殑绫伙紙渚嬪 JDK 闈欐€佹柟娉曟垨棰勭紪璇戣緟鍔╃被锛?*/
@@ -11059,8 +12891,12 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 AstMethod gtmp;
                 const AstMethod *callee = mr.method;
                 int gtmp_used = 0;
+                char view_buf[1024];
+                const char *view_sig = local_receiver_view_sig(
+                    S, rt.cls, rt.sig, mr.owner->name, view_buf,
+                    sizeof(view_buf));
                 if (mr.method->generic_sig) {
-                    if (local_generic_apply_method(S, mr.owner, rt.sig,
+                    if (local_generic_apply_method(S, mr.owner, view_sig,
                             e->u.call.args, e->u.call.arg_count,
                             mr.method, &gtmp, NULL) != 0) {
                         fail_at(S, e->line, e->col, "out of memory");
@@ -11070,16 +12906,16 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     gtmp_used = 1;
                 }
                 if (check_call_args(S, e, callee) != 0) {
-                    if (gtmp_used) free(gtmp.params);
+                    if (gtmp_used) { free(gtmp.params); free(gtmp.throws_names); }
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 if (gtmp_used)
-                    local_generic_infer_poly_returns(S, mr.owner, rt.sig,
+                    local_generic_infer_poly_returns(S, mr.owner, view_sig,
                                                      e->u.call.args,
                                                      e->u.call.arg_count,
                                                      mr.method, &gtmp);
-                if (check_ast_method_throws(S, mr.method, e->line, e->col) != 0) {
-                    if (gtmp_used) free(gtmp.params);
+                if (check_ast_method_throws(S, callee, e->line, e->col) != 0) {
+                    if (gtmp_used) { free(gtmp.params); free(gtmp.throws_names); }
                     return ast_ty_builtin(AST_TY_VOID);
                 }
                 call_set_varargs_pack(S, e, callee);
@@ -11094,7 +12930,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                                : (rt.cls ? rt.cls : mr.owner->name));
                 e->u.call.desc = build_ast_descriptor(S, mr.method);
                 if (!e->u.call.decl_owner || !e->u.call.desc) {
-                    if (gtmp_used) free(gtmp.params);
+                    if (gtmp_used) { free(gtmp.params); free(gtmp.throws_names); }
                     fail_at(S, e->line, e->col, "out of memory");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
@@ -11106,7 +12942,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     e->u.call.invoke_kind = AST_CALL_VIRTUAL;
                 }
                 e->ty = callee->return_type;
-                if (gtmp_used) free(gtmp.params);
+                if (gtmp_used) { free(gtmp.params); free(gtmp.throws_names); }
                 return e->ty;
             }
 
@@ -11191,6 +13027,11 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     fail_at(S, e->line, e->col, "instance method call from static context");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
+                if (getenv("CSGC_DEBUG_NAME"))
+                    fprintf(stderr, "SYNTH_THIS2 cls=%s method=%s call=%s line=%d\n",
+                            S->cls && S->cls->name ? S->cls->name : "?",
+                            S->method && S->method->name ? S->method->name : "?",
+                            e->u.call.name ? e->u.call.name : "?", e->line);
                 e->u.call.receiver = synthetic_this_expr(S, e->line, e->col);
                 if (!e->u.call.receiver) {
                     fail_at(S, e->line, e->col, "out of memory");
@@ -11200,8 +13041,12 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             AstMethod gtmp;
             const AstMethod *callee = mr.method;
             int gtmp_used = 0;
+            char view_buf[1024];
+            const char *view_sig = local_receiver_view_sig(
+                S, S->cls ? S->cls->name : NULL, NULL, mr.owner->name,
+                view_buf, sizeof(view_buf));
             if (mr.method->generic_sig) {
-                if (local_generic_apply_method(S, mr.owner, NULL,
+                if (local_generic_apply_method(S, mr.owner, view_sig,
                         e->u.call.args, e->u.call.arg_count,
                         mr.method, &gtmp, NULL) != 0) {
                     fail_at(S, e->line, e->col, "out of memory");
@@ -11211,16 +13056,16 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 gtmp_used = 1;
             }
             if (check_call_args(S, e, callee) != 0) {
-                if (gtmp_used) free(gtmp.params);
+                if (gtmp_used) { free(gtmp.params); free(gtmp.throws_names); }
                 return ast_ty_builtin(AST_TY_VOID);
             }
             if (gtmp_used)
-                local_generic_infer_poly_returns(S, mr.owner, NULL,
+                local_generic_infer_poly_returns(S, mr.owner, view_sig,
                                                  e->u.call.args,
                                                  e->u.call.arg_count,
                                                  mr.method, &gtmp);
-            if (check_ast_method_throws(S, mr.method, e->line, e->col) != 0) {
-                if (gtmp_used) free(gtmp.params);
+            if (check_ast_method_throws(S, callee, e->line, e->col) != 0) {
+                if (gtmp_used) { free(gtmp.params); free(gtmp.throws_names); }
                 return ast_ty_builtin(AST_TY_VOID);
             }
             call_set_varargs_pack(S, e, callee);
@@ -11247,12 +13092,12 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             }
             e->u.call.desc = build_ast_descriptor(S, mr.method);
             if (!e->u.call.decl_owner || !e->u.call.desc) {
-                if (gtmp_used) free(gtmp.params);
+                if (gtmp_used) { free(gtmp.params); free(gtmp.throws_names); }
                 fail_at(S, e->line, e->col, "out of memory");
                 return ast_ty_builtin(AST_TY_VOID);
             }
             e->ty = callee->return_type;
-            if (gtmp_used) free(gtmp.params);
+            if (gtmp_used) { free(gtmp.params); free(gtmp.throws_names); }
             return e->ty;
         }
         case AST_EX_NEW_ARRAY: {
@@ -11365,9 +13210,15 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                     return ast_ty_builtin(AST_TY_VOID);
                 e->u.assign.compound_type = ct;
             } else {
-                AstTypeRef got = type_of_expected(S, *rhs, lt);
+                AstTypeRef got = type_of_target_call(S, rhs, lt);
                 if (S->failed) return ast_ty_builtin(AST_TY_VOID);
                 if (!ty_assignable(S, lt, got)) {
+                    if (getenv("CSGC_DEBUG_NAME"))
+                        fprintf(stderr,
+                                "ASSIGN_MISMATCH line=%d lt(k=%d cls=%s sig=%s) got(k=%d cls=%s sig=%s)\n",
+                                e->line, (int)lt.kind, lt.cls ? lt.cls : "-",
+                                lt.sig ? lt.sig : "-", (int)got.kind,
+                                got.cls ? got.cls : "-", got.sig ? got.sig : "-");
                     fail_at(S, e->line, e->col, "assignment type mismatch");
                     return ast_ty_builtin(AST_TY_VOID);
                 }
@@ -11500,7 +13351,7 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             e->ty = ast_ty_object(NULL);
             return e->ty;
         case AST_EX_CLASS_LIT:
-            e->ty = ast_ty_object("java/lang/Class");
+            e->ty = class_literal_type(S, e->u.class_lit.binary_name);
             return e->ty;
         case AST_EX_INSTANCEOF: {
             AstTypeRef ot = type_of(S, e->u.typeop.operand);
@@ -11568,6 +13419,11 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
             AstExpr *operand = e->u.typeop.operand;
             AstTypeRef ot2 = type_of_expected(S, operand, target);
             if (S->failed) return ast_ty_builtin(AST_TY_VOID);
+            if (getenv("CSGC_DEBUG_CAST"))
+                fprintf(stderr, "DEBUG_CAST line=%d target=%s/%s ot2 kind=%d cls=%s sig=%s\n",
+                        e->line, target.cls ? target.cls : "(null)",
+                        target.sig ? target.sig : "(null)", ot2.kind,
+                        ot2.cls ? ot2.cls : "(null)", ot2.sig ? ot2.sig : "(null)");
 
             if (!is_ref_type(ot2) &&
                 !(ot2.kind == AST_TY_OBJECT && !ot2.cls)) {
@@ -11657,6 +13513,16 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 return -1;
             }
             if (!ty_assignable(S, want, got)) {
+                if (getenv("CSGC_DEBUG_NAME"))
+                    fprintf(stderr,
+                            "RET_MISMATCH cls=%s method=%s want=%s(k%d cls=%s sig=%s) got=%s(k%d cls=%s sig=%s)\n",
+                            S->cls && S->cls->name ? S->cls->name : "?",
+                            S->method && S->method->name ? S->method->name : "?",
+                            ty_display(want), want.kind,
+                            want.cls ? want.cls : "(null)",
+                            want.sig ? want.sig : "(null)", ty_display(got),
+                            got.kind, got.cls ? got.cls : "(null)",
+                            got.sig ? got.sig : "(null)");
                 fail_at(S, s->line, s->col, "return type mismatch");
                 return -1;
             }
@@ -11759,6 +13625,13 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             AstTypeRef got = type_of_target_call(S, &s->expr, s->type);
             if (S->failed) return -1;
             if (!ty_assignable(S, s->type, got)) {
+                if (getenv("CSGC_DEBUG_NAME"))
+                    fprintf(stderr,
+                            "ST_ASSIGN_MISMATCH line=%d want(k=%d cls=%s sig=%s) got(k=%d cls=%s sig=%s)\n",
+                            s->line, (int)s->type.kind,
+                            s->type.cls ? s->type.cls : "-",
+                            s->type.sig ? s->type.sig : "-", (int)got.kind,
+                            got.cls ? got.cls : "-", got.sig ? got.sig : "-");
                 fail_at(S, s->line, s->col, "assignment type mismatch");
                 return -1;
             }
@@ -11797,7 +13670,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                     external_field_hit_free(&fh);
                     AstTypeRef got = s->is_compound
                                          ? type_of(S, s->expr)
-                                         : type_of_expected(S, s->expr, s->type);
+                                         : type_of_target_call(S, &s->expr, s->type);
                     if (S->failed) return -1;
                     if (wildcard_write_denied &&
                         s->expr->kind != AST_EX_NULL) {
@@ -11828,7 +13701,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 if (check_final_field_write(S, s->line, s->col, &sfr) != 0) return -1;
                 AstTypeRef got = s->is_compound
                                      ? type_of(S, s->expr)
-                                     : type_of_expected(S, s->expr, s->type);
+                                     : type_of_target_call(S, &s->expr, s->type);
                 if (S->failed) return -1;
                 if (!ty_assignable(S, s->type, got)) {
                     fail_at(S, s->line, s->col, "assignment type mismatch");
@@ -11878,7 +13751,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 }
                 AstTypeRef got = s->is_compound
                                      ? type_of(S, s->expr)
-                                     : type_of_expected(S, s->expr, s->type);
+                                     : type_of_target_call(S, &s->expr, s->type);
                 if (S->failed) return -1;
                 if (wildcard_write_denied &&
                     s->expr->kind != AST_EX_NULL) {
@@ -11913,9 +13786,16 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             if (check_final_field_write(S, s->line, s->col, &fr) != 0) return -1;
             AstTypeRef got = s->is_compound
                                  ? type_of(S, s->expr)
-                                 : type_of_expected(S, s->expr, s->type);
+                                 : type_of_target_call(S, &s->expr, s->type);
             if (S->failed) return -1;
             if (!ty_assignable(S, s->type, got)) {
+                if (getenv("CSGC_DEBUG_NAME"))
+                    fprintf(stderr,
+                            "FSTORE_MISMATCH line=%d want(k=%d cls=%s sig=%s) got(k=%d cls=%s sig=%s)\n",
+                            s->line, (int)s->type.kind,
+                            s->type.cls ? s->type.cls : "-",
+                            s->type.sig ? s->type.sig : "-", (int)got.kind,
+                            got.cls ? got.cls : "-", got.sig ? got.sig : "-");
                 fail_at(S, s->line, s->col, "assignment type mismatch");
                 return -1;
             }
@@ -11978,7 +13858,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             }
             AstTypeRef val = s->is_compound
                                  ? type_of(S, s->expr)
-                                 : type_of_expected(S, s->expr, s->type);
+                                 : type_of_target_call(S, &s->expr, s->type);
             if (S->failed) return -1;
             if (!ty_assignable(S, s->type, val)) {
                 fail_at(S, s->line, s->col, "array element type mismatch");
@@ -12129,12 +14009,38 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 const char *sig = arr.sig;
                 const char *lt = sig ? strchr(sig, '<') : NULL;
                 if (lt) {
+                    /* 本单元泛型类/方法签名里的类型变量按擦除上界解析，
+                       避免把自身 T 当成未知通配符而回落 Object。 */
+                    ExtTypeMap vmap;
+                    memset(&vmap, 0, sizeof(vmap));
+                    SemTypeVar vars[64];
+                    int vn = 0;
+                    if (S->cls)
+                        vn = sema_collect_class_vars(S, S->cls, vars, 64);
+                    for (int vi = 0; vi < vn; vi++) {
+                        ext_map_put(S, &vmap, vars[vi].name,
+                                    ast_ty_object(sema_intern(S, vars[vi].erasure)), 1);
+                    }
+                    if (S->method && S->method->type_params) {
+                        SemTypeVar mvars[64];
+                        int mn = sema_parse_type_vars(S, S->method->type_params, mvars, 64);
+                        for (int vi = 0; vi < mn; vi++) {
+                            if (!ext_map_find(&vmap, mvars[vi].name))
+                                ext_map_put(S, &vmap, mvars[vi].name,
+                                            ast_ty_object(sema_intern(S, mvars[vi].erasure)), 1);
+                        }
+                    }
                     const char *p = lt + 1;
                     if (*p == '+' || *p == '-') p++;
-                    AstTypeRef parsed;
-                    const char *nxt = NULL;
-                    if (generic_sig_parse_type(S, p, NULL, NULL, &parsed, &nxt)) {
-                        elem = parsed;
+                    if (*p == '*') {
+                        elem = ast_ty_object(sema_intern(S, "java/lang/Object"));
+                    } else {
+                        AstTypeRef parsed;
+                        const char *nxt = NULL;
+                        if (generic_sig_parse_type(S, p, &vmap, NULL, &parsed,
+                                                   &nxt)) {
+                            elem = parsed;
+                        }
                     }
                 } else if (arr.cls) {
                     /* 本单元非参数化视图：查看本地类直接实现的 Iterable<T> 实参。 */
@@ -12156,8 +14062,43 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                             break;
                         }
                     }
+                    else if (arr.cls && class_index(S, arr.cls) < 0) {
+                        /* 外部非泛型类（如 MutablePropertySources implements
+                           Iterable<PropertySource<?>>）：沿外部继承图求出 Iterable 的元素实参。 */
+                        ExtTypeMap imap;
+                        memset(&imap, 0, sizeof(imap));
+                        if (ext_generic_decl_map_with_sig(S, arr.cls, arr.sig,
+                                                          "java/lang/Iterable",
+                                                          &imap)) {
+                            ExtTypeMap formals;
+                            memset(&formals, 0, sizeof(formals));
+                            ext_generic_formal_names(S, "java/lang/Iterable",
+                                                     &formals);
+                            for (int fi = 0; fi < imap.count; fi++) {
+                                if (imap.items[fi].resolved != 1) continue;
+                                if (formals.count > 0 &&
+                                    strcmp(formals.items[0].name,
+                                           imap.items[fi].name) != 0)
+                                    continue;
+                                elem = imap.items[fi].type;
+                                break;
+                            }
+                        }
+                    }
                 }
                 if (!ty_assignable(S, s->type, elem)) {
+                    if (getenv("CSGC_DEBUG_NAME"))
+                        fprintf(stderr,
+                                "FE_MISMATCH arr=%s sig=%s var=%s vsig=%s elem=%s esig=%s tp=%s line=%d\n",
+                                arr.cls ? arr.cls : "-",
+                                arr.sig ? arr.sig : "-",
+                                s->type.cls ? s->type.cls : "-",
+                                s->type.sig ? s->type.sig : "-",
+                                elem.cls ? elem.cls : "-",
+                                elem.sig ? elem.sig : "-",
+                                (S->cls && S->cls->type_params)
+                                    ? S->cls->type_params : "-",
+                                s->line);
                     fail_at(S, s->line, s->col,
                             "for-each variable type is not assignable from iterable element type");
                     return -1;
@@ -12230,6 +14171,9 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
         case AST_ST_THROW: {
             AstTypeRef t = type_of(S, s->expr);
             if (S->failed) return -1;
+            if (getenv("CSGC_DEBUG_THROW"))
+                fprintf(stderr, "DEBUG_THROW kind=%d cls=%s sig=%s\n", t.kind,
+                        t.cls ? t.cls : "(null)", t.sig ? t.sig : "(null)");
             if (!is_ref_type(t)) {
                 fail_at(S, s->line, s->col, "throw expression must be a reference type");
                 return -1;
@@ -12249,8 +14193,6 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 return -1;
             }
             if (typecheck_block(S, &s->then_block, 1) != 0) return -1;
-            /* 鑴辩硸涓?try/finally锛氱姝?return/break 绌胯繃锛堜笌 finally 姘镐箙绠€鍖栦竴鑷达級 */
-            if (forbid_ret_break_block(S, &s->then_block) != 0) return -1;
             return 0;
         }
         case AST_ST_TRY: {
@@ -12322,38 +14264,42 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 }
             }
             int trc = typecheck_block(S, &s->try_block, 1);
-            S->try_depth--;
             if (trc != 0) {
+                S->try_depth--;
                 if (has_res) scope_pop(S);
                 return trc;
             }
             if (has_res) scope_pop(S);
-            for (int i = 0; i < s->catch_count; i++) {
+            /* catch 块内的异常由同一 try 语句的 catch 子句处理（JLS 11.2.2），
+               try_ctx 需在检查 catch 块期间保持压栈；finally 块不享受该捕获。 */
+            int crc = 0;
+            for (int i = 0; i < s->catch_count && crc == 0; i++) {
                 AstCatch *c = &s->catches[i];
-                if (validate_catch_types(S, c) != 0) return -1;
+                if (validate_catch_types(S, c) != 0) {
+                    crc = -1;
+                    break;
+                }
                 AstTypeRef ety = catch_common_type(S, c);
                 if (scope_push(S, S->locals.count) != 0) {
                     fail_at(S, c->line, c->col, "out of memory");
-                    return -1;
+                    crc = -1;
+                    break;
                 }
                 if (locals_add(S, c->var_name, ety, c->line, c->col) < 0) {
                     scope_pop(S);
-                    return -1;
+                    crc = -1;
+                    break;
                 }
                 if (typecheck_block(S, &c->body, 0) != 0) {
                     scope_pop(S);
-                    return -1;
+                    crc = -1;
+                    break;
                 }
                 scope_pop(S);
             }
+            S->try_depth--;
+            if (crc != 0) return crc;
             if (s->has_finally && typecheck_block(S, &s->finally_block, 1) != 0) return -1;
-            if (s->has_finally) {
-                if (forbid_ret_break_block(S, &s->try_block) != 0) return -1;
-                for (int i = 0; i < s->catch_count; i++) {
-                    if (forbid_ret_break_block(S, &s->catches[i].body) != 0) return -1;
-                }
-                if (forbid_ret_break_block(S, &s->finally_block) != 0) return -1;
-            }
             return 0;
         }
         case AST_ST_IF: {
@@ -12457,6 +14403,26 @@ static int typecheck_block(Sema *S, AstBlock *b, int push_scope) {
     return S->failed ? -1 : 0;
 }
 
+/* throws 子句可写方法/类的类型变量（如 <X extends Throwable> ... throws X）：
+   按类型变量擦除上界判断是否 Throwable 子类型。 */
+static int throws_type_is_throwable(Sema *S, const AstMethod *m,
+                                   const char *tn) {
+    if (type_is_throwable(S, ast_ty_object(tn))) return 1;
+    SemTypeVar vars[128];
+    int vn = 0;
+    if (m && m->type_params)
+        vn = sema_parse_type_vars(S, m->type_params, vars, 128);
+    if (S->cls && vn < 128)
+        vn += sema_collect_class_vars(S, S->cls, vars + vn, 128 - vn);
+    for (int i = 0; i < vn; i++) {
+        if (strcmp(vars[i].name, tn) == 0 &&
+            vars[i].erasure &&
+            type_is_throwable(S, ast_ty_object(vars[i].erasure)))
+            return 1;
+    }
+    return 0;
+}
+
 static int typecheck_method(Sema *S, AstMethod *m) {
     S->method = m;
     S->loop_depth = 0;
@@ -12467,7 +14433,7 @@ static int typecheck_method(Sema *S, AstMethod *m) {
     for (int i = 0; i < m->throws_count; i++) {
         const char *tn = m->throws_names[i];
         if (!tn) continue;
-        if (!type_is_throwable(S, ast_ty_object(tn))) {
+        if (!throws_type_is_throwable(S, m, tn)) {
             fail_at(S, m->line, m->col, "throws type must be a Throwable subtype");
             return -1;
         }
@@ -12495,6 +14461,13 @@ static int pass_typecheck(Sema *S, AstClass *cl) {
         S->in_instance_field_init = 0;
         if (S->failed) return -1;
         if (!ty_assignable(S, f->type, got)) {
+            if (getenv("CSGC_DEBUG_NAME"))
+                fprintf(stderr,
+                        "DEBUG_FIELD cls=%s field=%s want=%s got=%s kind=%d/%d cls=%s/%s\n",
+                        cl->name ? cl->name : "?", f->name ? f->name : "?",
+                        ty_display(f->type), ty_display(got), f->type.kind,
+                        got.kind, f->type.cls ? f->type.cls : "(null)",
+                        got.cls ? got.cls : "(null)");
             fail_at(S, f->line, f->col, "field initializer type mismatch");
             return -1;
         }
@@ -12629,6 +14602,7 @@ static int stmt_always_returns(const AstStmt *s) {
             return block_always_returns(&s->then_block) &&
                    block_always_returns(&s->else_block);
         case AST_ST_BLOCK:
+        case AST_ST_SYNC:
             return block_always_returns(&s->then_block);
         case AST_ST_WHILE:
             /* 瀛楅潰 true 涓斿惊鐜綋鍐呮病鏈夊彲閫€鍑鸿寰幆鐨?break 鏃朵笉浼氳蛋鍒板潡鏈熬銆?*/
@@ -12766,6 +14740,35 @@ static int sema_parse_type_vars(Sema *S, const char *text, SemTypeVar *out,
         n++;
         p = q;
         if (*p == ',') p++;
+    }
+    return n;
+}
+
+/* 收集类自身及其外层类的类型变量：匿名/局部/成员嵌套类可使用外层类型变量
+   （JLS 6.5.5），与 javac 的擦除和泛型签名保持一致。 */
+static int sema_collect_class_vars(Sema *S, const AstClass *cl,
+                                   SemTypeVar *out, int max) {
+    if (!S || !cl || !out || max <= 0) return 0;
+    int n = sema_parse_type_vars(S, cl->type_params, out, max);
+    const AstClass *enc = cl;
+    for (int depth = 0; depth < 16 && n < max; depth++) {
+        const char *on = enc ? enc->outer_name : NULL;
+        if (!on || !on[0]) break;
+        const AstClass *outer = NULL;
+        if (S->program) {
+            for (int j = 0; j < S->program->class_count; j++) {
+                const AstClass *cand = &S->program->classes[j];
+                if (cand != enc && cand->name &&
+                    strcmp(cand->name, on) == 0) {
+                    outer = cand;
+                    break;
+                }
+            }
+        }
+        if (!outer) break;
+        if (outer->type_params && outer->type_params[0])
+            n += sema_parse_type_vars(S, outer->type_params, out + n, max - n);
+        enc = outer;
     }
     return n;
 }
@@ -14403,17 +16406,17 @@ static int sema_parse_src_arg_types(Sema *S, const char *text,
     return n;
 }
 
-static void sema_setup_bridge_for_owner(Sema *S, AstProgram *program,
-                                        AstClass *cl, const AstClass *owner,
+static void sema_setup_bridge_for_owner(Sema *S, AstClass *cl,
+                                        const AstClass *owner,
                                         const char *owner_args_text) {
     if (!cl || !owner || !owner_args_text || !owner_args_text[0]) return;
     SemTypeVar ivars[64];
-    int in = sema_parse_type_vars(S, owner->type_params, ivars, 64);
+    int in = sema_collect_class_vars(S, owner, ivars, 64);
     if (in <= 0) return;
     AstTypeRef actuals[32];
     memset(actuals, 0, sizeof(actuals));
     SemTypeVar cvars[64];
-    int cn = sema_parse_type_vars(S, cl->type_params, cvars, 64);
+    int cn = sema_collect_class_vars(S, cl, cvars, 64);
     int an = sema_parse_src_arg_types(S, owner_args_text, cvars, cn,
                                       actuals, 32);
     if (an <= 0) return;
@@ -14637,7 +16640,7 @@ static void sema_setup_bridge_external(Sema *S, AstClass *cl,
         return;
     }
     SemTypeVar cvars[64];
-    int cn = sema_parse_type_vars(S, cl->type_params, cvars, 64);
+    int cn = sema_collect_class_vars(S, cl, cvars, 64);
     AstTypeRef actuals[32];
     memset(actuals, 0, sizeof(actuals));
     int an = sema_parse_src_arg_types(S, owner_args_text, cvars, cn,
@@ -14864,8 +16867,7 @@ static void setup_bridge_methods(Sema *S, AstProgram *program) {
             if (!cl->iface_args || !cl->iface_args[k]) continue;
             const AstClass *ifc = sema_program_class(program, cl->ifaces[k]);
             if (ifc)
-                sema_setup_bridge_for_owner(S, program, cl, ifc,
-                                            cl->iface_args[k]);
+                sema_setup_bridge_for_owner(S, cl, ifc, cl->iface_args[k]);
             else if (cl->ifaces[k])
                 sema_setup_bridge_external(S, cl, cl->ifaces[k],
                                            cl->iface_args[k]);
@@ -14873,8 +16875,7 @@ static void setup_bridge_methods(Sema *S, AstProgram *program) {
         if (cl->super_args && cl->super_args[0]) {
             const AstClass *sup = sema_program_class(program, cl->super_name);
             if (sup)
-                sema_setup_bridge_for_owner(S, program, cl, sup,
-                                            cl->super_args);
+                sema_setup_bridge_for_owner(S, cl, sup, cl->super_args);
             else if (cl->super_name)
                 sema_setup_bridge_external(S, cl, cl->super_name,
                                            cl->super_args);
@@ -14883,11 +16884,11 @@ static void setup_bridge_methods(Sema *S, AstProgram *program) {
 }
 
 static void normalize_decl_generics(Sema *S, AstProgram *program) {
-    SemTypeVar cvars[64];
+    SemTypeVar cvars[128];
     SemTypeVar mvars[128];
     for (int ci = 0; ci < program->class_count; ci++) {
         AstClass *cl = &program->classes[ci];
-        int cn = sema_parse_type_vars(S, cl->type_params, cvars, 64);
+        int cn = sema_collect_class_vars(S, cl, cvars, 128);
         for (int i = 0; i < cl->field_count; i++)
             norm_ast_type(S, &cl->fields[i].type, cvars, cn);
         for (int i = 0; i < cl->record_param_count; i++)
