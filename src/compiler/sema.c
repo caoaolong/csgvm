@@ -5389,6 +5389,136 @@ static void ext_generic_apply_method(Sema *S, const ExternalMethodHit *hit,
                                 args, argc, m, NULL);
 }
 
+static AstTypeRef type_of_expected(Sema *S, AstExpr *e, AstTypeRef expected);
+
+/* P2.4 target typing: 判断调用返回签名是否只依赖“可由目标类型推断”的方法类型变量。
+   保守边界：只要某个返回类型变量同时出现在形参签名中，就仍由实参推断，不在返回/赋值
+   上下文做整体覆盖；空参工厂方法（Collections.emptyList、Optional.empty 等）是主路径。 */
+static int sig_range_has_var(const char *start, const char *end,
+                            const char *name) {
+    if (!start || !end || end < start || !name || !*name) return 0;
+    size_t n = strlen(name);
+    for (const char *p = start; p + n + 2 <= end; p++) {
+        if (p[0] == 'T' && strncmp(p + 1, name, n) == 0 && p[n + 1] == ';')
+            return 1;
+    }
+    return 0;
+}
+
+static int call_return_target_poly(Sema *S, const AstExpr *e) {
+    if (!S || !e || e->kind != AST_EX_CALL) return 0;
+    const char *name = e->u.call.name;
+    const char *desc = e->u.call.desc;
+    const char *owner = e->u.call.decl_owner ? e->u.call.decl_owner
+                                            : e->u.call.owner;
+    if (!name || !desc) return 0;
+    if (!owner && S->cls) owner = S->cls->name;
+    if (!owner) return 0;
+
+    const char *msig = NULL;
+    char *local_sig = NULL;
+    ClassFile cf;
+    uint8_t *bytes = NULL;
+    int external = 0;
+
+    int ci = class_index(S, owner);
+    if (ci >= 0) {
+        AstClass *cl = (AstClass *)S->classes[ci].decl;
+        for (int i = 0; i < cl->method_count; i++) {
+            AstMethod *m = &cl->methods[i];
+            if (!m->generic_sig || strcmp(m->name, name) != 0) continue;
+            char *md = build_ast_descriptor(S, m);
+            int same = md && strcmp(md, desc) == 0;
+            free(md);
+            if (same) {
+                local_sig = dup_text(m->generic_sig);
+                msig = local_sig;
+                break;
+            }
+        }
+    } else if (ext_read_class(S, owner, &cf, &bytes) == 0) {
+        external = 1;
+        const MethodInfo *mi = cf_find_method(&cf, name, desc);
+        if (mi && mi->signature_index)
+            msig = cf_utf8(&cf, mi->signature_index);
+    }
+
+    int result = 0;
+    if (msig && *msig == '<') {
+        ExtTypeMap formals;
+        memset(&formals, 0, sizeof(formals));
+        generic_sig_collect_formals(msig, &formals);
+        const char *p = generic_sig_skip_formals(msig);
+        if (formals.count > 0 && *p == '(') {
+            const char *params_start = p + 1;
+            p++;
+            while (*p && *p != ')') p = generic_sig_skip_type(p);
+            if (*p == ')') {
+                const char *params_end = p;
+                const char *ret_start = p + 1;
+                const char *ret_end = generic_sig_skip_type(ret_start);
+                int return_dep = 0;
+                int arg_bound_dep = 0;
+                for (int i = 0; i < formals.count; i++) {
+                    const char *vn = formals.items[i].name;
+                    if (sig_range_has_var(ret_start, ret_end, vn)) {
+                        return_dep = 1;
+                        if (sig_range_has_var(params_start, params_end, vn))
+                            arg_bound_dep = 1;
+                    }
+                }
+                /* 1=仅返回侧依赖，可安全按目标类型推断/插 checkcast；
+                   2=返回变量也出现在形参中；同擦除集合工厂链允许未检查目标细化。 */
+                if (return_dep) result = arg_bound_dep ? 2 : 1;
+            }
+        }
+    }
+
+    free(local_sig);
+    if (external) {
+        cf_free(&cf);
+        free(bytes);
+    }
+    return result;
+}
+
+/* 在 return / 局部变量声明 / 赋值上下文里，为无实参约束的泛型工厂调用补目标类型。
+   泛型擦除相同（List<T> -> List<Origin>）只细化语义类型；返回类型变量擦除为 Object
+   等不同原始类型时补 checkcast，保证字节码通过 JVM 校验。 */
+static AstTypeRef type_of_target_call(Sema *S, AstExpr **ep,
+                                      AstTypeRef want) {
+    AstTypeRef got = type_of_expected(S, *ep, want);
+    if (!ep || !*ep || S->failed || want.kind != AST_TY_OBJECT ||
+        !want.cls || got.kind != AST_TY_OBJECT || !got.cls)
+        return got;
+    if (ty_assignable(S, want, got)) return got;
+
+    AstExpr *e = *ep;
+
+    AstTypeRef raw_want = ast_ty_object(want.cls);
+    AstTypeRef raw_got = ast_ty_object(got.cls);
+    int same_raw = !strcmp(got.cls, want.cls);
+    int up_assignable = ty_assignable(S, raw_want, raw_got);
+    int down_castable = ty_assignable(S, raw_got, raw_want);
+    int poly_kind = (e->kind == AST_EX_CALL)
+                        ? call_return_target_poly(S, e)
+                        : 0;
+    int target_poly = poly_kind == 1 ||
+                      (same_raw && poly_kind == 2);
+    int diamond_ctor = (e->kind == AST_EX_NEW_OBJECT &&
+                        e->u.new_object.arg_count == 0);
+    if (!same_raw && !up_assignable && !down_castable) return got;
+
+    if (!target_poly && !diamond_ctor) return got;
+
+    if (!same_raw && !up_assignable && down_castable) {
+        if (synthesize_reference_cast(S, ep, want) != 0) return got;
+    } else {
+        e->ty = want;
+    }
+    return want;
+}
+
 /* P2.4：本单元泛型类/泛型方法的调用点替换。
    用 Receiver 的 Signature 映射类类型变量，用实参类型推断方法自身类型变量，
    只改临时 AstMethod（用于参数检查与表达式类型），擦除描述符仍取原声明。 */
@@ -10137,7 +10267,8 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 AstTypeRef other = (l.kind == AST_TY_STRING) ? r : l;
                 if (other.kind != AST_TY_STRING &&
                     numeric_category(other) < 0 &&
-                    other.kind != AST_TY_BOOL) {
+                    other.kind != AST_TY_BOOL &&
+                    !is_ref_type(other)) {
                     fail_at(S, e->line, e->col,
                             "string concatenation requires a numeric, boolean, or String operand");
                     return ast_ty_builtin(AST_TY_VOID);
@@ -11308,7 +11439,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 }
                 return 0;
             }
-            AstTypeRef got = type_of_expected(S, s->expr, want);
+            AstTypeRef got = type_of_target_call(S, &s->expr, want);
             if (S->failed) return -1;
             if (want.kind == AST_TY_VOID) {
                 fail_at(S, s->line, s->col, "void method cannot return a value");
@@ -11334,7 +11465,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             type_of(S, s->expr);
             return S->failed ? -1 : 0;
         case AST_ST_DECL: {
-            AstTypeRef got = type_of_expected(S, s->expr, s->type);
+            AstTypeRef got = type_of_target_call(S, &s->expr, s->type);
             if (S->failed) return -1;
             if (s->type.kind == AST_TY_VOID) {
                 fail_at(S, s->line, s->col, "variable type cannot be void");
@@ -11411,7 +11542,7 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
                 if (check_final_field_write(S, s->line, s->col, &fr) != 0) return -1;
                 s->type = fr.field->type;
             }
-            AstTypeRef got = type_of_expected(S, s->expr, s->type);
+            AstTypeRef got = type_of_target_call(S, &s->expr, s->type);
             if (S->failed) return -1;
             if (!ty_assignable(S, s->type, got)) {
                 fail_at(S, s->line, s->col, "assignment type mismatch");

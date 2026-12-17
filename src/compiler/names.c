@@ -571,6 +571,10 @@ static void walk_expr(Names *n, AstExpr *e) {
             walk_expr(n, e->u.at.array);
             walk_expr(n, e->u.at.index);
             break;
+        case AST_EX_ARRAY_INIT:
+            for (int i = 0; i < e->u.array_init.count; i++)
+                walk_expr(n, e->u.array_init.items[i]);
+            break;
         case AST_EX_INSTANCEOF:
         case AST_EX_CAST:
             walk_expr(n, e->u.typeop.operand);
