@@ -280,6 +280,40 @@ static int frame_equal(const Frame *a, const Frame *b) {
     return 1;
 }
 
+/* 入口帧（pc 0 的隐式/显式帧）对回边的要求是「可赋值」而非相等：
+   循环体内新赋值的局部槽在入口帧里是 TOP，入口帧作为目标不变，
+   与 javac 一样在 offset_delta=0 写入口帧即可。 */
+static int vt_assignable_to(SmtCp *cp, VType src, VType dst) {
+    if (dst.tag == VT_TOP) return 1;
+    if (vt_equal(src, dst)) return 1;
+    if (dst.tag == VT_OBJECT) {
+        if (src.tag == VT_NULL) return 1;
+        if (src.tag != VT_OBJECT) return 0;
+        const char *sn = object_class_name(cp, src);
+        const char *dn = object_class_name(cp, dst);
+        if (!sn || !dn) return 0;
+        if (strcmp(sn, dn) == 0) return 1;
+        char common[512];
+        if (cp->common_reference &&
+            cp->common_reference(cp, sn, dn, common, sizeof(common)) == 0 &&
+            common[0] && strcmp(common, dn) == 0)
+            return 1;
+        return 0;
+    }
+    return 0;
+}
+
+static int frame_assignable_to(SmtCp *cp, const Frame *src, const Frame *dst) {
+    if (src->sp != dst->sp || src->max_locals != dst->max_locals) return 0;
+    for (int i = 0; i < dst->max_locals; i++) {
+        if (!vt_assignable_to(cp, src->locals[i], dst->locals[i])) return 0;
+    }
+    for (int i = 0; i < dst->sp; i++) {
+        if (!vt_assignable_to(cp, src->stack[i], dst->stack[i])) return 0;
+    }
+    return 1;
+}
+
 static int frame_merge(SmtCp *cp, Frame *dst, const Frame *src) {
     if (dst->sp != src->sp || dst->max_locals != src->max_locals) return -1;
     int changed = 0;
@@ -1344,7 +1378,9 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             }
             {
                 size_t n = strlen(elem);
-                char *an = malloc(n + 3);
+                /* 非数组元素要写 '[' 'L' elem ';' '\0'：需要 n + 4 字节，
+                   之前 n + 3 会越界写空字节破坏堆（cygwin 下后续 malloc abort）。 */
+                char *an = malloc(n + 4);
                 if (!an) return -1;
                 an[0] = '[';
                 if (elem[0] == '[') {
@@ -1458,7 +1494,7 @@ static int process_block(SmtCp *cp, const uint8_t *code, uint32_t code_len,
     while (pc < code_len) {
         if (is_target[pc] && pc != start_pc) {
             if (pc == 0) {
-                if (!frame_equal(entry_frame, &fr)) {
+                if (!frame_assignable_to(cp, &fr, entry_frame)) {
                     fprintf(stderr, "csgc: stack map conflict at pc 0\n");
                     return -1;
                 }
@@ -1485,7 +1521,7 @@ static int process_block(SmtCp *cp, const uint8_t *code, uint32_t code_len,
         for (int bi = 0; bi < br_n; bi++) {
             uint32_t br_to = br_list[bi];
             if (br_to == 0) {
-                if (!frame_equal(entry_frame, &fr)) {
+                if (!frame_assignable_to(cp, &fr, entry_frame)) {
                     fprintf(stderr, "csgc: stack map conflict branching to pc 0\n");
                     return -1;
                 }

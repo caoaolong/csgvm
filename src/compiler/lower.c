@@ -1985,8 +1985,10 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             }
             int slot = locals_add_cls(L, s->name, type, cls, s->line, s->col);
             if (slot < 0) return -1;
-            IrExpr *e = lower_expr(L, s->expr);
-            if (!e) return -1;
+            /* 无初始化式的局部声明（如 `MessageDigest digest;`）不产生值，
+               只占槽位；后续赋值由 ST_ASSIGN 生成。 */
+            IrExpr *e = s->expr ? lower_expr(L, s->expr) : NULL;
+            if (s->expr && !e) return -1;
             out->kind = ST_DECL;
             out->slot = slot;
             out->type = type;

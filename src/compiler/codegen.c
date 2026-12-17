@@ -1757,6 +1757,37 @@ static const char *concat_arg_desc(IrType t) {
         case TY_BOOL: return "Z";
         case TY_CHAR: return "C";
         case TY_STRING: return "Ljava/lang/String;";
+        /* 泛型擦除/引用类型操作数按 Object 参与拼接：StringConcatFactory 的
+           Object 参数等价于运行时 String.valueOf（数组也按引用传，toString 语义一致）。 */
+        case TY_OBJECT:
+        case TY_STRING_ARRAY:
+        case TY_INT_ARRAY:
+        case TY_BYTE_ARRAY:
+        case TY_CHAR_ARRAY:
+        case TY_SHORT_ARRAY:
+        case TY_LONG_ARRAY:
+        case TY_FLOAT_ARRAY:
+        case TY_DOUBLE_ARRAY:
+        case TY_REF_ARRAY:
+        case TY_INT_ARRAY2:
+        case TY_BYTE_ARRAY2:
+        case TY_CHAR_ARRAY2:
+        case TY_SHORT_ARRAY2:
+        case TY_STRING_ARRAY2:
+        case TY_LONG_ARRAY2:
+        case TY_FLOAT_ARRAY2:
+        case TY_DOUBLE_ARRAY2:
+        case TY_REF_ARRAY2:
+        case TY_INT_ARRAY3:
+        case TY_BYTE_ARRAY3:
+        case TY_CHAR_ARRAY3:
+        case TY_SHORT_ARRAY3:
+        case TY_STRING_ARRAY3:
+        case TY_LONG_ARRAY3:
+        case TY_FLOAT_ARRAY3:
+        case TY_DOUBLE_ARRAY3:
+        case TY_REF_ARRAY3:
+            return "Ljava/lang/Object;";
         default: return NULL;
     }
 }
@@ -2520,6 +2551,7 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
         case ST_DECL:
         case ST_ASSIGN: {
             /* 赋值类型已由 sema 核定 */
+            if (s->kind == ST_DECL && !s->expr) break;
             if (s->kind == ST_ASSIGN && s->compound_type != TY_VOID) {
                 emit_load(code, s->slot, s->type);
                 emit_numeric_conversion(code, s->type, s->compound_type);

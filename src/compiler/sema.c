@@ -2317,6 +2317,153 @@ static int is_deferred_cond_arg(const AstExpr *e) {
     return e && e->kind == AST_EX_COND && e->ty.kind == AST_TY_VOID;
 }
 
+/* ---------- P2 边界：重载候选里未定目标类型的 lambda/方法引用 ----------
+   选择重载时，poly 实参（lambda/方法引用，ty 尚为 VOID）不能对任意形参都算适用：
+   javac 要求形参类型是函数式接口，且 lambda 形参数与 SAM 形参数一致。
+   这里只做「能否成为候选」的快速判定，真正的目标绑定/错误诊断仍在选定方法后的
+   check_args_against 里完成。读不到外部类时保持宽松（-2）。 */
+static int sam_collect(Sema *S, int ci, const AstMethod **out, int *count,
+                       int cap, int depth);
+
+static int sam_desc_is_object_sig(const char *n, const char *d) {
+    if (!n || !d) return 0;
+    if (!strcmp(n, "toString") && !strcmp(d, "()Ljava/lang/String;")) return 1;
+    if (!strcmp(n, "hashCode") && !strcmp(d, "()I")) return 1;
+    if (!strcmp(n, "equals") && !strcmp(d, "(Ljava/lang/Object;)Z")) return 1;
+    return 0;
+}
+
+static int sam_desc_arity(const char *d) {
+    if (!d || d[0] != '(') return 0;
+    int n = 0;
+    const char *p = d + 1;
+    while (*p && *p != ')') {
+        while (*p == '[') p++;
+        if (*p == 'L') {
+            while (*p && *p != ';') p++;
+            if (*p == ';') p++;
+        } else if (*p) {
+            p++;
+        }
+        n++;
+    }
+    return n;
+}
+
+typedef struct {
+    char name[64];
+    char desc[192];
+} SamShape;
+
+static void ext_sam_shape_walk(const Sema *S, const char *cls, SamShape *out,
+                               int *count, int max, int depth) {
+    if (!cls || !cls[0] || depth > 16) return;
+    uint8_t *data = NULL;
+    size_t len = 0;
+    if (cp_read_class(S->classpath, cls, &data, &len) != 0) return;
+    ClassFile cf;
+    memset(&cf, 0, sizeof(cf));
+    int rc = cf_read(data, len, &cf);
+    free(data);
+    if (rc != 0) return;
+    for (uint16_t i = 0; i < cf.methods_count; i++) {
+        const MethodInfo *mi = &cf.methods[i];
+        if (!(mi->access_flags & ACC_ABSTRACT)) continue;
+        if (mi->access_flags & ACC_STATIC) continue;
+        const char *mn = cf_utf8(&cf, mi->name_index);
+        const char *md = cf_utf8(&cf, mi->desc_index);
+        if (!mn || !md || sam_desc_is_object_sig(mn, md)) continue;
+        int dup = 0;
+        for (int k = 0; k < *count; k++) {
+            if (!strcmp(out[k].name, mn) && !strcmp(out[k].desc, md)) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup && *count < max) {
+            snprintf(out[*count].name, sizeof(out[*count].name), "%s", mn);
+            snprintf(out[*count].desc, sizeof(out[*count].desc), "%s", md);
+            (*count)++;
+        }
+    }
+    char sup[256];
+    sup[0] = 0;
+    if (cf.super_class && cf.super_class < cf.cp_count) {
+        const char *sn = cf_utf8(&cf, cf.cp[cf.super_class].u.class_ref.name_index);
+        if (sn) snprintf(sup, sizeof(sup), "%s", sn);
+    }
+    int ic = cf.interfaces_count;
+    char (*inames)[256] = NULL;
+    if (ic > 0) {
+        inames = calloc((size_t)ic, sizeof(*inames));
+        if (inames) {
+            for (int k = 0; k < ic; k++) {
+                const char *in = NULL;
+                uint16_t idx = cf.interfaces[k];
+                if (idx && idx < cf.cp_count && cf.cp[idx].tag == 7)
+                    in = cf_utf8(&cf, cf.cp[idx].u.class_ref.name_index);
+                if (in) snprintf(inames[k], sizeof(inames[k]), "%s", in);
+                else inames[k][0] = 0;
+            }
+        } else {
+            ic = 0;
+        }
+    }
+    cf_free(&cf);
+    if (sup[0] && strcmp(sup, cls) != 0)
+        ext_sam_shape_walk(S, sup, out, count, max, depth + 1);
+    for (int k = 0; k < ic; k++) {
+        if (inames[k][0] && strcmp(inames[k], cls) != 0)
+            ext_sam_shape_walk(S, inames[k], out, count, max, depth + 1);
+    }
+    free(inames);
+}
+
+/* 返回 SAM 形参数（>=0）；-1=确定不是函数式接口；-2=无法判定（读不到类）。 */
+static int poly_target_sam_arity(const Sema *S, const char *cls) {
+    if (!cls || !cls[0]) return -1;
+    int ci = class_index(S, cls);
+    if (ci >= 0) {
+        if (!class_is_interface(S, ci)) return -1;
+        const AstMethod *sams[4];
+        int n = 0;
+        if (sam_collect((Sema *)S, ci, sams, &n, 4, 0) != 0) return -2;
+        if (n != 1) return -1;
+        return sams[0]->param_count;
+    }
+    uint8_t *data = NULL;
+    size_t len = 0;
+    if (cp_read_class(S->classpath, cls, &data, &len) != 0) return -2;
+    ClassFile cf;
+    memset(&cf, 0, sizeof(cf));
+    int rc = cf_read(data, len, &cf);
+    free(data);
+    if (rc != 0) return -2;
+    int is_iface = (cf.access_flags & ACC_INTERFACE) ? 1 : 0;
+    cf_free(&cf);
+    if (!is_iface) return -1;
+    SamShape sigs[8];
+    int n = 0;
+    ext_sam_shape_walk(S, cls, sigs, &n, 8, 0);
+    if (n != 1) return -1;
+    return sam_desc_arity(sigs[0].desc);
+}
+
+/* 未定目标的 lambda/方法引用作为重载候选实参：形参须为函数式接口，
+   lambda 形参数还要与 SAM 一致（诊断由选定后的目标绑定负责）。 */
+static int poly_lookup_compatible(const Sema *S, AstTypeRef dst,
+                                  const AstExpr *arg) {
+    if (!is_poly_expr(arg) || arg->ty.kind != AST_TY_VOID) return 1;
+    if (dst.kind != AST_TY_OBJECT || !dst.cls) return 0;
+    int arity = poly_target_sam_arity(S, dst.cls);
+    if (arity == -2) return 1;
+    if (arity < 0) return 0;
+    if (arg->kind == AST_EX_LAMBDA && arg->u.lambda.param_count != arity)
+        return 0;
+    return 1;
+}
+
+
 static int cond_branches_applicable(const Sema *S, AstTypeRef dst,
                                     const AstExpr *e);
 
@@ -2348,7 +2495,10 @@ static int params_applicable(const Sema *S, const AstMethod *m, AstExpr **args,
         if (!args[i]) return 0;
         /* 灏氭湭纭畾鐩爣绫诲瀷鐨?lambda / 鏂规硶寮曠敤锛氬厛鎸夈€屽彲閫傜敤銆嶅鐞嗭紝
            閫夊畾鏂规硶鍚庣敱 check_args_against 鐢ㄥ舰鍙傜被鍨嬭ˉ鍏?*/
-        if (is_poly_expr(args[i]) && args[i]->ty.kind == AST_TY_VOID) continue;
+        if (is_poly_expr(args[i]) && args[i]->ty.kind == AST_TY_VOID) {
+            if (!poly_lookup_compatible(S, m->params[i].type, args[i])) return 0;
+            continue;
+        }
         if (is_deferred_cond_arg(args[i])) {
             if (!cond_branches_applicable(S, m->params[i].type, args[i])) return 0;
             continue;
@@ -2366,7 +2516,10 @@ static int params_applicable_varargs_pack(const Sema *S, const AstMethod *m,
     if (argc < fixed) return 0;
     for (int i = 0; i < fixed; i++) {
         if (!args[i]) return 0;
-        if (is_poly_expr(args[i]) && args[i]->ty.kind == AST_TY_VOID) continue;
+        if (is_poly_expr(args[i]) && args[i]->ty.kind == AST_TY_VOID) {
+            if (!poly_lookup_compatible(S, m->params[i].type, args[i])) return 0;
+            continue;
+        }
         if (is_deferred_cond_arg(args[i])) {
             if (!cond_branches_applicable(S, m->params[i].type, args[i])) return 0;
             continue;
@@ -2382,7 +2535,10 @@ static int params_applicable_varargs_pack(const Sema *S, const AstMethod *m,
     if (elem.kind == AST_TY_VOID) return 0;
     for (int i = fixed; i < argc; i++) {
         if (!args[i]) return 0;
-        if (is_poly_expr(args[i]) && args[i]->ty.kind == AST_TY_VOID) continue;
+        if (is_poly_expr(args[i]) && args[i]->ty.kind == AST_TY_VOID) {
+            if (!poly_lookup_compatible(S, elem, args[i])) return 0;
+            continue;
+        }
         if (is_deferred_cond_arg(args[i])) {
             if (!cond_branches_applicable(S, elem, args[i])) return 0;
             continue;
@@ -5485,9 +5641,10 @@ static int call_return_target_poly(Sema *S, const AstExpr *e) {
 /* 在 return / 局部变量声明 / 赋值上下文里，为无实参约束的泛型工厂调用补目标类型。
    泛型擦除相同（List<T> -> List<Origin>）只细化语义类型；返回类型变量擦除为 Object
    等不同原始类型时补 checkcast，保证字节码通过 JVM 校验。 */
-static AstTypeRef type_of_target_call(Sema *S, AstExpr **ep,
-                                      AstTypeRef want) {
-    AstTypeRef got = type_of_expected(S, *ep, want);
+/* 目标类型细化核心：需要目标类型的调用工厂 / 钻石构造器在拿到目标类型后，
+   擦除相同则只细化语义类型；原始类型不同但可向下转型则补 checkcast。 */
+static AstTypeRef refine_target_type(Sema *S, AstExpr **ep, AstTypeRef got,
+                                     AstTypeRef want) {
     if (!ep || !*ep || S->failed || want.kind != AST_TY_OBJECT ||
         !want.cls || got.kind != AST_TY_OBJECT || !got.cls)
         return got;
@@ -5506,7 +5663,8 @@ static AstTypeRef type_of_target_call(Sema *S, AstExpr **ep,
     int target_poly = poly_kind == 1 ||
                       (same_raw && poly_kind == 2);
     int diamond_ctor = (e->kind == AST_EX_NEW_OBJECT &&
-                        e->u.new_object.arg_count == 0);
+                        e->u.new_object.type_args &&
+                        e->u.new_object.type_args[0] == '\0');
     if (!same_raw && !up_assignable && !down_castable) return got;
 
     if (!target_poly && !diamond_ctor) return got;
@@ -5517,6 +5675,50 @@ static AstTypeRef type_of_target_call(Sema *S, AstExpr **ep,
         e->ty = want;
     }
     return want;
+}
+
+static AstTypeRef type_of_target_call(Sema *S, AstExpr **ep,
+                                      AstTypeRef want) {
+    AstTypeRef got = type_of_expected(S, *ep, want);
+    return refine_target_type(S, ep, got, want);
+}
+
+/* 调用实参位置的目标类型传播：实参已经按无限定上下文求过类型，但泛型工厂调用
+   （Collections.emptyList()）与钻石构造器（new ArrayList<>()）的最终类型由
+   形参决定。这里用选定方法的形参类型再做一次语义类型细化。 */
+static int retarget_call_args(Sema *S, AstExpr **args, int arg_count,
+                              const AstMethod *callee) {
+    if (!callee || (callee->param_count < 1 && arg_count > 0)) return 0;
+    int va = callee->is_varargs && callee->param_count >= 1;
+    int fixed = va ? callee->param_count - 1 : callee->param_count;
+    AstTypeRef va_elem = va ? ast_ty_element(callee->params[fixed].type)
+                            : ast_ty_builtin(AST_TY_VOID);
+    for (int i = 0; i < arg_count; i++) {
+        AstExpr *a = args[i];
+        if (!a || is_poly_expr(a) || is_deferred_cond_arg(a)) continue;
+        int targetable = 0;
+        if (a->kind == AST_EX_CALL && call_return_target_poly(S, a) != 0)
+            targetable = 1;
+        else if (a->kind == AST_EX_NEW_OBJECT && a->u.new_object.type_args &&
+                 a->u.new_object.type_args[0] == '\0')
+            targetable = 1;
+        if (!targetable) continue;
+        AstTypeRef want;
+        if (i < fixed) {
+            want = callee->params[i].type;
+        } else if (va) {
+            if (i == fixed && arg_count == callee->param_count)
+                want = callee->params[fixed].type; /* 数组整体传入 */
+            else
+                want = va_elem;
+        } else {
+            continue;
+        }
+        if (want.kind == AST_TY_VOID) continue;
+        refine_target_type(S, &args[i], args[i]->ty, want);
+        if (S->failed) return -1;
+    }
+    return 0;
 }
 
 /* P2.4：本单元泛型类/泛型方法的调用点替换。
@@ -8153,6 +8355,7 @@ static int forbid_ret_break_block(Sema *S, const AstBlock *b);
 
 static int check_args_against(Sema *S, AstExpr **args, int arg_count,
                               const AstMethod *callee, int line, int col) {
+    if (retarget_call_args(S, args, arg_count, callee) != 0) return -1;
     /* 澶氭€佸疄鍙傦紙lambda / 鏂规硶寮曠敤锛夋鏃舵墠鎷垮埌鐩爣绫诲瀷 */
     if (callee && callee->param_count == arg_count) {
         for (int i = 0; i < arg_count; i++) {
@@ -11465,22 +11668,25 @@ static int typecheck_stmt(Sema *S, AstStmt *s) {
             type_of(S, s->expr);
             return S->failed ? -1 : 0;
         case AST_ST_DECL: {
-            AstTypeRef got = type_of_target_call(S, &s->expr, s->type);
-            if (S->failed) return -1;
             if (s->type.kind == AST_TY_VOID) {
                 fail_at(S, s->line, s->col, "variable type cannot be void");
                 return -1;
             }
-            if (!ty_assignable(S, s->type, got)) {
-                fail_at(S, s->line, s->col, "assignment type mismatch");
-                return -1;
-            }
-            if (s->is_compound) {
-                if (prepare_compound_rhs(S, s->type, &s->expr,
-                                         s->compound_op, s->line, s->col,
-                                         &s->compound_type) != 0) return -1;
-            } else if (adapt_assignment_expr(S, &s->expr, s->type, 0) != 0) {
-                return -1;
+            /* 只声明未初始化（后续再赋值）：没有待检查的初始化表达式。 */
+            if (s->expr) {
+                AstTypeRef got = type_of_target_call(S, &s->expr, s->type);
+                if (S->failed) return -1;
+                if (!ty_assignable(S, s->type, got)) {
+                    fail_at(S, s->line, s->col, "assignment type mismatch");
+                    return -1;
+                }
+                if (s->is_compound) {
+                    if (prepare_compound_rhs(S, s->type, &s->expr,
+                                             s->compound_op, s->line, s->col,
+                                             &s->compound_type) != 0) return -1;
+                } else if (adapt_assignment_expr(S, &s->expr, s->type, 0) != 0) {
+                    return -1;
+                }
             }
             if (locals_add(S, s->name, s->type, s->line, s->col) < 0) return -1;
             {
@@ -12277,7 +12483,7 @@ static int pass_typecheck(Sema *S, AstClass *cl) {
         AstField *f = &cl->fields[i];
         if (!f->init) continue;
         S->in_instance_field_init = !f->is_static;
-        AstTypeRef got = type_of_expected(S, f->init, f->type);
+        AstTypeRef got = type_of_target_call(S, &f->init, f->type);
         S->in_instance_field_init = 0;
         if (S->failed) return -1;
         if (!ty_assignable(S, f->type, got)) {
