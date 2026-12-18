@@ -687,6 +687,28 @@ static void walk_args(Names *n, AstExpr **args, int count) {
     for (int i = 0; i < count; i++) walk_expr(n, args[i]);
 }
 
+/* 把纯名字/字段访问链拼回点分文本（java.util.Locale / Outer.Inner.FIELD）。
+   仅用于探测类型限定名，不做语义判断。 */
+static char *expr_dotted_text(const AstExpr *e) {
+    if (!e) return NULL;
+    if (e->kind == AST_EX_NAME && e->u.name.name)
+        return dup_text(e->u.name.name);
+    if (e->kind == AST_EX_FIELD && e->u.field.name) {
+        char *base = expr_dotted_text(e->u.field.object);
+        if (!base) return NULL;
+        size_t need = strlen(base) + strlen(e->u.field.name) + 2;
+        char *buf = malloc(need);
+        if (!buf) {
+            free(base);
+            return NULL;
+        }
+        snprintf(buf, need, "%s.%s", base, e->u.field.name);
+        free(base);
+        return buf;
+    }
+    return NULL;
+}
+
 static void walk_expr(Names *n, AstExpr *e) {
     if (!e) return;
     switch (e->kind) {
@@ -724,6 +746,24 @@ static void walk_expr(Names *n, AstExpr *e) {
             walk_type(n, &e->u.call.varargs_elem);
             break;
         case AST_EX_FIELD:
+            /* 点分限定类型名（java.util.Locale / java.lang.System / Outer.Inner）：
+               整条名字链若命中 classpath 上的类，收缩成二进制类型名节点，
+               后续 sema 按 Type.FIELD 处理。FIELD 本身（例如 Locale.ENGLISH）
+               不会命中类探测，会继续向下遍历对象。 */
+            if (e->u.field.name) {
+                char *dotted = expr_dotted_text(e);
+                if (dotted) {
+                    char *bin = resolve_any(n, dotted);
+                    free(dotted);
+                    if (bin) {
+                        e->kind = AST_EX_NAME;
+                        e->u.name.name = bin;
+                        e->u.name.is_field = 0;
+                        e->u.name.owner = NULL;
+                        break;
+                    }
+                }
+            }
             /* Type.FIELD：静态字段访问时 object 其实是个类型名 */
             if (e->u.field.object && e->u.field.object->kind == AST_EX_NAME &&
                 e->u.field.object->u.name.name) {
