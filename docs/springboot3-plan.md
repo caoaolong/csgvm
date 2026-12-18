@@ -182,6 +182,7 @@ ApplicationPid.java:38:65: error: expected expression
 - 依赖顺序：`spring-boot`（702）→ `spring-boot-autoconfigure`（691）/ `spring-boot-actuator`（378）→ `spring-boot-actuator-autoconfigure`（400）。
 - 每个模块：编译 → 拷贝 `src/main/resources`（83 文件，含 61 个 `META-INF/`）→ 可选打 jar。
 - 循环：全量扫描 → 修剩余错误 → 再扫，直到核心 4 模块 **2171/2171** 编译成功且全部加载校验通过。
+- 复现与度量脚本：`scripts/p4-springboot.ps1`（`make springboot`）；支持 `-Module <name>` 单模块复现，输出 `build/springboot/classes`、每模块 jar、`build/reports/sb-p4.md`、`build/reports/sb-p4-failures.txt` 与 `p4-<module>.log`。
 - **出口**：`make springboot`（或脚本）一条命令产出 `build/springboot/classes` + 模块 jar；校验矩阵全绿。
 
 ### P5 Java 17 运行验收（真正的终点）
