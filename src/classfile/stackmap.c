@@ -1316,13 +1316,29 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (!desc || !method_name) return -1;
             VType args[32], ret, recv;
             int argc = 0;
-            if (parse_method_desc(cp, desc, args, &argc, &ret) != 0) return -1;
+            if (parse_method_desc(cp, desc, args, &argc, &ret) != 0) {
+                if (getenv("CSGC_DEBUG_SMT"))
+                    fprintf(stderr, "[SMT-INV] parse fail op=%02x name=%s desc=%s sp=%d\n",
+                            op, method_name, desc, fr->sp);
+                return -1;
+            }
             for (int i = argc - 1; i >= 0; i--) {
-                if (pop_cat(fr, args[i]) != 0) return -1;
+                if (pop_cat(fr, args[i]) != 0) {
+                    if (getenv("CSGC_DEBUG_SMT"))
+                        fprintf(stderr, "[SMT-INV] arg pop fail op=%02x name=%s desc=%s i=%d sp=%d top=%d\n",
+                                op, method_name, desc, i, fr->sp,
+                                fr->sp > 0 ? fr->stack[fr->sp - 1].tag : -1);
+                    return -1;
+                }
             }
             recv = vt_top();
             if (op != 0xb8) {
-                if (pop(fr, &recv) != 0) return -1;
+                if (pop(fr, &recv) != 0) {
+                    if (getenv("CSGC_DEBUG_SMT"))
+                        fprintf(stderr, "[SMT-INV] recv pop fail op=%02x name=%s desc=%s sp=%d\n",
+                                op, method_name, desc, fr->sp);
+                    return -1;
+                }
                 if (op == 0xb7 && strcmp(method_name, "<init>") == 0) {
                     /* JVMS 4.10.1.9：<init> 只能作用于 NEW 产生的未初始化对象
                        或构造器入口的 uninitializedThis；后者目标限本类或直接父类。 */
@@ -1346,7 +1362,12 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
                 } else {
                     /* 普通 invokevirtual / invokespecial / invokeinterface
                        不能把未初始化对象当作已初始化接收者。 */
-                    if (recv.tag != VT_OBJECT && recv.tag != VT_NULL) return -1;
+                    if (recv.tag != VT_OBJECT && recv.tag != VT_NULL) {
+                        if (getenv("CSGC_DEBUG_SMT"))
+                            fprintf(stderr, "[SMT-INV] recv tag fail op=%02x name=%s desc=%s recvtag=%d\n",
+                                    op, method_name, desc, recv.tag);
+                        return -1;
+                    }
                 }
             }
             if (ret.tag != VT_TOP) return push_cat(fr, ret);
@@ -1499,6 +1520,8 @@ static int process_block(SmtCp *cp, const uint8_t *code, uint32_t code_len,
                     return -1;
                 }
             } else if (install_target(cp, tf, tf_count, pc, &fr, work_pcs, work_n, work_cap) != 0) {
+                if (getenv("CSGC_DEBUG_SMT"))
+                    fprintf(stderr, "[SMT-FAIL] install_target pc=%u\n", pc);
                 return -1;
             }
             return 0;
@@ -1509,8 +1532,11 @@ static int process_block(SmtCp *cp, const uint8_t *code, uint32_t code_len,
         uint32_t br_list[SMT_MAX_BRANCHES];
         int br_n = 0;
         if (apply_insn(cp, code, code_len, pc, &fr, &no_ft, br_list, &br_n,
-                       SMT_MAX_BRANCHES) != 0)
+                       SMT_MAX_BRANCHES) != 0) {
+            if (getenv("CSGC_DEBUG_SMT"))
+                fprintf(stderr, "[SMT-FAIL] apply_insn pc=%u op=%02x\n", pc, code[pc]);
             return -1;
+        }
         if (merge_exc_handlers(cp, pc, &fr_before, exc_ranges, exc_count,
                                tf, tf_count, work_pcs, work_n, work_cap) != 0)
             return -1;

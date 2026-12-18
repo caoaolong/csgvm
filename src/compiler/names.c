@@ -431,6 +431,34 @@ static char *resolve_simple(Names *n, const char *name) {
 
     if (is_declared(n, name)) return with_pkg(n, name);
 
+    /* 嵌套/局部类型：优先按当前类及词法外层链解析（JLS 6.5.5.1 成员类型
+       遮蔽其他同名类型），找不到再退回编译单元的扁平类表。 */
+    if (n->cur_cls && n->cur_cls->name && !strchr(name, '/') &&
+        !strchr(name, '$')) {
+        const char *full = n->cur_cls->name;
+        const char *local = full;
+        if (n->pkg && n->pkg[0]) {
+            size_t plen = strlen(n->pkg);
+            if (strncmp(full, n->pkg, plen) == 0 && full[plen] == '/')
+                local = full + plen + 1;
+        }
+        char own[512];
+        const char *seg = strrchr(local, '$');
+        seg = seg ? seg + 1 : (strrchr(local, '/') ? strrchr(local, '/') + 1 : local);
+        snprintf(own, sizeof(own), "%s", seg);
+        if (strcmp(own, name) == 0)
+            return strchr(full, '/') ? dup_text(full) : with_pkg(n, full);
+        char prefix[512];
+        snprintf(prefix, sizeof(prefix), "%s", local);
+        for (;;) {
+            char cand[600];
+            snprintf(cand, sizeof(cand), "%s$%s", prefix, name);
+            if (is_declared(n, cand)) return with_pkg(n, cand);
+            char *dollar = strrchr(prefix, '$');
+            if (!dollar) break;
+            *dollar = 0;
+        }
+    }
     /* 嵌套/局部类型：在编译单元的扁平类表里按 $ 后缀匹配简单名 */
     if (!strchr(name, '/') && !strchr(name, '$')) {
         char *hit = NULL;
@@ -639,7 +667,8 @@ static void walk_type_args_text(Names *n, const char **slot) {
             memcpy(tok, s + st, len);
             tok[len] = 0;
             const char *repl = tok;
-            if (strcmp(tok, "extends") != 0 && strcmp(tok, "super") != 0) {
+            if (strcmp(tok, "extends") != 0 && strcmp(tok, "super") != 0 &&
+                !is_primitive_type_name(tok)) {
                 char *bin = resolve_any(n, tok);
                 if (bin) repl = bin;
             }
@@ -741,6 +770,17 @@ static void walk_expr(Names *n, AstExpr *e) {
         case AST_EX_CALL:
             /* owner 是「Type.m()」里的类型限定名；NULL 表示无 */
             if (e->u.call.owner) resolve_slot(n, &e->u.call.owner);
+            /* 静态调用限定名（Type.m()）按当前单元的 import 表归一化，
+               避免合并模块后 sema 用全局 import 表误选同名类。 */
+            if (!e->u.call.owner && e->u.call.receiver &&
+                e->u.call.receiver->kind == AST_EX_NAME &&
+                e->u.call.receiver->u.name.name) {
+                const char *rn = e->u.call.receiver->u.name.name;
+                if ((unsigned char)rn[0] >= 'A' && (unsigned char)rn[0] <= 'Z') {
+                    char *bin = resolve_any(n, rn);
+                    if (bin) replace_name(n, &e->u.call.receiver->u.name.name, bin);
+                }
+            }
             walk_expr(n, e->u.call.receiver);
             walk_args(n, e->u.call.args, e->u.call.arg_count);
             walk_type(n, &e->u.call.varargs_elem);
@@ -800,10 +840,39 @@ static void walk_expr(Names *n, AstExpr *e) {
         case AST_EX_CAST:
             walk_expr(n, e->u.typeop.operand);
             if (e->u.typeop.type_name) resolve_slot(n, &e->u.typeop.type_name);
+            if (e->u.typeop.type_args)
+                walk_type_args_text(n, (const char **)&e->u.typeop.type_args);
             break;
         case AST_EX_CLASS_LIT:
             if (e->u.class_lit.binary_name) {
-                resolve_slot(n, &e->u.class_lit.binary_name);
+                char *bn = e->u.class_lit.binary_name;
+                size_t len = strlen(bn), dims = 0;
+                while (len >= 2 && bn[len - 2] == '[' && bn[len - 1] == ']') {
+                    dims++;
+                    len -= 2;
+                }
+                if (dims > 0 && !is_primitive_type_name(bn) && len > 0) {
+                    /* Type[].class：名字归一化只处理基础类型名，数组维后缀保持原样。 */
+                    char *base = malloc(len + 1);
+                    if (base) {
+                        memcpy(base, bn, len);
+                        base[len] = 0;
+                        char *bin = resolve_any(n, base);
+                        if (bin) {
+                            size_t need = strlen(bin) + dims * 2 + 1;
+                            char *full = malloc(need);
+                            if (full) {
+                                strcpy(full, bin);
+                                for (size_t d = 0; d < dims; d++) strcat(full, "[]");
+                                replace_name(n, &e->u.class_lit.binary_name, full);
+                            }
+                            free(bin);
+                        }
+                        free(base);
+                    }
+                } else {
+                    resolve_slot(n, &e->u.class_lit.binary_name);
+                }
             }
             break;
         case AST_EX_IFACE_SUPER:
@@ -823,7 +892,44 @@ static void walk_expr(Names *n, AstExpr *e) {
             }
             break;
         case AST_EX_METHOD_REF:
-            if (e->u.method_ref.type_name) resolve_slot(n, &e->u.method_ref.type_name);
+            if (e->u.method_ref.type_name) {
+                char *tn = e->u.method_ref.type_name;
+                size_t len = strlen(tn), dims = 0;
+                while (len >= 2 && tn[len - 2] == '[' && tn[len - 1] == ']') {
+                    dims++;
+                    len -= 2;
+                }
+                if (dims > 0 && len > 0) {
+                    char *base = malloc(len + 1);
+                    if (base) {
+                        memcpy(base, tn, len);
+                        base[len] = 0;
+                        char *bin = resolve_any(n, base);
+                        if (bin) {
+                            size_t need = strlen(bin) + dims * 2 + 1;
+                            char *full = malloc(need);
+                            if (full) {
+                                strcpy(full, bin);
+                                for (size_t d = 0; d < dims; d++) strcat(full, "[]");
+                                replace_name(n, &e->u.method_ref.type_name, full);
+                            }
+                            free(bin);
+                        }
+                        free(base);
+                    }
+                } else {
+                    /* 小写起头的简单标识符（如局部变量 object）很可能不是类型名：
+                       保留原样交给 sema 判断是否为值接收者；Windows 上大小写不敏感
+                       的文件查找会把 object 误认成 java/lang/Object。 */
+                    const char *tn0 = e->u.method_ref.type_name;
+                    int simple_lower = tn0 && tn0[0] &&
+                        !(tn0[0] >= 'A' && tn0[0] <= 'Z') &&
+                        !strchr(tn0, '.') && !strchr(tn0, '/') &&
+                        !strchr(tn0, '[') && !strchr(tn0, '$');
+                    if (!simple_lower)
+                        resolve_slot(n, &e->u.method_ref.type_name);
+                }
+            }
             walk_expr(n, e->u.method_ref.receiver);
             walk_type(n, &e->u.method_ref.iface);
             walk_type(n, &e->u.method_ref.sam_ret);
@@ -960,17 +1066,30 @@ static void resolve_type_params_text(Names *n, char **slot) {
     for (const char *q = s; *q;) {
         unsigned char c = (unsigned char)*q;
         if (isalpha(c) || c == '_' || c == '$') {
-            const char *st = q;
-            while (*q && names_ident_char((unsigned char)*q)) q++;
-            while (*q == '.' && isalpha((unsigned char)q[1])) {
-                q++;
-                while (*q && names_ident_char((unsigned char)*q)) q++;
-            }
-            size_t len = (size_t)(q - st);
             char tok[512];
-            if (len >= sizeof(tok)) len = sizeof(tok) - 1;
-            memcpy(tok, st, len);
-            tok[len] = 0;
+            size_t tl = 0;
+            while (*q && names_ident_char((unsigned char)*q)) {
+                if (tl < sizeof(tok) - 1) tok[tl++] = *q;
+                q++;
+            }
+            /* 解析器可能在限定名的点号两侧保留空白：把
+               `a . B` 合并成 `a.B`，避免嵌套成员名被截断。 */
+            for (;;) {
+                const char *d = q;
+                while (*d == ' ' || *d == '\t') d++;
+                if (*d != '.') break;
+                d++;
+                while (*d == ' ' || *d == '\t') d++;
+                if (!(isalpha((unsigned char)*d) || *d == '_' || *d == '$'))
+                    break;
+                if (tl < sizeof(tok) - 1) tok[tl++] = '.';
+                while (*d && names_ident_char((unsigned char)*d)) {
+                    if (tl < sizeof(tok) - 1) tok[tl++] = *d;
+                    d++;
+                }
+                q = d;
+            }
+            tok[tl] = 0;
             int is_var = 0;
             for (int vi = 0; vi < vn; vi++)
                 if (strcmp(vars[vi], tok) == 0) { is_var = 1; break; }

@@ -596,6 +596,7 @@ int compile_source_to_class(const char *src_path, const char *out_path,
     }
 
     rc = sema_analyze(&ast, classpath);
+    if (getenv("CSGC_DEBUG_ARGS")) fprintf(stderr, "SEMA_RC=%d\n", rc);
     if (rc != 0) {
         ast_free(&ast);
         return -1;
@@ -627,6 +628,7 @@ int compile_source_to_class(const char *src_path, const char *out_path,
         IrProgram program;
         memset(&program, 0, sizeof(program));
         rc = lower_program(&ast, cl, &program);
+        if (getenv("CSGC_DEBUG_ARGS")) fprintf(stderr, "LOWER_RC=%d\n", rc);
         if (rc != 0) {
             ir_free(&program);
             break;
@@ -646,6 +648,7 @@ int compile_source_to_class(const char *src_path, const char *out_path,
         Buffer out;
         buf_init(&out);
         rc = cf_write_program(&program, &out);
+        if (getenv("CSGC_DEBUG_ARGS")) fprintf(stderr, "WRITE_RC=%d cls=%s\n", rc, cl->name);
         if (rc == 0) {
             /* 包里的类写到 <out_root>/<pkg>/Name.class，父目录按需创建 */
             ensure_parent_dirs(path);

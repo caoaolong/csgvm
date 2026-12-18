@@ -210,7 +210,7 @@ static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
 }
 
 static char *dup_desc(AstTypeRef t) {
-    char buf[256];
+    char buf[1024];
     return dup_text(desc_of(t, buf, sizeof(buf)));
 }
 
@@ -235,7 +235,7 @@ static char *lower_field_checkcast(const AstExpr *e) {
 }
 
 static char *build_method_desc(const AstMethod *m) {
-    char buf[256];
+    char buf[1024];
     size_t need = 3;
     for (int i = 0; i < m->param_count; i++) {
         need += strlen(desc_of(m->params[i].type, buf, sizeof(buf)));
@@ -289,6 +289,15 @@ static int scope_push(Lower *L, int mark) {
 static void scope_pop(Lower *L) {
     if (L->mark_count <= 0) return;
     L->method->locals.count = L->marks[--L->mark_count];
+}
+
+/* 独立 lowering lambda 时会临时清空 mark 栈；共享的 L->marks 数组内容
+   会被 lambda 内层作用域覆盖，返回外层前必须把外层 mark 恢复回去，
+   否则后续 scope_pop 会把外层 locals.count 回退到错误位置。 */
+static void lower_marks_restore(Lower *L, int saved_count, const int *copy) {
+    if (saved_count > 0 && copy && L->marks)
+        memcpy(L->marks, copy, (size_t)saved_count * sizeof(int));
+    L->mark_count = saved_count;
 }
 
 /* 反向扫描：内层作用域的同名变量优先，实现遮蔽语义 */
@@ -383,7 +392,7 @@ static char *desc_from_types(AstTypeRef *types, int count, AstTypeRef ret) {
     size_t at = 0;
     buf[at++] = '(';
     for (int i = 0; i < count; i++) {
-        char one[128];
+        char one[1024];
         const char *d = desc_of(types[i], one, sizeof(one));
         size_t n = strlen(d);
         if (at + n + 8 >= sizeof(buf)) return NULL;
@@ -391,7 +400,7 @@ static char *desc_from_types(AstTypeRef *types, int count, AstTypeRef ret) {
         at += n;
     }
     buf[at++] = ')';
-    char one[128];
+    char one[1024];
     const char *d = desc_of(ret, one, sizeof(one));
     size_t n = strlen(d);
     if (at + n + 1 >= sizeof(buf)) return NULL;
@@ -489,13 +498,23 @@ static IrMethod *lower_lambda_method(Lower *L, const AstExpr *lam) {
 
     IrMethod *saved_method = L->method;
     int saved_marks = L->mark_count;
+    int *saved_marks_copy = NULL;
+    if (saved_marks > 0) {
+        saved_marks_copy = malloc((size_t)saved_marks * sizeof(int));
+        if (!saved_marks_copy) {
+            fail_at(L, lam->line, lam->col, "out of memory");
+            return NULL;
+        }
+        memcpy(saved_marks_copy, L->marks, (size_t)saved_marks * sizeof(int));
+    }
     L->method = m;
     L->mark_count = 0;
     for (int i = 0; i < m->param_count; i++) {
         if (locals_add_cls(L, m->params[i].name, m->params[i].type,
                            m->params[i].type_cls, lam->line, lam->col) < 0) {
             L->method = saved_method;
-            L->mark_count = saved_marks;
+            lower_marks_restore(L, saved_marks, saved_marks_copy);
+            free(saved_marks_copy);
             return NULL;
         }
     }
@@ -504,7 +523,8 @@ static IrMethod *lower_lambda_method(Lower *L, const AstExpr *lam) {
     int sc = locals_add_cls(L, "$retTmp", TY_LONG, NULL, lam->line, lam->col);
     if (sc < 0) {
         L->method = saved_method;
-        L->mark_count = saved_marks;
+        lower_marks_restore(L, saved_marks, saved_marks_copy);
+        free(saved_marks_copy);
         return NULL;
     }
     m->scratch_slot = sc;
@@ -516,13 +536,15 @@ static IrMethod *lower_lambda_method(Lower *L, const AstExpr *lam) {
     if (lower_block(L, &body, &lowered, 1) != 0) {
         free(lowered.items);
         L->method = saved_method;
-        L->mark_count = saved_marks;
+        lower_marks_restore(L, saved_marks, saved_marks_copy);
+        free(saved_marks_copy);
         return NULL;
     }
     m->stmts = lowered.items;
     m->stmt_count = lowered.count;
     L->method = saved_method;
-    L->mark_count = saved_marks;
+    lower_marks_restore(L, saved_marks, saved_marks_copy);
+    free(saved_marks_copy);
     return m;
 }
 
@@ -744,7 +766,7 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                     return NULL;
                 }
                 for (int i = 0; i < cap_n; i++) {
-                    char dbuf[128];
+                    char dbuf[512];
                     n->u.lambda.cap_descs[i] =
                         dup_text(desc_of(e->u.lambda.cap_types[i], dbuf, sizeof(dbuf)));
                     if (!n->u.lambda.cap_descs[i]) {
@@ -763,6 +785,75 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             return n;
         }
         case AST_EX_METHOD_REF: {
+            /* 数组构造器引用 T[]::new：脱糖成 (n) -> new T[n] 的合成 lambda */
+            if (e->u.method_ref.is_ctor && e->u.method_ref.impl_owner &&
+                e->u.method_ref.impl_owner[0] == '[') {
+                AstStmt st;
+                AstExpr ret_val, new_arr, size_name, lam;
+                memset(&st, 0, sizeof(st));
+                memset(&ret_val, 0, sizeof(ret_val));
+                memset(&new_arr, 0, sizeof(new_arr));
+                memset(&size_name, 0, sizeof(size_name));
+                memset(&lam, 0, sizeof(lam));
+                AstTypeRef arr_ty = e->u.method_ref.impl_ret;
+                char *pname = "$arrlen";
+                AstTypeRef ptypes[1] = { ast_ty_builtin(AST_TY_INT) };
+                size_name.kind = AST_EX_NAME;
+                size_name.line = e->line;
+                size_name.col = e->col;
+                size_name.ty = ast_ty_builtin(AST_TY_INT);
+                size_name.u.name.name = pname;
+                new_arr.kind = AST_EX_NEW_ARRAY;
+                new_arr.line = e->line;
+                new_arr.col = e->col;
+                new_arr.ty = arr_ty;
+                new_arr.u.new_array.elem_type = ast_ty_element(arr_ty);
+                new_arr.u.new_array.size = &size_name;
+                new_arr.u.new_array.dims = 1;
+                st.kind = AST_ST_RETURN;
+                st.line = e->line;
+                st.col = e->col;
+                st.expr = &new_arr;
+                lam.kind = AST_EX_LAMBDA;
+                lam.line = e->line;
+                lam.col = e->col;
+                lam.ty = e->ty;
+                lam.u.lambda.param_names = &pname;
+                lam.u.lambda.param_types = ptypes;
+                lam.u.lambda.param_count = 1;
+                lam.u.lambda.body_items = &st;
+                lam.u.lambda.body_count = 1;
+                lam.u.lambda.iface = e->u.method_ref.iface;
+                lam.u.lambda.sam_name = e->u.method_ref.sam_name;
+                lam.u.lambda.sam_desc = e->u.method_ref.sam_desc;
+                lam.u.lambda.inst_desc = e->u.method_ref.inst_desc;
+                lam.u.lambda.ret_type = arr_ty;
+                IrMethod *m = lower_lambda_method(L, &lam);
+                if (!m) return NULL;
+                IrExpr *n = new_ir(EX_LAMBDA);
+                if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
+                n->u.lambda.iface = lam.u.lambda.iface.cls
+                                        ? dup_text(lam.u.lambda.iface.cls) : NULL;
+                n->u.lambda.sam_name = lam.u.lambda.sam_name
+                                           ? dup_text(lam.u.lambda.sam_name) : NULL;
+                n->u.lambda.sam_desc = lam.u.lambda.sam_desc
+                                           ? dup_text(lam.u.lambda.sam_desc) : NULL;
+                n->u.lambda.inst_desc = lam.u.lambda.inst_desc
+                                            ? dup_text(lam.u.lambda.inst_desc) : NULL;
+                n->u.lambda.impl_owner = dup_text(L->program->class_name);
+                n->u.lambda.impl_name = dup_text(m->name);
+                n->u.lambda.impl_desc = dup_text(m->desc);
+                n->u.lambda.ref_kind = 6;
+                n->u.lambda.impl_owner_iface = e->u.method_ref.impl_owner_iface;
+                if (!n->u.lambda.iface || !n->u.lambda.sam_name ||
+                    !n->u.lambda.sam_desc || !n->u.lambda.inst_desc ||
+                    !n->u.lambda.impl_owner || !n->u.lambda.impl_name ||
+                    !n->u.lambda.impl_desc) {
+                    fail_at(L, e->line, e->col, "out of memory");
+                    return NULL;
+                }
+                return n;
+            }
             IrExpr *recv = NULL;
             if (e->u.method_ref.receiver) {
                 recv = lower_expr(L, e->u.method_ref.receiver);
@@ -802,7 +893,7 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                     fail_at(L, e->line, e->col, "out of memory");
                     return NULL;
                 }
-                char dbuf[128];
+                char dbuf[512];
                 n->u.lambda.cap_descs[0] =
                     dup_text(desc_of(e->u.method_ref.receiver->ty, dbuf, sizeof(dbuf)));
                 if (!n->u.lambda.cap_descs[0]) {
@@ -962,11 +1053,35 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             /* 泛型方法擦除描述符仍返回 Object；sema 按实参细化返回类型后，
                codegen 需要像 javac 一样在调用后补 checkcast。 */
             const char *refined_cls = NULL;
+            char refined_arr[512];
             int need_checkcast = 0;
             if (e->ty.kind == AST_TY_STRING) {
                 refined_cls = "java/lang/String";
             } else if (e->ty.kind == AST_TY_OBJECT && e->ty.cls) {
                 refined_cls = e->ty.cls;
+            } else if (e->ty.kind == AST_TY_STRING_ARRAY) {
+                refined_cls = "[Ljava/lang/String;";
+            } else if (e->ty.kind == AST_TY_STRING_ARRAY2) {
+                refined_cls = "[[Ljava/lang/String;";
+            } else if (e->ty.kind == AST_TY_REF_ARRAY && e->ty.cls) {
+                snprintf(refined_arr, sizeof(refined_arr), "[L%s;", e->ty.cls);
+                refined_cls = refined_arr;
+            } else if (e->ty.kind == AST_TY_INT_ARRAY) {
+                refined_cls = "[I";
+            } else if (e->ty.kind == AST_TY_LONG_ARRAY) {
+                refined_cls = "[J";
+            } else if (e->ty.kind == AST_TY_BYTE_ARRAY) {
+                refined_cls = "[B";
+            } else if (e->ty.kind == AST_TY_CHAR_ARRAY) {
+                refined_cls = "[C";
+            } else if (e->ty.kind == AST_TY_SHORT_ARRAY) {
+                refined_cls = "[S";
+            } else if (e->ty.kind == AST_TY_FLOAT_ARRAY) {
+                refined_cls = "[F";
+            } else if (e->ty.kind == AST_TY_DOUBLE_ARRAY) {
+                refined_cls = "[D";
+            } else if (e->ty.kind == AST_TY_BOOL_ARRAY) {
+                refined_cls = "[Z";
             }
             if (refined_cls && e->u.call.desc) {
                 const char *r = strrchr(e->u.call.desc, ')');
@@ -1672,8 +1787,11 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
             return 0;
         }
         case AST_ST_RETURN: {
-            IrExpr *e = lower_expr(L, s->expr);
-            if (!e) return -1;
+            IrExpr *e = NULL;
+            if (s->expr) {
+                e = lower_expr(L, s->expr);
+                if (!e) return -1;
+            }
             out->kind = ST_RETURN;
             out->expr = e;
             return 0;
@@ -2186,6 +2304,10 @@ static int lower_block(Lower *L, const AstBlock *in, IrBlock *out, int push_scop
     for (int i = 0; i < in->count && !L->failed; i++) {
         IrStmt s;
         if (lower_stmt(L, &in->items[i], &s) != 0) {
+            if (getenv("CSGC_DEBUG_ARGS"))
+                fprintf(stderr, "LOWER_STMT_FAIL kind=%d line=%d col=%d failed=%d\n",
+                        (int)in->items[i].kind, in->items[i].line,
+                        in->items[i].col, L->failed);
             if (push_scope) scope_pop(L);
             return -1;
         }
@@ -2748,6 +2870,10 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
            不能让它们覆盖当前方法 */
         IrMethod *slot = &out->methods[out->method_count++];
         if (lower_method(&L, ast, &ast->methods[i], slot) != 0) {
+            if (getenv("CSGC_DEBUG_ARGS"))
+                fprintf(stderr, "LOWER_METHOD_FAIL %s line=%d failed=%d\n",
+                        ast->methods[i].name ? ast->methods[i].name : "-",
+                        ast->methods[i].line, L.failed);
             free(L.marks);
             return -1;
         }

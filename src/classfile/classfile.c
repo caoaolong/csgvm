@@ -1765,6 +1765,15 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             exc_buf[exc_n].catch_type = method_exc[i][e].catch_type;
             exc_n++;
         }
+        if (getenv("CSGC_DEBUG_SMT_ALL") ||
+            (getenv("CSGC_DEBUG_SMT_METHOD") && m->name &&
+             strcmp(m->name, getenv("CSGC_DEBUG_SMT_METHOD")) == 0)) {
+            fprintf(stderr, "[SMT] method=%s len=%u stack=%d locals=%d entry=%d bytes=",
+                    m->name ? m->name : "?", codes[i].len, mstack[i], mlocals[i], entry_count);
+            for (uint32_t bi = 0; bi < codes[i].len && bi < 200; bi++)
+                fprintf(stderr, "%02x", codes[i].data[bi]);
+            fprintf(stderr, "\n");
+        }
         if (smt_build(codes[i].data, (uint32_t)codes[i].len,
                       mstack[i], mlocals[i],
                       entry, entry_cls, entry_count, exc_buf, exc_n, &smt_cp,

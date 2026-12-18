@@ -201,6 +201,29 @@ function Normalize-Message([string]$msg) {
     return $n
 }
 
+# Gradle 构建会把 src/main/javaTemplates 里的模板展开生成源码（如 SpringBootVersion.java）。
+# csgc 的 --module 只接受单一源码根，因此有模板的模块先在 build 下合并出暂存源码树。
+function Prepare-ModuleSources([string]$module, [string]$srcRoot) {
+    $tplRoot = Join-Path $sbRoot "$module\src\main\javaTemplates"
+    if (-not (Test-Path -LiteralPath $tplRoot -PathType Container)) { return $srcRoot }
+    $stageRoot = Join-Path $p4Out "sources\$module"
+    if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
+    New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
+    Copy-Item -Path (Join-Path $srcRoot '*') -Destination $stageRoot -Recurse -Force
+    foreach ($tpl in Get-ChildItem -LiteralPath $tplRoot -Recurse -File) {
+        $rel = $tpl.FullName.Substring($tplRoot.Length).TrimStart('\', '/')
+        $dest = Join-Path $stageRoot $rel
+        $destDir = Split-Path -Parent $dest
+        if (-not (Test-Path -LiteralPath $destDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+        }
+        $text = [IO.File]::ReadAllText($tpl.FullName, $utf8)
+        $text = $text.Replace('${springBootVersion}', $Version)
+        [IO.File]::WriteAllText($dest, $text, $utf8)
+    }
+    return $stageRoot
+}
+
 $results = New-Object System.Collections.Generic.List[object]
 $allFailures = New-Object System.Collections.Generic.List[string]
 $msgCounter = @{}
@@ -210,6 +233,7 @@ foreach ($module in $selectedOrdered) {
     if (-not (Test-Path -LiteralPath $srcRoot -PathType Container)) {
         throw "missing source dir for ${module}: $srcRoot"
     }
+    $srcRoot = Prepare-ModuleSources $module $srcRoot
     $fileCount = @(Get-ChildItem -LiteralPath $srcRoot -Recurse -Filter *.java).Count
     $moduleDir = Join-Path $modulesOut $module
     $outClasses = Join-Path $moduleDir 'classes'

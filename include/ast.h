@@ -164,6 +164,23 @@ static inline AstTypeRef ast_ty_element(AstTypeRef t) {
     if (t.kind == AST_TY_LONG_ARRAY3) return ast_ty_builtin(AST_TY_LONG_ARRAY2);
     if (t.kind == AST_TY_FLOAT_ARRAY3) return ast_ty_builtin(AST_TY_FLOAT_ARRAY2);
     if (t.kind == AST_TY_DOUBLE_ARRAY3) return ast_ty_builtin(AST_TY_DOUBLE_ARRAY2);
+    if (t.kind == AST_TY_REF_ARRAY3 || t.kind == AST_TY_REF_ARRAY2 ||
+        t.kind == AST_TY_REF_ARRAY) {
+        AstTypeRef r = ast_ty_ref_array(t.cls, t.kind == AST_TY_REF_ARRAY3 ? 1
+                                                : t.kind == AST_TY_REF_ARRAY2 ? 0 : 0);
+        if (t.kind == AST_TY_REF_ARRAY && t.cls &&
+            strcmp(t.cls, "java/lang/String") == 0) {
+            /* 一维 String[] 元素按 String 内建类型处理（历史约定）。 */
+            return ast_ty_builtin(AST_TY_STRING);
+        }
+        if (t.kind == AST_TY_REF_ARRAY) {
+            r = ast_ty_object(t.cls);
+        }
+        /* 保留组件类型的泛型实参/签名（如 Class<?>[] 的元素是 Class<?>）。 */
+        r.type_args = t.type_args;
+        r.sig = (t.sig && t.sig[0] == '[') ? t.sig + 1 : NULL;
+        return r;
+    }
     if (t.kind == AST_TY_REF_ARRAY3) return ast_ty_ref_array(t.cls, 1);
     if (t.kind == AST_TY_INT_ARRAY2) return ast_ty_builtin(AST_TY_INT_ARRAY);
     if (t.kind == AST_TY_BYTE_ARRAY2) return ast_ty_builtin(AST_TY_BYTE_ARRAY);
@@ -320,7 +337,7 @@ struct AstExpr {
             char *anon_base;       /* 匿名类表达式的静态类型（被继承类/接口） */
         } new_object;
         struct { AstExpr *array; AstExpr *index; } at;
-        struct { AstExpr *operand; char *type_name; char *pattern_name; } typeop; /* INSTANCEOF / CAST / 模式绑定 */
+        struct { AstExpr *operand; char *type_name; char *pattern_name; char *type_args; } typeop; /* INSTANCEOF / CAST / 模式绑定 */
         struct { char *binary_name; } class_lit; /* AST_EX_CLASS_LIT */
         struct { AstExpr **items; int count; } array_init; /* AST_EX_ARRAY_INIT */
         struct { AstStmt *stmt; } switch_expr; /* AST_EX_SWITCH */

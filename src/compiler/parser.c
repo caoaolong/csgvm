@@ -794,8 +794,9 @@ static int looks_like_typeop_name(const Parser *ps, int pos) {
 }
 
 /* 试解析 instanceof/引用强转目标：成功返回 malloc 字符串（类名或数组描述符），失败回滚 pos */
-static char *try_parse_typeop_type(Parser *ps) {
+static char *try_parse_typeop_type(Parser *ps, char **out_args) {
     int save = ps->pos;
+    if (out_args) *out_args = NULL;
     skip_annotations(ps);
     /* 形如 (x) / (a + b) 的不是强转：简单小写标识符按表达式处理。 */
     if (ps->pos < ps->n && ps->t[ps->pos].kind == TK_IDENT &&
@@ -876,6 +877,7 @@ static char *try_parse_typeop_type(Parser *ps) {
             break;
     }
     if (!out) ps->pos = save;
+    else if (out_args && ty.type_args) *out_args = dup_text(ty.type_args);
     return out;
 }
 
@@ -1995,24 +1997,29 @@ static AstExpr *parse_unary(Parser *ps) {
         /* 引用 / 数组强转：(Foo) / (int[]) / (String[][]) */
         {
             int save = ps->pos;
-            char *tname = try_parse_typeop_type(ps);
+            char *targs = NULL;
+            char *tname = try_parse_typeop_type(ps, &targs);
             if (tname && accept(ps, ")")) {
                 AstExpr *operand = parse_unary(ps);
                 if (!operand) {
                     free(tname);
+                    free(targs);
                     return NULL;
                 }
                 AstExpr *e = new_node(AST_EX_CAST);
                 if (!e) {
                     free(tname);
+                    free(targs);
                     fail(ps, "out of memory");
                     return NULL;
                 }
                 mark_pos(e, t);
                 e->u.typeop.type_name = tname;
+                e->u.typeop.type_args = targs;
                 e->u.typeop.operand = operand;
                 return e;
             }
+            free(targs);
             free(tname);
             ps->pos = save;
         }
@@ -2082,7 +2089,7 @@ static AstExpr *parse_cmp(Parser *ps) {
             ps->pos++;
             skip_annotations(ps);
             if (cur_is(ps, "final")) ps->pos++;
-            char *tname = try_parse_typeop_type(ps);
+            char *tname = try_parse_typeop_type(ps, NULL);
             if (!tname) {
                 fail(ps, "expected type after instanceof");
                 return NULL;
@@ -4133,7 +4140,11 @@ static AstTypeRef type_with_dims(AstTypeRef base, int dims) {
         case AST_TY_OBJECT: {
             const char *comp = base.cls ? base.cls : "java/lang/Object";
             if (!strcmp(comp, "java/lang/String")) comp = "java/lang/String";
-            return ast_ty_ref_array(comp, dims - 1);
+            AstTypeRef arr = ast_ty_ref_array(comp, dims - 1);
+            /* 组件类型的泛型实参/签名随数组一起保留（如 Class<?>[]）。 */
+            arr.type_args = base.type_args;
+            arr.sig = base.sig;
+            return arr;
         }
         default:
             return base;
@@ -4231,10 +4242,14 @@ static AstTypeRef type_as_array1(AstTypeRef elem) {
         case AST_TY_CHAR: return ast_ty_builtin(AST_TY_CHAR_ARRAY);
         case AST_TY_SHORT: return ast_ty_builtin(AST_TY_SHORT_ARRAY);
         case AST_TY_STRING: return ast_ty_builtin(AST_TY_STRING_ARRAY);
-        case AST_TY_OBJECT:
+        case AST_TY_OBJECT: {
             if (elem.cls && strcmp(elem.cls, "java/lang/String") == 0)
                 return ast_ty_builtin(AST_TY_STRING_ARRAY);
-            return ast_ty_ref_array(elem.cls ? elem.cls : "java/lang/Object", 0);
+            AstTypeRef arr =
+                ast_ty_ref_array(elem.cls ? elem.cls : "java/lang/Object", 0);
+            arr.type_args = elem.type_args;
+            return arr;
+        }
         default:
             return ast_ty_builtin(AST_TY_VOID);
     }
