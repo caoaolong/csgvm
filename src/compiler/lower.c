@@ -166,6 +166,9 @@ static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
         case AST_TY_VOID: return "V";
         case AST_TY_STRING: return "Ljava/lang/String;";
         case AST_TY_INT_ARRAY: return "[I";
+        case AST_TY_BOOL_ARRAY: return "[Z";
+        case AST_TY_BOOL_ARRAY2: return "[[Z";
+        case AST_TY_BOOL_ARRAY3: return "[[[Z";
         case AST_TY_BYTE_ARRAY: return "[B";
         case AST_TY_CHAR_ARRAY: return "[C";
         case AST_TY_SHORT_ARRAY: return "[S";
@@ -212,6 +215,87 @@ static const char *desc_of(AstTypeRef t, char *buf, size_t cap) {
 static char *dup_desc(AstTypeRef t) {
     char buf[1024];
     return dup_text(desc_of(t, buf, sizeof(buf)));
+}
+
+/* 解析 JVM 描述符中的单个类型（用于 lower 阶段合成 lambda 包装方法的签名）。 */
+static AstTypeRef lower_ty_from_desc(const char **pp) {
+    const char *p = pp && *pp ? *pp : NULL;
+    if (!p || !*p) return ast_ty_builtin(AST_TY_VOID);
+    if (*p == '[') {
+        int dims = 0;
+        while (*p == '[') { dims++; p++; }
+        if (*p == 'L') {
+            const char *semi = strchr(p, ';');
+            if (!semi) { *pp = p; return ast_ty_ref_array("java/lang/Object", dims - 1); }
+            size_t n = (size_t)(semi - p - 1);
+            char name[256];
+            if (n >= sizeof(name)) n = sizeof(name) - 1;
+            memcpy(name, p + 1, n);
+            name[n] = 0;
+            *pp = semi + 1;
+            if (dims == 1 && strcmp(name, "java/lang/String") == 0)
+                return ast_ty_builtin(AST_TY_STRING_ARRAY);
+            return ast_ty_ref_array(dup_text(name), dims - 1);
+        }
+        char base = *p ? *p++ : 'V';
+        *pp = p;
+        if (dims == 1) {
+            switch (base) {
+                case 'Z': return ast_ty_builtin(AST_TY_BOOL_ARRAY);
+                case 'B': return ast_ty_builtin(AST_TY_BYTE_ARRAY);
+                case 'C': return ast_ty_builtin(AST_TY_CHAR_ARRAY);
+                case 'S': return ast_ty_builtin(AST_TY_SHORT_ARRAY);
+                case 'I': return ast_ty_builtin(AST_TY_INT_ARRAY);
+                case 'J': return ast_ty_builtin(AST_TY_LONG_ARRAY);
+                case 'F': return ast_ty_builtin(AST_TY_FLOAT_ARRAY);
+                case 'D': return ast_ty_builtin(AST_TY_DOUBLE_ARRAY);
+                default: return ast_ty_ref_array("java/lang/Object", 0);
+            }
+        }
+        return ast_ty_ref_array("java/lang/Object", dims - 1);
+    }
+    *pp = p + 1;
+    switch (*p) {
+        case 'Z': return ast_ty_builtin(AST_TY_BOOL);
+        case 'B': return ast_ty_builtin(AST_TY_BYTE);
+        case 'C': return ast_ty_builtin(AST_TY_CHAR);
+        case 'S': return ast_ty_builtin(AST_TY_SHORT);
+        case 'I': return ast_ty_builtin(AST_TY_INT);
+        case 'J': return ast_ty_builtin(AST_TY_LONG);
+        case 'F': return ast_ty_builtin(AST_TY_FLOAT);
+        case 'D': return ast_ty_builtin(AST_TY_DOUBLE);
+        case 'V': return ast_ty_builtin(AST_TY_VOID);
+        case 'L': {
+            const char *semi = strchr(p, ';');
+            if (!semi) return ast_ty_object("java/lang/Object");
+            size_t n = (size_t)(semi - p - 1);
+            char name[256];
+            if (n >= sizeof(name)) n = sizeof(name) - 1;
+            memcpy(name, p + 1, n);
+            name[n] = 0;
+            *pp = semi + 1;
+            if (strcmp(name, "java/lang/String") == 0)
+                return ast_ty_builtin(AST_TY_STRING);
+            return ast_ty_object(dup_text(name));
+        }
+        default: return ast_ty_object("java/lang/Object");
+    }
+}
+
+static int lower_desc_param_types(const char *desc, AstTypeRef *params,
+                                  int max, int *out_n, AstTypeRef *out_ret) {
+    if (!desc || *desc != '(' || !out_n || !out_ret) return 0;
+    const char *p = desc + 1;
+    int n = 0;
+    while (*p && *p != ')') {
+        if (n >= max) return 0;
+        params[n++] = lower_ty_from_desc(&p);
+    }
+    if (*p != ')') return 0;
+    p++;
+    *out_ret = lower_ty_from_desc(&p);
+    *out_n = n;
+    return 1;
 }
 
 /* 泛型字段擦除描述符可能是 Object，而 sema 已按继承实参把字段类型细化为
@@ -844,7 +928,8 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                 n->u.lambda.impl_name = dup_text(m->name);
                 n->u.lambda.impl_desc = dup_text(m->desc);
                 n->u.lambda.ref_kind = 6;
-                n->u.lambda.impl_owner_iface = e->u.method_ref.impl_owner_iface;
+                n->u.lambda.impl_owner_iface =
+                    (L->program && L->program->is_interface) ? 1 : 0;
                 if (!n->u.lambda.iface || !n->u.lambda.sam_name ||
                     !n->u.lambda.sam_desc || !n->u.lambda.inst_desc ||
                     !n->u.lambda.impl_owner || !n->u.lambda.impl_name ||
@@ -853,6 +938,198 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                     return NULL;
                 }
                 return n;
+            }
+            /* 实例方法引用指向 varargs 方法且省略可变参数时（如
+               MergedAnnotation::asAnnotationAttributes 或 registry::getObject），
+               JVM 方法句柄需要显式传入空数组；LambdaMetafactory 不会自动做
+               varargs 适配，因此合成为一个显式构造空数组的 lambda 方法。 */
+            int is_unbound_ref = e->u.method_ref.is_type &&
+                                 !e->u.method_ref.receiver;
+            int is_iface_super_ref = e->u.method_ref.receiver &&
+                                     e->u.method_ref.receiver->kind == AST_EX_IFACE_SUPER;
+            int is_bound_ref = e->u.method_ref.receiver &&
+                               (e->u.method_ref.receiver->kind == AST_EX_NAME ||
+                                is_iface_super_ref);
+            if (!e->u.method_ref.is_ctor &&
+                (is_unbound_ref || is_bound_ref) &&
+                (e->u.method_ref.ref_kind == 5 || e->u.method_ref.ref_kind == 9 ||
+                 e->u.method_ref.ref_kind == 7) &&
+                e->u.method_ref.impl_desc && e->u.method_ref.inst_desc &&
+                e->u.method_ref.impl_owner && e->u.method_ref.impl_name) {
+                AstTypeRef impl_pts[32], impl_ret;
+                AstTypeRef inst_pts[32], inst_ret;
+                int impl_n = 0, inst_n = 0;
+                if (lower_desc_param_types(e->u.method_ref.impl_desc, impl_pts, 32,
+                                           &impl_n, &impl_ret) &&
+                    lower_desc_param_types(e->u.method_ref.inst_desc, inst_pts, 32,
+                                           &inst_n, &inst_ret)) {
+                    int need_varargs = impl_n >= 1 &&
+                                       ast_ty_is_array(impl_pts[impl_n - 1]) &&
+                                       ((is_unbound_ref && inst_n == impl_n) ||
+                                        (is_bound_ref && inst_n + 1 == impl_n));
+                    if (need_varargs || is_iface_super_ref) {
+                        IrExpr *cap_expr = NULL;
+                        char *cap_name = NULL;
+                        AstTypeRef cap_type = ast_ty_builtin(AST_TY_VOID);
+                        if (is_iface_super_ref) {
+                            /* I.super::m 作为绑定引用时，javac 也会合成本类
+                               lambda 方法，以 this 捕获后 invokespecial 调接口默认实现。 */
+                            cap_name = dup_text("this");
+                            cap_type = ast_ty_object(dup_text(L->program->class_name));
+                            cap_expr = lower_expr(L, e->u.method_ref.receiver);
+                            if (!cap_expr) return NULL;
+                        } else if (is_bound_ref) {
+                            AstExpr *receiver = e->u.method_ref.receiver;
+                            cap_name = receiver->u.name.name;
+                            cap_type = receiver->ty;
+                            cap_expr = lower_expr(L, receiver);
+                            if (!cap_expr) return NULL;
+                        }
+                    AstExpr lam;
+                    memset(&lam, 0, sizeof(lam));
+                    char *pnames[32];
+                    memset(pnames, 0, sizeof(pnames));
+                    for (int i = 0; i < inst_n; i++) {
+                        char nb[32];
+                        snprintf(nb, sizeof(nb), "$vr%d", i);
+                        pnames[i] = dup_text(nb);
+                    }
+                    AstExpr recv_val, arg_vals[32], zero_val, arr_val, call_val;
+                    memset(&recv_val, 0, sizeof(recv_val));
+                    memset(arg_vals, 0, sizeof(arg_vals));
+                    memset(&zero_val, 0, sizeof(zero_val));
+                    memset(&arr_val, 0, sizeof(arr_val));
+                    memset(&call_val, 0, sizeof(call_val));
+                    recv_val.kind = AST_EX_NAME;
+                    recv_val.line = e->line; recv_val.col = e->col;
+                    int arg_start = 0;
+                    if (is_unbound_ref) {
+                        recv_val.ty = inst_pts[0];
+                        recv_val.u.name.name = pnames[0];
+                        arg_start = 1;
+                    } else {
+                        recv_val.ty = cap_type;
+                        recv_val.u.name.name = cap_name;
+                        arg_start = 0;
+                    }
+                    AstExpr *call_args[32];
+                    int ai = 0;
+                    for (int i = arg_start; i < inst_n && ai < 31; i++, ai++) {
+                        arg_vals[ai].kind = AST_EX_NAME;
+                        arg_vals[ai].line = e->line;
+                        arg_vals[ai].col = e->col;
+                        arg_vals[ai].ty = inst_pts[i];
+                        arg_vals[ai].u.name.name = pnames[i];
+                        call_args[ai] = &arg_vals[ai];
+                    }
+                    if (need_varargs) {
+                        zero_val.kind = AST_EX_INT;
+                        zero_val.line = e->line; zero_val.col = e->col;
+                        zero_val.ty = ast_ty_builtin(AST_TY_INT);
+                        zero_val.u.int_value = 0;
+                        AstTypeRef arr_ty = impl_pts[impl_n - 1];
+                        arr_val.kind = AST_EX_NEW_ARRAY;
+                        arr_val.line = e->line; arr_val.col = e->col;
+                        arr_val.ty = arr_ty;
+                        arr_val.u.new_array.elem_type = ast_ty_element(arr_ty);
+                        arr_val.u.new_array.size = &zero_val;
+                        arr_val.u.new_array.dims = 1;
+                        call_args[ai++] = &arr_val;
+                    }
+
+                    call_val.kind = AST_EX_CALL;
+                    call_val.line = e->line; call_val.col = e->col;
+                    call_val.ty = impl_ret;
+                    call_val.u.call.receiver = &recv_val;
+                    call_val.u.call.owner = dup_text(
+                        is_iface_super_ref && e->u.method_ref.receiver->u.iface_super
+                            ? e->u.method_ref.receiver->u.iface_super
+                            : e->u.method_ref.impl_owner);
+                    call_val.u.call.decl_owner = dup_text(
+                        is_iface_super_ref && e->u.method_ref.receiver->u.iface_super
+                            ? e->u.method_ref.receiver->u.iface_super
+                            : e->u.method_ref.impl_owner);
+                    call_val.u.call.name = dup_text(e->u.method_ref.impl_name);
+                    call_val.u.call.desc = dup_text(e->u.method_ref.impl_desc);
+                    call_val.u.call.invoke_kind =
+                        (e->u.method_ref.ref_kind == 7 || is_iface_super_ref)
+                            ? AST_CALL_SPECIAL
+                            : ((e->u.method_ref.ref_kind == 9) ? AST_CALL_INTERFACE
+                                                               : AST_CALL_VIRTUAL);
+                    call_val.u.call.owner_iface = e->u.method_ref.impl_owner_iface;
+                    call_val.u.call.varargs_pack_from = -1;
+                    call_val.u.call.arg_count = ai;
+                    call_val.u.call.args = call_args;
+
+                    AstStmt rst;
+                    memset(&rst, 0, sizeof(rst));
+                    rst.kind = (inst_ret.kind == AST_TY_VOID) ? AST_ST_EXPR
+                                                             : AST_ST_RETURN;
+                    rst.line = e->line; rst.col = e->col;
+                    rst.expr = &call_val;
+
+                    char *cap_names_local[1] = { cap_name };
+                    AstTypeRef cap_types_local[1] = { cap_type };
+                    lam.kind = AST_EX_LAMBDA;
+                    lam.line = e->line; lam.col = e->col;
+                    lam.ty = e->ty;
+                    lam.u.lambda.param_names = pnames;
+                    lam.u.lambda.param_types = inst_pts;
+                    lam.u.lambda.param_count = inst_n;
+                    if (is_bound_ref) {
+                        lam.u.lambda.cap_names = cap_names_local;
+                        lam.u.lambda.cap_types = cap_types_local;
+                        lam.u.lambda.cap_count = 1;
+                    }
+                    lam.u.lambda.body_items = &rst;
+                    lam.u.lambda.body_count = 1;
+                    lam.u.lambda.iface = e->u.method_ref.iface;
+                    lam.u.lambda.sam_name = e->u.method_ref.sam_name;
+                    lam.u.lambda.sam_desc = e->u.method_ref.sam_desc;
+                    lam.u.lambda.inst_desc = e->u.method_ref.inst_desc;
+                    lam.u.lambda.ret_type = impl_ret;
+                    IrMethod *wm = lower_lambda_method(L, &lam);
+                    if (!wm) return NULL;
+                    IrExpr *wn = new_ir(EX_LAMBDA);
+                    if (!wn) {
+                        fail_at(L, e->line, e->col, "out of memory");
+                        return NULL;
+                    }
+                    wn->u.lambda.iface = lam.u.lambda.iface.cls
+                                             ? dup_text(lam.u.lambda.iface.cls) : NULL;
+                    wn->u.lambda.sam_name = lam.u.lambda.sam_name
+                                                ? dup_text(lam.u.lambda.sam_name) : NULL;
+                    wn->u.lambda.sam_desc = lam.u.lambda.sam_desc
+                                                ? dup_text(lam.u.lambda.sam_desc) : NULL;
+                    wn->u.lambda.inst_desc = lam.u.lambda.inst_desc
+                                                 ? dup_text(lam.u.lambda.inst_desc) : NULL;
+                    wn->u.lambda.impl_owner = dup_text(L->program->class_name);
+                    wn->u.lambda.impl_name = dup_text(wm->name);
+                    wn->u.lambda.impl_desc = dup_text(wm->desc);
+                    wn->u.lambda.ref_kind = 6;
+                    wn->u.lambda.impl_owner_iface =
+                        (L->program && L->program->is_interface) ? 1 : 0;
+                    if (cap_expr) {
+                        wn->u.lambda.captures = calloc(1, sizeof(IrExpr *));
+                        wn->u.lambda.cap_descs = calloc(1, sizeof(char *));
+                        if (!wn->u.lambda.captures || !wn->u.lambda.cap_descs) {
+                            fail_at(L, e->line, e->col, "out of memory");
+                            return NULL;
+                        }
+                        wn->u.lambda.captures[0] = cap_expr;
+                        wn->u.lambda.capture_count = 1;
+                        wn->u.lambda.cap_descs[0] = dup_desc(cap_type);
+                    }
+                    if (!wn->u.lambda.iface || !wn->u.lambda.sam_name ||
+                        !wn->u.lambda.sam_desc || !wn->u.lambda.inst_desc ||
+                        !wn->u.lambda.impl_owner || !wn->u.lambda.impl_name ||
+                        !wn->u.lambda.impl_desc) {
+                        fail_at(L, e->line, e->col, "out of memory");
+                        return NULL;
+                    }
+                    return wn;
+                    }
+                }
             }
             IrExpr *recv = NULL;
             if (e->u.method_ref.receiver) {
@@ -1087,19 +1364,26 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
                 const char *r = strrchr(e->u.call.desc, ')');
                 if (r) {
                     r++;
-                    if (*r == 'L') {
-                        const char *semi = strchr(r + 1, ';');
-                        if (semi) {
-                            size_t len = (size_t)(semi - r - 1);
-                            char erased_cls[256];
-                            if (len < sizeof(erased_cls)) {
-                                memcpy(erased_cls, r + 1, len);
-                                erased_cls[len] = 0;
-                                if (strcmp(erased_cls, refined_cls) != 0) {
-                                    need_checkcast = 1;
-                                    n->u.call.checked_return_cls = dup_text(refined_cls);
-                                }
-                            }
+                    if (*r == 'L' || *r == '[') {
+                        const char *q = r;
+                        while (*q == '[') q++;
+                        if (*q == 'L') {
+                            const char *semi = strchr(q, ';');
+                            q = semi ? semi + 1 : q;
+                        } else if (*q && *q != ')') {
+                            q++;
+                        }
+                        size_t len = (size_t)(q - r);
+                        char refined_desc[600];
+                        if (refined_cls[0] == '[')
+                            snprintf(refined_desc, sizeof(refined_desc), "%s", refined_cls);
+                        else
+                            snprintf(refined_desc, sizeof(refined_desc), "L%s;", refined_cls);
+                        if (len < 512 &&
+                            (len != strlen(refined_desc) ||
+                             strncmp(r, refined_desc, len) != 0)) {
+                            need_checkcast = 1;
+                            n->u.call.checked_return_cls = dup_text(refined_cls);
                         }
                     }
                 }
@@ -1202,6 +1486,7 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             }
             irs->kind = ST_SWITCH;
             irs->slot = -1;
+            irs->is_switch_expr = 1;
             irs->compound_op = -1;
             irs->compound_type = TY_VOID;
             irs->line = sw->line;
@@ -1576,10 +1861,23 @@ static int lower_foreach(Lower *L, const AstStmt *s, IrStmt *out) {
         }
 
         IrType elem_ir = map_type(s->type);
+        char vdesc[512];
         const char *vcls = NULL;
-        if (s->type.kind == AST_TY_OBJECT || s->type.kind == AST_TY_REF_ARRAY ||
-            s->type.kind == AST_TY_REF_ARRAY2 || s->type.kind == AST_TY_REF_ARRAY3) {
+        if (s->type.kind == AST_TY_STRING) {
+            vcls = "java/lang/String";
+        } else if (s->type.kind == AST_TY_OBJECT && s->type.cls) {
             vcls = s->type.cls;
+        } else {
+            const char *d = desc_of(s->type, vdesc, sizeof(vdesc));
+            if (d && d[0] == '[') {
+                vcls = d;
+            } else if (d && d[0] == 'L') {
+                size_t dl = strlen(d);
+                if (dl >= 2 && d[dl - 1] == ';') {
+                    vdesc[dl - 1] = '\0';
+                    vcls = d + 1;
+                }
+            }
         }
         int var_slot = locals_add_cls(L, s->name, elem_ir, vcls, s->line, s->col);
         if (var_slot < 0) return -1;
@@ -1883,6 +2181,23 @@ static int lower_stmt(Lower *L, const AstStmt *s, IrStmt *out) {
                     out->cases[i].is_default = s->cases[i].is_default;
                     if (lower_block(L, &s->cases[i].body, &out->cases[i].body, 1) != 0) {
                         return -1;
+                    }
+                    /* JLS 14.11.1：case ... -> 语句臂执行完必须直接跳出 switch，
+                       不能像传统冒号 case 一样贯穿到下一臂。 */
+                    if (s->cases[i].arrow) {
+                        IrBlock *cb = &out->cases[i].body;
+                        IrStmt *ni = realloc(cb->items,
+                            (size_t)(cb->count + 1) * sizeof(IrStmt));
+                        if (!ni) {
+                            fail_at(L, s->line, s->col, "out of memory");
+                            return -1;
+                        }
+                        cb->items = ni;
+                        memset(&cb->items[cb->count], 0, sizeof(IrStmt));
+                        cb->items[cb->count].kind = ST_BREAK;
+                        cb->items[cb->count].line = s->cases[i].line;
+                        cb->items[cb->count].col = s->cases[i].col;
+                        cb->count++;
                     }
                 }
             }
@@ -2347,25 +2662,55 @@ static int block_insert_at(IrBlock *b, int at, const IrStmt *items, int count) {
    每个构造器（含 this(...) 转发链里被调用的那个）。 */
 static int lower_field_inits_into(Lower *L, const AstClass *cl, IrBlock *body,
                                   int at, int line, int col) {
-    int n = 0;
+    int cap = 0;
     for (int i = 0; i < cl->field_count; i++) {
-        if (cl->fields[i].init && !cl->fields[i].is_static) n++;
+        if (cl->fields[i].init && !cl->fields[i].is_static) cap++;
     }
-    if (n == 0) return 0;
-    IrStmt *items = calloc((size_t)n, sizeof(IrStmt));
+    for (int b = 0; b < cl->instance_block_count; b++)
+        cap += cl->instance_blocks[b].block.count;
+    if (cap == 0) return 0;
+    IrStmt *items = calloc((size_t)cap, sizeof(IrStmt));
     if (!items) {
         fail_at(L, line, col, "out of memory");
         return -1;
     }
     int k = 0;
-    for (int i = 0; i < cl->field_count; i++) {
+    int failed = 0;
+    for (int i = 0; i <= cl->field_count && !failed; i++) {
+        for (int b = 0; b < cl->instance_block_count && !failed; b++) {
+            if (cl->instance_blocks[b].before_field != i) continue;
+            AstBlock blk = cl->instance_blocks[b].block;
+            IrBlock ib;
+            memset(&ib, 0, sizeof(ib));
+            if (lower_block(L, &blk, &ib, 1) != 0) {
+                failed = 1;
+                break;
+            }
+            if (ib.count > 0) {
+                if (k + ib.count > cap) {
+                    int ncap = k + ib.count + 8;
+                    IrStmt *ni = realloc(items, (size_t)ncap * sizeof(IrStmt));
+                    if (!ni) {
+                        free(ib.items);
+                        failed = 1;
+                        break;
+                    }
+                    items = ni;
+                    cap = ncap;
+                }
+                memcpy(&items[k], ib.items, (size_t)ib.count * sizeof(IrStmt));
+                k += ib.count;
+            }
+            free(ib.items);
+        }
+        if (failed || i == cl->field_count) break;
         const AstField *f = &cl->fields[i];
         if (!f->init || f->is_static) continue;
         IrExpr *obj = this_local_expr(L, f->line, f->col);
         IrExpr *e = lower_expr(L, f->init);
         if (!obj || !e) {
-            free(items);
-            return -1;
+            failed = 1;
+            break;
         }
         items[k].kind = ST_FIELD_STORE;
         items[k].object = obj;
@@ -2376,11 +2721,15 @@ static int lower_field_inits_into(Lower *L, const AstClass *cl, IrBlock *body,
         items[k].line = f->line;
         items[k].col = f->col;
         if (!items[k].field_name) {
-            free(items);
-            fail_at(L, f->line, f->col, "out of memory");
-            return -1;
+            failed = 1;
+            break;
         }
         k++;
+    }
+    if (failed) {
+        free(items);
+        fail_at(L, line, col, "out of memory");
+        return -1;
     }
     if (block_insert_at(body, at, items, k) != 0) {
         free(items);
@@ -2389,6 +2738,60 @@ static int lower_field_inits_into(Lower *L, const AstClass *cl, IrBlock *body,
     }
     free(items);
     return 0;
+}
+
+/* throws 子句写类型变量时，Exceptions 属性应使用其擦除上界。 */
+static const char *throws_erasure_name(const AstMethod *am, const char *tn,
+                                       char *buf, size_t buf_sz) {
+    if (!am || !am->type_params || !tn) return tn;
+    const char *p = strchr(am->type_params, '<');
+    if (!p) return tn;
+    p++;
+    while (*p && *p != '>') {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p || *p == '>') break;
+        char name[64];
+        int nl = 0;
+        while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != '>' &&
+               *p != '<' && *p != '&') {
+            if (nl < 63) name[nl++] = *p;
+            p++;
+        }
+        name[nl] = 0;
+        char bound[256];
+        strcpy(bound, "java/lang/Throwable");
+        const char *save = p;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "extends", 7) == 0 &&
+            (p[7] == ' ' || p[7] == '\t' || p[7] == '<')) {
+            p += 7;
+            while (*p == ' ' || *p == '\t') p++;
+            int bl = 0;
+            while (*p && *p != '&' && *p != ',' && *p != '>' &&
+                   *p != ' ' && *p != '\t') {
+                if (bl < 255) bound[bl++] = *p;
+                p++;
+            }
+            bound[bl] = 0;
+        } else {
+            p = save;
+        }
+        if (strcmp(name, tn) == 0) {
+            snprintf(buf, buf_sz, "%s", bound);
+            return buf;
+        }
+        int depth = 0;
+        while (*p && *p != '>') {
+            if (*p == '<') depth++;
+            else if (*p == '>') {
+                if (depth == 0) break;
+                depth--;
+            } else if (*p == ',' && depth == 0) break;
+            p++;
+        }
+        if (*p == ',') p++;
+    }
+    return tn;
 }
 
 static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMethod *m) {
@@ -2420,7 +2823,9 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
             return -1;
         }
         for (int i = 0; i < am->throws_count; i++) {
-            const char *tn = am->throws_names[i];
+            char ebuf[256];
+            const char *tn = throws_erasure_name(am, am->throws_names[i],
+                                                 ebuf, sizeof(ebuf));
             m->throws_names[m->throws_count] = tn ? dup_text(tn) : NULL;
             if (tn && !m->throws_names[m->throws_count]) {
                 fail_at(L, am->line, am->col, "out of memory");
@@ -2553,6 +2958,14 @@ static int lower_type_decls(const AstProgram *prog, IrProgram *out) {
         dst->name = dup_text(src->name);
         dst->super_name = src->super_name ? dup_text(src->super_name) : NULL;
         dst->is_interface = src->is_interface;
+        dst->is_public = src->is_public || src->nested_public;
+        dst->is_final = src->is_final || src->is_record;
+        dst->is_abstract = src->is_abstract;
+        dst->is_enum = src->is_enum;
+        dst->is_annotation = src->is_annotation;
+        dst->is_static_nested = src->is_static_nested || src->is_interface ||
+                                src->is_enum || src->is_annotation ||
+                                src->is_record;
         if (!dst->name || (src->super_name && !dst->super_name)) return -1;
 
         if (src->iface_count > 0) {
@@ -2705,7 +3118,7 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
     out->src_name = L.src_name;
     out->class_name = dup_text(ast->name);
     out->super_name = ast->super_name ? dup_text(ast->super_name) : NULL;
-    out->is_public = ast->is_public;
+    out->is_public = ast->is_public || ast->nested_public;
     out->is_final = ast->is_final || ast->is_record;
     out->is_interface = ast->is_interface;
     /* 接口天然是抽象的（JVMS 4.1：ACC_INTERFACE 必须同时带 ACC_ABSTRACT） */
@@ -2802,10 +3215,11 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
 
     /* 有初值的 static 字段 → 合成 <clinit>；构造器由 sema 保证一定存在
        （没有显式构造器时它会补一个默认的），字段初值由 lower_method 插进去 */
-    int clinit_needed = 0;
+    int clinit_field_count = 0;
     for (int i = 0; i < ast->field_count; i++) {
-        if (ast->fields[i].init && ast->fields[i].is_static) clinit_needed = 1;
+        if (ast->fields[i].init && ast->fields[i].is_static) clinit_field_count++;
     }
+    int clinit_needed = clinit_field_count > 0 || ast->static_block_count > 0;
     int extra_methods = clinit_needed ? 1 : 0;
     /* lambda 体会追加 private static 合成方法；一次编译单元里最多 256 个 */
     int method_cap = ast->method_count + extra_methods + 256;
@@ -2832,33 +3246,72 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
             return -1;
         }
         L.method = cm;
-        IrStmt *stmts = calloc((size_t)ast->field_count, sizeof(IrStmt));
-        if (!stmts) {
+        /* 静态字段初值与 static { ... } 按源码出现顺序执行。 */
+        int cap = clinit_field_count + 8;
+        for (int b = 0; b < ast->static_block_count; b++)
+            cap += ast->static_blocks[b].block.count;
+        IrStmt *stmts = cap > 0 ? calloc((size_t)cap, sizeof(IrStmt)) : NULL;
+        if (cap > 0 && !stmts) {
             free(L.marks);
             return -1;
         }
         int nstmt = 0;
-        for (int i = 0; i < ast->field_count; i++) {
-            if (!ast->fields[i].init || !ast->fields[i].is_static) continue;
-            IrExpr *e = lower_expr(&L, ast->fields[i].init);
-            if (!e) {
-                free(stmts);
-                free(L.marks);
-                return -1;
+        int emit_failed = 0;
+        for (int i = 0; i <= ast->field_count && !emit_failed; i++) {
+            for (int b = 0; b < ast->static_block_count && !emit_failed; b++) {
+                if (ast->static_blocks[b].before_field != i) continue;
+                AstBlock blk = ast->static_blocks[b].block;
+                IrBlock ib;
+                memset(&ib, 0, sizeof(ib));
+                if (lower_block(&L, &blk, &ib, 1) != 0) {
+                    emit_failed = 1;
+                    break;
+                }
+                if (ib.count > 0) {
+                    if (nstmt + ib.count > cap) {
+                        int ncap = nstmt + ib.count + 8;
+                        IrStmt *ns = realloc(stmts, (size_t)ncap * sizeof(IrStmt));
+                        if (!ns) {
+                            free(ib.items);
+                            emit_failed = 1;
+                            break;
+                        }
+                        stmts = ns;
+                        cap = ncap;
+                    }
+                    memcpy(&stmts[nstmt], ib.items,
+                           (size_t)ib.count * sizeof(IrStmt));
+                    nstmt += ib.count;
+                }
+                free(ib.items);
             }
+            if (emit_failed || i == ast->field_count) break;
+            const AstField *f = &ast->fields[i];
+            if (!f->init || !f->is_static) continue;
+            IrExpr *e = lower_expr(&L, f->init);
+            if (!e) { emit_failed = 1; break; }
+            if (nstmt >= cap) {
+                int ncap = nstmt + 8;
+                IrStmt *ns = realloc(stmts, (size_t)ncap * sizeof(IrStmt));
+                if (!ns) { emit_failed = 1; break; }
+                stmts = ns;
+                cap = ncap;
+            }
+            memset(&stmts[nstmt], 0, sizeof(IrStmt));
             stmts[nstmt].kind = ST_STATIC_STORE;
-            stmts[nstmt].field_name = dup_text(ast->fields[i].name);
-            stmts[nstmt].type = map_type(ast->fields[i].type);
-            stmts[nstmt].field_desc = dup_desc(ast->fields[i].type);
+            stmts[nstmt].field_name = dup_text(f->name);
+            stmts[nstmt].type = map_type(f->type);
+            stmts[nstmt].field_desc = dup_desc(f->type);
             stmts[nstmt].expr = e;
-            stmts[nstmt].line = ast->fields[i].line;
-            stmts[nstmt].col = ast->fields[i].col;
-            if (!stmts[nstmt].field_name) {
-                free(stmts);
-                free(L.marks);
-                return -1;
-            }
+            stmts[nstmt].line = f->line;
+            stmts[nstmt].col = f->col;
+            if (!stmts[nstmt].field_name) { emit_failed = 1; break; }
             nstmt++;
+        }
+        if (emit_failed) {
+            free(stmts);
+            free(L.marks);
+            return -1;
         }
         cm->stmts = stmts;
         cm->stmt_count = nstmt;

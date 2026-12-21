@@ -198,6 +198,75 @@ static int build_import_tables(Names *n, const AstProgram *program) {
             n->failed = 1;
             return -1;
         }
+        if (im->is_static) {
+            /* 静态成员导入：先看完整名称是否是嵌套类型；否则要求其宿主类存在。
+               成员本身的存在性/调用解析由 sema 处理，这里只做导入存在性校验。 */
+            int full_ok = file_exists(n->boot, bin) || file_exists(n->cp, bin);
+            if (!full_ok) {
+                char *nested = resolve_dotted_class(n, im->name ? im->name : "");
+                if (nested) {
+                    free(bin);
+                    bin = nested;
+                    full_ok = 1;
+                }
+            }
+            if (full_ok) {
+                /* import static Outer.Inner => 等价于单类型导入 Inner */
+                const char *simple_s = import_simple(im);
+                int dup = -1;
+                for (int k = 0; k < n->single_count; k++) {
+                    if (strcmp(import_simple(n->singles[k].decl), simple_s) == 0) {
+                        dup = k;
+                        break;
+                    }
+                }
+                if (dup >= 0) {
+                    free(bin);
+                    continue;
+                }
+                n->singles[n->single_count].bin = bin;
+                n->singles[n->single_count].decl = im;
+                n->single_count++;
+                continue;
+            }
+            /* 非类型：校验宿主类是否存在（import static Owner.member / Owner.*） */
+            const char *nm = im->name ? im->name : "";
+            const char *dot = strrchr(nm, '.');
+            int owner_ok = 0;
+            if (!im->is_wildcard && dot && dot > nm) {
+                size_t olen = (size_t)(dot - nm);
+                char owner_dotted[512];
+                if (olen < sizeof(owner_dotted)) {
+                    memcpy(owner_dotted, nm, olen);
+                    owner_dotted[olen] = 0;
+                    char *ob = dotted_to_binary(owner_dotted);
+                    if (ob) {
+                        owner_ok = file_exists(n->boot, ob) ||
+                                   file_exists(n->cp, ob);
+                        if (!owner_ok) {
+                            char *onest = resolve_dotted_class(n, owner_dotted);
+                            if (onest) {
+                                free(ob);
+                                ob = onest;
+                                owner_ok = 1;
+                            }
+                        }
+                        free(ob);
+                    }
+                }
+            } else if (im->is_wildcard) {
+                owner_ok = file_exists(n->boot, bin) || file_exists(n->cp, bin);
+            }
+            if (!owner_ok) {
+                names_error(n, im->line, im->col, "cannot find class %s",
+                            im->name ? im->name : "");
+                free(bin);
+                n->failed = 1;
+                return -1;
+            }
+            free(bin);
+            continue; /* 静态成员导入不进入类型导入表 */
+        }
         if (im->is_wildcard) {
             if (!package_exists(n, bin)) {
                 names_error(n, im->line, im->col, "package %s does not exist",
@@ -459,25 +528,9 @@ static char *resolve_simple(Names *n, const char *name) {
             *dollar = 0;
         }
     }
-    /* 嵌套/局部类型：在编译单元的扁平类表里按 $ 后缀匹配简单名 */
-    if (!strchr(name, '/') && !strchr(name, '$')) {
-        char *hit = NULL;
-        for (int i = 0; i < n->decl_count; i++) {
-            const char *d = n->decl[i];
-            if (!d) continue;
-            const char *dollar = strrchr(d, '$');
-            if (dollar && strcmp(dollar + 1, name) == 0) {
-                if (hit && strcmp(hit, d) != 0) { free(hit); return NULL; }
-                if (!hit) hit = dup_text(d);
-            }
-        }
-        if (hit) {
-            char *bin = with_pkg(n, hit);
-            free(hit);
-            return bin;
-        }
-    }
-
+    /* 扁平类表的嵌套类兜底放到显式/同包/按需导入之后，
+       避免把兄弟嵌套类（如 ServerProperties$Reactive$Session）错误地
+       遮蔽同名单类型导入（org.springframework.boot.web.servlet.server.Session）。 */
     /* 1) 单类型导入：直接给出二进制名 */
     for (int i = 0; i < n->single_count; i++) {
         if (strcmp(import_simple(n->singles[i].decl), name) == 0)
@@ -535,6 +588,25 @@ static char *resolve_simple(Names *n, const char *name) {
     /* 3.5) 当前类/外层类及其父类、父接口继承的嵌套成员类型 */
     char *inh = resolve_inherited_member(n, name);
     if (inh) return inh;
+
+    /* 3.8) 嵌套/局部类型：在编译单元的扁平类表里按 $ 后缀匹配简单名 */
+    if (!strchr(name, '/') && !strchr(name, '$')) {
+        char *flat = NULL;
+        for (int i = 0; i < n->decl_count; i++) {
+            const char *d = n->decl[i];
+            if (!d) continue;
+            const char *dollar = strrchr(d, '$');
+            if (dollar && strcmp(dollar + 1, name) == 0) {
+                if (flat && strcmp(flat, d) != 0) { free(flat); return NULL; }
+                if (!flat) flat = dup_text(d);
+            }
+        }
+        if (flat) {
+            char *bin = with_pkg(n, flat);
+            free(flat);
+            return bin;
+        }
+    }
 
     /* 4) 默认包（兼容未命名的既有用例） */
     if (file_exists(n->cp, name)) return dup_text(name);
@@ -600,9 +672,17 @@ static char *resolve_any(Names *n, const char *name) {
                 if (hb) {
                     char full[512];
                     snprintf(full, sizeof(full), "%s$%s", hb, last + 1);
-                    free(hb);
-                    if (file_exists(n->boot, full) || file_exists(n->cp, full))
+                    if (file_exists(n->boot, full) || file_exists(n->cp, full) ||
+                        is_declared(n, full)) {
+                        free(hb);
                         return dup_text(full);
+                    }
+                    char *inh = inherited_member_walk(n, hb, last + 1, 0);
+                    if (inh) {
+                        free(hb);
+                        return inh;
+                    }
+                    free(hb);
                 }
             }
         }
@@ -851,22 +931,25 @@ static void walk_expr(Names *n, AstExpr *e) {
                     dims++;
                     len -= 2;
                 }
-                if (dims > 0 && !is_primitive_type_name(bn) && len > 0) {
-                    /* Type[].class：名字归一化只处理基础类型名，数组维后缀保持原样。 */
+                if (dims > 0 && len > 0) {
+                    /* Type[].class：仅引用类型需要归一化基础类名；基础类型数组
+                       保留如 byte[] 交给 sema 生成 JVM 描述符 [B。 */
                     char *base = malloc(len + 1);
                     if (base) {
                         memcpy(base, bn, len);
                         base[len] = 0;
-                        char *bin = resolve_any(n, base);
-                        if (bin) {
-                            size_t need = strlen(bin) + dims * 2 + 1;
-                            char *full = malloc(need);
-                            if (full) {
-                                strcpy(full, bin);
-                                for (size_t d = 0; d < dims; d++) strcat(full, "[]");
-                                replace_name(n, &e->u.class_lit.binary_name, full);
+                        if (!is_primitive_type_name(base)) {
+                            char *bin = resolve_any(n, base);
+                            if (bin) {
+                                size_t need = strlen(bin) + dims * 2 + 1;
+                                char *full = malloc(need);
+                                if (full) {
+                                    strcpy(full, bin);
+                                    for (size_t d = 0; d < dims; d++) strcat(full, "[]");
+                                    replace_name(n, &e->u.class_lit.binary_name, full);
+                                }
+                                free(bin);
                             }
-                            free(bin);
                         }
                         free(base);
                     }
@@ -1025,6 +1108,81 @@ static void walk_anno_list(Names *n, AstAnno **list, int count) {
     }
 }
 
+/* throws 子句里引用方法类型变量（如 <X extends Throwable> ... throws X）时，
+   Exceptions 属性必须写擦除后的上界，而不是字面类型变量名 X。 */
+static void rewrite_throws_type_vars(AstMethod *m) {
+    if (!m || !m->type_params || !m->type_params[0] || m->throws_count <= 0) return;
+    char vars[32][64];
+    char bounds[32][256];
+    int vn = 0;
+    const char *p = strchr(m->type_params, '<');
+    if (!p) return;
+    p++;
+    while (*p && *p != '>') {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p || *p == '>') break;
+        int start = 1;
+        char name[64];
+        int nl = 0;
+        while (*p && (names_ident_char((unsigned char)*p)) && *p != '>') {
+            if (nl < 63) name[nl++] = *p;
+            p++;
+        }
+        name[nl] = 0;
+        (void)start;
+        char bound[256];
+        strcpy(bound, "java/lang/Throwable");
+        const char *save = p;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "extends", 7) == 0 &&
+            !names_ident_char((unsigned char)p[7])) {
+            p += 7;
+            while (*p == ' ' || *p == '\t') p++;
+            int bl = 0;
+            while (*p && *p != '&' && *p != ',' && *p != '>' &&
+                   *p != ' ' && *p != '\t') {
+                if (bl < 255) bound[bl++] = *p;
+                p++;
+            }
+            bound[bl] = 0;
+        } else {
+            p = save;
+        }
+        /* 跳过该类型变量余下的边界或当前段 */
+        int depth = 0;
+        while (*p && *p != '>') {
+            if (*p == '<') depth++;
+            else if (*p == '>') {
+                if (depth == 0) break;
+                depth--;
+            } else if (*p == ',' && depth == 0) {
+                break;
+            }
+            p++;
+        }
+        if (nl > 0 && vn < 32) {
+            strcpy(vars[vn], name);
+            strcpy(bounds[vn], bound);
+            vn++;
+        }
+        if (*p == ',') p++;
+    }
+    for (int k = 0; k < m->throws_count; k++) {
+        if (!m->throws_names[k]) continue;
+        for (int i = 0; i < vn; i++) {
+            if (strcmp(m->throws_names[k], vars[i]) == 0) {
+                char *nb = malloc(strlen(bounds[i]) + 1);
+                if (nb) {
+                    strcpy(nb, bounds[i]);
+                    free(m->throws_names[k]);
+                    m->throws_names[k] = nb;
+                }
+                break;
+            }
+        }
+    }
+}
+
 /* 解析类型参数声明里的上界类名（跳过已声明的类型变量名）。 */
 static void resolve_type_params_text(Names *n, char **slot) {
     if (!slot || !*slot) return;
@@ -1156,6 +1314,10 @@ static void walk_class(Names *n, AstClass *cl) {
         walk_expr(n, cl->fields[i].init);
         walk_anno_list(n, cl->fields[i].anno_list, cl->fields[i].anno_count);
     }
+    for (int i = 0; i < cl->static_block_count; i++)
+        walk_block(n, &cl->static_blocks[i].block);
+    for (int i = 0; i < cl->instance_block_count; i++)
+        walk_block(n, &cl->instance_blocks[i].block);
     for (int i = 0; i < cl->method_count; i++) {
         AstMethod *m = &cl->methods[i];
         resolve_type_params_text(n, &m->type_params);

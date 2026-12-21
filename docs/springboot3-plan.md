@@ -184,6 +184,9 @@ ApplicationPid.java:38:65: error: expected expression
 - 循环：全量扫描 → 修剩余错误 → 再扫，直到核心 4 模块 **2171/2171** 编译成功且全部加载校验通过。
 - 复现与度量脚本：`scripts/p4-springboot.ps1`（`make springboot`）；支持 `-Module <name>` 单模块复现，输出 `build/springboot/classes`、每模块 jar、`build/reports/sb-p4.md`、`build/reports/sb-p4-failures.txt` 与 `p4-<module>.log`。
 - **出口**：`make springboot`（或脚本）一条命令产出 `build/springboot/classes` + 模块 jar；校验矩阵全绿。
+- **P4 进度（2026-12-18）**：核心 4 模块已分别通过 P4 编译并产出 jar（`spring-boot` 702 / 917 classes，`spring-boot-autoconfigure` 691 / 1160 classes，`spring-boot-actuator` 378 / 487 classes，`spring-boot-actuator-autoconfigure` 400 / 468 classes），合计 2171 文件、3032 classes；jar 位于 `build\springboot\jars\`。
+- **R0 校验脚本（2026-12-18 新增，2026-12-19 全绿）**：`scripts/r0-verify.ps1` 已补，使用 `java -Xverify:all` 对 `build\springboot\classes` 全量 `Class.forName` + 反射元数据读取；最新结果 `total=3032 pass=3032 fail=0`（`build\reports\r0-verify.txt`），R0 已全部通过。已清理的 9 个失败：嵌套类型 `protected/public` 的 class access_flags 补 `ACC_PUBLIC`（`AstClass.nested_public` → `IrClass.is_public`，避免影响 sema 顶层可见性判断）；嵌套接口方法引用泛型返回（`Source<T>`/`Bindable<?>`）兼容；`switch` 表达式 default 抛出分支 `max_stack` 按分支语句体取值；`Mono.zip` varargs 对已定型 poly 实参的打包判定；`foreach` 迭代数组元素补 `checkcast`。
+- **回归与 P4 复验（2026-12-19）**：原 `make test` 13 个失败已全部修复（primitive cast 拒绝 Number、静态导入严格校验、接口 super 静态方法诊断、对捕获通配符实参的拦截与合法 Spring 场景放行、raw 泛型子类视图、lambda 多态返回推断、super 构造器擦除描述符等），`make test` 通过 338 / 失败 0，附加套件通过 69 / 失败 0；核心 4 模块用最新编译器全部重新编译 PASS 且无回归。
 
 ### P5 Java 17 运行验收（真正的终点）
 
@@ -194,6 +197,9 @@ ApplicationPid.java:38:65: error: expected expression
 | R3 | `spring-boot-starter-web` + 内嵌 Tomcat + `@RestController`，curl 返回结果 | 泛型签名/桥方法/代理相关反射全部正确 |
 
 运行方式：样例应用先用 `javac` 编译（消除变量），确认失败/成功根因在 Spring Boot 产物；全通后样例也可切 `csgc`。**出口**：R1→R2→R3 依次在 `java 17` 上通过，记录启动日志/HTTP 响应为验收证据；失败栈反推回 P2/P3 对应切片补测试。
+
+- **P5-R1 进度（2026-12-19）**：最小非 Web 样例 `examples/r1-minimal/src/main/java/demo/R1Application.java` 与脚本 `scripts/p5-runtime.ps1 -Level R1` 已通过：`P5 R1 PASS exit=0 banner=True started=True r1ok=True`，日志见 `build/reports/p5-r1.log`（banner、`Starting R1Application`、`Started R1Application`、`R1_OK hello-r1 Marker`）。本轮修复的运行期问题：primitive array class literal 名称归一化（`byte[].class` 不再变成 `java/lang/byte[]`）；外部实例调用 owner 使用接收者静态类型（避免访问包私有 `AbstractStringBuilder` 的 `IllegalAccessError`）；接口接收者调用 `Object` 方法生成 `invokeinterface`（修复 `IncompatibleClassChangeError`）；方法引用重载数值兼容优先按 invocation 规则；补齐 `static {}` / 实例初始化块 AST→sema→lower 合并；静态泛型方法引用按 SAM 返回目标反推返回类型；`switch` 的 `case ... ->` 语句臂补 `break`（`DeferredLog` 日志贯穿修复）。另外 R1 运行脚本显式设置 `-Dorg.apache.logging.log4j.level=INFO`，避免依赖目录中的 log4j-core 默认 ERROR 级别吞掉启动 INFO 日志。
+- **P5-R2 进度（2026-12-19）**：样例 `examples/r2-boot/src/main/java/demo/{R2Application,R2Properties,R2Listener,R2FeatureConfiguration}.java` + `application.properties` 与 `scripts/p5-runtime.ps1 -Level R2` 已通过：`P5 R2 PASS exit=0 banner=True started=True checks=True`，日志见 `build/reports/p5-r2.log`（`Started R2Application`、`R2_EVENT ready r2-demo:7`、`R2_OK name=r2-demo count=7 mode=FAST bean=feature-on event=r2-demo:7`）。本轮反推并修复的编译器缺陷：本地泛型方法实参的方法引用类型推断；注解数组单值简写必须编码为 `element_value` 数组；`switch` arrow 臂补 `break` 后的不可达/隐式返回误判；非泛型协变返回桥方法生成；varargs 方法引用通过合成 lambda 显式补空数组；class 文件生成 `InnerClasses` 属性（含成员类/枚举 flags，且 `abstract enum` 不再误置 `ACC_FINAL`）；接口 super 方法引用（`I.super::m`）合成本类 lambda 并以 `invokespecial` 调直接父接口、返回原始类型时保留实际目标返回类型（交由 LambdaMetafactory 装箱）；长类名泛型 Signature 描述符缓冲截断；外部 `static final String` 的 `ConstantValue` 参与注解求值（如 `@Bean(name = BeanNames.X)`）。R2 样例因 classpath 聚合了全部可选依赖，配置中关闭无关 metrics export / tracing 并排除 DataSource/R2DBC/JTA/Cassandra 自动配置，关闭上下文后显式 `System.exit(0)` 以退出非 daemon 残留线程。最终复验：`make test` 通过 338/0、附加 69/0；4 个核心模块用最新编译器全部重编 PASS（spring-boot 917 类、spring-boot-autoconfigure 1160 类、spring-boot-actuator 487 类、spring-boot-actuator-autoconfigure 468 类）；`R0 java -Xverify:all (load+reflect)` 为 `total=3032 pass=3032 fail=0`；R1、R2 均 PASS。
 
 ### P6 延伸（不阻塞终点）
 

@@ -119,7 +119,10 @@ typedef enum {
     TY_LONG_ARRAY3,
     TY_FLOAT_ARRAY3,
     TY_DOUBLE_ARRAY3,
-    TY_REF_ARRAY3
+    TY_REF_ARRAY3,
+    TY_BOOL_ARRAY,
+    TY_BOOL_ARRAY2,
+    TY_BOOL_ARRAY3
 } IrType;
 
 /* 类别 1 占 1 槽；long/double（类别 2）占 2 槽 */
@@ -138,6 +141,8 @@ static inline IrType ir_element_type(IrType type) {
     if (type == TY_FLOAT_ARRAY3) return TY_FLOAT_ARRAY2;
     if (type == TY_DOUBLE_ARRAY3) return TY_DOUBLE_ARRAY2;
     if (type == TY_REF_ARRAY3) return TY_REF_ARRAY2;
+    if (type == TY_BOOL_ARRAY3) return TY_BOOL_ARRAY2;
+    if (type == TY_BOOL_ARRAY2) return TY_BOOL_ARRAY;
     if (type == TY_INT_ARRAY2) return TY_INT_ARRAY;
     if (type == TY_BYTE_ARRAY2) return TY_BYTE_ARRAY;
     if (type == TY_CHAR_ARRAY2) return TY_CHAR_ARRAY;
@@ -155,6 +160,7 @@ static inline IrType ir_element_type(IrType type) {
     if (type == TY_CHAR_ARRAY) return TY_CHAR;
     if (type == TY_SHORT_ARRAY) return TY_SHORT;
     if (type == TY_STRING_ARRAY) return TY_STRING;
+    if (type == TY_BOOL_ARRAY) return TY_BOOL;
     if (type == TY_REF_ARRAY) return TY_OBJECT;
     return TY_VOID;
 }
@@ -174,7 +180,9 @@ static inline int ir_is_array(IrType type) {
            type == TY_BYTE_ARRAY3 || type == TY_CHAR_ARRAY3 ||
            type == TY_SHORT_ARRAY3 || type == TY_STRING_ARRAY3 ||
            type == TY_LONG_ARRAY3 || type == TY_FLOAT_ARRAY3 ||
-           type == TY_DOUBLE_ARRAY3 || type == TY_REF_ARRAY3;
+           type == TY_DOUBLE_ARRAY3 || type == TY_REF_ARRAY3 ||
+           type == TY_BOOL_ARRAY || type == TY_BOOL_ARRAY2 ||
+           type == TY_BOOL_ARRAY3;
 }
 
 /* 字符串字段由 IR 拥有，ir_free 统一释放 */
@@ -346,6 +354,7 @@ struct IrStmt {
     int slot;
     int print_err;    /* ST_PRINT：0=System.out，1=System.err */
     int print_no_newline; /* ST_PRINT：1=print（不换行），0=println */
+    int is_switch_expr; /* ST_SWITCH：1=switch 表达式，缺省分支须抛异常而非落入出口 */
     IrType type;      /* 声明/赋值的目标类型 */
     IrType compound_type; /* 复合赋值提升后的运算类型；TY_VOID 表示非复合 */
     int compound_op;  /* 复合赋值 opcode 语义（AstBinOp 值）；-1=普通赋值 */
@@ -500,6 +509,12 @@ typedef struct {
     char **ifaces;    /* 直接父接口（类的 implements / 接口的 extends） */
     int iface_count;
     int is_interface;
+    int is_public;
+    int is_final;
+    int is_abstract;
+    int is_enum;
+    int is_annotation;
+    int is_static_nested;
 } IrTypeDecl;
 
 typedef struct {

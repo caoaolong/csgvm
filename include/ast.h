@@ -311,6 +311,7 @@ struct AstExpr {
             AstExpr **args;
             int arg_count;
             int invoke_kind;  /* AstCallKind，sema 填写 */
+            int synthetic;    /* 1=sema 合成调用（拆箱等），重复 type_of 时直接沿用 */
             int owner_iface;  /* 1=owner 是接口：静态方法要用 InterfaceMethodref */
             int varargs_pack_from; /* >=0：从该下标起的实参打包为末参数组；-1=否 */
             AstTypeRef varargs_elem; /* pack 时的元素类型 */
@@ -358,6 +359,7 @@ struct AstExpr {
             char **param_names;   /* lambda 形参名 */
             AstTypeRef *param_types; /* 显式类型；未写时为 AST_TY_VOID，由目标类型推断 */
             int param_count;
+            int explicit_params;  /* 1=源码显式写出形参类型，0=由目标类型推断 */
             AstStmt *body_items;  /* lambda 体语句（表达式体已改写成 return） */
             int body_count;
             AstTypeRef iface;     /* 目标函数式接口（sema 填写） */
@@ -619,6 +621,13 @@ typedef struct {
 
 /* 一个顶层类型声明：类或接口。一个编译单元可以有多个（javac 的
    CompilationUnit 语义），其中最多一个 public。 */
+typedef struct {
+    AstBlock block;
+    int before_field;     /* 源码位置：此前已声明的字段数，用于保持初始化顺序 */
+    int line;
+    int col;
+} AstInitBlock;
+
 struct AstClass {
     char *name;           /* 二进制名（本工程没有包，等同于简单名） */
     const char *src_name; /* 声明所在源文件（模块批编译时用于诊断定位，借用） */
@@ -635,6 +644,7 @@ struct AstClass {
     AstAnno **anno_list;
     int anno_count;
     int is_public;
+    int nested_public;    /* 1=嵌套类型在 JVM class access_flags 中应写 ACC_PUBLIC */
     int is_final;         /* 1=final class（record 恒为 final） */
     int is_interface;     /* 1=interface 声明 */
     int is_abstract;      /* 1=abstract class 声明（接口本身天然抽象） */
@@ -656,6 +666,10 @@ struct AstClass {
     int col;
     AstField *fields;
     int field_count;
+    AstInitBlock *static_blocks;
+    int static_block_count;
+    AstInitBlock *instance_blocks;
+    int instance_block_count;
     AstMethod *methods;
     int method_count;
     AstParam *record_params; /* record 组件：类型 + 名字 */

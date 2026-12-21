@@ -43,6 +43,7 @@ typedef struct LoadedClass {
     char *name;       /* 二进制名，如 Util 或 java/lang/Object */
     ClassFile cf;
     uint8_t *bytes;   /* 原始文件缓冲，随 LoadedClass 释放 */
+    size_t bytes_len; /* 原始文件字节数 */
     int prep_state;   /* CL_PREP_*：静态槽是否已分配默认值 */
     int init_state;   /* CL_INIT_* */
     ClValue *statics; /* 长度 = 静态槽数；未准备时为 NULL */
@@ -63,6 +64,14 @@ typedef struct ClassLoader ClassLoader;
 ClassLoader *cl_create(const char *classpath);
 ClassLoader *cl_create_with_bootstrap(const char *classpath, const char *bootstrap_path);
 void cl_free(ClassLoader *cl);
+
+/* J3：平台类库自动发现结果（mode: jdk17 / override / rt / unknown）。 */
+int cl_bootstrap_ensure(void);
+const char *cl_bootstrap_path(void);
+const char *cl_bootstrap_source(void);
+const char *cl_bootstrap_mode(void);
+int cl_bootstrap_is_jdk17(void);
+void cl_bootstrap_print_summary(void);
 
 /* 已加载则返回缓存；否则按双亲委派加载。失败返回 NULL（已向 stderr 报错）。
    java/ 引导名只由 Bootstrap 定义；App 从不从 -cp 加载。 */
@@ -88,5 +97,18 @@ int cl_find_package_dir(const char *classpath, const char *binary_name,
 
 /* 运行时合成类（lambda 代理）：ClassFile 所有权转移给 LoadedClass。 */
 LoadedClass *cl_define_synthetic(ClassLoader *cl, ClassFile *cf, const char *name);
+
+/* 可执行 jar 的 META-INF/MANIFEST.MF 主段属性。字段为 malloc 字符串或 NULL，
+   使用完毕后调用 cl_manifest_free。成功返回 0，读取/解析失败返回 -1。 */
+typedef struct ClManifest {
+    char *main_class;
+    char *start_class;
+    char *spring_boot_classes;
+    char *spring_boot_lib;
+    char *spring_boot_version;
+} ClManifest;
+
+int cl_manifest_read(const char *jar_path, ClManifest *out);
+void cl_manifest_free(ClManifest *m);
 
 #endif

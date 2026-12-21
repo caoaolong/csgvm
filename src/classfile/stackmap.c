@@ -175,6 +175,9 @@ static VType ir_to_vt(SmtCp *cp, IrType t, const char *cls) {
     switch (t) {
         case TY_INT:
         case TY_BOOL:
+        case TY_BYTE:
+        case TY_CHAR:
+        case TY_SHORT:
             return vt_int();
         case TY_LONG:
             return vt_long();
@@ -186,6 +189,12 @@ static VType ir_to_vt(SmtCp *cp, IrType t, const char *cls) {
             return vt_obj(cp->ensure_class(cp, "java/lang/String"));
         case TY_INT_ARRAY:
             return vt_obj(cp->ensure_class(cp, "[I"));
+        case TY_BOOL_ARRAY:
+            return vt_obj(cp->ensure_class(cp, "[Z"));
+        case TY_BOOL_ARRAY2:
+            return vt_obj(cp->ensure_class(cp, "[[Z"));
+        case TY_BOOL_ARRAY3:
+            return vt_obj(cp->ensure_class(cp, "[[[Z"));
         case TY_BYTE_ARRAY:
             return vt_obj(cp->ensure_class(cp, "[B"));
         case TY_CHAR_ARRAY:
@@ -701,7 +710,7 @@ static int collect_targets(const uint8_t *code, uint32_t code_len, uint8_t *is_t
     while (pc < code_len) {
         int len = insn_length(code, code_len, pc);
         uint8_t op = code[pc];
-        if (op == 0x99 || op == 0x9a || op == 0xa7 ||
+        if ((op >= 0x99 && op <= 0x9e) || op == 0xa7 ||
             (op >= 0x9f && op <= 0xa6) || op == 0xc6 || op == 0xc7) {
             int16_t off = rd16s(code + pc + 1);
             int32_t dest = (int32_t)pc + (int32_t)off;
@@ -811,9 +820,12 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
                 return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/String")));
             }
             /* Class / MethodType / MethodHandle：均按引用 */
-            if (tag == 7 || tag == 15 || tag == 16) {
-                return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/Object")));
-            }
+            if (tag == 7)
+                return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/Class")));
+            if (tag == 15)
+                return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/invoke/MethodType")));
+            if (tag == 16)
+                return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/invoke/MethodHandle")));
             fprintf(stderr, "csgc: unsupported ldc cp tag %u\n", tag);
             return -1;
         }
@@ -825,9 +837,12 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (tag == 8) {
                 return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/String")));
             }
-            if (tag == 7 || tag == 15 || tag == 16) {
-                return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/Object")));
-            }
+            if (tag == 7)
+                return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/Class")));
+            if (tag == 15)
+                return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/invoke/MethodType")));
+            if (tag == 16)
+                return push(fr, vt_obj(cp->ensure_class(cp, "java/lang/invoke/MethodHandle")));
             fprintf(stderr, "csgc: unsupported ldc_w cp tag %u\n", tag);
             return -1;
         }
@@ -1377,7 +1392,8 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             if (pop_expect(fr, VT_INT) != 0) return -1;
             uint8_t atype = code[pc + 1];
             const char *aname = "[I";
-            if (atype == 8) aname = "[B";
+            if (atype == 4) aname = "[Z";
+            else if (atype == 8) aname = "[B";
             else if (atype == 5) aname = "[C";
             else if (atype == 9) aname = "[S";
             else if (atype == 11) aname = "[J";
@@ -1500,6 +1516,17 @@ static int merge_exc_handlers(SmtCp *cp, uint32_t pc, const Frame *fr_before,
         if (install_target(cp, tf, tf_count, exc_ranges[i].handler_pc, &hf,
                            work_pcs, work_n, work_cap) != 0)
             return -1;
+        /* 多 catch 合并时若缺失部分平台类的继承信息，common superclass 会
+           退化成 Object；catch 类型必为 Throwable 子类，至少应保持 Throwable。 */
+        TargetFrame *ht = find_target(tf, *tf_count, exc_ranges[i].handler_pc);
+        if (ht && ht->frame.sp > 0) {
+            VType *tp = &ht->frame.stack[ht->frame.sp - 1];
+            const char *tn = object_class_name(cp, *tp);
+            if (tp->tag == VT_OBJECT && tn && strcmp(tn, "java/lang/Object") == 0) {
+                uint16_t tcp = cp->ensure_class(cp, "java/lang/Throwable");
+                if (tcp) *tp = vt_obj(tcp);
+            }
+        }
     }
     return 0;
 }
@@ -1533,8 +1560,21 @@ static int process_block(SmtCp *cp, const uint8_t *code, uint32_t code_len,
         int br_n = 0;
         if (apply_insn(cp, code, code_len, pc, &fr, &no_ft, br_list, &br_n,
                        SMT_MAX_BRANCHES) != 0) {
-            if (getenv("CSGC_DEBUG_SMT"))
-                fprintf(stderr, "[SMT-FAIL] apply_insn pc=%u op=%02x\n", pc, code[pc]);
+            if (getenv("CSGC_DEBUG_SMT")) {
+                fprintf(stderr, "[SMT-FAIL] apply_insn pc=%u op=%02x sp=%d", pc, code[pc], fr.sp);
+                if (fr.sp > 0) {
+                    VType *tp = &fr.stack[fr.sp - 1];
+                    fprintf(stderr, " top(tag=%d cp=%u%s%s)", tp->tag, tp->cp_index,
+                            (tp->tag == VT_OBJECT && object_class_name(cp, *tp))
+                                ? " cls=" : "",
+                            (tp->tag == VT_OBJECT && object_class_name(cp, *tp))
+                                ? object_class_name(cp, *tp) : "");
+                }
+                for (int li = 0; li < fr.max_locals && li < 6; li++)
+                    fprintf(stderr, " L%d(tag=%d cp=%u)", li, fr.locals[li].tag,
+                            fr.locals[li].cp_index);
+                fprintf(stderr, "\n");
+            }
             return -1;
         }
         if (merge_exc_handlers(cp, pc, &fr_before, exc_ranges, exc_count,

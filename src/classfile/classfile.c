@@ -133,6 +133,9 @@ static const char *type_descriptor(IrType type, const char *class_name) {
         case TY_STRING: return "Ljava/lang/String;";
         case TY_STRING_ARRAY: return "[Ljava/lang/String;";
         case TY_INT_ARRAY: return "[I";
+        case TY_BOOL_ARRAY: return "[Z";
+        case TY_BOOL_ARRAY2: return "[[Z";
+        case TY_BOOL_ARRAY3: return "[[[Z";
         case TY_BYTE_ARRAY: return "[B";
         case TY_CHAR_ARRAY: return "[C";
         case TY_SHORT_ARRAY: return "[S";
@@ -956,6 +959,7 @@ static void new_array_cb(void *ctx, Buffer *code, IrType elem_type, const char *
             case TY_BYTE: aname = rank >= 3 ? "[[[B" : "[[B"; break;
             case TY_CHAR: aname = rank >= 3 ? "[[[C" : "[[C"; break;
             case TY_SHORT: aname = rank >= 3 ? "[[[S" : "[[S"; break;
+            case TY_BOOL: aname = elem_cls && elem_cls[0] ? elem_cls : (rank >= 3 ? "[[[Z" : "[[Z"); break;
             case TY_STRING:
                 aname = rank >= 3 ? "[[[Ljava/lang/String;" : "[[Ljava/lang/String;";
                 break;
@@ -990,6 +994,7 @@ static void new_array_cb(void *ctx, Buffer *code, IrType elem_type, const char *
         case TY_BYTE: atype = 8; break;   /* T_BYTE */
         case TY_CHAR: atype = 5; break;   /* T_CHAR */
         case TY_SHORT: atype = 9; break;  /* T_SHORT */
+        case TY_BOOL: atype = 4; break;   /* T_BOOLEAN */
         default: break;
     }
     if (atype) {
@@ -1500,6 +1505,15 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     uint16_t nest_host_idx = 0;
     uint16_t *nest_member_idx = NULL;
     int nest_member_n = 0;
+    uint16_t inner_classes_attr = 0;
+    typedef struct {
+        uint16_t inner;
+        uint16_t outer;
+        uint16_t inner_name;
+        uint16_t flags;
+    } InnerClassEntry;
+    InnerClassEntry *inner_entries = NULL;
+    int inner_count = 0;
     {
         const char *first_dollar = p->class_name ? strchr(p->class_name, '$') : NULL;
         if (first_dollar) {
@@ -1530,6 +1544,72 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                 }
             }
         }
+    }
+    /* InnerClasses：javac 会为嵌套类本身以及外层声明的直接成员类写入条目。
+       Spring 的 ASM 元数据读取依赖它枚举 @Configuration 成员类。 */
+    if (p->class_name) {
+        int cap = 4 + p->type_decl_count;
+        inner_entries = calloc((size_t)cap, sizeof(InnerClassEntry));
+        const char *last_dollar = strrchr(p->class_name, '$');
+        if (last_dollar && last_dollar != p->class_name) {
+            size_t plen = (size_t)(last_dollar - p->class_name);
+            char prefix[512];
+            if (plen >= sizeof(prefix)) plen = sizeof(prefix) - 1;
+            memcpy(prefix, p->class_name, plen);
+            prefix[plen] = 0;
+            const char *suffix = last_dollar + 1;
+            int anonymous = suffix[0] == 0 || (suffix[0] >= '0' && suffix[0] <= '9') ||
+                            suffix[0] == '$' || strstr(suffix, "anon") != NULL;
+            InnerClassEntry e;
+            e.inner = cp_class(cp, &n, p->class_name);
+            e.outer = anonymous ? 0 : cp_class(cp, &n, prefix);
+            e.inner_name = anonymous ? 0 : cp_utf8(cp, &n, suffix);
+            uint16_t inner_flags = 0;
+            if (p->is_public) inner_flags |= ACC_PUBLIC;
+            if (p->is_interface) inner_flags |= ACC_INTERFACE | ACC_ABSTRACT;
+            else if (p->is_abstract) inner_flags |= ACC_ABSTRACT;
+            if (p->is_final || (p->is_enum && !p->is_abstract))
+                inner_flags |= ACC_FINAL;
+            if (p->is_enum) inner_flags |= ACC_ENUM;
+            if (p->is_annotation) inner_flags |= ACC_ANNOTATION;
+            if (anonymous) inner_flags = 0;
+            else if ((p->is_interface || p->is_enum || p->is_annotation) &&
+                     (p->class_name && strchr(p->class_name, '$')))
+                inner_flags |= ACC_STATIC;
+            e.flags = inner_flags;
+            inner_entries[inner_count++] = e;
+        }
+        size_t plen = strlen(p->class_name);
+        for (int i = 0; i < p->type_decl_count; i++) {
+            const char *tn = p->type_decls[i].name;
+            if (!tn || strlen(tn) <= plen + 1 ||
+                strncmp(tn, p->class_name, plen) != 0 || tn[plen] != '$')
+                continue;
+            const char *suffix = tn + plen + 1;
+            if (suffix[0] == 0 || suffix[0] == '$' ||
+                (suffix[0] >= '0' && suffix[0] <= '9') || strchr(suffix, '$'))
+                continue;
+            InnerClassEntry e;
+            e.inner = cp_class(cp, &n, tn);
+            e.outer = cp_class(cp, &n, p->class_name);
+            e.inner_name = cp_utf8(cp, &n, suffix);
+            uint16_t inner_flags = 0;
+            IrTypeDecl *td = &p->type_decls[i];
+            if (td->is_public) inner_flags |= ACC_PUBLIC;
+            if (td->is_interface) inner_flags |= ACC_INTERFACE | ACC_ABSTRACT;
+            else if (td->is_abstract) inner_flags |= ACC_ABSTRACT;
+            if (td->is_final || (td->is_enum && !td->is_abstract))
+                inner_flags |= ACC_FINAL;
+            if (td->is_enum) inner_flags |= ACC_ENUM;
+            if (td->is_annotation) inner_flags |= ACC_ANNOTATION;
+            if (td->is_interface || td->is_enum || td->is_annotation ||
+                td->is_static_nested)
+                inner_flags |= ACC_STATIC;
+            e.flags = inner_flags;
+            inner_entries[inner_count++] = e;
+        }
+        if (inner_count > 0)
+            inner_classes_attr = cp_utf8(cp, &n, "InnerClasses");
     }
 
     int count = p->method_count;
@@ -1778,8 +1858,9 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                       mstack[i], mlocals[i],
                       entry, entry_cls, entry_count, exc_buf, exc_n, &smt_cp,
                       &smts[i], &smt_lens[i]) != 0) {
-            fprintf(stderr, "csgc: failed to build StackMapTable for method '%s'\n",
-                    m->name ? m->name : "?");
+            fprintf(stderr,
+                    "csgc: failed to build StackMapTable for method '%s' in class '%s'\n",
+                    m->name ? m->name : "?", p->class_name ? p->class_name : "?");
             free(entry);
             free(entry_cls);
             for (int j = 0; j < count; j++) {
@@ -2083,6 +2164,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     int class_attr_count = (cctx.boot_count > 0 ? 1 : 0) +
                            (nest_host_attr ? 1 : 0) +
                            (nest_members_attr ? 1 : 0) +
+                           (inner_classes_attr ? 1 : 0) +
                            (enclosing_attr ? 1 : 0) +
                            (p->is_record ? 1 : 0) +
                            (p->permit_count > 0 && permit_idx ? 1 : 0) +
@@ -2114,6 +2196,17 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
         buf_u4(out, (uint32_t)(2 + nest_member_n * 2));
         buf_u2(out, (uint16_t)nest_member_n);
         for (int i = 0; i < nest_member_n; i++) buf_u2(out, nest_member_idx[i]);
+    }
+    if (inner_classes_attr) {
+        buf_u2(out, inner_classes_attr);
+        buf_u4(out, (uint32_t)(2 + inner_count * 8));
+        buf_u2(out, (uint16_t)inner_count);
+        for (int i = 0; i < inner_count; i++) {
+            buf_u2(out, inner_entries[i].inner);
+            buf_u2(out, inner_entries[i].outer);
+            buf_u2(out, inner_entries[i].inner_name);
+            buf_u2(out, inner_entries[i].flags);
+        }
     }
     if (enclosing_attr) {
         buf_u2(out, enclosing_attr);
@@ -2159,6 +2252,8 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     free(rec_name_idx);
     free(rec_desc_idx);
     free(permit_idx);
+    free(inner_entries);
+    inner_entries = NULL;
     if (field_packs) {
         for (int i = 0; i < p->field_count; i++) annpack_free(&field_packs[i]);
         free(field_packs);

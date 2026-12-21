@@ -144,6 +144,7 @@ static IrType cg_array_type_of(IrType elem, const char *elem_cls, int dims) {
             case TY_BYTE: return TY_BYTE_ARRAY3;
             case TY_CHAR: return TY_CHAR_ARRAY3;
             case TY_SHORT: return TY_SHORT_ARRAY3;
+            case TY_BOOL: return TY_BOOL_ARRAY3;
             case TY_STRING: return TY_STRING_ARRAY3;
             case TY_OBJECT:
                 if (elem_cls && strcmp(elem_cls, "java/lang/String") == 0)
@@ -161,6 +162,7 @@ static IrType cg_array_type_of(IrType elem, const char *elem_cls, int dims) {
             case TY_BYTE: return TY_BYTE_ARRAY2;
             case TY_CHAR: return TY_CHAR_ARRAY2;
             case TY_SHORT: return TY_SHORT_ARRAY2;
+            case TY_BOOL: return TY_BOOL_ARRAY2;
             case TY_STRING: return TY_STRING_ARRAY2;
             case TY_OBJECT:
                 if (elem_cls && strcmp(elem_cls, "java/lang/String") == 0)
@@ -177,6 +179,7 @@ static IrType cg_array_type_of(IrType elem, const char *elem_cls, int dims) {
         case TY_BYTE: return TY_BYTE_ARRAY;
         case TY_CHAR: return TY_CHAR_ARRAY;
         case TY_SHORT: return TY_SHORT_ARRAY;
+        case TY_BOOL: return TY_BOOL_ARRAY;
         case TY_STRING: return TY_STRING_ARRAY;
         case TY_OBJECT:
             if (elem_cls && strcmp(elem_cls, "java/lang/String") == 0)
@@ -267,6 +270,8 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     if (*p == 'C') return TY_CHAR;
                     if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'I')
                         return TY_INT_ARRAY3;
+                    if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'Z')
+                        return TY_BOOL_ARRAY3;
                     if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'B')
                         return TY_BYTE_ARRAY3;
                     if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'C')
@@ -282,6 +287,7 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     if (*p == '[' && p[1] == '[' && p[2] == '[' && p[3] == 'L')
                         return TY_STRING_ARRAY3;
                     if (*p == '[' && p[1] == '[' && p[2] == 'I') return TY_INT_ARRAY2;
+                    if (*p == '[' && p[1] == '[' && p[2] == 'Z') return TY_BOOL_ARRAY2;
                     if (*p == '[' && p[1] == '[' && p[2] == 'B') return TY_BYTE_ARRAY2;
                     if (*p == '[' && p[1] == '[' && p[2] == 'C') return TY_CHAR_ARRAY2;
                     if (*p == '[' && p[1] == '[' && p[2] == 'S') return TY_SHORT_ARRAY2;
@@ -290,6 +296,7 @@ IrType cg_expr_type(const IrExpr *e, const IrProgram *program, const IrMethod *m
                     if (*p == '[' && p[1] == '[' && p[2] == 'D') return TY_DOUBLE_ARRAY2;
                     if (*p == '[' && p[1] == '[' && p[2] == 'L') return TY_STRING_ARRAY2;
                     if (*p == '[' && p[1] == 'I') return TY_INT_ARRAY;
+                    if (*p == '[' && p[1] == 'Z') return TY_BOOL_ARRAY;
                     if (*p == '[' && p[1] == 'B') return TY_BYTE_ARRAY;
                     if (*p == '[' && p[1] == 'C') return TY_CHAR_ARRAY;
                     if (*p == '[' && p[1] == 'S') return TY_SHORT_ARRAY;
@@ -374,6 +381,9 @@ static const char *field_desc(const IrProgram *program, IrType type) {
         case TY_CHAR: return "C";
         case TY_STRING: return "Ljava/lang/String;";
         case TY_INT_ARRAY: return "[I";
+        case TY_BOOL_ARRAY: return "[Z";
+        case TY_BOOL_ARRAY2: return "[[Z";
+        case TY_BOOL_ARRAY3: return "[[[Z";
         case TY_LONG_ARRAY: return "[J";
         case TY_FLOAT_ARRAY: return "[F";
         case TY_DOUBLE_ARRAY: return "[D";
@@ -468,6 +478,8 @@ static int rough_result_slots(const IrExpr *e) {
     }
 }
 
+int cg_stmts_stack(const IrStmt *stmts, int count);
+
 int cg_expr_stack(const IrExpr *e) {
     if (!e) return 0;
     switch (e->kind) {
@@ -483,8 +495,12 @@ int cg_expr_stack(const IrExpr *e) {
             return 2;
         case EX_LOCAL:
             return ir_type_slots(e->local_type);
-        case EX_INSTANCEOF:
-            return cg_expr_stack(e->u.typeop.operand);
+        case EX_INSTANCEOF: {
+            int d = cg_expr_stack(e->u.typeop.operand);
+            /* 模式绑定的 instanceof 先 dup 再检查，峰值比操作数多 1 槽。 */
+            if (e->u.typeop.slot >= 0) d++;
+            return d > 255 ? 255 : d;
+        }
         case EX_CAST: {
             int d = cg_expr_stack(e->u.typeop.operand);
             int out = rough_result_slots(e);
@@ -558,6 +574,14 @@ int cg_expr_stack(const IrExpr *e) {
         }
         case EX_SWITCH: {
             int d = e->u.switch_expr.stmt ? cg_expr_stack(e->u.switch_expr.stmt->expr) : 0;
+            if (e->u.switch_expr.stmt) {
+                IrStmt *sw = e->u.switch_expr.stmt;
+                for (int j = 0; j < sw->case_count; j++) {
+                    int b = cg_stmts_stack(sw->cases[j].body.items,
+                                           sw->cases[j].body.count);
+                    if (b > d) d = b;
+                }
+            }
             int out = rough_result_slots(e);
             return (d > out ? d : out) + 2;
         }
@@ -891,6 +915,10 @@ static int stmt_always_returns(const IrStmt *s) {
             }
             if (!has_default) return 0;
             for (int i = 0; i < s->case_count; i++) {
+                /* 带 break 的 case 只是跳出 switch，不表示整个 switch 必然
+                   从方法返回；否则后续语句（包括隐式 return）会被误判为不可达
+                   而不生成，break 的跳转目标就会落在代码末尾之外。 */
+                if (ir_block_has_break(&s->cases[i].body)) return 0;
                 if (!cg_stmts_always_return(s->cases[i].body.items,
                                             s->cases[i].body.count)) {
                     return 0;
@@ -1172,6 +1200,7 @@ static uint8_t array_load_op(IrType t) {
         case TY_FLOAT: return 0x30;
         case TY_DOUBLE: return 0x31;
         case TY_BYTE: return 0x33;
+        case TY_BOOL: return 0x33;
         case TY_CHAR: return 0x34;
         case TY_SHORT: return 0x35;
         default: return 0x2e;
@@ -1184,6 +1213,7 @@ static uint8_t array_store_op(IrType t) {
         case TY_FLOAT: return 0x51;
         case TY_DOUBLE: return 0x52;
         case TY_BYTE: return 0x54;
+        case TY_BOOL: return 0x54;
         case TY_CHAR: return 0x55;
         case TY_SHORT: return 0x56;
         default: return 0x4f;
@@ -1982,6 +2012,11 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             int is_double = (lt == TY_DOUBLE);
             emit_expr(e->u.bin.lhs, code, env, method);
             emit_expr(e->u.bin.rhs, code, env, method);
+            if (e->u.bin.op == OP_SHL || e->u.bin.op == OP_SHR || e->u.bin.op == OP_USHR) {
+                /* JVM 移位指令的移位量必须是 int；long 移位量需显式 l2i。 */
+                if (cg_expr_type(e->u.bin.rhs, env->program, method) == TY_LONG)
+                    buf_u1(code, 0x88); /* l2i */
+            }
             switch (e->u.bin.op) {
                 case OP_ADD:
                     buf_u1(code, is_long ? 0x61 : (is_float ? 0x62 : (is_double ? 0x63 : 0x60)));
@@ -2100,6 +2135,7 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             memset(&tmp, 0, sizeof(tmp));
             tmp.kind = ST_SWITCH;
             tmp.slot = -1;
+            tmp.is_switch_expr = 1;
             tmp.compound_op = -1;
             tmp.compound_type = TY_VOID;
             if (sw) {
@@ -2140,6 +2176,7 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             else if (arr == TY_LONG_ARRAY) op = 0x2f; /* laload */
             else if (arr == TY_FLOAT_ARRAY) op = 0x30; /* faload */
             else if (arr == TY_DOUBLE_ARRAY) op = 0x31; /* daload */
+            else if (arr == TY_BOOL_ARRAY) op = 0x33; /* baload */
             else if (arr == TY_BYTE_ARRAY) op = 0x33;
             else if (arr == TY_CHAR_ARRAY) op = 0x34;
             else if (arr == TY_SHORT_ARRAY) op = 0x35;
@@ -2469,6 +2506,9 @@ static void emit_switch(const IrStmt *s, Buffer *code,
         cg_pop_frame(code, code->len);
         return;
     }
+    if (getenv("CSGC_DEBUG_SWITCH"))
+        fprintf(stderr, "[EMIT-SWITCH] ncase=%d nc=%d def_idx=%d is_expr=%d\n",
+                ncase, nc, def_idx, s->is_switch_expr);
     int ki = 0;
     int32_t lo = 0, hi = 0;
     for (int i = 0; i < ncase; i++) {
@@ -2528,7 +2568,22 @@ static void emit_switch(const IrStmt *s, Buffer *code,
             emit_stmts(cases[i].body.items, cases[i].body.count, code, env, method);
         }
         size_t exit_pc = code->len;
-        size_t def_pc = (def_idx >= 0) ? entry_pc[def_idx] : exit_pc;
+        size_t def_pc;
+        size_t pop_pc = exit_pc;
+        if (s->is_switch_expr && def_idx < 0) {
+            /* switch 表达式无显式 default：缺省边必须抛异常，不能直接落到读结果槽，
+               否则该槽在此路径上未赋值，StackMapTable 合并为 TOP 校验失败。 */
+            size_t throw_pc = code->len;
+            env->new_object(env->opaque, code, "java/lang/IncompatibleClassChangeError");
+            buf_u1(code, 0x59); /* dup */
+            env->invokespecial(env->opaque, code, "java/lang/IncompatibleClassChangeError",
+                               "<init>", "()V", 0);
+            buf_u1(code, 0xbf); /* athrow */
+            def_pc = throw_pc;
+            pop_pc = code->len;
+        } else {
+            def_pc = (def_idx >= 0) ? entry_pc[def_idx] : exit_pc;
+        }
         patch_s4(code, default_at, (int32_t)((int64_t)def_pc - (int64_t)switch_pc));
 
         for (int i = 0; i < ncase; i++) {
@@ -2546,7 +2601,7 @@ static void emit_switch(const IrStmt *s, Buffer *code,
                          (int32_t)((int64_t)def_pc - (int64_t)switch_pc));
             }
         }
-        cg_pop_frame(code, exit_pc);
+        cg_pop_frame(code, pop_pc);
         free(slot_at);
         free(entry_pc);
         free(keys);
@@ -2588,13 +2643,26 @@ static void emit_switch(const IrStmt *s, Buffer *code,
         emit_stmts(cases[i].body.items, cases[i].body.count, code, env, method);
     }
     size_t exit_pc = code->len;
-    size_t def_pc = (def_idx >= 0) ? entry_pc[def_idx] : exit_pc;
+    size_t def_pc;
+    size_t pop_pc = exit_pc;
+    if (s->is_switch_expr && def_idx < 0) {
+        size_t throw_pc = code->len;
+        env->new_object(env->opaque, code, "java/lang/IncompatibleClassChangeError");
+        buf_u1(code, 0x59); /* dup */
+        env->invokespecial(env->opaque, code, "java/lang/IncompatibleClassChangeError",
+                           "<init>", "()V", 0);
+        buf_u1(code, 0xbf); /* athrow */
+        def_pc = throw_pc;
+        pop_pc = code->len;
+    } else {
+        def_pc = (def_idx >= 0) ? entry_pc[def_idx] : exit_pc;
+    }
     patch_s4(code, default_at, (int32_t)((int64_t)def_pc - (int64_t)switch_pc));
     for (int i = 0; i < nc; i++) {
         int idx = keys[i].index;
         patch_s4(code, off_at[i], (int32_t)((int64_t)entry_pc[idx] - (int64_t)switch_pc));
     }
-    cg_pop_frame(code, exit_pc);
+    cg_pop_frame(code, pop_pc);
     free(match_at);
     free(off_at);
     free(entry_pc);
@@ -2883,6 +2951,7 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
                 else if (store_arr == TY_LONG_ARRAY) load_op = 0x2f;
                 else if (store_arr == TY_FLOAT_ARRAY) load_op = 0x30;
                 else if (store_arr == TY_DOUBLE_ARRAY) load_op = 0x31;
+                else if (store_arr == TY_BOOL_ARRAY) load_op = 0x33;
                 else if (store_arr == TY_BYTE_ARRAY) load_op = 0x33;
                 else if (store_arr == TY_CHAR_ARRAY) load_op = 0x34;
                 else if (store_arr == TY_SHORT_ARRAY) load_op = 0x35;
@@ -2899,6 +2968,7 @@ static void emit_stmt(const IrStmt *s, Buffer *code,
             else if (store_arr == TY_LONG_ARRAY) op = 0x50; /* lastore */
             else if (store_arr == TY_FLOAT_ARRAY) op = 0x51; /* fastore */
             else if (store_arr == TY_DOUBLE_ARRAY) op = 0x52; /* dastore */
+            else if (store_arr == TY_BOOL_ARRAY) op = 0x54;
             else if (store_arr == TY_BYTE_ARRAY) op = 0x54;
             else if (store_arr == TY_CHAR_ARRAY) op = 0x55;
             else if (store_arr == TY_SHORT_ARRAY) op = 0x56;

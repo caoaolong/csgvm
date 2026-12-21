@@ -1222,6 +1222,8 @@ static AstExpr *parse_lambda(Parser *ps) {
                     return NULL;
                 }
                 ty = ast_ty_builtin(AST_TY_VOID);
+            } else {
+                e->u.lambda.explicit_params = 1;
             }
             char *name = dup_text(ps->t[ps->pos].text);
             if (!name) { fail(ps, "out of memory"); return NULL; }
@@ -1798,6 +1800,22 @@ static AstExpr *parse_postfix_from(Parser *ps, AstExpr *e) {
             n->line = e->line;
             n->col = e->col;
             n->u.operand = e;
+            e = n;
+        } else if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "super") &&
+                   tok_is(ps, ps->pos + 2, ":") &&
+                   tok_is(ps, ps->pos + 3, ":")) {
+            /* I.super::m：接口默认方法的 super 方法引用（JLS 15.13）。 */
+            if (e->kind != AST_EX_NAME || !e->u.name.name) {
+                fail(ps, "not an enclosing class");
+                return NULL;
+            }
+            AstExpr *n = new_node(AST_EX_IFACE_SUPER);
+            if (!n) { fail(ps, "out of memory"); return NULL; }
+            n->line = e->line;
+            n->col = e->col;
+            n->u.iface_super = dup_text(e->u.name.name);
+            if (!n->u.iface_super) { fail(ps, "out of memory"); return NULL; }
+            ps->pos += 2; /* '.' 'super'，'::' 留给下一轮构造 METHOD_REF */
             e = n;
         } else if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "super") &&
                    tok_is(ps, ps->pos + 2, ".")) {
@@ -4837,7 +4855,7 @@ static int parse_type_header(Parser *ps, AstClass *cl, int kind,
 
 /* 成员位置出现的嵌套类型声明：当前位置在 class/interface/enum/record/@interface */
 static void parse_nested_type_decl(Parser *ps, int kind, int is_static,
-                                   int is_final, int is_abstract,
+                                   int is_final, int is_abstract, int access,
                                    AstAnno **alist, int acount) {
     ps->pos++; /* class/interface/enum/record 或 '@'（@interface 时先吃 @） */
     if (kind == DECL_ANNOTATION) {
@@ -4860,6 +4878,10 @@ static void parse_nested_type_decl(Parser *ps, int kind, int is_static,
     if (!child) { fail(ps, "out of memory"); return; }
     child->is_nested = 1;
     child->is_static_nested = is_static;
+    /* JVM 类级 access_flags 只有 public / 包可见；protected 成员类型
+       必须写 ACC_PUBLIC，否则跨包子类内嵌套类访问会 IllegalAccessError。 */
+    if (access == AST_ACCESS_PUBLIC || access == AST_ACCESS_PROTECTED)
+        child->nested_public = 1;
     child->is_final = is_final || kind == DECL_RECORD;
     if (!parse_type_header(ps, child, kind, child->name, child->line, child->col)) return;
     child->is_abstract = child->is_abstract || is_abstract;
@@ -4911,17 +4933,42 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
         int access = AST_ACCESS_PACKAGE;
         parse_modifiers(ps, &is_static, &access, &is_abstract, &is_default,
                         &is_final, &is_synchronized, &is_native);
-        /* 初始化块：static { ... } 或 { ... } */
+        /* 初始化块：static { ... } 或 { ... }；保存 AST 供 sema/lower 合成
+           <clinit> 或构造器前置代码，不能丢弃。 */
         if (cur_is(ps, "{")) {
+            int bline = cur_tok(ps)->line;
+            int bcol = cur_tok(ps)->col;
             free(anns);
-            parse_block(ps);
+            AstBlock blk = parse_block(ps);
+            if (!ps->failed) {
+                AstInitBlock **arr = is_static ? &cl->static_blocks
+                                               : &cl->instance_blocks;
+                int *cnt = is_static ? &cl->static_block_count
+                                     : &cl->instance_block_count;
+                AstInitBlock *nb = realloc(*arr,
+                    (size_t)(*cnt + 1) * sizeof(*nb));
+                if (!nb) {
+                    free(blk.items);
+                    fail(ps, "out of memory");
+                    break;
+                }
+                *arr = nb;
+                nb[*cnt].block = blk;
+                nb[*cnt].before_field = cl->field_count;
+                nb[*cnt].line = bline;
+                nb[*cnt].col = bcol;
+                (*cnt)++;
+            }
             continue;
+        }
+        if (cl->is_interface && access == AST_ACCESS_PACKAGE) {
+            access = AST_ACCESS_PUBLIC;
         }
         /* 成员嵌套类型；接口的成员类型隐式 public static（JLS 9.5），
            成员枚举/记录/接口/注解类型隐式 static（JLS 8.5.1 / 8.9 / 8.10）。 */
         if (cur_is(ps, "@") && tok_is(ps, ps->pos + 1, "interface")) {
             free(anns);
-            parse_nested_type_decl(ps, DECL_ANNOTATION, 1, 0, 1, alist, acount);
+            parse_nested_type_decl(ps, DECL_ANNOTATION, 1, 0, 1, access, alist, acount);
             continue;
         }
         if (cur_is(ps, "class") || cur_is(ps, "interface") ||
@@ -4934,7 +4981,7 @@ static void parse_class_body(Parser *ps, AstClass *cl) {
                                 kind != DECL_CLASS;
             free(anns);
             parse_nested_type_decl(ps, kind, nested_static, is_final,
-                                   is_abstract, alist, acount);
+                                   is_abstract, access, alist, acount);
             continue;
         }
 

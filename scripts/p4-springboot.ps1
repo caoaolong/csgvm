@@ -80,8 +80,19 @@ $modulesOut = Join-Path $p4Out 'modules'
 $jarsOut = Join-Path $p4Out 'jars'
 $mergedOut = Join-Path $p4Out 'classes'
 
+function Remove-LongPath([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    try {
+        Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop
+    } catch {
+        $full = [IO.Path]::GetFullPath($path)
+        if ($full -notlike '\\?\*') { $full = '\\?\' + $full }
+        [IO.Directory]::Delete($full, $true)
+    }
+}
+
 if ($Clean -and (Test-Path -LiteralPath $p4Out)) {
-    Remove-Item -LiteralPath $p4Out -Recurse -Force
+    Remove-LongPath $p4Out
 }
 New-Item -ItemType Directory -Path $reportsDir,$modulesOut,$jarsOut -Force | Out-Null
 
@@ -207,7 +218,7 @@ function Prepare-ModuleSources([string]$module, [string]$srcRoot) {
     $tplRoot = Join-Path $sbRoot "$module\src\main\javaTemplates"
     if (-not (Test-Path -LiteralPath $tplRoot -PathType Container)) { return $srcRoot }
     $stageRoot = Join-Path $p4Out "sources\$module"
-    if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
+    if (Test-Path -LiteralPath $stageRoot) { Remove-LongPath $stageRoot }
     New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
     Copy-Item -Path (Join-Path $srcRoot '*') -Destination $stageRoot -Recurse -Force
     foreach ($tpl in Get-ChildItem -LiteralPath $tplRoot -Recurse -File) {
@@ -239,7 +250,7 @@ foreach ($module in $selectedOrdered) {
     $outClasses = Join-Path $moduleDir 'classes'
     $jarPath = Join-Path $jarsOut "$module-$Version.jar"
     $logPath = Join-Path $reportsDir "p4-$module.log"
-    if (Test-Path -LiteralPath $outClasses) { Remove-Item -LiteralPath $outClasses -Recurse -Force }
+    if (Test-Path -LiteralPath $outClasses) { Remove-LongPath $outClasses }
     if (Test-Path -LiteralPath $jarPath) { Remove-Item -LiteralPath $jarPath -Force }
     if (Test-Path -LiteralPath $logPath) { Remove-Item -LiteralPath $logPath -Force }
 
@@ -375,9 +386,16 @@ foreach ($module in $selectedOrdered) {
                 New-Item -ItemType Directory -Path $outClasses -Force | Out-Null
             }
             Add-Type -AssemblyName System.IO.Compression.FileSystem
-            [IO.Compression.ZipFile]::CreateFromDirectory(
-                $outClasses, $jarPath,
-                [IO.Compression.CompressionLevel]::Optimal, $false)
+            # 优先用 JDK 的 jar：支持超过 MAX_PATH 的深层包路径；无 jar 时退回 .NET ZipFile
+            $jarExe = (Get-Command jar.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+            if ($jarExe) {
+                & $jarExe --create --file $jarPath -C $outClasses . | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "jar packaging failed for $module (exit $LASTEXITCODE)" }
+            } else {
+                [IO.Compression.ZipFile]::CreateFromDirectory(
+                    $outClasses, $jarPath,
+                    [IO.Compression.CompressionLevel]::Optimal, $false)
+            }
             $jarRel = $jarPath.Substring($Root.Length).TrimStart('\', '/')
         }
     }
@@ -399,13 +417,15 @@ foreach ($module in $selectedOrdered) {
 }
 
 # 重新生成所有已有模块的合并输出目录。
-if (Test-Path -LiteralPath $mergedOut) { Remove-Item -LiteralPath $mergedOut -Recurse -Force }
+if (Test-Path -LiteralPath $mergedOut) { Remove-LongPath $mergedOut }
 New-Item -ItemType Directory -Path $mergedOut -Force | Out-Null
 foreach ($known in $moduleOrder) {
     $cls = Join-Path $modulesOut "$known\classes"
     if (-not (Test-Path -LiteralPath $cls -PathType Container)) { continue }
-    foreach ($item in Get-ChildItem -LiteralPath $cls -Force) {
-        Copy-Item -LiteralPath $item.FullName -Destination $mergedOut -Recurse -Force
+    # robocopy 支持超过 MAX_PATH 的深层包路径（Spring Boot 自动配置类路径较长）
+    & robocopy $cls $mergedOut /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
+    if ($LASTEXITCODE -ge 8) {
+        throw "robocopy failed merging $known (exit $LASTEXITCODE)"
     }
 }
 
