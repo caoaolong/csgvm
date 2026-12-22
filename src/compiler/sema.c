@@ -1246,6 +1246,213 @@ static int access_check(Sema *S, int access, const char *decl_cls,
     return -1;
 }
 
+/* 内部类访问不同包父类 protected 实例成员：JVM 的 protected 访问检查按当前
+   类判定，内部类本身不是父类子类，因此需要在外层子类上生成 synthetic
+   accessor，再把调用改写成外层类上的包内可见实例方法。 */
+typedef struct PendingAccessor {
+    char *host;
+    char *name;
+    char *target_name;
+    char *target_desc;
+    int is_static;
+    int line;
+    int col;
+    struct PendingAccessor *next;
+} PendingAccessor;
+
+static PendingAccessor *g_pending_accessors;
+
+static int sema_parse_method_desc_types(Sema *S, const char *desc,
+                                        AstTypeRef *params, int max,
+                                        int *out_pc, AstTypeRef *out_ret);
+
+static const char *protected_accessor_host(Sema *S, int access,
+                                           const char *decl_cls) {
+    if (access != AST_ACCESS_PROTECTED || !S || !S->cls || !S->cls->name ||
+        !decl_cls)
+        return NULL;
+    const char *use = S->cls->name;
+    if (same_package(use, decl_cls)) return NULL;
+    if (class_chain_has(S, use, decl_cls) ||
+        binary_is_subtype_named(S, use, decl_cls, 0))
+        return NULL;
+    const char *dollar = strchr(use, '$');
+    if (!dollar || dollar == use) return NULL;
+    char host[512];
+    size_t hl = (size_t)(dollar - use);
+    if (hl >= sizeof(host)) return NULL;
+    memcpy(host, use, hl);
+    host[hl] = 0;
+    int hi = class_index(S, host);
+    if (hi < 0) return NULL;
+    const AstClass *hc = S->classes[hi].decl;
+    if (!hc || !hc->name) return NULL;
+    if (!same_package(host, decl_cls) &&
+        !class_chain_has(S, hc->name, decl_cls) &&
+        !binary_is_subtype_named(S, hc->name, decl_cls, 0))
+        return NULL;
+    return hc->name;
+}
+
+static char *sema_request_accessor(Sema *S, const char *host,
+                                   const char *target_name,
+                                   const char *target_desc, int is_static,
+                                   int line, int col) {
+    int hi = class_index(S, host);
+    if (hi < 0 || !target_name || !target_desc) return NULL;
+    AstClass *hc = (AstClass *)S->classes[hi].decl;
+    if (!hc) return NULL;
+    for (PendingAccessor *p = g_pending_accessors; p; p = p->next) {
+        if (p->is_static == is_static && strcmp(p->host, host) == 0 &&
+            strcmp(p->target_name, target_name) == 0 &&
+            strcmp(p->target_desc, target_desc) == 0)
+            return p->name;
+    }
+    for (int i = 0; i < 4096; i++) {
+        char cand[32];
+        snprintf(cand, sizeof(cand), "access$%03d", i);
+        int used = 0;
+        for (int m = 0; m < hc->method_count; m++) {
+            if (hc->methods[m].name && strcmp(hc->methods[m].name, cand) == 0) {
+                used = 1;
+                break;
+            }
+        }
+        for (PendingAccessor *p = g_pending_accessors; !used && p; p = p->next) {
+            if (strcmp(p->host, host) == 0 && strcmp(p->name, cand) == 0)
+                used = 1;
+        }
+        if (used) continue;
+        PendingAccessor *p = calloc(1, sizeof(*p));
+        if (!p) return NULL;
+        p->host = dup_text(host);
+        p->name = dup_text(cand);
+        p->target_name = dup_text(target_name);
+        p->target_desc = dup_text(target_desc);
+        p->is_static = is_static;
+        p->line = line;
+        p->col = col;
+        if (!p->host || !p->name || !p->target_name || !p->target_desc) {
+            free(p->host); free(p->name); free(p->target_name);
+            free(p->target_desc); free(p);
+            return NULL;
+        }
+        p->next = g_pending_accessors;
+        g_pending_accessors = p;
+        return p->name;
+    }
+    return NULL;
+}
+
+static void sema_free_pending_accessors(void) {
+    PendingAccessor *p = g_pending_accessors;
+    while (p) {
+        PendingAccessor *n = p->next;
+        free(p->host);
+        free(p->name);
+        free(p->target_name);
+        free(p->target_desc);
+        free(p);
+        p = n;
+    }
+    g_pending_accessors = NULL;
+}
+
+/* 把收集到的 protected accessor 注入外层类 AST；放在 sema 全部检查之后，
+   避免半成品合成方法被常规 sema 遍历再次类型检查。 */
+static int sema_flush_accessors(Sema *S) {
+    for (PendingAccessor *p = g_pending_accessors; p; p = p->next) {
+        AstClass *hc = NULL;
+        for (int i = 0; i < S->program->class_count; i++) {
+            if (S->program->classes[i].name &&
+                strcmp(S->program->classes[i].name, p->host) == 0) {
+                hc = &S->program->classes[i];
+                break;
+            }
+        }
+        if (!hc) continue;
+        AstTypeRef ptypes[32];
+        AstTypeRef rtype;
+        int pc = 0;
+        if (!sema_parse_method_desc_types(S, p->target_desc, ptypes, 32,
+                                          &pc, &rtype))
+            return -1;
+        AstMethod am;
+        memset(&am, 0, sizeof(am));
+        am.name = dup_text(p->name);
+        am.line = p->line;
+        am.col = p->col;
+        am.return_type = rtype;
+        am.is_static = p->is_static;
+        am.access = AST_ACCESS_PACKAGE;
+        am.param_count = pc;
+        if (pc > 0) {
+            am.params = calloc((size_t)pc, sizeof(AstParam));
+            if (!am.params) return -1;
+            for (int k = 0; k < pc; k++) {
+                char pn[16];
+                snprintf(pn, sizeof(pn), "p%d", k);
+                am.params[k].name = dup_text(pn);
+                am.params[k].type = ptypes[k];
+            }
+        }
+        AstExpr *call = ast_alloc_expr();
+        if (!am.name || !call) return -1;
+        call->kind = AST_EX_CALL;
+        call->line = p->line;
+        call->col = p->col;
+        call->ty = rtype;
+        call->u.call.owner = NULL;
+        call->u.call.decl_owner = dup_text(hc->name);
+        call->u.call.name = dup_text(p->target_name);
+        call->u.call.desc = dup_text(p->target_desc);
+        call->u.call.invoke_kind = p->is_static ? AST_CALL_STATIC
+                                                : AST_CALL_VIRTUAL;
+        call->u.call.varargs_pack_from = -1;
+        if (!p->is_static) {
+            AstExpr *th = ast_alloc_expr();
+            if (!th) return -1;
+            th->kind = AST_EX_NAME;
+            th->line = p->line;
+            th->col = p->col;
+            th->ty = ast_ty_object(hc->name);
+            th->u.name.name = dup_text("this");
+            th->u.name.is_field = 0;
+            call->u.call.receiver = th;
+        }
+        if (pc > 0) {
+            call->u.call.args = calloc((size_t)pc, sizeof(AstExpr *));
+            if (!call->u.call.args) return -1;
+            for (int k = 0; k < pc; k++) {
+                AstExpr *a = ast_alloc_expr();
+                if (!a) return -1;
+                a->kind = AST_EX_NAME;
+                a->line = p->line;
+                a->col = p->col;
+                a->ty = ptypes[k];
+                a->u.name.name = dup_text(am.params[k].name);
+                a->u.name.is_field = 0;
+                call->u.call.args[call->u.call.arg_count++] = a;
+            }
+        }
+        AstStmt *st = calloc(1, sizeof(AstStmt));
+        if (!st) return -1;
+        st->line = p->line;
+        st->col = p->col;
+        st->kind = (rtype.kind == AST_TY_VOID) ? AST_ST_EXPR : AST_ST_RETURN;
+        st->expr = call;
+        am.body.items = st;
+        am.body.count = 1;
+        AstMethod *grown = realloc(hc->methods,
+                                   (size_t)(hc->method_count + 1) * sizeof(AstMethod));
+        if (!grown) return -1;
+        hc->methods = grown;
+        hc->methods[hc->method_count++] = am;
+    }
+    sema_free_pending_accessors();
+    return 0;
+}
+
 static int ty_same(AstTypeRef a, AstTypeRef b) {
     if (a.kind == AST_TY_STRING_ARRAY && b.kind == AST_TY_REF_ARRAY &&
         b.cls && strcmp(b.cls, "java/lang/String") == 0) return 1;
@@ -12884,6 +13091,18 @@ static int apply_external_inherited_call(Sema *S, AstExpr *e,
     const char *owner = invoke_special ? hit.decl_owner
                                        : (ref_owner ? ref_owner : hit.decl_owner);
     char *owner_copy = dup_text(owner);
+    char *acc_name = NULL;
+    char *acc_host = NULL;
+    const char *acc_h = protected_accessor_host(S, hit.access, hit.decl_owner);
+    if (acc_h) {
+        const char *req = sema_request_accessor(
+            S, acc_h, e->u.call.name, hit.desc, hit.is_static,
+            e->line, e->col);
+        if (req) {
+            acc_name = dup_text(req);
+            acc_host = dup_text(acc_h);
+        }
+    }
     char *desc = hit.desc;
     hit.desc = NULL;
     int owner_iface = hit.is_interface_owner;
@@ -12909,6 +13128,18 @@ static int apply_external_inherited_call(Sema *S, AstExpr *e,
         /* 鏈湴瀛愮被浣滀负 Methodref 鐨勯潤鎬?owner锛汮VM 瑙ｆ瀽鏃朵細缁х画杩涘叆澶栭儴鐖剁被銆?*/
         e->u.call.invoke_kind = AST_CALL_VIRTUAL;
         e->u.call.owner_iface = 0;
+    }
+    if (acc_name && acc_host) {
+        free(e->u.call.name);
+        e->u.call.name = acc_name;
+        free(e->u.call.decl_owner);
+        e->u.call.decl_owner = acc_host;
+        e->u.call.invoke_kind = is_static ? AST_CALL_STATIC : AST_CALL_VIRTUAL;
+        e->u.call.owner_iface = 0;
+        e->u.call.synthetic = 1;
+    } else {
+        free(acc_name);
+        free(acc_host);
     }
     return 1;
 }
@@ -14153,6 +14384,101 @@ static int sema_count_sig_args(const char *s) {
     return n;
 }
 
+/* 方法引用作为 Function<T,...> 等泛型接口实参时，目标类型的 T 可能先擦除成
+   Object；未绑定实例方法引用 Owner::m 的 instantiatedMethodType 首参必须是
+   Owner（或其子类），否则 JVM LambdaMetafactory 校验会报 Invalid receiver type。 */
+static const char *desc_param_end(const char *p) {
+    if (!p || !*p) return p;
+    while (*p == '[') p++;
+    if (*p == 'L') {
+        const char *semi = strchr(p, ';');
+        return semi ? semi + 1 : p;
+    }
+    return (*p) ? p + 1 : p;
+}
+
+static char *mref_inst_desc_with_receiver(Sema *S, const AstMethod *sam,
+                                          const char *sam_desc,
+                                          const char *impl_desc,
+                                          AstTypeRef owner_ty,
+                                          int unbound_instance) {
+    char *base = build_ast_descriptor(S, sam);
+    if (!base || !sam_desc || sam_desc[0] != '(') return base;
+    const char *ip_start[64];
+    size_t ip_len[64];
+    int ip_n = 0;
+    if (impl_desc && impl_desc[0] == '(') {
+        const char *q = impl_desc + 1;
+        while (*q && *q != ')' && ip_n < 64) {
+            const char *e = desc_param_end(q);
+            ip_start[ip_n] = q;
+            ip_len[ip_n] = (size_t)(e - q);
+            ip_n++;
+            q = e;
+        }
+    }
+    char owner_desc[512];
+    if (!ty_desc(owner_ty, owner_desc, sizeof(owner_desc))) owner_desc[0] = 0;
+    size_t cap = strlen(sam_desc) + strlen(impl_desc ? impl_desc : "") +
+                 strlen(owner_desc) + 64;
+    char *out = malloc(cap);
+    if (!out) return base;
+    size_t olen = 0;
+    out[olen++] = '(';
+    const char *sp = sam_desc + 1;
+    int k = 0;
+    while (*sp && *sp != ')') {
+        const char *se = desc_param_end(sp);
+        size_t sl = (size_t)(se - sp);
+        const char *use = sp;
+        size_t ul = sl;
+        int replaceable_obj = (sl == 18 && memcmp(sp, "Ljava/lang/Object;", 18) == 0);
+        if (k == 0 && unbound_instance && owner_desc[0]) {
+            use = owner_desc;
+            ul = strlen(owner_desc);
+        } else if (replaceable_obj && impl_desc && impl_desc[0] == '(') {
+            int idx = unbound_instance ? k - 1 : k;
+            if (idx >= 0 && idx < ip_n && ip_len[idx] > 0 &&
+                !(ip_len[idx] == 18 &&
+                  memcmp(ip_start[idx], "Ljava/lang/Object;", 18) == 0)) {
+                if (ip_start[idx][0] == 'L' || ip_start[idx][0] == '[') {
+                    use = ip_start[idx];
+                    ul = ip_len[idx];
+                } else if (ip_len[idx] == 1) {
+                    const char *boxed = NULL;
+                    switch (ip_start[idx][0]) {
+                        case 'Z': boxed = "Ljava/lang/Boolean;"; break;
+                        case 'B': boxed = "Ljava/lang/Byte;"; break;
+                        case 'S': boxed = "Ljava/lang/Short;"; break;
+                        case 'C': boxed = "Ljava/lang/Character;"; break;
+                        case 'I': boxed = "Ljava/lang/Integer;"; break;
+                        case 'J': boxed = "Ljava/lang/Long;"; break;
+                        case 'F': boxed = "Ljava/lang/Float;"; break;
+                        case 'D': boxed = "Ljava/lang/Double;"; break;
+                    }
+                    if (boxed) {
+                        use = boxed;
+                        ul = strlen(boxed);
+                    }
+                }
+            }
+        }
+        if (olen + ul + strlen(sp) + 4 >= cap) {
+            cap = (olen + ul + strlen(sp) + 64) * 2;
+            char *bigger = realloc(out, cap);
+            if (!bigger) { free(out); return base; }
+            out = bigger;
+        }
+        memcpy(out + olen, use, ul);
+        olen += ul;
+        sp = se;
+        k++;
+    }
+    strcpy(out + olen, sp);
+    free(base);
+    return out;
+}
+
 static AstTypeRef type_external_method_ref(Sema *S, AstExpr *e,
                                            const AstMethod *sam,
                                            AstTypeRef expected,
@@ -14346,7 +14672,8 @@ static AstTypeRef type_external_method_ref(Sema *S, AstExpr *e,
     }
 
     char *sam_desc = sam_descriptor_dup(S, sam);
-    char *inst_desc = build_ast_descriptor(S, sam);
+    char *inst_desc = mref_inst_desc_with_receiver(
+        S, sam, sam_desc, hit.desc, owner_ty, !bound && !is_static);
     char *sam_name = dup_text(sam->name);
     char *impl_name = dup_text(hit.name);
     if (!sam_desc || !inst_desc || !sam_name || !impl_name) {
@@ -14635,6 +14962,7 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
     const AstMethod *impl = NULL;
     const AstClass *decl = NULL;
     int ref_kind = 0;
+    int mref_unbound_instance = 0;
     AstMethod gen_impl;
     int use_gen_impl = 0;
     const AstMethod *orig_impl = NULL;
@@ -14775,6 +15103,9 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
         }
     }
 
+    mref_unbound_instance = e->u.method_ref.is_type &&
+                            !e->u.method_ref.is_ctor && ref_kind != 6 &&
+                            ref_kind != 8;
     if (!e->u.method_ref.is_ctor && sam->return_type.kind != AST_TY_VOID) {
         int mref_ret_ok = mref_return_assignable_with_bound(S, sam->return_type,
                                                              impl->return_type, owner_bin);
@@ -14810,7 +15141,8 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
         }
     }
 
-    char *desc = build_ast_descriptor(S, impl);
+    char *desc = build_ast_descriptor(S,
+                                       use_gen_impl && orig_impl ? orig_impl : impl);
     if (!desc) {
         fail_at(S, e->line, e->col, "out of memory");
         free(owner_bin);
@@ -14819,7 +15151,8 @@ static AstTypeRef type_method_ref(Sema *S, AstExpr *e, AstTypeRef expected) {
     }
     char *sam_name = dup_text(sam->name);
     char *sam_desc = sam_descriptor_dup(S, sam);
-    char *inst_desc = build_ast_descriptor(S, sam);
+    char *inst_desc = mref_inst_desc_with_receiver(
+        S, sam, sam_desc, desc, owner_ty, mref_unbound_instance);
     char *impl_name = dup_text(e->u.method_ref.is_ctor ? "<init>"
                                                        : impl->name);
     if (!sam_name || !sam_desc || !inst_desc || !impl_name) {
@@ -16897,6 +17230,24 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                             e->u.call.invoke_kind = AST_CALL_VIRTUAL;
                         }
                         e->u.call.owner_iface = invoke_iface;
+                        const char *acc_host = protected_accessor_host(
+                            S, hit.access, hit.decl_owner);
+                        if (acc_host) {
+                            char *acc_name = sema_request_accessor(
+                                S, acc_host, e->u.call.name, e->u.call.desc,
+                                hit.is_static, e->line, e->col);
+                            if (acc_name) {
+                                free(e->u.call.name);
+                                e->u.call.name = dup_text(acc_name);
+                                free(e->u.call.decl_owner);
+                                e->u.call.decl_owner = dup_text(acc_host);
+                                e->u.call.invoke_kind = hit.is_static
+                                                            ? AST_CALL_STATIC
+                                                            : AST_CALL_VIRTUAL;
+                                e->u.call.owner_iface = 0;
+                                e->u.call.synthetic = 1;
+                            }
+                        }
                         free(hit.decl_owner);
                         for (int ti = 0; ti < hit.throws_count; ti++)
                             free(hit.throws_names[ti]);
@@ -17184,6 +17535,22 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                             if (!e->u.call.decl_owner || !e->u.call.desc) {
                                 fail_at(S, e->line, e->col, "out of memory");
                                 return ast_ty_builtin(AST_TY_VOID);
+                            }
+                            const char *acc_host = protected_accessor_host(
+                                S, omr.method->access, omr.owner->name);
+                            if (acc_host && recv && recv->ty.cls &&
+                                strcmp(recv->ty.cls, acc_host) == 0) {
+                                char *acc_name = sema_request_accessor(
+                                    S, acc_host, e->u.call.name, e->u.call.desc,
+                                    0, e->line, e->col);
+                                if (acc_name) {
+                                    free(e->u.call.name);
+                                    e->u.call.name = dup_text(acc_name);
+                                    free(e->u.call.decl_owner);
+                                    e->u.call.decl_owner = dup_text(acc_host);
+                                    e->u.call.invoke_kind = AST_CALL_VIRTUAL;
+                                    e->u.call.synthetic = 1;
+                                }
                             }
                             return e->ty;
                         }
@@ -21797,6 +22164,11 @@ int sema_analyze(AstProgram *program, const char *classpath) {
     }
     setup_bridge_methods(&S, program);
     rc = S.failed ? -1 : 0;
+    if (rc == 0) {
+        if (sema_flush_accessors(&S) != 0) rc = -1;
+    } else {
+        sema_free_pending_accessors();
+    }
 done:
     locals_free(&S);
     for (int i = 0; i < S.class_count; i++) free(S.classes[i].ifaces);
@@ -21818,4 +22190,5 @@ done:
     S.scratch_cap = 0;
     return rc;
 }
+
 

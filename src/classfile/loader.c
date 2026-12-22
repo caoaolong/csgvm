@@ -1,6 +1,7 @@
 #include "loader.h"
 #include "classpath.h"
 #include "csg.h"
+#include "prof.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +33,78 @@ struct ClassLoader {
     int class_cap;
     ClassLoader *parent; /* App → Bootstrap；Bootstrap 为 NULL */
     int is_bootstrap;
+    /* 类名 → LoadedClass 开放寻址哈希，替代 cl_find 的 O(n) 线性扫描。
+       key 直接指向 LoadedClass.name，生命周期与 classes 一致。 */
+    struct ClNameEntry *name_hash;
+    int name_hash_cap;
 };
+
+typedef struct ClNameEntry {
+    const char *key;
+    LoadedClass *lc;
+} ClNameEntry;
+
+static unsigned cl_name_hash(const char *s) {
+    unsigned h = 2166136261u;
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void cl_hash_rebuild(ClassLoader *cl, int new_cap) {
+    ClNameEntry *nh = calloc((size_t)new_cap, sizeof(ClNameEntry));
+    if (!nh) return; /* 分配失败则保留旧表，cl_find 回退线性扫描 */
+    for (int i = 0; i < cl->class_count; i++) {
+        LoadedClass *lc = cl->classes[i];
+        if (!lc || !lc->name) continue;
+        unsigned pos = cl_name_hash(lc->name) & (unsigned)(new_cap - 1);
+        while (nh[pos].key) pos = (pos + 1) & (unsigned)(new_cap - 1);
+        nh[pos].key = lc->name;
+        nh[pos].lc = lc;
+    }
+    free(cl->name_hash);
+    cl->name_hash = nh;
+    cl->name_hash_cap = new_cap;
+}
+
+static void cl_hash_insert(ClassLoader *cl, LoadedClass *lc) {
+    if (!cl || !lc || !lc->name) return;
+    if (cl->name_hash_cap == 0 ||
+        (long)(cl->class_count + 1) * 10 >= (long)cl->name_hash_cap * 7) {
+        int nc = cl->name_hash_cap ? cl->name_hash_cap * 2 : 64;
+        if (nc < 64) nc = 64;
+        cl_hash_rebuild(cl, nc);
+    }
+    if (!cl->name_hash) return;
+    unsigned mask = (unsigned)(cl->name_hash_cap - 1);
+    unsigned pos = cl_name_hash(lc->name) & mask;
+    while (cl->name_hash[pos].key) {
+        if (cl->name_hash[pos].lc == lc ||
+            strcmp(cl->name_hash[pos].key, lc->name) == 0) {
+            cl->name_hash[pos].lc = lc;
+            return;
+        }
+        pos = (pos + 1) & mask;
+    }
+    cl->name_hash[pos].key = lc->name;
+    cl->name_hash[pos].lc = lc;
+}
+
+/* 哈希查找；表缺失/未命中时由调用方回退线性扫描（并惰性补建）。 */
+static LoadedClass *cl_hash_get(const ClassLoader *cl, const char *name) {
+    if (!cl->name_hash || cl->name_hash_cap == 0) return NULL;
+    unsigned mask = (unsigned)(cl->name_hash_cap - 1);
+    unsigned pos = cl_name_hash(name) & mask;
+    for (int probe = 0; probe < cl->name_hash_cap; probe++) {
+        const ClNameEntry *e = &cl->name_hash[pos];
+        if (!e->key) return NULL;
+        if (strcmp(e->key, name) == 0) return e->lc;
+        pos = (pos + 1) & mask;
+    }
+    return NULL;
+}
 
 static char *dup_str(const char *s) {
     if (!s) return NULL;
@@ -240,8 +312,11 @@ LoadedClass *cl_define_synthetic(ClassLoader *cl, ClassFile *cf, const char *nam
     lc->cf = *cf;
     cf->cp = NULL;
     cf->cp_count = 0;
+    cf->meth_idx = NULL;
+    cf->field_idx = NULL;
     lc->bytes = NULL;
     lc->bytes_len = 0;
+    cl_hash_insert(cl, lc);
     return lc;
 }
 
@@ -699,9 +774,14 @@ void cl_free(ClassLoader *cl) {
         free(lc->bytes);
         free(lc->statics);
         free(lc->call_sites); /* 调用点数据都指向常量池，只需释放数组 */
+        free(lc->cp_field_res);
+        free(lc->cp_method_res);
+        free(lc->cp_class_res);
+        free(lc->iface_cache);
         free(lc);
     }
     free(cl->classes);
+    free(cl->name_hash);
     free(cl->classpath);
     free_roots(cl);
     free(cl);
@@ -713,15 +793,54 @@ long g_cl_find_calls = 0;
 long g_cl_find_iters = 0;
 LoadedClass *cl_find(ClassLoader *cl, const char *binary_name) {
     if (!cl || !binary_name) return NULL;
+    double _pt0 = PROF_T0();
     g_cl_find_calls++;
     g_cl_find_iters += cl->class_count;
+
+    /* 正常路径的哈希表包含所有已命名类；开放寻址遇到空槽即可确定不存在，
+       不再为每次可选依赖缺失扫描整个 ClassLoader。 */
+    if (cl->name_hash_cap > 0) {
+        LoadedClass *hit = cl_hash_get(cl, binary_name);
+        if (_pt0 > 0.0) {
+            static int s_slot = -2;
+            if (s_slot == -2) s_slot = prof_slot("cl_find(hash)");
+            prof_add(s_slot, prof_now_ms() - _pt0, 1);
+            if (!hit) {
+                static int s_miss = -2;
+                if (s_miss == -2) s_miss = prof_slot("cl_find_miss");
+                prof_add(s_miss, 0.0, 1);
+            }
+        }
+        return hit;
+    }
+
+    if (_pt0 > 0.0) {
+        static int s_iter = -2;
+        if (s_iter == -2) s_iter = prof_slot("cl_find_iters(x1000 strcmp)");
+        prof_add(s_iter, 0.0, (long)(cl->class_count / 1000));
+    }
+
+    /* 仅在哈希表尚未建立（或内存分配失败）时线性扫描，并惰性补建。 */
+    LoadedClass *hit = NULL;
     for (int i = 0; i < cl->class_count; i++) {
         if (cl->classes[i] && cl->classes[i]->name &&
             strcmp(cl->classes[i]->name, binary_name) == 0) {
-            return cl->classes[i];
+            hit = cl->classes[i];
+            cl_hash_insert(cl, hit);
+            break;
         }
     }
-    return NULL;
+    if (_pt0 > 0.0) {
+        static int s_slot = -2;
+        if (s_slot == -2) s_slot = prof_slot("cl_find(linear-scan)");
+        prof_add(s_slot, prof_now_ms() - _pt0, 1);
+        if (!hit) {
+            static int s_miss = -2;
+            if (s_miss == -2) s_miss = prof_slot("cl_find_miss");
+            prof_add(s_miss, 0.0, 1);
+        }
+    }
+    return hit;
 }
 
 LoadedClass *cl_find_any(ClassLoader *cl, const char *binary_name) {
@@ -805,6 +924,7 @@ int cl_find_package_dir(const char *classpath, const char *binary_name,
 /* 对读入的类进行定义解析和缓存登记 */
 static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
                                  const char *path_for_err) {
+    double _pt0 = PROF_T0();
     LoadedClass *lc = loader_new_class(cl);
     if (!lc) {
         free(data);
@@ -859,6 +979,12 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
         fprintf(stderr, "loader: out of memory\n");
         return NULL;
     }
+    if (_pt0 > 0.0) {
+        static int s_slot = -2;
+        if (s_slot == -2) s_slot = prof_slot("define_class(cf_read parse)");
+        prof_add(s_slot, prof_now_ms() - _pt0, 1);
+    }
+    cl_hash_insert(cl, lc);
     return lc;
 }
 
@@ -945,8 +1071,26 @@ LoadedClass *cl_load_file(ClassLoader *cl, const char *path) {
 }
 
 /* 入口是纯类名时：双亲委派 */
+static int cl_is_primitive_or_array_descriptor(const char *name) {
+    if (!name || !name[0]) return 0;
+    if (name[0] == '[') return 1;
+    static const char *const primitives[] = {
+        "boolean", "byte", "char", "short", "int",
+        "long", "float", "double", "void", NULL
+    };
+    for (int i = 0; primitives[i]; i++) {
+        if (strcmp(name, primitives[i]) == 0) return 1;
+    }
+    return 0;
+}
+
 LoadedClass *cl_load(ClassLoader *cl, const char *binary_name) {
     if (!cl || !binary_name || !binary_name[0]) return NULL;
+    /* 原始类型和数组没有独立 .class；保持历史 NULL 结果，但避免遍历 classpath。
+       数组组件类仍可通过去掉 '[' / 解析 descriptor 后单独加载。 */
+    if (cl_is_primitive_or_array_descriptor(binary_name)) return NULL;
+    double _pt0 = PROF_T0();
+    LoadedClass *res = NULL;
 
     /* 引导类名 → 只走 Bootstrap */
     if (cl_is_bootstrap_name(binary_name)) {
@@ -956,24 +1100,61 @@ LoadedClass *cl_load(ClassLoader *cl, const char *binary_name) {
             fprintf(stderr, "loader: internal error: no Bootstrap loader\n");
             return NULL;
         }
-        return cl_load_bootstrap(boot, binary_name);
+        res = cl_load_bootstrap(boot, binary_name);
+        if (_pt0 > 0.0) {
+            static int s_boot = -2;
+            if (s_boot == -2) s_boot = prof_slot("cl_load[bootstrap]");
+            prof_add(s_boot, prof_now_ms() - _pt0, 1);
+        }
+        return res;
     }
 
     if (cl->is_bootstrap) {
         /* 作为 parent 被询问非 java 名：静默未命中 */
-        return load_from_own_roots(cl, binary_name, 0);
+        res = load_from_own_roots(cl, binary_name, 0);
+        if (_pt0 > 0.0) {
+            static int s_pb = -2;
+            if (s_pb == -2) s_pb = prof_slot("cl_load[parent-asked]");
+            prof_add(s_pb, prof_now_ms() - _pt0, 1);
+        }
+        return res;
     }
 
     LoadedClass *hit = cl_find(cl, binary_name);
-    if (hit) return hit;
+    if (hit) {
+        if (_pt0 > 0.0) {
+            static int s_hit = -2;
+            if (s_hit == -2) s_hit = prof_slot("cl_load[cached-hit]");
+            prof_add(s_hit, prof_now_ms() - _pt0, 1);
+        }
+        return hit;
+    }
 
     /* 引导类已在上面分流；应用类不再让 Bootstrap 扫描自己的 root 表。 */
     if (cl->parent && !cl->parent->is_bootstrap) {
         LoadedClass *from_parent = cl_load(cl->parent, binary_name);
-        if (from_parent) return from_parent;
+        if (from_parent) {
+            if (_pt0 > 0.0) {
+                static int s_par = -2;
+                if (s_par == -2) s_par = prof_slot("cl_load[from-parent]");
+                prof_add(s_par, prof_now_ms() - _pt0, 1);
+            }
+            return from_parent;
+        }
     }
 
-    return load_from_own_roots(cl, binary_name, 1);
+    res = load_from_own_roots(cl, binary_name, 1);
+    if (_pt0 > 0.0) {
+        static int s_app = -2;
+        if (s_app == -2) s_app = prof_slot("cl_load[app-miss+read]");
+        prof_add(s_app, prof_now_ms() - _pt0, 1);
+        if (!res) {
+            static int s_nf = -2;
+            if (s_nf == -2) s_nf = prof_slot("cl_load[not-found]");
+            prof_add(s_nf, 0.0, 1);
+        }
+    }
+    return res;
 }
 
 /* ---------- MANIFEST.MF 解析（可执行 jar 入口） ---------- */

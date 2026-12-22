@@ -72,10 +72,24 @@ function Add-ZipText([System.IO.Compression.ZipArchive]$zip, [string]$entryName,
     try { $out.Write($bytes, 0, $bytes.Length) } finally { $out.Dispose() }
 }
 
+function Add-ZipDirEntry([System.IO.Compression.ZipArchive]$zip, [string]$entryName,
+                         [System.IO.Compression.CompressionLevel]$level) {
+    $name = $entryName.Replace('\', '/').TrimEnd('/') + '/'
+    $entry = $zip.CreateEntry($name, $level)
+    $entry.LastWriteTime = [DateTime]::Now
+}
+
 function Add-ZipDirectory([System.IO.Compression.ZipArchive]$zip, [string]$sourceDir,
                           [string]$entryPrefix,
                           [System.IO.Compression.CompressionLevel]$level) {
     if (-not (Test-Path -LiteralPath $sourceDir)) { return }
+    # Spring Boot 的类路径扫描依赖目录项（如 BOOT-INF/classes/demo/），只写 .class 文件时
+    # Java 17 下 LaunchedURLClassLoader 找不到包资源，组件扫描会漏掉 @RestController。
+    foreach ($d in Get-ChildItem -LiteralPath $sourceDir -Directory -Recurse | Sort-Object FullName) {
+        $drel = Get-RelativePath $sourceDir $d.FullName
+        $dname = if ([string]::IsNullOrEmpty($entryPrefix)) { $drel } else { $entryPrefix.TrimEnd('/') + '/' + $drel }
+        Add-ZipDirEntry $zip ($dname.TrimEnd('/') + '/') $level
+    }
     foreach ($f in Get-ChildItem -LiteralPath $sourceDir -Recurse -File | Sort-Object FullName) {
         $rel = Get-RelativePath $sourceDir $f.FullName
         $name = if ([string]::IsNullOrEmpty($entryPrefix)) { $rel } else { $entryPrefix.TrimEnd('/') + '/' + $rel }
@@ -157,10 +171,24 @@ function New-BootFatJar([string]$sample, [string]$mainClass, [string]$classesDir
     New-Item -ItemType Directory -Force (Split-Path -Parent $outJar) | Out-Null
     $loaderClasses = Ensure-LoaderClasses
 
-    $bootJars = @(Get-ChildItem (Join-Path $Root 'build\springboot\jars') -Filter '*.jar' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+    $bootJars = @(Get-ChildItem (Join-Path $Root 'build\springboot\jars') -Filter '*.jar' -File |
+        Where-Object { $_.Name -notmatch '^spring-boot-actuator' } |
+        Sort-Object Name | ForEach-Object { $_.FullName })
     $depJars = @(Get-ChildItem (Join-Path $Root 'build\deps\jars') -Filter '*.jar' -File |
-        Where-Object { $_.Name -notmatch '^(log4j-|groovy)' } | Sort-Object Name | ForEach-Object { $_.FullName })
-    $libJars = @($bootJars + $depJars)
+        Where-Object { $_.Name -notmatch '^(log4j-|groovy|jetty-|websocket-|spring-security-)' } | Sort-Object Name | ForEach-Object { $_.FullName })
+    # csgc 产物未运行 Spring Boot 注解处理器，缺少 spring-autoconfigure-metadata.properties，
+    # 导致 Log4J2MetricsAutoConfiguration 等条件类在缺 log4j-api 时被提前求值并失败。
+    # 单独放一个只含元数据的嵌套 jar，AutoConfigurationMetadataLoader 会合并所有同名资源。
+    $metaJar = Join-Path $Root 'build\tmp\spring-boot-autoconfigure-metadata.jar'
+    $metaFs = [IO.File]::Open($metaJar, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite)
+    try {
+        $metaZip = New-Object System.IO.Compression.ZipArchive($metaFs, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            Write-ZipTextCompat $metaZip 'META-INF/spring-autoconfigure-metadata.properties' (
+                "org.springframework.boot.actuate.autoconfigure.metrics.Log4J2MetricsAutoConfiguration.ConditionalOnClass=org.apache.logging.log4j.LogManager`n")
+        } finally { $metaZip.Dispose() }
+    } finally { $metaFs.Dispose() }
+    $libJars = @($bootJars + @($metaJar) + $depJars)
 
     $manifest = @(
         'Manifest-Version: 1.0',
@@ -179,6 +207,8 @@ function New-BootFatJar([string]$sample, [string]$mainClass, [string]$classesDir
             Write-ZipTextCompat $zip 'META-INF/MANIFEST.MF' $manifest
             # Spring Boot 可执行 jar 的 launcher 类位于 jar 根目录。
             Add-ZipDirectory $zip $loaderClasses '' ([System.IO.Compression.CompressionLevel]::Optimal)
+            # Spring Boot JarLauncher 通过 BOOT-INF/classes/ 目录项发现应用类归档根，必须显式写入。
+            Add-ZipDirEntry $zip 'BOOT-INF/classes/' ([System.IO.Compression.CompressionLevel]::Optimal)
             # 应用类与资源。
             Add-ZipDirectory $zip $classesDir 'BOOT-INF/classes' ([System.IO.Compression.CompressionLevel]::Optimal)
             # 嵌套依赖 jar：Spring Boot loader 要求 STORED（NoCompression 在 pwsh 7/.NET 上生成 method=0）。
@@ -240,3 +270,6 @@ public class PlainHello {
 }
 
 $built | Set-Content -LiteralPath (Join-Path $Root 'build\p5\jar-fixtures.txt') -Encoding UTF8
+
+
+

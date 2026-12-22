@@ -1,5 +1,6 @@
 #include "vm.h"
 #include "loader.h"
+#include "prof.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -98,6 +99,7 @@ int main(int argc, char **argv) {
         cl_manifest_free(&mf);
         return 1;
     }
+    if (prof_enabled()) prof_mark("vm created (loader+bootstrap ready)");
     cl_bootstrap_ensure();
     int is_boot_jar = jar_path &&
         ((mf.start_class && mf.start_class[0]) ||
@@ -109,7 +111,9 @@ int main(int argc, char **argv) {
     }
 
     extern void csgv_wait_http_if_needed(void);
+    if (prof_enabled()) prof_mark("main entry start");
     int rc = vm->run(vm, run_entry);
+    if (prof_enabled()) prof_mark("main entry returned");
     csgv_wait_http_if_needed();
     vm->destroy(vm);
     cl_manifest_free(&mf);

@@ -85,6 +85,9 @@ typedef struct {
     uint16_t signature_index; /* 类级 Signature 属性（泛型类声明）；0=无 */
     uint16_t bootstrap_count;
     BootstrapMethod *bootstraps;
+    /* 运行时惰性/预建的名字哈希索引（CfIdx*），cf_free 释放；编译器侧可为 NULL。 */
+    void *meth_idx;
+    void *field_idx;
 } ClassFile;
 
 int cf_write_program(const IrProgram *program, Buffer *out);
@@ -107,6 +110,10 @@ const char *cf_class_name(const ClassFile *cf);
 const char *cf_ref_class_name(const ClassFile *cf, uint16_t index);
 const MethodInfo *cf_find_method(const ClassFile *cf, const char *name, const char *desc);
 const MethodInfo *cf_find_method_named(const ClassFile *cf, const char *name);
+/* 按字段名返回下标（哈希索引，未建索引时回退线性扫描）；找不到返回 -1。 */
+int cf_find_field_index(const ClassFile *cf, const char *name);
+/* cf_read 成功后预建方法/字段哈希索引（也可惰性调用）。 */
+void cf_indexes_build(ClassFile *cf);
 /* BootstrapMethods 属性项；越界或类未带该属性返回 NULL */
 const BootstrapMethod *cf_bootstrap(const ClassFile *cf, uint16_t index);
 /* CONSTANT_MethodHandle 的 reference_kind 与 reference_index */

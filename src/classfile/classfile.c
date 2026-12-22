@@ -1,4 +1,5 @@
 #include "classfile.h"
+#include "prof.h"
 #include "classpath.h"
 #include "codegen.h"
 #include "codegen.h"
@@ -2555,6 +2556,7 @@ int cf_read(const uint8_t *d, size_t len, ClassFile *cf) {
     if (parse_methods(d, len, &p, cf) != 0) return -1;
     if (parse_class_attrs(d, len, &p, cf) != 0) return -1;
     (void)skip_members;
+    cf_indexes_build(cf);
     return 0;
 }
 
@@ -2576,24 +2578,190 @@ const char *cf_ref_class_name(const ClassFile *cf, uint16_t index) {
     return cf_utf8(cf, cls->u.class_ref.name_index);
 }
 
-const MethodInfo *cf_find_method(const ClassFile *cf, const char *name, const char *desc) {
-    if (!cf) return NULL;
-    for (uint16_t i = 0; i < cf->methods_count; i++) {
-        const MethodInfo *m = &cf->methods[i];
-        const char *mn = cf_utf8(cf, m->name_index);
-        const char *md = cf_utf8(cf, m->desc_index);
-        if (mn && md && strcmp(mn, name) == 0 && strcmp(md, desc) == 0) return m;
+/* ---------- 方法/字段名字哈希索引（运行时热路径） ----------
+   解释器几乎每条 invoke/getfield 都会按名+描述符查找，线性扫描在大类上是
+   O(方法数)。cf_read 完成后一次性建开放寻址哈希；key 直接比较常量池 UTF8，
+   不复制字符串。idx==UINT32_MAX 为空槽。 */
+
+typedef struct {
+    uint32_t hash;
+    uint32_t idx;
+} CfIdxSlot;
+
+typedef struct {
+    uint32_t cap;
+    CfIdxSlot slots[1];
+} CfIdx;
+
+static uint32_t cf_fnv_str(const char *s) {
+    uint32_t h = 2166136261u;
+    while (s && *s) {
+        h ^= (uint8_t)*s++;
+        h *= 16777619u;
     }
-    return NULL;
+    return h;
+}
+
+static uint32_t cf_hash_name_desc(const char *n, const char *d) {
+    uint32_t h = cf_fnv_str(n);
+    if (d) {
+        const char *p = d;
+        while (*p) { h ^= (uint8_t)*p++; h *= 16777619u; }
+    }
+    return h;
+}
+
+static uint32_t cf_idx_cap_for(uint32_t count) {
+    uint32_t cap = 16;
+    while (cap < count * 2u + 1u) cap <<= 1;
+    return cap;
+}
+
+static void cf_method_idx_build(ClassFile *cf) {
+    uint32_t n = cf->methods_count;
+    uint32_t cap = cf_idx_cap_for(n);
+    CfIdx *t = (CfIdx *)calloc(1, sizeof(CfIdx) + (size_t)cap * sizeof(CfIdxSlot));
+    if (!t) return;
+    t->cap = cap;
+    for (uint32_t i = 0; i < cap; i++) t->slots[i].idx = UINT32_MAX;
+    uint32_t mask = cap - 1;
+    for (uint16_t i = 0; i < n; i++) {
+        const char *mn = cf_utf8(cf, cf->methods[i].name_index);
+        const char *md = cf_utf8(cf, cf->methods[i].desc_index);
+        if (!mn || !md) continue;
+        uint32_t h = cf_hash_name_desc(mn, md);
+        uint32_t pos = h & mask;
+        int duplicate = 0;
+        while (t->slots[pos].idx != UINT32_MAX) {
+            uint32_t j = t->slots[pos].idx;
+            if (t->slots[pos].hash == h) {
+                const char *en = cf_utf8(cf, cf->methods[j].name_index);
+                const char *ed = cf_utf8(cf, cf->methods[j].desc_index);
+                if (en && ed && strcmp(en, mn) == 0 && strcmp(ed, md) == 0) {
+                    duplicate = 1; /* 保留首个，与线性扫描一致 */
+                    break;
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+        if (duplicate) continue;
+        t->slots[pos].hash = h;
+        t->slots[pos].idx = i;
+    }
+    cf->meth_idx = t;
+}
+
+static void cf_field_idx_build(ClassFile *cf) {
+    uint32_t n = cf->fields_count;
+    uint32_t cap = cf_idx_cap_for(n);
+    CfIdx *t = (CfIdx *)calloc(1, sizeof(CfIdx) + (size_t)cap * sizeof(CfIdxSlot));
+    if (!t) return;
+    t->cap = cap;
+    for (uint32_t i = 0; i < cap; i++) t->slots[i].idx = UINT32_MAX;
+    uint32_t mask = cap - 1;
+    for (uint16_t i = 0; i < n; i++) {
+        const char *fn = cf_utf8(cf, cf->fields[i].name_index);
+        if (!fn) continue;
+        uint32_t h = cf_fnv_str(fn);
+        uint32_t pos = h & mask;
+        int duplicate = 0;
+        while (t->slots[pos].idx != UINT32_MAX) {
+            uint32_t j = t->slots[pos].idx;
+            if (t->slots[pos].hash == h) {
+                const char *en = cf_utf8(cf, cf->fields[j].name_index);
+                if (en && strcmp(en, fn) == 0) { duplicate = 1; break; }
+            }
+            pos = (pos + 1) & mask;
+        }
+        if (duplicate) continue; /* 同名字段保留首个（线性 find_field_index 语义） */
+        t->slots[pos].hash = h;
+        t->slots[pos].idx = i;
+    }
+    cf->field_idx = t;
+}
+
+void cf_indexes_build(ClassFile *cf) {
+    if (!cf) return;
+    if (!cf->meth_idx && cf->methods_count) cf_method_idx_build(cf);
+    if (!cf->field_idx && cf->fields_count) cf_field_idx_build(cf);
+}
+
+const MethodInfo *cf_find_method(const ClassFile *cf, const char *name, const char *desc) {
+    if (!cf || !name || !desc) return NULL;
+    double _pt0 = PROF_T0();
+    const MethodInfo *hit = NULL;
+    const CfIdx *t = (const CfIdx *)cf->meth_idx;
+    if (t) {
+        uint32_t mask = t->cap - 1;
+        uint32_t h = cf_hash_name_desc(name, desc);
+        uint32_t pos = h & mask;
+        while (t->slots[pos].idx != UINT32_MAX) {
+            uint32_t j = t->slots[pos].idx;
+            if (t->slots[pos].hash == h) {
+                const MethodInfo *m = &cf->methods[j];
+                const char *mn = cf_utf8(cf, m->name_index);
+                const char *md = cf_utf8(cf, m->desc_index);
+                if (mn && md && strcmp(mn, name) == 0 && strcmp(md, desc) == 0) {
+                    hit = m;
+                    break;
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+    } else {
+        for (uint16_t i = 0; i < cf->methods_count; i++) {
+            const MethodInfo *m = &cf->methods[i];
+            const char *mn = cf_utf8(cf, m->name_index);
+            const char *md = cf_utf8(cf, m->desc_index);
+            if (mn && md && strcmp(mn, name) == 0 && strcmp(md, desc) == 0) { hit = m; break; }
+        }
+    }
+    if (_pt0 > 0.0) {
+        static int s_slot = -2;
+        if (s_slot == -2) s_slot = prof_slot("cf_find_method(indexed)");
+        prof_add(s_slot, prof_now_ms() - _pt0, 1);
+    }
+    return hit;
+}
+
+int cf_find_field_index(const ClassFile *cf, const char *name) {
+    if (!cf || !name) return -1;
+    const CfIdx *t = (const CfIdx *)cf->field_idx;
+    if (t) {
+        uint32_t mask = t->cap - 1;
+        uint32_t h = cf_fnv_str(name);
+        uint32_t pos = h & mask;
+        while (t->slots[pos].idx != UINT32_MAX) {
+            uint32_t j = t->slots[pos].idx;
+            if (t->slots[pos].hash == h) {
+                const char *fn = cf_utf8(cf, cf->fields[j].name_index);
+                if (fn && strcmp(fn, name) == 0) return (int)j;
+            }
+            pos = (pos + 1) & mask;
+        }
+        return -1;
+    }
+    for (uint16_t i = 0; i < cf->fields_count; i++) {
+        const char *fn = cf_utf8(cf, cf->fields[i].name_index);
+        if (fn && strcmp(fn, name) == 0) return (int)i;
+    }
+    return -1;
 }
 
 const MethodInfo *cf_find_method_named(const ClassFile *cf, const char *name) {
     if (!cf) return NULL;
+    double _pt0 = PROF_T0();
+    const MethodInfo *hit = NULL;
     for (uint16_t i = 0; i < cf->methods_count; i++) {
         const char *mn = cf_utf8(cf, cf->methods[i].name_index);
-        if (mn && strcmp(mn, name) == 0) return &cf->methods[i];
+        if (mn && strcmp(mn, name) == 0) { hit = &cf->methods[i]; break; }
     }
-    return NULL;
+    if (_pt0 > 0.0) {
+        static int s_slot = -2;
+        if (s_slot == -2) s_slot = prof_slot("cf_find_method_named(linear)");
+        prof_add(s_slot, prof_now_ms() - _pt0, 1);
+    }
+    return hit;
 }
 
 const BootstrapMethod *cf_bootstrap(const ClassFile *cf, uint16_t index) {
@@ -2899,5 +3067,7 @@ void cf_free(ClassFile *cf) {
         for (uint16_t i = 0; i < cf->bootstrap_count; i++) free(cf->bootstraps[i].args);
         free(cf->bootstraps);
     }
+    free(cf->meth_idx);
+    free(cf->field_idx);
     memset(cf, 0, sizeof(*cf));
 }

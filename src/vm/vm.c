@@ -3,6 +3,11 @@
 #include "csg.h"
 #include "loader.h"
 #include "classpath.h"
+#include "prof.h"
+
+/* 启动剖析开关（CSG_PROF=1）：解释循环里做热点方法采样与周期快照 */
+static int g_prof_on = -1;
+static double g_prof_last_mark_ms = 0.0;
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
@@ -190,6 +195,17 @@ typedef struct {
     int is_clinit;
 } Frame;
 
+#define FRAME_SLOT_CACHE_N 32
+#define FRAME_SLOT_CACHE_BYTES (32u * 1024u * 1024u)
+
+typedef struct {
+    Value *locals;
+    Value *stack;
+    int locals_cap;
+    int stack_cap;
+    size_t bytes;
+} FrameSlotBlock;
+
 static void frame_release(Frame *f) {
     if (!f) return;
     free(f->locals);
@@ -261,6 +277,18 @@ static int push_double(Frame *f, double x) {
     f->stack[f->sp++] = v_double(x);
     f->stack[f->sp++] = v_top();
     return 0;
+}
+
+/* 字段槽 → 操作数栈（与解释器 getfield/getstatic 原压栈分支等价） */
+static inline int push_clvalue(Frame *f, const ClValue *sv) {
+    switch (sv->kind) {
+        case VAL_LONG: return push_long(f, sv->ldata);
+        case VAL_DOUBLE: return push_double(f, sv->ddata);
+        case VAL_FLOAT: f->stack[f->sp++] = v_float(sv->fdata); return 0;
+        case VAL_INT: f->stack[f->sp++] = v_int(sv->data); return 0;
+        case VAL_REF: f->stack[f->sp++] = v_ref(sv->data); return 0;
+        default: f->stack[f->sp++] = v_null(); return 0;
+    }
 }
 
 static int pop_double(Frame *f, double *out) {
@@ -423,7 +451,190 @@ typedef struct {
     uint32_t cur_at;           /* 当前正在执行的字节码偏移 */
     int pending_clinit_exc;
     Value pending_exc;
+
+    /* 正常返回帧的 locals/stack 容量缓存。调用深度呈 LIFO，兄弟调用经常复用
+       同一组 max_locals/max_stack；缓存可避免每次 invoke 都 calloc/free。 */
+    FrameSlotBlock frame_cache[FRAME_SLOT_CACHE_N];
+    int frame_cache_n;
+    size_t frame_cache_bytes;
 } Vm;
+
+/* ===== 常量池级解析缓存（CP resolve cache）=====
+   同一个常量池项在一次运行里永远解析到同一个类/字段/方法（类只增不减，
+   字段槽位在类链接后固定），因此把解析结果按 cp 下标缓存在 LoadedClass 上。
+   失败/特判路径不写缓存，仍走原解释路径（语义完全不变）。 */
+typedef struct {
+    uint8_t state;      /* 0=未解析 1=已解析 */
+    uint8_t is_static;
+    uint8_t kind;       /* 描述符首字符 */
+    uint8_t pad0;
+    int32_t slot;       /* 实例：已含父类基址的绝对槽位；静态：static_slot_index */
+    LoadedClass *decl;
+} CpFieldRes;
+
+typedef struct {
+    uint8_t state;      /* 0=未解析 1=可走快速路径 2=每次都走原慢路径（含特判/失败） */
+    uint8_t kind;       /* 0=invokevirtual 1=invokespecial 2=invokestatic 3=invokeinterface */
+    uint8_t is_static;  /* 目标方法是否为 static */
+    uint8_t pad0;
+    int32_t argc;
+    const char *name;
+    const char *desc;
+    const char *owner;
+    LoadedClass *lc;    /* 常量池点名的类（cl_load(owner)） */
+    LoadedClass *decl;  /* 静态/特殊绑定的目标声明类 */
+    const MethodInfo *m;
+    /* 单态内联缓存（invokevirtual / invokeinterface）：接收者实际类 → 选中实现 */
+    LoadedClass *ic_recv;
+    LoadedClass *ic_decl;
+    const MethodInfo *ic_m;
+} CpMethodRes;
+
+typedef struct {
+    LoadedClass *lc;       /* 类符号解析结果（数组/失败不缓存） */
+    int32_t ldc_handle;    /* ldc String/Class/MethodType 的常驻堆对象 */
+    uint8_t ldc_ready;
+    uint8_t pad0[3];
+    /* checkcast/instanceof 单态结果 IC：目标类固定为 lc，只缓存一个实际类。 */
+    LoadedClass *sub_recv;
+    uint8_t sub_ready;
+    uint8_t sub_result;
+    uint8_t sub_pad[6];
+} CpClassRes;
+
+static int cp_res_ensure(LoadedClass *lc, uint32_t need) {
+    if (!lc || need == 0) return 0;
+    if (lc->cp_res_cap >= (int)need) return 1;
+    int ncap = lc->cp_res_cap > 0 ? lc->cp_res_cap : 64;
+    while (ncap < (int)need) ncap *= 2;
+    CpFieldRes *nf = (CpFieldRes *)realloc(lc->cp_field_res, (size_t)ncap * sizeof(CpFieldRes));
+    CpMethodRes *nm = (CpMethodRes *)realloc(lc->cp_method_res, (size_t)ncap * sizeof(CpMethodRes));
+    CpClassRes *nc = (CpClassRes *)realloc(lc->cp_class_res, (size_t)ncap * sizeof(CpClassRes));
+    if (!nf || !nm || !nc) return 0;
+    int old = lc->cp_res_cap;
+    lc->cp_field_res = nf;
+    lc->cp_method_res = nm;
+    lc->cp_class_res = nc;
+    memset(nf + old, 0, (size_t)(ncap - old) * sizeof(CpFieldRes));
+    memset(nm + old, 0, (size_t)(ncap - old) * sizeof(CpMethodRes));
+    memset(nc + old, 0, (size_t)(ncap - old) * sizeof(CpClassRes));
+    lc->cp_res_cap = ncap;
+    return 1;
+}
+
+static inline CpFieldRes *cp_field_slot(LoadedClass *lc, uint16_t idx) {
+    if (!lc || idx == 0 || idx >= lc->cf.cp_count) return NULL;
+    if (lc->cp_res_cap < (int)lc->cf.cp_count && !cp_res_ensure(lc, lc->cf.cp_count)) return NULL;
+    return &((CpFieldRes *)lc->cp_field_res)[idx];
+}
+
+static inline CpMethodRes *cp_method_slot(LoadedClass *lc, uint16_t idx) {
+    if (!lc || idx == 0 || idx >= lc->cf.cp_count) return NULL;
+    if (lc->cp_res_cap < (int)lc->cf.cp_count && !cp_res_ensure(lc, lc->cf.cp_count)) return NULL;
+    return &((CpMethodRes *)lc->cp_method_res)[idx];
+}
+
+static inline CpClassRes *cp_class_slot(LoadedClass *lc, uint16_t idx) {
+    if (!lc || idx == 0 || idx >= lc->cf.cp_count) return NULL;
+    if (lc->cp_res_cap < (int)lc->cf.cp_count && !cp_res_ensure(lc, lc->cf.cp_count)) return NULL;
+    return &((CpClassRes *)lc->cp_class_res)[idx];
+}
+
+static void cp_field_fill(LoadedClass *lc, uint16_t idx, LoadedClass *decl,
+                          int slot, int is_static, char kind) {
+    CpFieldRes *r = cp_field_slot(lc, idx);
+    if (!r || r->state) return;
+    r->decl = decl;
+    r->slot = slot;
+    r->is_static = (uint8_t)(is_static ? 1 : 0);
+    r->kind = (uint8_t)kind;
+    r->state = 1;
+}
+
+static int cp_name_in(const char *s, const char *const *list, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(s, list[i]) == 0) return 1;
+    return 0;
+}
+
+static int cp_owner_risky_prefix(const char *o) {
+    static const char *const pf[] = {
+        "org/springframework/", "org/apache/", "org/slf4j/", "jakarta/",
+        "com/fasterxml/", "ch/qos/"
+    };
+    for (size_t i = 0; i < sizeof(pf) / sizeof(pf[0]); i++)
+        if (strncmp(o, pf[i], strlen(pf[i])) == 0) return 1;
+    return 0;
+}
+
+/* 以下名单对应各 invoke 处理器里按 owner 做的特判分支；命中者不进快速路径。 */
+static int virt_special_owner(const char *o) {
+    static const char *const names[] = {
+        "java/io/File", "java/io/FileSystem", "java/io/PrintStream",
+        "java/io/WinNTFileSystem", "java/lang/Boolean", "java/lang/Class",
+        "java/lang/ClassLoader", "java/lang/invoke/MethodHandles$Lookup",
+        "java/lang/invoke/VarHandle", "java/lang/Module",
+        "java/lang/module/Configuration", "java/lang/ModuleLayer",
+        "java/lang/Object", "java/lang/Package", "java/lang/ref/ReferenceQueue",
+        "java/lang/reflect/AccessibleObject", "java/lang/reflect/Constructor",
+        "java/lang/reflect/Executable", "java/lang/reflect/Field",
+        "java/lang/reflect/Member", "java/lang/reflect/Method",
+        "java/lang/String", "java/lang/Thread", "java/net/InetSocketAddress",
+        "java/net/ServerSocket", "java/nio/ByteBuffer",
+        "java/nio/channels/NetworkChannel", "java/nio/channels/SelectionKey",
+        "java/nio/channels/Selector", "java/nio/channels/ServerSocketChannel",
+        "java/nio/channels/SocketChannel", "java/nio/channels/spi/SelectorProvider",
+        "java/nio/HeapByteBuffer", "java/util/Hashtable", "java/util/logging/Logger",
+        "java/util/Map", "java/util/Properties", "java/util/ResourceBundle",
+        "java/util/ServiceLoader",
+        "jdk/internal/misc/Unsafe"
+    };
+    if (!o) return 1;
+    if (o[0] == '[') return 1;
+    if (cp_name_in(o, names, sizeof(names) / sizeof(names[0]))) return 1;
+    return cp_owner_risky_prefix(o);
+}
+
+static int special_special_owner(const char *o) {
+    static const char *const names[] = {
+        "java/lang/Object", "java/net/InetSocketAddress"
+    };
+    if (!o) return 1;
+    if (cp_name_in(o, names, sizeof(names) / sizeof(names[0]))) return 1;
+    return cp_owner_risky_prefix(o);
+}
+
+static int static_special_owner(const char *o) {
+    static const char *const names[] = {
+        "java/lang/Class", "java/lang/ClassLoader", "java/lang/invoke/MethodHandles",
+        "java/lang/management/ManagementFactory", "java/lang/ModuleLayer",
+        "java/lang/reflect/Array", "java/lang/reflect/Proxy", "java/lang/System",
+        "java/lang/Thread", "java/nio/channels/Selector",
+        "java/nio/channels/ServerSocketChannel", "java/time/ZoneId",
+        "java/util/concurrent/locks/LockSupport", "java/util/logging/Logger",
+        "java/util/ResourceBundle", "java/util/ServiceLoader",
+        "jdk/internal/access/SharedSecrets", "jdk/internal/misc/Unsafe",
+        "jdk/internal/misc/VM", "jdk/internal/reflect/Reflection",
+        "sun/security/action/GetPropertyAction"
+    };
+    if (!o) return 1;
+    if (cp_name_in(o, names, sizeof(names) / sizeof(names[0]))) return 1;
+    return cp_owner_risky_prefix(o);
+}
+
+static int iface_special_owner(const char *o) {
+    static const char *const names[] = {
+        "java/lang/management/RuntimeMXBean", "java/nio/channels/NetworkChannel",
+        "java/nio/channels/ServerSocketChannel", "java/util/Collection",
+        "java/util/concurrent/Executor", "java/util/Enumeration",
+        "java/util/Iterator", "java/util/Map", "java/util/Set",
+        "java/util/stream/Stream", "jdk/internal/access/JavaLangAccess",
+        "jdk/internal/access/JavaLangRefAccess"
+    };
+    if (!o) return 1;
+    if (cp_name_in(o, names, sizeof(names) / sizeof(names[0]))) return 1;
+    return cp_owner_risky_prefix(o);
+}
 
 /* ===== 可运行 Java 线程调度（Windows/Cygwin）：全局 VM 锁 + 每线程帧栈快照 ===== */
 #if defined(_WIN32) || defined(__CYGWIN__)
@@ -627,6 +838,8 @@ static const char *string_text_of(const Obj *o) {
 
 static int ensure_initialized(Vm *vm, LoadedClass *lc);
 static int string_alloc(Vm *vm, const char *text, size_t len);
+static void csg_log_emit(Vm *vm, Frame *f, const char *logger_hint,
+                         const char *level, const char *msg);
 
 static const char *string_text_slow(Vm *vm, Obj *o);
 static const char *value_as_string(Vm *vm, const Value *v) {
@@ -1200,6 +1413,18 @@ static const char *primitive_wrapper_internal(char desc) {
         case 'D': return "java/lang/Double";
         default: return NULL;
     }
+}
+
+static int primitive_class_binary_name(const char *name) {
+    if (!name) return 0;
+    static const char *const names[] = {
+        "boolean", "byte", "char", "short", "int",
+        "long", "float", "double", "void", NULL
+    };
+    for (int i = 0; names[i]; i++) {
+        if (strcmp(name, names[i]) == 0) return 1;
+    }
+    return 0;
 }
 
 /* 方法引用实现句柄可能返回原始值，而特化 SAM 返回包装类型/Object。
@@ -1882,6 +2107,7 @@ static int branch_cond(uint8_t op, int32_t a, int32_t b) {
 
 static int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc);
 static int value_instanceof(Vm *vm, const Value *val, const char *target);
+static LoadedClass *iface_at(Vm *vm, LoadedClass *lc, int i);
 static const char *cp_class_utf8(const ClassFile *cf, uint16_t index);
 static void frame_leave_sync(Vm *vm, Frame *f);
 static void frame_pop(Vm *vm, Frame *f);
@@ -2136,10 +2362,89 @@ static void frame_leave_sync(Vm *vm, Frame *f) {
 }
 
 /* 从调用者栈弹参并建帧。has_this=1 时 locals[0]=this、参数从 1 起。 */
-static int frame_begin_call(Frame *nf, const MethodInfo *callee, LoadedClass *decl,
-                            Frame *caller, int argc, int has_this, uint32_t caller_at) {
+static size_t frame_slot_bytes(int locals_cap, int stack_cap) {
+    return (size_t)(locals_cap > 0 ? locals_cap : 0) * sizeof(Value) +
+           (size_t)(stack_cap > 0 ? stack_cap : 0) * sizeof(Value);
+}
+
+static int frame_cache_take(Vm *vm, int locals_need, int stack_need,
+                            FrameSlotBlock *out) {
+    if (!vm || !out || vm->frame_cache_n <= 0) return 0;
+    int best = -1;
+    size_t best_waste = ~(size_t)0;
+    for (int i = 0; i < vm->frame_cache_n; i++) {
+        const FrameSlotBlock *b = &vm->frame_cache[i];
+        if (b->locals_cap < locals_need || b->stack_cap < stack_need) continue;
+        size_t waste =
+            (size_t)(b->locals_cap - locals_need) * sizeof(Value) +
+            (size_t)(b->stack_cap - stack_need) * sizeof(Value);
+        if (waste < best_waste) {
+            best_waste = waste;
+            best = i;
+            if (waste == 0) break;
+        }
+    }
+    if (best < 0) return 0;
+    *out = vm->frame_cache[best];
+    int last = vm->frame_cache_n - 1;
+    if (best != last) vm->frame_cache[best] = vm->frame_cache[last];
+    vm->frame_cache_n--;
+    vm->frame_cache_bytes -= out->bytes;
+    return 1;
+}
+
+static void frame_cache_store(Vm *vm, Frame *f) {
+    if (!f) return;
+    size_t bytes = frame_slot_bytes(f->locals_cap, f->stack_cap);
+    if (vm && (f->locals || f->stack) &&
+        vm->frame_cache_n < FRAME_SLOT_CACHE_N &&
+        vm->frame_cache_bytes + bytes <= FRAME_SLOT_CACHE_BYTES) {
+        FrameSlotBlock *b = &vm->frame_cache[vm->frame_cache_n++];
+        b->locals = f->locals;
+        b->stack = f->stack;
+        b->locals_cap = f->locals_cap;
+        b->stack_cap = f->stack_cap;
+        b->bytes = bytes;
+        vm->frame_cache_bytes += bytes;
+        f->locals = NULL;
+        f->stack = NULL;
+        f->locals_cap = 0;
+        f->stack_cap = 0;
+        return;
+    }
+    frame_release(f);
+}
+
+static void frame_cache_free(Vm *vm) {
+    if (!vm) return;
+    for (int i = 0; i < vm->frame_cache_n; i++) {
+        free(vm->frame_cache[i].locals);
+        free(vm->frame_cache[i].stack);
+    }
+    vm->frame_cache_n = 0;
+    vm->frame_cache_bytes = 0;
+}
+
+static int frame_begin_call(Vm *vm, Frame *nf, const MethodInfo *callee,
+                            LoadedClass *decl, Frame *caller, int argc,
+                            int has_this, uint32_t caller_at) {
     memset(nf, 0, sizeof(*nf));
-    if (frame_alloc_slots(nf, callee) != 0) return -1;
+    int locals_need = (int)callee->max_locals;
+    int stack_need = (int)callee->max_stack;
+    FrameSlotBlock reused;
+    int got_cache = frame_cache_take(vm, locals_need, stack_need, &reused);
+    if (got_cache) {
+        nf->locals = reused.locals;
+        nf->stack = reused.stack;
+        nf->locals_cap = reused.locals_cap;
+        nf->stack_cap = reused.stack_cap;
+        /* 操作数栈由 sp=0 后逐条压入覆盖，不需要清旧内容；locals 保守清零，
+           避免未完整实现 definite-assignment 校验时读到上一次调用的残留。 */
+        if (locals_need > 0)
+            memset(nf->locals, 0, (size_t)locals_need * sizeof(Value));
+    } else if (frame_alloc_slots(nf, callee) != 0) {
+        return -1;
+    }
     int need = argc + (has_this ? 1 : 0);
     if (need > nf->locals_cap) {
         fprintf(stderr, "csgv: max_locals=%d too small for %d arg slots\n",
@@ -2174,7 +2479,7 @@ static int frame_begin_call(Frame *nf, const MethodInfo *callee, LoadedClass *de
 
 static void frame_pop(Vm *vm, Frame *f) {
     frame_leave_sync(vm, f);
-    frame_release(f);
+    frame_cache_store(vm, f);
     vm->frame_count--;
 }
 
@@ -2218,11 +2523,14 @@ static int binary_int(Vm *vm, Frame *f, uint8_t op, uint32_t at) {
 
 static int find_field_index(const ClassFile *cf, const char *name) {
     if (!cf || !name) return -1;
-    for (uint16_t i = 0; i < cf->fields_count; i++) {
-        const char *fn = cf_utf8(cf, cf->fields[i].name_index);
-        if (fn && strcmp(fn, name) == 0) return (int)i;
+    double _pt0 = PROF_T0();
+    int _fi = cf_find_field_index(cf, name);
+    if (_pt0 > 0.0) {
+        static int s_slot = -2;
+        if (s_slot == -2) s_slot = prof_slot("find_field_index(indexed)");
+        prof_add(s_slot, prof_now_ms() - _pt0, 1);
     }
-    return -1;
+    return _fi;
 }
 
 static int field_is_static(const ClassFile *cf, int field_index) {
@@ -2304,9 +2612,7 @@ static int field_find_resolve(Vm *vm, LoadedClass *lc, const char *name,
     }
     /* JVMS 5.4.3.2：先递归查找直接父接口，再查找父类 */
     for (uint16_t i = 0; i < lc->cf.interfaces_count; i++) {
-        const char *iname = cp_class_utf8(&lc->cf, lc->cf.interfaces[i]);
-        if (!iname) continue;
-        LoadedClass *il = cl_load(vm->loader, iname);
+        LoadedClass *il = iface_at(vm, lc, i);
         if (!il) continue;
         if (field_find_resolve(vm, il, name, owner, index, depth + 1) == 0) return 0;
     }
@@ -2708,11 +3014,25 @@ static int string_alloc_from_units(Vm *vm, const int32_t *units, int32_t count) 
 static LoadedClass *iface_at(Vm *vm, LoadedClass *lc, int i) {
     if (!vm->loader || !lc) return NULL;
     if (i < 0 || (uint16_t)i >= lc->cf.interfaces_count) return NULL;
+
+    uint16_t count = lc->cf.interfaces_count;
+    if (!lc->iface_cache) {
+        lc->iface_cache = calloc(count ? count : 1, sizeof(*lc->iface_cache));
+        if (!lc->iface_cache) return NULL;
+    }
+
+    LoadedClass *cached = lc->iface_cache[i];
+    if (cached) return cached;
+
     uint16_t ci = lc->cf.interfaces[i];
     if (ci == 0 || ci >= lc->cf.cp_count || lc->cf.cp[ci].tag != 7) return NULL;
     const char *name = cf_utf8(&lc->cf, lc->cf.cp[ci].u.class_ref.name_index);
     if (!name) return NULL;
-    return cl_load(vm->loader, name);
+
+    /* 解析失败不写缓存：保持历史行为，允许后续类路径/初始化状态变化后重试。 */
+    LoadedClass *resolved = cl_load(vm->loader, name);
+    if (resolved) lc->iface_cache[i] = resolved;
+    return resolved;
 }
 
 /* 在 lc 的直接父接口（递归下去）里找方法。
@@ -2763,8 +3083,9 @@ static LoadedClass *iface_resolve(Vm *vm, LoadedClass *iface, const char *name,
 
 /* 沿父类链查方法（JVMS 5.4.3.3 的方法解析顺序）：类链优先，再接口。
    抽象方法也视为「解析成功」——能不能调用由选择阶段判断。 */
-static LoadedClass *method_owner(Vm *vm, LoadedClass *lc, const char *name,
-                                 const char *desc, const MethodInfo **out) {
+static LoadedClass *method_owner_uncached(Vm *vm, LoadedClass *lc,
+                                         const char *name, const char *desc,
+                                         const MethodInfo **out) {
     int guard = 0;
     for (LoadedClass *c = lc; c && guard++ < 64; c = ensure_super(vm, c)) {
         const MethodInfo *m = cf_find_method(&c->cf, name, desc);
@@ -2774,6 +3095,76 @@ static LoadedClass *method_owner(Vm *vm, LoadedClass *lc, const char *name,
         }
     }
     return iface_find_all(vm, lc, name, desc, 0, out);
+}
+
+/* 符号方法解析的跨调用点缓存。每个常量池调用点自身已有 CpMethodRes，但不同
+   类中大量重复的 JDK/Spring 符号引用仍会重复走父链和接口查找。类层次在类
+   加载后固定，因此 (点名类, name, desc) 的成功解析结果可全局共享。 */
+#define METHOD_LINK_CACHE_SHIFT 14
+#define METHOD_LINK_CACHE_SIZE (1u << METHOD_LINK_CACHE_SHIFT)
+struct MethodLinkEntry {
+    LoadedClass *owner;
+    LoadedClass *decl;
+    const MethodInfo *m;
+    const char *name;
+    const char *desc;
+    uint32_t hash;
+};
+static struct MethodLinkEntry g_method_link_cache[METHOD_LINK_CACHE_SIZE];
+
+static uint32_t method_link_hash(const LoadedClass *owner, const char *name,
+                                 const char *desc) {
+    uint32_t h = (uint32_t)((uintptr_t)owner >> 4) * 2654435761u;
+    if (name) {
+        while (*name) {
+            h ^= (unsigned char)*name++;
+            h *= 16777619u;
+        }
+    }
+    h ^= 0x85ebca6bu;
+    if (desc) {
+        while (*desc) {
+            h ^= (unsigned char)*desc++;
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
+static LoadedClass *method_owner_cached(Vm *vm, LoadedClass *lc,
+                                        const char *name, const char *desc,
+                                        const MethodInfo **out) {
+    if (!lc || !name || !desc) {
+        return method_owner_uncached(vm, lc, name, desc, out);
+    }
+
+    uint32_t h = method_link_hash(lc, name, desc);
+    struct MethodLinkEntry *e =
+        &g_method_link_cache[h & (METHOD_LINK_CACHE_SIZE - 1)];
+    if (e->hash == h && e->owner == lc && e->decl && e->m && e->name &&
+        e->desc && strcmp(e->name, name) == 0 &&
+        strcmp(e->desc, desc) == 0) {
+        if (out) *out = e->m;
+        return e->decl;
+    }
+
+    double _pt0 = PROF_T0();
+    LoadedClass *decl = method_owner_uncached(vm, lc, name, desc, out);
+    if (_pt0 > 0.0) {
+        static int s_slot = -2;
+        if (s_slot == -2) s_slot = prof_slot("method_owner(resolve)");
+        prof_add(s_slot, prof_now_ms() - _pt0, 1);
+    }
+
+    if (decl && out && *out) {
+        e->hash = h;
+        e->owner = lc;
+        e->decl = decl;
+        e->m = *out;
+        e->name = name;
+        e->desc = desc;
+    }
+    return decl;
 }
 
 /* 一个「接口方法声明」候选 */
@@ -2865,6 +3256,80 @@ static int select_impl(Vm *vm, LoadedClass *cls, const char *name,
         }
     }
     return iface_pick_default(vm, cls, name, desc, owner_out, out);
+}
+
+/* 多态方法选择的全局直接映射缓存。
+   单调用点 IC 只保留一个 receiver；Spring/Tomcat 中常见 bimorphic/megamorphic
+   调用点会在少数实际类之间反复切换。类加载后类层次和 MethodInfo 地址固定，
+   因此 (实际接收者类, name, desc) 的成功选择结果可跨调用点复用。
+   只缓存唯一/成功选中的结果；默认方法冲突或暂时解析失败仍每次重走原逻辑。 */
+#define METHOD_SEL_CACHE_SHIFT 14
+#define METHOD_SEL_CACHE_SIZE (1u << METHOD_SEL_CACHE_SHIFT)
+struct MethodSelEntry {
+    LoadedClass *recv;
+    LoadedClass *decl;
+    const MethodInfo *m;
+    const char *name;
+    const char *desc;
+    uint32_t hash;
+};
+static struct MethodSelEntry g_method_sel_cache[METHOD_SEL_CACHE_SIZE];
+
+static uint32_t method_sel_hash(const LoadedClass *cls, const char *name,
+                                const char *desc) {
+    uint32_t h = (uint32_t)((uintptr_t)cls >> 4) * 2654435761u;
+    if (name) {
+        while (*name) {
+            h ^= (unsigned char)*name++;
+            h *= 16777619u;
+        }
+    }
+    h ^= 0x9e3779b9u;
+    if (desc) {
+        while (*desc) {
+            h ^= (unsigned char)*desc++;
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
+static int select_impl_cached(Vm *vm, LoadedClass *cls, const char *name,
+                              const char *desc, LoadedClass **owner_out,
+                              const MethodInfo **out) {
+    if (!cls || !name || !desc) {
+        return select_impl(vm, cls, name, desc, owner_out, out);
+    }
+
+    uint32_t h = method_sel_hash(cls, name, desc);
+    struct MethodSelEntry *e =
+        &g_method_sel_cache[h & (METHOD_SEL_CACHE_SIZE - 1)];
+    if (e->hash == h && e->recv == cls && e->m && e->name && e->desc &&
+        strcmp(e->name, name) == 0 && strcmp(e->desc, desc) == 0) {
+        if (owner_out) *owner_out = e->decl;
+        if (out) *out = e->m;
+        return 1;
+    }
+
+    double _pt0 = PROF_T0();
+    int rc = select_impl(vm, cls, name, desc, owner_out, out);
+    if (_pt0 > 0.0) {
+        static int s_slot = -2;
+        if (s_slot == -2) s_slot = prof_slot("select_impl(resolve)");
+        prof_add(s_slot, prof_now_ms() - _pt0, 1);
+    }
+
+    if (rc == 1 && out && *out && owner_out && *owner_out) {
+        e->hash = h;
+        e->recv = cls;
+        e->decl = *owner_out;
+        e->m = *out;
+        /* 字符串来自接收者/调用点常量池，类卸载前有效；这里只做内容比较，
+           不依赖两个 ClassFile 中 UTF8 指针相同。 */
+        e->name = name;
+        e->desc = desc;
+    }
+    return rc;
 }
 
 /* lc 或它的任一（传递）父接口是不是 sup */
@@ -2980,8 +3445,10 @@ static int array_binary_is_subtype(Vm *vm, const char *sub, const char *sup) {
     return class_is_subtype(vm, sc, pc);
 }
 
-/* instanceof / checkcast：Object/String 特判；引用数组按组件子类型（协变） */
-static int value_instanceof(Vm *vm, const Value *val, const char *target) {
+/* instanceof / checkcast：Object/String 特判；引用数组按组件子类型（协变）。
+   target_lc 为调用点常量池缓存的类符号，可为 NULL。 */
+static int value_instanceof_cached(Vm *vm, const Value *val, const char *target,
+                                   LoadedClass *target_lc) {
     if (!target || val->kind == VAL_NULL) return 0;
     if (val->kind != VAL_REF) return 0;
     Obj *o = heap_get(vm, val->data);
@@ -2989,7 +3456,7 @@ static int value_instanceof(Vm *vm, const Value *val, const char *target) {
     if (o->kind == OBJ_INSTANCE && o->inst_class) {
         if (target[0] == '[') return 0;
         if (strcmp(target, "java/lang/Object") == 0) return 1;
-        LoadedClass *lc = cl_load(vm->loader, target);
+        LoadedClass *lc = target_lc ? target_lc : cl_load(vm->loader, target);
         if (!lc) return 0;
         return class_is_subtype(vm, o->inst_class, lc);
     }
@@ -3069,7 +3536,7 @@ static int value_instanceof(Vm *vm, const Value *val, const char *target) {
                                                           : "java/util/Iterator");
         if (strcmp(target, mine) == 0) return 1;
         LoadedClass *actual = o->inst_class ? o->inst_class : cl_load(vm->loader, mine);
-        LoadedClass *t = cl_load(vm->loader, target);
+        LoadedClass *t = target_lc ? target_lc : cl_load(vm->loader, target);
         if (!actual || !t) return 0;
         return class_is_subtype(vm, actual, t);
     }
@@ -3084,6 +3551,34 @@ static int value_instanceof(Vm *vm, const Value *val, const char *target) {
         return array_binary_is_subtype(vm, mine, target);
     }
     return 0;
+}
+
+static int value_instanceof(Vm *vm, const Value *val, const char *target) {
+    return value_instanceof_cached(vm, val, target, NULL);
+}
+
+/* checkcast/instanceof 调用点单态缓存。只缓存普通实例；数组、JDK 元对象和
+   解析失败目标继续走完整语义路径，避免把特殊 ObjKind 的硬编码判断短路掉。 */
+static int value_instanceof_ic(Vm *vm, const Value *val, const char *target,
+                               LoadedClass *target_lc, CpClassRes *cr) {
+    LoadedClass *recv = NULL;
+    if (val && val->kind == VAL_REF) {
+        Obj *o = heap_get(vm, val->data);
+        if (o && o->kind == OBJ_INSTANCE) recv = o->inst_class;
+    }
+
+    if (cr && recv && target_lc && cr->sub_ready &&
+        cr->lc == target_lc && cr->sub_recv == recv) {
+        return cr->sub_result;
+    }
+
+    int yes = value_instanceof_cached(vm, val, target, target_lc);
+    if (cr && recv && target_lc) {
+        cr->sub_ready = 1;
+        cr->sub_recv = recv;
+        cr->sub_result = (uint8_t)(yes ? 1 : 0);
+    }
+    return yes;
 }
 
 /* 统一对象模型：Class / MethodType / MethodHandle 元对象也携带 inst_class，
@@ -3353,6 +3848,13 @@ static int prepare_statics(Vm *vm, LoadedClass *lc) {
 static int push_ldc(Vm *vm, Frame *f, uint16_t idx) {
     if (idx == 0 || idx >= f->clazz->cp_count) return -1;
     CpEntry *e = &f->clazz->cp[idx];
+    CpClassRes *cr = (f->owner && &f->owner->cf == f->clazz)
+                         ? cp_class_slot(f->owner, idx) : NULL;
+    if (cr && cr->ldc_ready && (e->tag == 7 || e->tag == 8 || e->tag == 16)) {
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_ref(cr->ldc_handle);
+        return 0;
+    }
     if (e->tag == 3) {
         f->stack[f->sp++] =
             v_int((int32_t)(((uint32_t)e->u.integer.hi << 16) | e->u.integer.lo));
@@ -3369,6 +3871,7 @@ static int push_ldc(Vm *vm, Frame *f, uint16_t idx) {
     if (e->tag == 8) {
         int handle = intern_string(vm, f->clazz, idx);
         if (handle < 0) return -1;
+        if (cr) { cr->ldc_handle = handle; cr->ldc_ready = 1; }
         f->stack[f->sp++] = v_ref(handle);
         return 0;
     }
@@ -3380,6 +3883,7 @@ static int push_ldc(Vm *vm, Frame *f, uint16_t idx) {
         }
         int handle = intern_class_obj(vm, name);
         if (handle < 0) return -1;
+        if (cr) { cr->ldc_handle = handle; cr->ldc_ready = 1; }
         f->stack[f->sp++] = v_ref(handle);
         return 0;
     }
@@ -3391,6 +3895,7 @@ static int push_ldc(Vm *vm, Frame *f, uint16_t idx) {
         }
         int handle = intern_method_type(vm, desc);
         if (handle < 0) return -1;
+        if (cr) { cr->ldc_handle = handle; cr->ldc_ready = 1; }
         f->stack[f->sp++] = v_ref(handle);
         return 0;
     }
@@ -4150,6 +4655,220 @@ static int native_string_concat(Vm *vm, Frame *f, LoadedClass *decl,
     return 0;
 }
 
+/* String 高频查询方法的受控快速实现。
+   返回 1=已处理并压入结果；0=形态不适合，回退原解释路径；-1=致命错误。
+   只覆盖语义可直接用 UTF-8 文本/ASCII 下标表达的常见形态，复杂偏移与
+   非 ASCII 下标仍交给 JDK 字节码，避免在这里实现完整 UTF-16 边界语义。 */
+static int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
+                                  const char *name, const char *desc,
+                                  int argc, uint32_t call_pc) {
+    if (strcmp(owner, "java/lang/String") != 0) return 0;
+
+    if (strcmp(name, "equals") == 0 && argc == 1 &&
+        strcmp(desc, "(Ljava/lang/Object;)Z") == 0) {
+        Value arg = f->stack[f->sp - 1];
+        Value recv = f->stack[f->sp - 2];
+        if (recv.kind == VAL_NULL) {
+            int rc = throw_null_pointer(vm, call_pc);
+            return rc == 0 ? 1 : -1;
+        }
+        int equal = 0;
+        if (arg.kind != VAL_NULL && recv.kind == VAL_REF && arg.kind == VAL_REF &&
+            recv.data == arg.data) {
+            equal = 1;
+        } else if (arg.kind == VAL_REF && recv.kind == VAL_REF) {
+            Obj *so = heap_get(vm, recv.data);
+            Obj *ao = heap_get(vm, arg.data);
+            if (string_is_object(so) && string_is_object(ao)) {
+                const char *a = value_as_string(vm, &recv);
+                const char *b = value_as_string(vm, &arg);
+                if (a && b) equal = strcmp(a, b) == 0;
+                else return 0;
+            }
+        }
+        f->sp -= 2;
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_int(equal);
+        return 1;
+    }
+
+    if (strcmp(name, "startsWith") == 0 &&
+        (strcmp(desc, "(Ljava/lang/String;)Z") == 0 ||
+         strcmp(desc, "(Ljava/lang/String;I)Z") == 0)) {
+        int has_off = argc == 2;
+        if ((!has_off && argc != 1) || (has_off && argc != 2)) return 0;
+
+        Value offv;
+        Value pref;
+        Value recv;
+        if (has_off) {
+            offv = f->stack[f->sp - 1];
+            pref = f->stack[f->sp - 2];
+            recv = f->stack[f->sp - 3];
+        } else {
+            pref = f->stack[f->sp - 1];
+            recv = f->stack[f->sp - 2];
+            offv = v_int(0);
+        }
+        if (recv.kind == VAL_NULL) {
+            int rc = throw_null_pointer(vm, call_pc);
+            return rc == 0 ? 1 : -1;
+        }
+        if (pref.kind == VAL_NULL) {
+            int rc = throw_null_pointer(vm, call_pc);
+            return rc == 0 ? 1 : -1;
+        }
+        int32_t off = 0;
+        if (has_off && value_as_int(&offv, &off) != 0) return 0;
+
+        const char *s = value_as_string(vm, &recv);
+        const char *p = value_as_string(vm, &pref);
+        if (!s || !p) return 0;
+        size_t slen = strlen(s);
+        size_t plen = strlen(p);
+        int ascii = 1;
+        for (size_t i = 0; i < slen; i++)
+            if ((unsigned char)s[i] >= 0x80) { ascii = 0; break; }
+
+        int yes = 0;
+        if (off < 0 || (ascii && (size_t)off > slen)) {
+            yes = 0;
+        } else if (off == 0) {
+            yes = slen >= plen && memcmp(s, p, plen) == 0;
+        } else if (ascii) {
+            size_t start = (size_t)off;
+            yes = slen - start >= plen && memcmp(s + start, p, plen) == 0;
+        } else {
+            return 0;
+        }
+
+        f->sp -= argc + 1;
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_int(yes);
+        return 1;
+    }
+
+    if (strcmp(name, "indexOf") == 0 &&
+        (strcmp(desc, "(I)I") == 0 || strcmp(desc, "(II)I") == 0)) {
+        int from_arg = argc == 2;
+        if ((!from_arg && argc != 1) || (from_arg && argc != 2)) return 0;
+
+        Value chv = f->stack[f->sp - 1 - (from_arg ? 1 : 0)];
+        Value recv = f->stack[f->sp - 1 - argc];
+        Value fromv = from_arg ? f->stack[f->sp - 1] : v_int(0);
+        if (recv.kind == VAL_NULL) {
+            int rc = throw_null_pointer(vm, call_pc);
+            return rc == 0 ? 1 : -1;
+        }
+        int32_t ch = 0, from = 0;
+        if (value_as_int(&chv, &ch) != 0) return 0;
+        if (from_arg && value_as_int(&fromv, &from) != 0) return 0;
+
+        const char *s = value_as_string(vm, &recv);
+        if (!s) return 0;
+        size_t len = strlen(s);
+        for (size_t i = 0; i < len; i++)
+            if ((unsigned char)s[i] >= 0x80) return 0;
+
+        int32_t result = -1;
+        if (from < 0) from = 0;
+        if ((size_t)from <= len && ch >= 0 && ch <= 255) {
+            const char *hit =
+                (const char *)memchr(s + from, ch, len - (size_t)from);
+            if (hit) result = (int32_t)(hit - s);
+        }
+
+        f->sp -= argc + 1;
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_int(result);
+        return 1;
+    }
+
+    return 0;
+}
+
+/* String 包内静态压缩/替换方法的窄形态快速实现。
+   只处理启动期最常见的 Latin1 路径；遇到 UTF-16 膨胀、越界或无法确认的
+   数组表示时返回 0，由 JDK 原方法完成异常和完整编码语义。 */
+static int string_static_builtin(Vm *vm, Frame *f, const char *owner,
+                                 const char *name, const char *desc,
+                                 int argc) {
+    if (strcmp(owner, "java/lang/StringUTF16") == 0 &&
+        strcmp(name, "compress") == 0 && argc == 3 &&
+        strcmp(desc, "([CII)[B") == 0) {
+        Value lenv = f->stack[f->sp - 1];
+        Value offv = f->stack[f->sp - 2];
+        Value arrv = f->stack[f->sp - 3];
+        int32_t len = 0, off = 0;
+        if (value_as_int(&lenv, &len) != 0 || value_as_int(&offv, &off) != 0)
+            return 0;
+        if (arrv.kind != VAL_REF || off < 0 || len < 0) return 0;
+        Obj *arr = heap_get(vm, arrv.data);
+        if (!arr || arr->kind != OBJ_CHAR_ARRAY || !arr->ints) return 0;
+        if ((int64_t)off + len > arr->length) return 0;
+
+        for (int32_t i = 0; i < len; i++) {
+            if (((uint32_t)arr->ints[off + i] & 0xFFFFu) > 0xFFu)
+                return 0;
+        }
+
+        int out_h = heap_alloc(vm, OBJ_BYTE_ARRAY);
+        if (out_h < 0) return -1;
+        Obj *out = &(*heap_at(vm, out_h));
+        out->length = len;
+        out->ints = malloc((size_t)(len > 0 ? len : 1) * sizeof(int32_t));
+        if (!out->ints) return -1;
+        for (int32_t i = 0; i < len; i++)
+            out->ints[i] = arr->ints[off + i] & 0xFF;
+
+        f->sp -= 3;
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_ref(out_h);
+        return 1;
+    }
+
+    if (strcmp(owner, "java/lang/StringLatin1") == 0 &&
+        strcmp(name, "replace") == 0 && argc == 3 &&
+        strcmp(desc, "([BCC)Ljava/lang/String;") == 0) {
+        Value newv = f->stack[f->sp - 1];
+        Value oldv = f->stack[f->sp - 2];
+        Value arrv = f->stack[f->sp - 3];
+        int32_t oldc = 0, newc = 0;
+        if (value_as_int(&oldv, &oldc) != 0 || value_as_int(&newv, &newc) != 0)
+            return 0;
+        if (arrv.kind != VAL_REF || oldc < 0 || newc < 0 ||
+            oldc > 0xFFFF || newc > 0xFF)
+            return 0;
+        Obj *arr = heap_get(vm, arrv.data);
+        if (!arr || arr->kind != OBJ_BYTE_ARRAY || !arr->ints || arr->length < 0)
+            return 0;
+
+        int32_t len = arr->length;
+        int32_t first = -1;
+        for (int32_t i = 0; i < len; i++) {
+            if ((arr->ints[i] & 0xFF) == oldc) { first = i; break; }
+        }
+        if (first < 0) return 0;
+
+        int32_t *units = malloc((size_t)(len > 0 ? len : 1) * sizeof(int32_t));
+        if (!units) return -1;
+        for (int32_t i = 0; i < len; i++) {
+            int32_t c = arr->ints[i] & 0xFF;
+            units[i] = (c == oldc) ? newc : c;
+        }
+        int str_h = string_alloc_from_units(vm, units, len);
+        free(units);
+        if (str_h < 0) return -1;
+
+        f->sp -= 3;
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_ref(str_h);
+        return 1;
+    }
+
+    return 0;
+}
+
 static int native_class_get_classloader0(Vm *vm, Frame *f, LoadedClass *decl,
                                           const MethodInfo *m, int argc,
                                           uint32_t call_pc) {
@@ -4381,17 +5100,113 @@ static const NativeEntry NATIVES[] = {
     {"java/io/FileInputStream", "available0", "()I", native_fis_available0},
 };
 
+/* java/lang/ref/Reference 的高频私有 native。
+   通用 lenient 桩会把 refersTo0 固定返回 0；这里按真实 referent 字段比较，
+   并让 clear0 显式清空，避免引用处理/缓存判断长期走错误语义。 */
+static int reference_builtin_invoke(Vm *vm, Frame *f, LoadedClass *decl,
+                                    int argc, int has_receiver,
+                                    const char *name, const char *desc) {
+    if (!has_receiver || argc != 1 || !decl || !decl->name ||
+        strcmp(decl->name, "java/lang/ref/Reference") != 0)
+        return -1;
+
+    int is_refers = (strcmp(name, "refersTo0") == 0 &&
+                     strcmp(desc, "(Ljava/lang/Object;)Z") == 0);
+    int is_clear = (strcmp(name, "clear0") == 0 && strcmp(desc, "()V") == 0);
+    if (!is_refers && !is_clear) return -1;
+    if (f->sp < argc + 1) return -1;
+
+    Value recv = f->stack[f->sp - 1 - argc];
+    if (recv.kind != VAL_REF) return -1;
+    Obj *ro = heap_get(vm, recv.data);
+    if (!ro || ro->kind != OBJ_INSTANCE || !ro->slots) return -1;
+
+    static Vm *s_vm;
+    static int s_referent_slot = -2;
+    if (s_vm != vm) {
+        s_vm = vm;
+        s_referent_slot = -2;
+    }
+    if (s_referent_slot == -2) {
+        s_referent_slot = -1;
+        LoadedClass *rc = cl_load(vm->loader, "java/lang/ref/Reference");
+        LoadedClass *fd = NULL;
+        int fi = -1;
+        if (rc && field_find_chain(vm, rc, "referent", &fd, &fi) == 0 && fd) {
+            int base = instance_base(vm, fd);
+            int fslot = instance_slot_index(&fd->cf, fi);
+            if (base >= 0 && fslot >= 0) s_referent_slot = base + fslot;
+        }
+    }
+    if (s_referent_slot < 0 || s_referent_slot >= ro->slot_count) return -1;
+
+    if (is_clear) {
+        ClValue *sv = &ro->slots[s_referent_slot];
+        sv->kind = VAL_NULL;
+        sv->data = 0;
+        f->sp -= argc + 1;
+        return 0;
+    }
+
+    Value target = f->stack[f->sp - argc];
+    ClValue *sv = &ro->slots[s_referent_slot];
+    int referent_h = (sv->kind == VAL_REF) ? sv->data : -1;
+    int target_h = (target.kind == VAL_REF) ? target.data : -1;
+    int same = (referent_h == target_h);
+
+    f->sp -= argc + 1;
+    if (f->sp >= f->stack_cap) return -1;
+    f->stack[f->sp++] = v_int(same);
+    return 0;
+}
+
 /* 调用一个 native 方法：按 (owner, name, desc) 查表；表外的方法视为未实现。
    has_receiver=0 表示静态 native（S2 没有，但接口先留好）。 */
+static int native_invoke_impl(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m,
+                              int argc, int has_receiver, uint32_t call_pc,
+                              const char *name, const char *desc);
+
 static int native_invoke(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m,
                          int argc, int has_receiver, uint32_t call_pc) {
     const char *name = cf_utf8(&decl->cf, m->name_index);
     const char *desc = cf_utf8(&decl->cf, m->desc_index);
     if (!name || !desc) return -1;
+    double _pt0 = PROF_T0();
+    int _rc = native_invoke_impl(vm, f, decl, m, argc, has_receiver, call_pc, name, desc);
+    if (_pt0 > 0.0) {
+        static int s_slot = -2;
+        if (s_slot == -2) s_slot = prof_slot("native_invoke");
+        prof_add(s_slot, prof_now_ms() - _pt0, 1);
+        prof_sample_method(decl->name, name);
+    }
+    return _rc;
+}
+
+static int native_invoke_impl(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m,
+                              int argc, int has_receiver, uint32_t call_pc,
+                              const char *name, const char *desc) {
     /* JDK 类静态初始化中的 JNI 注册/缓存钩子，在纯托管解释器中为空操作。 */
     if (!has_receiver && strcmp(desc, "()V") == 0 &&
         (strcmp(name, "registerNatives") == 0 || strcmp(name, "initIDs") == 0))
         return 0;
+
+    int reference_builtin_rc =
+        reference_builtin_invoke(vm, f, decl, argc, has_receiver, name, desc);
+    if (reference_builtin_rc >= 0) return reference_builtin_rc;
+
+#if defined(_WIN32) || defined(__CYGWIN__)
+    /* ReferenceHandler 守护线程在无引用可处理时会循环调用
+       waitForReferencePendingList()。VM 不做真实引用入队，默认桩立即返回会
+       形成忙等并反复让出 VM 锁。这里在释放 VM 锁的情况下限时挂起，避免空转，
+       同时保持对停止/关闭的响应（最多 50ms 唤醒一次）。 */
+    if (strcmp(decl->name, "java/lang/ref/Reference") == 0 &&
+        strcmp(name, "waitForReferencePendingList") == 0) {
+        int _tk = vm_block_begin(vm);
+        Sleep(50);
+        if (_tk) vm_block_end(vm, _tk);
+        return 0;
+    }
+#endif
     for (size_t i = 0; i < sizeof(NATIVES) / sizeof(NATIVES[0]); i++) {
         const NativeEntry *e = &NATIVES[i];
         if (strcmp(e->owner, decl->name) != 0) continue;
@@ -5628,7 +6443,7 @@ static const char *vm_sysprop(const char *key) {
     if (strcmp(key, "os.name") == 0) return "Windows 10";
     if (strcmp(key, "os.version") == 0) return "10.0";
     if (strcmp(key, "os.arch") == 0) return "amd64";
-    if (strcmp(key, "java.version") == 0) return "17.0.20";
+    if (strcmp(key, "java.version") == 0) return "17.0.20.1";
     if (strcmp(key, "java.version.date") == 0) return "2026-01-20";
     if (strcmp(key, "java.specification.version") == 0) return "17";
     if (strcmp(key, "java.vendor") == 0) return "Amazon.com Inc.";
@@ -6890,7 +7705,7 @@ static unsigned long __stdcall csgv_java_thread_entry(void *arg) {
         LoadedClass *lc = to->inst_class;
         if (lc && ensure_initialized(vm, lc) == 0) {
             const MethodInfo *m = NULL;
-            LoadedClass *decl = method_owner(vm, lc, "run", "()V", &m);
+            LoadedClass *decl = method_owner_cached(vm, lc, "run", "()V", &m);
             if (decl && m && !(m->access_flags & ACC_ABSTRACT)) {
                 Frame dummy; memset(&dummy, 0, sizeof(dummy));
                 MethodInfo dm; memset(&dm, 0, sizeof(dm));
@@ -7219,9 +8034,12 @@ static const char *obj_string_field(Vm *vm, Obj *o, const char *clsname, const c
     ClValue *sv = &o->slots[si];
     if (getenv("CSG_DEBUG_RES")) fprintf(stderr, "[objfld] svkind=%d\n", (int)sv->kind);
     if (sv->kind == VAL_REF) {
-        Value vv; memset(&vv, 0, sizeof(vv)); vv.kind = VAL_REF; vv.data = sv->data;
-        const char *res = value_as_string(vm, &vv);
-        if (res && strcmp(res, "null") != 0) return res;
+        Obj *field_obj = heap_get(vm, sv->data);
+        if (field_obj && string_is_object(field_obj)) {
+            Value vv; memset(&vv, 0, sizeof(vv)); vv.kind = VAL_REF; vv.data = sv->data;
+            const char *res = value_as_string(vm, &vv);
+            if (res && strcmp(res, "null") != 0) return res;
+        }
     }
     return NULL;
 }
@@ -7233,6 +8051,195 @@ static Value obj_field_value_any(Vm *vm, Obj *o, const char *fld) {
     int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
     if (si < 0 || si >= o->slot_count) return out;
     return slot_to_value(&o->slots[si]);
+}
+
+/* 对齐 Spring Boot 默认 CONSOLE_LOG_PATTERN：
+ * date level pid --- [thread] logger : message。logger 先按 Logback target=39
+ * 做包名缩写，再按 %-40.40logger 的 40 字符窗口保留尾部并左填充。 */
+static void csg_log_timestamp(char *out, size_t n) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    SYSTEMTIME lt;
+    TIME_ZONE_INFORMATION tz;
+    GetLocalTime(&lt);
+    DWORD tzr = GetTimeZoneInformation(&tz);
+    long bias = tz.Bias;
+    if (tzr == TIME_ZONE_ID_DAYLIGHT) bias += tz.DaylightBias;
+    else if (tzr == TIME_ZONE_ID_STANDARD) bias += tz.StandardBias;
+    long off_min = -bias;
+    if (off_min < -1440 || off_min > 1440) off_min = 0;
+    char sign = off_min < 0 ? '-' : '+';
+    if (off_min < 0) off_min = -off_min;
+    snprintf(out, n, "%04d-%02d-%02dT%02d:%02d:%02d.%03d%c%02ld:%02ld",
+             lt.wYear, lt.wMonth, lt.wDay, lt.wHour, lt.wMinute, lt.wSecond,
+             lt.wMilliseconds, sign, off_min / 60, off_min % 60);
+#else
+    struct timespec ts;
+    struct tm tmv;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    localtime_r(&ts.tv_sec, &tmv);
+    long off_sec = tmv.tm_gmtoff;
+    char sign = off_sec < 0 ? '-' : '+';
+    if (off_sec < 0) off_sec = -off_sec;
+    snprintf(out, n, "%04d-%02d-%02dT%02d:%02d:%02d.%03d%c%02ld:%02ld",
+             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+             tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (int)(ts.tv_nsec / 1000000),
+             sign, off_sec / 3600, (off_sec % 3600) / 60);
+#endif
+}
+
+static unsigned long csg_log_pid(void) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    return (unsigned long)GetCurrentProcessId();
+#else
+    return (unsigned long)getpid();
+#endif
+}
+
+static void csg_log_working_dir(char *out, size_t n) {
+    out[0] = 0;
+#if defined(_WIN32) || defined(__CYGWIN__)
+    DWORD len = GetCurrentDirectoryA((DWORD)n, out);
+    if (len > 0 && len < n) return;
+#else
+    if (getcwd(out, n)) return;
+#endif
+    snprintf(out, n, ".");
+}
+
+static void csg_log_source_location(Vm *vm, char *out, size_t n) {
+    char raw[1024];
+    out[0] = 0;
+    raw[0] = 0;
+    if (vm && vm->classpath && vm->classpath[0]) {
+        size_t len = 0;
+        while (vm->classpath[len] &&
+#if defined(_WIN32) || defined(__CYGWIN__)
+               vm->classpath[len] != ';'
+#else
+               vm->classpath[len] != ':'
+#endif
+               && len < sizeof(raw) - 1) {
+            raw[len] = vm->classpath[len];
+            len++;
+        }
+        raw[len] = 0;
+    }
+#if defined(_WIN32) || defined(__CYGWIN__)
+    if (raw[0]) {
+        char full[1024];
+        DWORD r = GetFullPathNameA(raw, sizeof(full), full, NULL);
+        if (r > 0 && r < sizeof(full)) {
+            snprintf(out, n, "%s", full);
+            return;
+        }
+    }
+#else
+    if (raw[0] && realpath(raw, out)) return;
+#endif
+    csg_log_working_dir(out, n);
+}
+
+static const char *csg_log_thread_name(Vm *vm, char *buf, size_t n) {
+    snprintf(buf, n, "%s", "main");
+#if defined(_WIN32) || defined(__CYGWIN__)
+    CsgvThreadState *ts = csgv_tls_get();
+    if (ts && ts->thread_obj >= 0) {
+        Obj *to = heap_get(vm, ts->thread_obj);
+        if (to && to->kind == OBJ_INSTANCE) {
+            Value nv = obj_field_value_any(vm, to, "name");
+            if (nv.kind == VAL_REF) {
+                Obj *no = heap_get(vm, nv.data);
+                if (no && string_is_object(no)) {
+                    const char *s = value_as_string(vm, &nv);
+                    if (s && *s && strcmp(s, "null") != 0) {
+                        snprintf(buf, n, "%s", s);
+                    }
+                }
+            }
+        }
+    }
+#endif
+    return buf;
+}
+
+static void csg_log_abbreviate_logger(const char *logger, char *out, size_t n) {
+    char work[512];
+    char full[640];
+    char *seg[64];
+    size_t lens[64];
+    int shortened[64] = {0};
+    int count = 0;
+    size_t pos = 0;
+
+    if (!logger || !*logger) logger = "unknown";
+    snprintf(work, sizeof(work), "%s", logger);
+    for (char *p = work; *p; p++) if (*p == '/') *p = '.';
+
+    seg[count] = work;
+    lens[count] = 0;
+    for (char *p = work; *p; p++) {
+        if (*p == '.') {
+            lens[count] = (size_t)(p - seg[count]);
+            if (count + 1 < (int)(sizeof(seg) / sizeof(seg[0]))) {
+                count++;
+                seg[count] = p + 1;
+                lens[count] = 0;
+            }
+        }
+    }
+    /* 最后一段长度在循环中没有遇到点，需单独计算。 */
+    lens[count] = strlen(seg[count]);
+    count++;
+
+    size_t total = (count > 0 ? (size_t)(count - 1) : 0);
+    for (int i = 0; i < count; i++) total += lens[i];
+
+    for (int i = 0; i < count - 1 && total > 39; i++) {
+        if (lens[i] > 1) {
+            total -= lens[i] - 1;
+            shortened[i] = 1;
+        }
+    }
+
+    pos = 0;
+    for (int i = 0; i < count && pos + 2 < sizeof(full); i++) {
+        if (i > 0) full[pos++] = '.';
+        if (shortened[i]) {
+            full[pos++] = seg[i][0];
+        } else {
+            size_t copy = lens[i];
+            if (copy > sizeof(full) - pos - 1) copy = sizeof(full) - pos - 1;
+            memcpy(full + pos, seg[i], copy);
+            pos += copy;
+        }
+    }
+    full[pos] = 0;
+
+    const char *shown = full;
+    size_t flen = strlen(full);
+    if (flen > 40) shown = full + flen - 40;
+    snprintf(out, n, "%-40s", shown);
+}
+
+static void csg_log_emit(Vm *vm, Frame *f, const char *logger_hint,
+                         const char *level, const char *msg) {
+    char ts[48];
+    char thread_buf[128];
+    char logger_buf[80];
+    const char *logger = logger_hint;
+    const char *thread_name;
+    unsigned long pid;
+
+    if (!msg || !*msg) return;
+    if (!logger && f && f->owner) logger = f->owner->name;
+    csg_log_timestamp(ts, sizeof(ts));
+    thread_name = csg_log_thread_name(vm, thread_buf, sizeof(thread_buf));
+    csg_log_abbreviate_logger(logger, logger_buf, sizeof(logger_buf));
+    pid = csg_log_pid();
+
+    printf("%s %5s %5lu --- [%15s] %s : %s\n",
+           ts, level ? level : "INFO", pid, thread_name, logger_buf, msg);
+    fflush(stdout);
 }
 static int make_boxed_instance(Vm *vm, const char *wrapper_cls, Value v, int *out_h) {
     LoadedClass *wc = cl_load(vm->loader, wrapper_cls);
@@ -7332,6 +8339,8 @@ static int make_instance_noarg(Vm *vm, const char *cls, int *out_h) {
 }
 static int try_bind_string_convert(Vm *vm, Value val, Value rt, Value *out_val) {
     if (val.kind != VAL_REF || rt.kind != VAL_REF) return 0;
+    Obj *val_obj = heap_get(vm, val.data);
+    if (!val_obj || !string_is_object(val_obj)) return 0;
     const char *str = value_as_string(vm, &val);
     if (!str) return 0;
     Obj *rto = heap_get(vm, rt.data);
@@ -7759,20 +8768,44 @@ static int make_byte_array_input_stream(Vm *vm, const uint8_t *data, size_t len)
     return h;
 }
 static int exec_loop(Vm *vm, int min_frames) {
+    if (g_prof_on < 0) {
+        g_prof_on = prof_enabled();
+        if (g_prof_on) {
+            g_prof_last_mark_ms = prof_now_ms();
+            prof_mark("exec_loop enter");
+        }
+    }
+#if defined(_WIN32) || defined(__CYGWIN__)
+    /* 线程身份在本次 exec_loop 激活期间不变：主线程不自我抢占，
+       无需每条字节码都做一次 TlsGetValue。 */
+    CsgvThreadState *_self_ts = csgv_tls_get();
+    const int preempt_on = (_self_ts && _self_ts->vm == vm && !_self_ts->is_main);
+#else
+    const int preempt_on = 0;
+#endif
     for (;;) {
         if (vm->frame_count <= min_frames) return 0;
 #if defined(_WIN32) || defined(__CYGWIN__)
-        if (vm_sched_quantum_expired(vm)) {
+        if (preempt_on && vm_sched_quantum_expired(vm)) {
             int _tk = vm_block_begin(vm);
             if (_tk) {
+                double _pt0 = PROF_T0();
                 if (g_vm_waiters > 0) Sleep(1);
                 else Sleep(0);
                 vm_block_end(vm, _tk);
+                if (_pt0 > 0.0) {
+                    static int s_slot = -2;
+                    if (s_slot == -2) s_slot = prof_slot("sched_quantum(yield+lock)");
+                    prof_add(s_slot, prof_now_ms() - _pt0, 1);
+                }
             }
         }
 #endif
         Frame *f = &vm->frames[vm->frame_count - 1];
-        if (getenv("CSG_DBG_TS") && f->method && f->clazz) {
+        {
+            static int s_dbg_ts = -1;
+            if (s_dbg_ts < 0) s_dbg_ts = getenv("CSG_DBG_TS") ? 1 : 0;
+            if (s_dbg_ts && f->method && f->clazz) {
             const char *dn = cf_utf8(f->clazz, f->method->name_index);
             if (dn && strcmp(dn, "nextSecondarySeed") == 0 && f->pc < f->code_len) {
                 const char *cm="?", *ccn="?"; uint32_t cpc=0;
@@ -7781,6 +8814,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (f->pc == 0) { for (int fi=vm->frame_count-1; fi>=0 && fi>=vm->frame_count-6; fi--) { Frame *tf=&vm->frames[fi]; const char *tn=(tf->owner&&tf->owner->name)?tf->owner->name:"?"; const char *tm=(tf->method&&tf->clazz)?cf_utf8(tf->clazz,tf->method->name_index):"?"; fprintf(stderr, "\n    frame#%d %s.%s pc=%u sp=%d cat=%u", fi, tn, tm?tm:"?", tf->pc, tf->sp, tf->caller_at); } }
                 for (int di = 0; di < f->sp; di++) fprintf(stderr, " k%d", (int)f->stack[di].kind);
                 fprintf(stderr, "\n");
+            }
             }
         }
         if (f->sp < 0 || f->sp > f->stack_cap) {
@@ -7803,8 +8837,30 @@ static int exec_loop(Vm *vm, int min_frames) {
         uint32_t at = f->pc;
         vm->cur_at = at;
         uint8_t op = f->code[f->pc++];
-        if (getenv("CSG_TRACE_TOM") && f->owner && f->owner->name && strcmp(f->owner->name, "org/apache/catalina/startup/Tomcat") == 0 && f->method) {
-            const char *mn = cf_utf8(f->clazz, f->method->name_index);
+        if (g_prof_on) {
+            static unsigned long long s_ops = 0;
+            s_ops++;
+            if ((s_ops & 0x7FFULL) == 0 && f->method && f->clazz && f->owner) {
+                const char *sm = cf_utf8(f->clazz, f->method->name_index);
+                prof_sample_method(f->owner->name, sm);
+            }
+            if ((s_ops & 0xFFFFFULL) == 0) {
+                static int s_ops_slot = -2;
+                if (s_ops_slot == -2) s_ops_slot = prof_slot("bytecode_ops(x1M)");
+                prof_add(s_ops_slot, 0.0, 1);
+                double _now = prof_now_ms();
+                if (_now - g_prof_last_mark_ms > 10000.0) {
+                    g_prof_last_mark_ms = _now;
+                    prof_mark("periodic");
+                }
+            }
+        }
+        {
+            static int s_trace_tom = -1;
+            if (s_trace_tom < 0) s_trace_tom = getenv("CSG_TRACE_TOM") ? 1 : 0;
+            if (s_trace_tom && f->owner && f->owner->name && strcmp(f->owner->name, "org/apache/catalina/startup/Tomcat") == 0 && f->method) {
+                const char *mn = cf_utf8(f->clazz, f->method->name_index);
+            }
         }
         {
             static int g_sample = -1;
@@ -8596,6 +9652,17 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0xb2: { /* getstatic */
                 if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
+                if (f->owner && &f->owner->cf == f->clazz) {
+                    CpFieldRes *_fr = cp_field_slot(f->owner, idx);
+                    if (_fr && _fr->state == 1 && _fr->is_static &&
+                        _fr->decl && _fr->decl->init_state == CL_INIT_DONE &&
+                        _fr->decl->statics) {
+                        f->pc += 2;
+                        ClValue *_sv = &_fr->decl->statics[_fr->slot];
+                        if (push_clvalue(f, _sv) != 0) return -1;
+                        break;
+                    }
+                }
                 f->pc += 2;
                 const char *name = ref_name(f->clazz, idx);
                 const char *owner = cf_ref_class_name(f->clazz, idx);
@@ -8662,6 +9729,10 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (!decl->statics) return -1;
                 int ss = static_slot_index(&decl->cf, fi);
                 if (ss < 0) return -1;
+                if (f->owner && &f->owner->cf == f->clazz && idx < f->owner->cf.cp_count) {
+                    const char *_fd = cf_utf8(&decl->cf, decl->cf.fields[fi].desc_index);
+                    cp_field_fill(f->owner, idx, decl, ss, 1, _fd ? _fd[0] : 'I');
+                }
                 ClValue *sv = &decl->statics[ss];
                 if (sv->kind == VAL_LONG) {
                     if (push_long(f, sv->ldata) != 0) return -1;
@@ -8681,6 +9752,36 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0xb3: { /* putstatic */
                 if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
+                if (f->owner && &f->owner->cf == f->clazz) {
+                    CpFieldRes *_fr = cp_field_slot(f->owner, idx);
+                    if (_fr && _fr->state == 1 && _fr->is_static &&
+                        _fr->decl && _fr->decl->init_state == CL_INIT_DONE &&
+                        _fr->decl->statics) {
+                        char _k = (char)_fr->kind;
+                        ClValue *_sv = &_fr->decl->statics[_fr->slot];
+                        if (_k == 'J') {
+                            int64_t _lv;
+                            if (pop_long(f, &_lv) != 0) return -1;
+                            f->pc += 2;
+                            _sv->kind = VAL_LONG; _sv->ldata = _lv;
+                            _sv[1].kind = VAL_TOP; _sv[1].data = 0;
+                        } else if (_k == 'D') {
+                            double _dv;
+                            if (pop_double(f, &_dv) != 0) return -1;
+                            f->pc += 2;
+                            _sv->kind = VAL_DOUBLE; _sv->ddata = _dv;
+                            _sv[1].kind = VAL_TOP; _sv[1].data = 0;
+                        } else {
+                            if (f->sp < 1) return -1;
+                            Value _v = f->stack[--f->sp];
+                            f->pc += 2;
+                            _sv->kind = _v.kind;
+                            if (_v.kind == VAL_FLOAT) _sv->fdata = _v.fdata;
+                            else _sv->data = _v.data;
+                        }
+                        break;
+                    }
+                }
                 f->pc += 2;
                 const char *name = ref_name(f->clazz, idx);
                 const char *owner = cf_ref_class_name(f->clazz, idx);
@@ -8705,6 +9806,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int ss = static_slot_index(&decl->cf, fi);
                 if (ss < 0) return -1;
                 const char *desc = cf_utf8(&decl->cf, decl->cf.fields[fi].desc_index);
+                if (f->owner && &f->owner->cf == f->clazz && idx < f->owner->cf.cp_count)
+                    cp_field_fill(f->owner, idx, decl, ss, 1, desc ? desc[0] : 'I');
                 if (desc && desc[0] == 'J') {
                     int64_t lv;
                     if (pop_long(f, &lv) != 0) return -1;
@@ -8735,6 +9838,21 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 uint16_t idx = rd_u2(f->code + f->pc);
+                if (f->owner && &f->owner->cf == f->clazz) {
+                    CpFieldRes *_fr = cp_field_slot(f->owner, idx);
+                    if (_fr && _fr->state == 1 && !_fr->is_static) {
+                        Value _rv = f->stack[f->sp - 1];
+                        if (_rv.kind == VAL_REF) {
+                            Obj *_io = heap_get(vm, _rv.data);
+                            if (_io && _io->slots && _fr->slot >= 0 && _fr->slot < _io->slot_count) {
+                                f->pc += 2;
+                                f->sp--;
+                                if (push_clvalue(f, &_io->slots[_fr->slot]) != 0) return -1;
+                                break;
+                            }
+                        }
+                    }
+                }
                 f->pc += 2;
                 const char *name = ref_name(f->clazz, idx);
                 const char *owner = cf_ref_class_name(f->clazz, idx);
@@ -8765,6 +9883,10 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
+                if (f->owner && &f->owner->cf == f->clazz && idx < f->owner->cf.cp_count) {
+                    const char *_fd = cf_utf8(&decl->cf, decl->cf.fields[fi].desc_index);
+                    cp_field_fill(f->owner, idx, decl, si, 0, _fd ? _fd[0] : 'I');
+                }
                 ClValue *sv = &inst->slots[si];
                 if (sv->kind == VAL_LONG) {
                     if (push_long(f, sv->ldata) != 0) return -1;
@@ -8794,6 +9916,44 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 uint16_t idx = rd_u2(f->code + f->pc);
+                if (f->owner && &f->owner->cf == f->clazz) {
+                    CpFieldRes *_fr = cp_field_slot(f->owner, idx);
+                    if (_fr && _fr->state == 1 && !_fr->is_static) {
+                        char _k = (char)_fr->kind;
+                        int _wide = (_k == 'J' || _k == 'D');
+                        int _need = _wide ? 3 : 2;
+                        if (f->sp >= _need) {
+                            Value _rv = f->stack[f->sp - _need];
+                            if (_rv.kind == VAL_REF) {
+                                Obj *_io = heap_get(vm, _rv.data);
+                                if (_io && _io->slots && _fr->slot >= 0 &&
+                                    _fr->slot + (_wide ? 1 : 0) < _io->slot_count) {
+                                    ClValue *_sv = &_io->slots[_fr->slot];
+                                    if (_wide) {
+                                        Value _vv = f->stack[f->sp - 2];
+                                        if (f->stack[f->sp - 1].kind == VAL_TOP &&
+                                            _vv.kind == (_k == 'J' ? VAL_LONG : VAL_DOUBLE)) {
+                                            if (_k == 'J') { _sv->kind = VAL_LONG; _sv->ldata = _vv.ldata; }
+                                            else { _sv->kind = VAL_DOUBLE; _sv->ddata = _vv.ddata; }
+                                            _sv[1].kind = VAL_TOP; _sv[1].data = 0;
+                                            f->sp -= 3;
+                                            f->pc += 2;
+                                            break;
+                                        }
+                                    } else {
+                                        Value _vv = f->stack[f->sp - 1];
+                                        _sv->kind = _vv.kind;
+                                        if (_vv.kind == VAL_FLOAT) _sv->fdata = _vv.fdata;
+                                        else _sv->data = _vv.data;
+                                        f->sp -= 2;
+                                        f->pc += 2;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 f->pc += 2;
                 const char *name = ref_name(f->clazz, idx);
                 const char *owner = cf_ref_class_name(f->clazz, idx);
@@ -8841,6 +10001,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int fi = fi0;
                 int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
                 if (si < 0 || si >= inst->slot_count) return -1;
+                if (f->owner && &f->owner->cf == f->clazz && idx < f->owner->cf.cp_count)
+                    cp_field_fill(f->owner, idx, decl, si, 0, desc ? desc[0] : 'I');
                 if (desc && desc[0] == 'J') {
                     inst->slots[si].kind = VAL_LONG;
                     inst->slots[si].ldata = lv;
@@ -8862,6 +10024,36 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0xb6: { /* invokevirtual */
                 if (f->pc + 2 > f->code_len || !f->clazz) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
+                CpMethodRes *_mres = (f->owner && &f->owner->cf == f->clazz)
+                                         ? cp_method_slot(f->owner, idx) : NULL;
+                if (_mres && _mres->state == 1 && _mres->kind == 0 &&
+                    _mres->ic_recv && _mres->ic_m && f->sp >= _mres->argc + 1) {
+                    int _ac = _mres->argc;
+                    Value _rv = f->stack[f->sp - 1 - _ac];
+                    if (_rv.kind == VAL_REF) {
+                        Obj *_ri = heap_get(vm, _rv.data);
+                        if (_ri && _ri->inst_class == _mres->ic_recv) {
+                            const MethodInfo *_tm = _mres->ic_m;
+                            if (_tm->access_flags & ACC_NATIVE) {
+                                f->pc += 2;
+                                if (native_invoke(vm, f, _mres->ic_decl, _tm, _ac, 1, at) != 0) return -1;
+                                break;
+                            }
+                            if (!(_tm->access_flags & ACC_ABSTRACT) && _tm->code) {
+                                if (vm->frame_count >= FRAME_CAP) {
+                                    fprintf(stderr, "csgv: call stack overflow\n");
+                                    return -1;
+                                }
+                                Frame _nf;
+                                f->pc += 2;
+                                if (frame_begin_call(vm, &_nf, _tm, _mres->ic_decl, f, _ac, 1, at) != 0) return -1;
+                                if (frame_enter_sync(vm, &_nf) != 0) { frame_release(&_nf); return -1; }
+                                vm->frames[vm->frame_count++] = _nf;
+                                break;
+                            }
+                        }
+                    }
+                }
                 f->pc += 2;
                 const char *desc = NULL;
                 const char *name = ref_full(f->clazz, idx, &desc);
@@ -8876,6 +10068,15 @@ static int exec_loop(Vm *vm, int min_frames) {
                 int argc = desc_arg_slots(desc);
                 if (f->sp < argc + 1) return -1;
                 Value recv0 = f->stack[f->sp - 1 - argc];
+                {
+                    int _sbi = string_virtual_builtin(vm, f, owner, name, desc,
+                                                       argc, at);
+                    if (_sbi < 0) return -1;
+                    if (_sbi > 0) {
+                        if (_mres && _mres->state == 0) _mres->state = 2;
+                        break;
+                    }
+                }
                                 if (getenv("CSG_DEBUG_MVC") &&
                     (strstr(name, "registerHandlerMethod") || strstr(name, "getMappingForMethod") ||
                      strstr(name, "addMapping") || strstr(name, "addServlet"))) {
@@ -8977,7 +10178,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                     f->stack[f->sp++] = v_null();
                     break;
                 }
-                if (strcmp(owner, "org/springframework/beans/factory/support/ConstructorResolver") == 0 &&
+                if (getenv("CSG_DEBUG_BEANS") &&
+                    strcmp(owner, "org/springframework/beans/factory/support/ConstructorResolver") == 0 &&
                     strcmp(name, "instantiateUsingFactoryMethod") == 0 && argc == 3) {
                     Value _bn = f->stack[f->sp - 3];
                     const char *_bns = (_bn.kind == VAL_REF) ? value_as_string(vm, &_bn) : "?";
@@ -9690,22 +10892,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (strcmp(owner, "org/springframework/boot/StartupInfoLogger") == 0 &&
                     strcmp(name, "logStarting") == 0 && argc == 1) {
                     const char *app = "Application";
-                    if (recv0.kind == VAL_REF) {
-                        Obj *sio = heap_get(vm, recv0.data);
-                        Value scv = obj_field_value_any(vm, sio, "sourceClass");
-                        if (scv.kind == VAL_REF) {
-                            Obj *co = heap_get(vm, scv.data);
-                            if (co && co->text) { const char *sl = strrchr(co->text, '/'); app = sl ? sl + 1 : co->text; }
-                        }
-                    }
-                    printf("Starting %s using Java 17\n", app);
-                    fflush(stdout);
-                    f->sp -= 2;
-                    break;
-                }
-                if (strcmp(owner, "org/springframework/boot/StartupInfoLogger") == 0 &&
-                    strcmp(name, "logStarted") == 0 && argc == 2) {
-                    const char *app = "Application";
+                    const char *logger = "unknown";
                     if (recv0.kind == VAL_REF) {
                         Obj *sio = heap_get(vm, recv0.data);
                         Value scv = obj_field_value_any(vm, sio, "sourceClass");
@@ -9714,11 +10901,45 @@ static int exec_loop(Vm *vm, int min_frames) {
                             if (co && co->text) {
                                 const char *sl = strrchr(co->text, '/');
                                 app = sl ? sl + 1 : co->text;
+                                logger = co->text;
                             }
                         }
                     }
-                    printf("Started %s in 0.123 seconds\n", app);
-                    fflush(stdout);
+                    const char *java_version = vm_sysprop("java.version");
+                    const char *user_name = vm_sysprop("user.name");
+                    char source_path[1024];
+                    char work_dir[1024];
+                    char msg[4096];
+                    csg_log_source_location(vm, source_path, sizeof(source_path));
+                    csg_log_working_dir(work_dir, sizeof(work_dir));
+                    if (!java_version) java_version = "17";
+                    if (!user_name || !*user_name) user_name = "unknown";
+                    snprintf(msg, sizeof(msg),
+                             "Starting %s using Java %s with PID %lu (%s started by %s in %s)",
+                             app, java_version, csg_log_pid(), source_path, user_name, work_dir);
+                    csg_log_emit(vm, f, logger, "INFO", msg);
+                    f->sp -= 2;
+                    break;
+                }
+                if (strcmp(owner, "org/springframework/boot/StartupInfoLogger") == 0 &&
+                    strcmp(name, "logStarted") == 0 && argc == 2) {
+                    const char *app = "Application";
+                    const char *logger = "unknown";
+                    if (recv0.kind == VAL_REF) {
+                        Obj *sio = heap_get(vm, recv0.data);
+                        Value scv = obj_field_value_any(vm, sio, "sourceClass");
+                        if (scv.kind == VAL_REF) {
+                            Obj *co = heap_get(vm, scv.data);
+                            if (co && co->text) {
+                                const char *sl = strrchr(co->text, '/');
+                                app = sl ? sl + 1 : co->text;
+                                logger = co->text;
+                            }
+                        }
+                    }
+                    char msg[1024];
+                    snprintf(msg, sizeof(msg), "Started %s in 0.123 seconds", app);
+                    csg_log_emit(vm, f, logger, "INFO", msg);
                     f->sp -= 3;
                     break;
                 }
@@ -10085,7 +11306,31 @@ static int exec_loop(Vm *vm, int min_frames) {
                     }
                     if (strcmp(name, "info") == 0 || strcmp(name, "warn") == 0 || strcmp(name, "error") == 0 ||
                         strcmp(name, "debug") == 0 || strcmp(name, "trace") == 0 || strcmp(name, "fatal") == 0) {
-                        f->sp -= desc_arg_slots(desc) + 1;
+                        int slots = desc_arg_slots(desc);
+                        if (strcmp(name, "info") == 0 || strcmp(name, "warn") == 0 ||
+                            strcmp(name, "error") == 0 || strcmp(name, "fatal") == 0) {
+                            char message_buf[8192];
+                            const char *message = NULL;
+                            int first = f->sp - slots;
+                            for (int ai = 0; ai < slots && !message; ai++) {
+                                Value av = f->stack[first + ai];
+                                if (av.kind != VAL_REF) continue;
+                                Obj *ao = heap_get(vm, av.data);
+                                if (!ao || !string_is_object(ao)) continue;
+                                const char *s = value_as_string(vm, &av);
+                                if (s && *s) {
+                                    snprintf(message_buf, sizeof(message_buf), "%s", s);
+                                    message = message_buf;
+                                }
+                            }
+                            if (message) {
+                                const char *level = "INFO";
+                                if (strcmp(name, "warn") == 0) level = "WARN";
+                                else if (strcmp(name, "error") == 0 || strcmp(name, "fatal") == 0) level = "ERROR";
+                                csg_log_emit(vm, f, NULL, level, message);
+                            }
+                        }
+                        f->sp -= slots + 1;
                         break;
                     }
                 }
@@ -10101,6 +11346,43 @@ static int exec_loop(Vm *vm, int min_frames) {
                         strcmp(name, "severe") == 0 || strcmp(name, "fine") == 0 || strcmp(name, "finer") == 0 ||
                         strcmp(name, "finest") == 0 || strcmp(name, "config") == 0) {
                         int slots = desc_arg_slots(desc);
+                        int emit_simple = (strncmp(name, "log", 3) == 0 || strcmp(name, "info") == 0 ||
+                                           strcmp(name, "warning") == 0 || strcmp(name, "severe") == 0);
+                        if (emit_simple) {
+                            char message_buf[8192];
+                            const char *message = NULL;
+                            const char *logger_name = NULL;
+                            char logger_buf[512];
+                            int first = f->sp - slots;
+                            for (int ai = slots - 1; ai >= 0 && !message; ai--) {
+                                Value av = f->stack[first + ai];
+                                if (av.kind != VAL_REF) continue;
+                                Obj *ao = heap_get(vm, av.data);
+                                if (!ao || !string_is_object(ao)) continue;
+                                const char *s = value_as_string(vm, &av);
+                                if (s && *s) {
+                                    snprintf(message_buf, sizeof(message_buf), "%s", s);
+                                    message = message_buf;
+                                }
+                            }
+                            if (slots > 0) {
+                                Value rv = f->stack[first - 1];
+                                if (rv.kind == VAL_REF) {
+                                    Obj *ro = heap_get(vm, rv.data);
+                                    const char *ln = obj_string_field(vm, ro, "java/util/logging/Logger", "name");
+                                    if (ln && *ln) {
+                                        snprintf(logger_buf, sizeof(logger_buf), "%s", ln);
+                                        logger_name = logger_buf;
+                                    }
+                                }
+                            }
+                            if (message) {
+                                const char *level = "INFO";
+                                if (strcmp(name, "warning") == 0) level = "WARN";
+                                else if (strcmp(name, "severe") == 0) level = "ERROR";
+                                csg_log_emit(vm, f, logger_name, level, message);
+                            }
+                        }
                         f->sp -= slots + 1;
                         break;
                     }
@@ -10352,7 +11634,9 @@ static int exec_loop(Vm *vm, int min_frames) {
                                     Obj *_ro = heap_get(vm, obj_h);
                                     if (_ro && _ro->inst_class) {
                                         const MethodInfo *_vm = NULL;
-                                        LoadedClass *_vd = method_owner(vm, _ro->inst_class, _mname ? _mname : "", md, &_vm);
+                                        /* 反射路径的名字/描述符可能是临时缓冲，
+                                           不进入以常量池指针为键的全局链接缓存。 */
+                                        LoadedClass *_vd = method_owner_uncached(vm, _ro->inst_class, _mname ? _mname : "", md, &_vm);
                                         if (_vd && _vm) { _use_lc = _vd; _use_mi = _vm; }
                                     }
                                 }
@@ -11236,11 +12520,24 @@ static int exec_loop(Vm *vm, int min_frames) {
                     if (unsafe_invoke(vm, f, name, desc, argc) != 0) return -1;
                     break;
                 }
-                /* 1) 链接期解析：常量池点名的类（含父链）里必须有这个方法 */
-                LoadedClass *named = cl_load(vm->loader, owner);
+                /* 1) 链接期解析：常量池点名的类（含父链）里必须有这个方法。
+                      state=2 的慢路径调用点仍可复用符号链接结果；接收者选择
+                      （select_impl）不能跨接收者缓存，仍在下面执行。 */
+                int _virt_link_cached =
+                    (_mres && _mres->state == 2 && _mres->kind == 0 &&
+                     _mres->lc && _mres->decl && _mres->m);
+                LoadedClass *named = _virt_link_cached
+                    ? _mres->lc : cl_load(vm->loader, owner);
                 if (!named) return -1;
+                LoadedClass *link_owner = NULL;
                 const MethodInfo *declared = NULL;
-                if (!method_owner(vm, named, name, desc, &declared)) {
+                if (_virt_link_cached) {
+                    link_owner = _mres->decl;
+                    declared = _mres->m;
+                } else {
+                    link_owner = method_owner_cached(vm, named, name, desc, &declared);
+                }
+                if (!link_owner || !declared) {
                     fprintf(stderr, "csgv: unknown virtual method %s.%s\n",
                             owner, name);
                     return -1;
@@ -11249,6 +12546,11 @@ static int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: invokevirtual on static method %s.%s\n",
                             owner, name);
                     return -1;
+                }
+                if (_mres && _mres->state == 2 && _mres->kind == 0) {
+                    _mres->lc = named;
+                    _mres->decl = link_owner;
+                    _mres->m = declared;
                 }
                 /* 2) 运行期选择：从接收者的实际类出发找最具体的实现
                       （JVMS 5.4.6 的方法选择，等价于 vtable 查表） */
@@ -11276,10 +12578,38 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 const MethodInfo *callee = NULL;
                 LoadedClass *decl = NULL;
-                if (select_impl(vm, inst->inst_class, name, desc, &decl, &callee) != 1 ||
+                if (select_impl_cached(vm, inst->inst_class, name, desc, &decl, &callee) != 1 ||
                     !callee) {
                     fprintf(stderr, "csgv: abstract method %s.%s\n", owner, name);
                     return -1;
+                }
+                if (_mres) {
+                    if (_mres->state == 0) {
+                        _mres->kind = 0;
+                        _mres->argc = argc;
+                        _mres->is_static = 0;
+                        _mres->name = name;
+                        _mres->desc = desc;
+                        _mres->owner = owner;
+                        _mres->lc = named;
+                        if (!virt_special_owner(owner)) {
+                            _mres->decl = decl;
+                            _mres->m = callee;
+                            _mres->ic_recv = inst->inst_class;
+                            _mres->ic_decl = decl;
+                            _mres->ic_m = callee;
+                            _mres->state = 1;
+                        } else {
+                            /* state=2 不走单态 IC，但缓存符号链接结果。 */
+                            _mres->decl = link_owner;
+                            _mres->m = declared;
+                            _mres->state = 2;
+                        }
+                    } else if (_mres->state == 1) {
+                        _mres->ic_recv = inst->inst_class;
+                        _mres->ic_decl = decl;
+                        _mres->ic_m = callee;
+                    }
                 }
                 /* native 方法没有 Code：交给原生注册表（JVMS 2.6） */
                 if (callee->access_flags & ACC_NATIVE) {
@@ -11295,7 +12625,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 Frame nf;
-                if (frame_begin_call(&nf, callee, decl, f, argc, 1, at) != 0) return -1;
+                if (frame_begin_call(vm, &nf, callee, decl, f, argc, 1, at) != 0) return -1;
                 if (frame_enter_sync(vm, &nf) != 0) {
                     frame_release(&nf);
                     return -1;
@@ -11306,6 +12636,36 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0xb7: { /* invokespecial */
                 if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
+                CpMethodRes *_mres = (f->owner && &f->owner->cf == f->clazz)
+                                         ? cp_method_slot(f->owner, idx) : NULL;
+                if (_mres && _mres->state == 1 && _mres->kind == 1 &&
+                    _mres->m && _mres->lc && _mres->decl &&
+                    _mres->lc->init_state == CL_INIT_DONE &&
+                    _mres->decl->init_state == CL_INIT_DONE &&
+                    f->sp >= _mres->argc + 1) {
+                    int _ac = _mres->argc;
+                    Value _sv = f->stack[f->sp - 1 - _ac];
+                    if (_sv.kind == VAL_REF) {
+                        const MethodInfo *_tm = _mres->m;
+                        if (_tm->access_flags & ACC_NATIVE) {
+                            f->pc += 2;
+                            if (native_invoke(vm, f, _mres->decl, _tm, _ac, 1, at) != 0) return -1;
+                            break;
+                        }
+                        if (_tm->code) {
+                            if (vm->frame_count >= FRAME_CAP) {
+                                fprintf(stderr, "csgv: call stack overflow\n");
+                                return -1;
+                            }
+                            Frame _nf;
+                            f->pc += 2;
+                            if (frame_begin_call(vm, &_nf, _tm, _mres->decl, f, _ac, 1, at) != 0) return -1;
+                            if (frame_enter_sync(vm, &_nf) != 0) { frame_release(&_nf); return -1; }
+                            vm->frames[vm->frame_count++] = _nf;
+                            break;
+                        }
+                    }
+                }
                 f->pc += 2;
                 const char *desc = NULL;
                 const char *name = ref_full(f->clazz, idx, &desc);
@@ -11364,7 +12724,8 @@ static int exec_loop(Vm *vm, int min_frames) {
                 /* Object.<init>：Bootstrap 有真实空方法则走通用路径；否则丢弃 this（兼容） */
                 if (strcmp(owner, "java/lang/Object") == 0 &&
                     strcmp(name, "<init>") == 0) {
-                    LoadedClass *obj = cl_load(vm->loader, "java/lang/Object");
+                    LoadedClass *obj = (_mres && _mres->lc)
+                        ? _mres->lc : cl_load(vm->loader, "java/lang/Object");
                     const MethodInfo *om =
                         obj ? cf_find_method(&obj->cf, "<init>", desc) : NULL;
                     if (!obj || !om || !om->code) {
@@ -11373,12 +12734,19 @@ static int exec_loop(Vm *vm, int min_frames) {
                         break;
                     }
                 }
-                LoadedClass *lc = cl_load(vm->loader, owner);
+                int _special_link_cached =
+                    (_mres && _mres->state == 2 && _mres->kind == 1 &&
+                     _mres->lc && _mres->decl && _mres->m);
+                LoadedClass *lc = _special_link_cached
+                    ? _mres->lc : cl_load(vm->loader, owner);
                 if (!lc) return -1;
                 ENSURE_INIT_OR_BREAK(vm, lc);
                 const MethodInfo *callee = NULL;
                 LoadedClass *decl = NULL;
-                if (strcmp(name, "<init>") == 0) {
+                if (_special_link_cached) {
+                    decl = _mres->decl;
+                    callee = _mres->m;
+                } else if (strcmp(name, "<init>") == 0) {
                     /* 构造器不继承（JLS 8.8）：只在点名的类里找，绝不沿父链上溯，
                        否则 B 的 super() 可能错误地命中 A 的父类构造器 */
                     const MethodInfo *m = cf_find_method(&lc->cf, name, desc);
@@ -11388,14 +12756,35 @@ static int exec_loop(Vm *vm, int min_frames) {
                     }
                 } else {
                     /* super.m() 与 private 方法：静态绑定到点名的类（含父链） */
-                    decl = method_owner(vm, lc, name, desc, &callee);
+                    decl = method_owner_cached(vm, lc, name, desc, &callee);
                 }
                 if (!decl || !callee) {
                     fprintf(stderr, "csgv: unknown special method %s.%s\n", owner, name);
                     return -1;
                 }
+                if (_mres && _mres->state == 2 && _mres->kind == 1) {
+                    _mres->lc = lc;
+                    _mres->decl = decl;
+                    _mres->m = callee;
+                }
                 int argc = desc_arg_slots(desc);
                 if (f->sp < argc + 1) return -1;
+                if (_mres && _mres->state == 0) {
+                    _mres->kind = 1;
+                    _mres->argc = argc;
+                    _mres->is_static = 0;
+                    _mres->name = name;
+                    _mres->desc = desc;
+                    _mres->owner = owner;
+                    _mres->lc = lc;
+                    _mres->decl = decl;
+                    _mres->m = callee;
+                    if (!special_special_owner(owner)) {
+                        _mres->state = 1;
+                    } else {
+                        _mres->state = 2;
+                    }
+                }
                 Value special_recv = f->stack[f->sp - 1 - argc];
                 if (special_recv.kind == VAL_NULL) {
                     if (throw_null_pointer(vm, at) != 0) return -1;
@@ -11415,7 +12804,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 Frame nf;
-                if (frame_begin_call(&nf, callee, decl, f, argc, 1, at) != 0) return -1;
+                if (frame_begin_call(vm, &nf, callee, decl, f, argc, 1, at) != 0) return -1;
                 if (frame_enter_sync(vm, &nf) != 0) {
                     frame_release(&nf);
                     return -1;
@@ -11426,6 +12815,33 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0xb8: { /* invokestatic */
                 if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
+                CpMethodRes *_mres = (f->owner && &f->owner->cf == f->clazz)
+                                         ? cp_method_slot(f->owner, idx) : NULL;
+                if (_mres && _mres->state == 1 && _mres->kind == 2 && _mres->is_static &&
+                    _mres->m && _mres->lc && _mres->decl &&
+                    _mres->lc->init_state == CL_INIT_DONE &&
+                    _mres->decl->init_state == CL_INIT_DONE &&
+                    f->sp >= _mres->argc) {
+                    int _ac = _mres->argc;
+                    const MethodInfo *_tm = _mres->m;
+                    if (_tm->access_flags & ACC_NATIVE) {
+                        f->pc += 2;
+                        if (native_invoke(vm, f, _mres->decl, _tm, _ac, 0, at) != 0) return -1;
+                        break;
+                    }
+                    if (_tm->code) {
+                        if (vm->frame_count >= FRAME_CAP) {
+                            fprintf(stderr, "csgv: call stack overflow\n");
+                            return -1;
+                        }
+                        Frame _nf;
+                        f->pc += 2;
+                        if (frame_begin_call(vm, &_nf, _tm, _mres->decl, f, _ac, 0, at) != 0) return -1;
+                        if (frame_enter_sync(vm, &_nf) != 0) { frame_release(&_nf); return -1; }
+                        vm->frames[vm->frame_count++] = _nf;
+                        break;
+                    }
+                }
                 f->pc += 2;
                 const char *desc = NULL;
                 const char *name = ref_full(f->clazz, idx, &desc);
@@ -11433,6 +12849,29 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (!name || !desc || !owner) {
                     fprintf(stderr, "csgv: bad invokestatic constant\n");
                     return -1;
+                }
+                if ((strcmp(owner, "java/lang/StringUTF16") == 0 ||
+                     strcmp(owner, "java/lang/StringLatin1") == 0) &&
+                    f->sp >= desc_arg_slots(desc)) {
+                    LoadedClass *_slc = (_mres && _mres->lc)
+                        ? _mres->lc : cl_load(vm->loader, owner);
+                    if (_slc) {
+                        int _sir = ensure_initialized(vm, _slc);
+                        if (_sir == 2) break;
+                        if (_sir != 0) return -1;
+                        int _sargc = desc_arg_slots(desc);
+                        int _sbi = string_static_builtin(vm, f, owner, name,
+                                                         desc, _sargc);
+                        if (_sbi < 0) return -1;
+                        if (_sbi > 0) {
+                            if (_mres) {
+                                _mres->lc = _slc;
+                                _mres->decl = _slc;
+                                if (_mres->state == 0) _mres->state = 2;
+                            }
+                            break;
+                        }
+                    }
                 }
                                 if (strcmp(owner, "java/util/ResourceBundle") == 0 && strcmp(name, "getBundle") == 0 && desc[0] == '(') {
                     int _argc = desc_arg_slots(desc);
@@ -11532,7 +12971,9 @@ static int exec_loop(Vm *vm, int min_frames) {
                         int init_arg = name_idx + 1;
                         if (init_arg < n && args[init_arg].kind == VAL_INT)
                             want_init = args[init_arg].data != 0;
-                        if (slash[0] == '[') {
+                        if (slash[0] == '[' || primitive_class_binary_name(slash)) {
+                            /* JDK Class.forName 支持数组名和 boolean/int/... 原始类型；
+                               它们没有独立 LoadedClass，也不能抛 ClassNotFoundException。 */
                             ch = intern_class_obj(vm, slash);
                         } else {
                             LoadedClass *lc = cl_load(vm->loader, slash);
@@ -11963,7 +13404,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                 if (!lc) return -1;
                 ENSURE_INIT_OR_BREAK(vm, lc);
                 const MethodInfo *callee = NULL;
-                LoadedClass *decl = method_owner(vm, lc, name, desc, &callee);
+                LoadedClass *decl = method_owner_cached(vm, lc, name, desc, &callee);
                 if (!decl || !callee) {
                     fprintf(stderr, "csgv: unknown static method %s.%s\n",
                             owner, name);
@@ -11971,6 +13412,22 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 ENSURE_INIT_OR_BREAK(vm, decl);
                 int argc = desc_arg_slots(desc);
+                if (_mres && _mres->state == 0) {
+                    if (!static_special_owner(owner) && (callee->access_flags & ACC_STATIC)) {
+                        _mres->kind = 2;
+                        _mres->argc = argc;
+                        _mres->is_static = 1;
+                        _mres->name = name;
+                        _mres->desc = desc;
+                        _mres->owner = owner;
+                        _mres->lc = lc;
+                        _mres->decl = decl;
+                        _mres->m = callee;
+                        _mres->state = 1;
+                    } else {
+                        _mres->state = 2;
+                    }
+                }
                 /* 静态 native（S2 没有使用，但路径先走通，错误信息才准确） */
                 if (callee->access_flags & ACC_NATIVE) {
                     if (native_invoke(vm, f, decl, callee, argc, 0, at) != 0) return -1;
@@ -11986,7 +13443,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 Frame nf;
-                if (frame_begin_call(&nf, callee, decl, f, argc, 0, at) != 0) return -1;
+                if (frame_begin_call(vm, &nf, callee, decl, f, argc, 0, at) != 0) return -1;
                 if (frame_enter_sync(vm, &nf) != 0) {
                     frame_release(&nf);
                     return -1;
@@ -11997,6 +13454,36 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0xb9: { /* invokeinterface：index + count + 0 */
                 if (f->pc + 4 > f->code_len || !f->clazz || !vm->loader) return -1;
                 uint16_t idx = rd_u2(f->code + f->pc);
+                CpMethodRes *_mres = (f->owner && &f->owner->cf == f->clazz)
+                                         ? cp_method_slot(f->owner, idx) : NULL;
+                if (_mres && _mres->state == 1 && _mres->kind == 3 &&
+                    _mres->ic_recv && _mres->ic_m && f->sp >= _mres->argc + 1) {
+                    int _ac = _mres->argc;
+                    Value _rv = f->stack[f->sp - 1 - _ac];
+                    if (_rv.kind == VAL_REF) {
+                        Obj *_ri = heap_get(vm, _rv.data);
+                        if (_ri && _ri->inst_class == _mres->ic_recv) {
+                            const MethodInfo *_tm = _mres->ic_m;
+                            if (_tm->access_flags & ACC_NATIVE) {
+                                f->pc += 4;
+                                if (native_invoke(vm, f, _mres->ic_decl, _tm, _ac, 1, at) != 0) return -1;
+                                break;
+                            }
+                            if (!(_tm->access_flags & ACC_ABSTRACT) && _tm->code) {
+                                if (vm->frame_count >= FRAME_CAP) {
+                                    fprintf(stderr, "csgv: call stack overflow\n");
+                                    return -1;
+                                }
+                                Frame _nf;
+                                f->pc += 4;
+                                if (frame_begin_call(vm, &_nf, _tm, _mres->ic_decl, f, _ac, 1, at) != 0) return -1;
+                                if (frame_enter_sync(vm, &_nf) != 0) { frame_release(&_nf); return -1; }
+                                vm->frames[vm->frame_count++] = _nf;
+                                break;
+                            }
+                        }
+                    }
+                }
                 uint8_t count = f->code[f->pc + 2];
                 f->pc += 4;
                 const char *desc = NULL;
@@ -12134,14 +13621,26 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 /* 已移除 ProtocolHandler.start / WebServer.start 兜底拦截，走真实 Tomcat 启动路径 */
                 if ((strcmp(owner, "org/apache/commons/logging/Log") == 0 || strcmp(owner, "org/apache/juli/logging/Log") == 0) &&
-                    strcmp(name, "info") == 0 && strcmp(desc, "(Ljava/lang/Object;)V") == 0) {
-                    if (argc >= 1) {
-                        Value _lv = f->stack[f->sp - argc];
-                        if (_lv.kind == VAL_REF) {
-                            const char *_ls = value_as_string(vm, &_lv);
-                            if (_ls && * _ls) { printf("%s\n", _ls); fflush(stdout); }
+                    (strcmp(name, "info") == 0 || strcmp(name, "warn") == 0 ||
+                     strcmp(name, "error") == 0 || strcmp(name, "fatal") == 0) &&
+                    argc >= 1 && desc && desc[strlen(desc) - 1] == 'V') {
+                    const char *level = "INFO";
+                    const char *message = NULL;
+                    char message_buf[8192];
+                    if (strcmp(name, "warn") == 0) level = "WARN";
+                    else if (strcmp(name, "error") == 0 || strcmp(name, "fatal") == 0) level = "ERROR";
+                    for (int ai = 0; ai < argc && !message; ai++) {
+                        Value av = f->stack[f->sp - argc + ai];
+                        if (av.kind != VAL_REF) continue;
+                        Obj *ao = heap_get(vm, av.data);
+                        if (!ao || !string_is_object(ao)) continue;
+                        const char *s = value_as_string(vm, &av);
+                        if (s && *s) {
+                            snprintf(message_buf, sizeof(message_buf), "%s", s);
+                            message = message_buf;
                         }
                     }
+                    if (message) csg_log_emit(vm, f, NULL, level, message);
                     f->sp -= argc + 1;
                     break;
                 }
@@ -12741,16 +14240,30 @@ static int exec_loop(Vm *vm, int min_frames) {
                         break;
                     }
                 }
-                /* 1) 链接期解析：从点名的接口出发（含父接口） */
-                LoadedClass *iface = cl_load(vm->loader, owner);
+                /* 1) 链接期解析：从点名的接口出发（含父接口）。 */
+                int _iface_link_cached =
+                    (_mres && _mres->state == 2 && _mres->kind == 3 &&
+                     _mres->lc && _mres->decl && _mres->m);
+                LoadedClass *iface = _iface_link_cached
+                    ? _mres->lc : cl_load(vm->loader, owner);
                 if (!iface) return -1;
+                LoadedClass *link_owner = NULL;
                 const MethodInfo *resolved = NULL;
-                if (!iface_resolve(vm, iface, name, desc, &resolved)) {
-                    LoadedClass *objlc = cl_load(vm->loader, "java/lang/Object");
-                    const MethodInfo *om = objlc ? cf_find_method(&objlc->cf, name, desc) : NULL;
-                    if (om) resolved = om;
+                if (_iface_link_cached) {
+                    link_owner = _mres->decl;
+                    resolved = _mres->m;
+                } else {
+                    link_owner = iface_resolve(vm, iface, name, desc, &resolved);
+                    if (!link_owner) {
+                        LoadedClass *objlc = cl_load(vm->loader, "java/lang/Object");
+                        const MethodInfo *om = objlc ? cf_find_method(&objlc->cf, name, desc) : NULL;
+                        if (om) {
+                            link_owner = objlc;
+                            resolved = om;
+                        }
+                    }
                 }
-                if (!resolved) {
+                if (!resolved || !link_owner) {
                     fprintf(stderr, "csgv: unknown interface method %s.%s\n",
                             owner, name);
                     return -1;
@@ -12759,6 +14272,11 @@ static int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: invokeinterface on static method %s.%s\n",
                             owner, name);
                     return -1;
+                }
+                if (_mres && _mres->state == 2 && _mres->kind == 3) {
+                    _mres->lc = iface;
+                    _mres->decl = link_owner;
+                    _mres->m = resolved;
                 }
                 /* 2) 运行期选择：接收者的实际类（含接口默认方法） */
                 Value recv = f->stack[f->sp - 1 - argc];
@@ -12785,10 +14303,37 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 const MethodInfo *callee = NULL;
                 LoadedClass *decl = NULL;
-                if (select_impl(vm, inst->inst_class, name, desc, &decl, &callee) != 1 ||
+                if (select_impl_cached(vm, inst->inst_class, name, desc, &decl, &callee) != 1 ||
                     !callee) {
                     fprintf(stderr, "csgv: abstract method %s.%s\n", owner, name);
                     return -1;
+                }
+                if (_mres) {
+                    if (_mres->state == 0) {
+                        _mres->kind = 3;
+                        _mres->argc = argc;
+                        _mres->is_static = 0;
+                        _mres->name = name;
+                        _mres->desc = desc;
+                        _mres->owner = owner;
+                        _mres->lc = iface;
+                        if (!iface_special_owner(owner)) {
+                            _mres->decl = decl;
+                            _mres->m = callee;
+                            _mres->ic_recv = inst->inst_class;
+                            _mres->ic_decl = decl;
+                            _mres->ic_m = callee;
+                            _mres->state = 1;
+                        } else {
+                            _mres->decl = link_owner;
+                            _mres->m = resolved;
+                            _mres->state = 2;
+                        }
+                    } else if (_mres->state == 1) {
+                        _mres->ic_recv = inst->inst_class;
+                        _mres->ic_decl = decl;
+                        _mres->ic_m = callee;
+                    }
                 }
                 /* 类的 native 实现经接口引用调用（I i = new C(); i.m()）：
                    接口方法本身不能是 native（JLS 9.4），但实现类的方法可以是，
@@ -12806,7 +14351,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 Frame nf;
-                if (frame_begin_call(&nf, callee, decl, f, argc, 1, at) != 0) return -1;
+                if (frame_begin_call(vm, &nf, callee, decl, f, argc, 1, at) != 0) return -1;
                 if (frame_enter_sync(vm, &nf) != 0) {
                     frame_release(&nf);
                     return -1;
@@ -12948,6 +14493,19 @@ static int exec_loop(Vm *vm, int min_frames) {
             case 0xbb: { /* new */
                 if (f->pc + 2 > f->code_len || !f->clazz || !vm->loader) return -1;
                 uint16_t cls_idx = rd_u2(f->code + f->pc);
+                if (f->owner && &f->owner->cf == f->clazz) {
+                    CpClassRes *_cr = cp_class_slot(f->owner, cls_idx);
+                    if (_cr && _cr->lc && _cr->lc->init_state == CL_INIT_DONE) {
+                        LoadedClass *_lc = _cr->lc;
+                        int _h = heap_alloc(vm, OBJ_INSTANCE);
+                        if (_h < 0) return -1;
+                        (*heap_at(vm, _h)).inst_class = _lc;
+                        if (init_instance_slots(vm, &(*heap_at(vm, _h)), _lc) != 0) return -1;
+                        f->pc += 2;
+                        f->stack[f->sp++] = v_ref(_h);
+                        break;
+                    }
+                }
                 f->pc += 2;
                 const char *owner = NULL;
                 if (cls_idx > 0 && cls_idx < f->clazz->cp_count &&
@@ -12962,6 +14520,10 @@ static int exec_loop(Vm *vm, int min_frames) {
                 LoadedClass *lc = cl_load(vm->loader, owner);
                 if (!lc) return -1;
                 ENSURE_INIT_OR_BREAK(vm, lc);
+                if (f->owner && &f->owner->cf == f->clazz) {
+                    CpClassRes *_cr = cp_class_slot(f->owner, cls_idx);
+                    if (_cr && !_cr->lc) _cr->lc = lc;
+                }
                 int h = heap_alloc(vm, OBJ_INSTANCE);
                 if (h < 0) return -1;
                 (*heap_at(vm, h)).inst_class = lc;
@@ -13384,7 +14946,14 @@ static int exec_loop(Vm *vm, int min_frames) {
                 }
                 Value *top = &f->stack[f->sp - 1];
                 if (top->kind == VAL_NULL) break;
-                if (!value_instanceof(vm, top, target)) {
+                CpClassRes *_tcr = (f->owner && &f->owner->cf == f->clazz)
+                                       ? cp_class_slot(f->owner, idx) : NULL;
+                LoadedClass *_tcl = _tcr ? _tcr->lc : NULL;
+                if (!_tcl && target[0] != '[') {
+                    _tcl = cl_load(vm->loader, target);
+                    if (_tcl && _tcr) _tcr->lc = _tcl;
+                }
+                if (!value_instanceof_ic(vm, top, target, _tcl, _tcr)) {
                     if (getenv("CSG_DEBUG_CAST")) {
                         Obj *co = top->kind == VAL_REF ? heap_get(vm, top->data) : NULL;
                         fprintf(stderr, "[cast] to=%s actual_kind=%d actual_cls=%s\n", target,
@@ -13430,7 +14999,14 @@ static int exec_loop(Vm *vm, int min_frames) {
                     return -1;
                 }
                 Value val = f->stack[--f->sp];
-                int yes = value_instanceof(vm, &val, target);
+                CpClassRes *_tcr = (f->owner && &f->owner->cf == f->clazz)
+                                       ? cp_class_slot(f->owner, idx) : NULL;
+                LoadedClass *_tcl = _tcr ? _tcr->lc : NULL;
+                if (val.kind != VAL_NULL && !_tcl && target[0] != '[') {
+                    _tcl = cl_load(vm->loader, target);
+                    if (_tcl && _tcr) _tcr->lc = _tcl;
+                }
+                int yes = value_instanceof_ic(vm, &val, target, _tcl, _tcr);
                 f->stack[f->sp++] = v_int(yes ? 1 : 0);
                 break;
             }
@@ -13623,6 +15199,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace) {
     for (int i = 0; i < vm.frame_count; i++)
         frame_release(&vm.frames[i]);
     vm.frame_count = 0;
+    frame_cache_free(&vm);
 #if defined(_WIN32) || defined(__CYGWIN__)
     if (rc == 0) {
         r3_ensure_routes(&vm);
@@ -13632,11 +15209,18 @@ static int vm_run_once(const char *classpath, const char *entry, int trace) {
                         g_r3_route_count);
                 fflush(stderr);
                 start_r3_http_server_once();
-                csgv_serve_http_from_vm(&vm);
-                if (g_r3_http_served) {
-                    g_r3_stopping = 1;
+                /* legacy 过渡路径也必须等待请求/显式停止，不能 15 秒超时后释放共享堆，
+                   否则后台 Tomcat 线程仍在使用已释放对象，会出现大量非法 handle/字节码错误。 */
+                while (!g_r3_stopping) {
+                    csgv_serve_http_from_vm(&vm);
+                    if (g_r3_http_served) {
+                        g_r3_stopping = 1;
+                        Sleep(50);
+                        ExitProcess(0);
+                    }
+                    int _tk = vm_block_begin(&vm);
                     Sleep(50);
-                    ExitProcess(0);
+                    vm_block_end(&vm, _tk);
                 }
             } else {
                 fprintf(stderr, "[r3-stage] startup pipeline=native-connector transport=nio-endpoint connector=native legacy=0 routes=%d\n",
@@ -13686,6 +15270,14 @@ static void csg_vm_set_trace(csg_vm_t *self, int trace) {
 }
 
 csg_vm_t *csg_vm_create(const char *classpath, int trace) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    /* 把系统定时器粒度从默认 ~15.6ms 降到 1ms：调度让步/Sleep 与 NIO
+       等待在 Windows 上不再被量化到十几毫秒（JVM 自身也会做同样的事）。 */
+    {
+        extern unsigned int __stdcall timeBeginPeriod(unsigned int);
+        timeBeginPeriod(1);
+    }
+#endif
     csg_vm_t *vm = calloc(1, sizeof(*vm));
     if (!vm) return NULL;
 

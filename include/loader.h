@@ -54,6 +54,13 @@ typedef struct LoadedClass {
     struct LoadedClass *super;
     int super_linked;
     int monitor_count; /* 静态 synchronized 单线程可重入计数 */
+    /* 常量池解析缓存：按 cp 下标索引，由 vm.c 惰性分配/填充，loader 只负责释放 */
+    void *cp_field_res;
+    void *cp_method_res;
+    void *cp_class_res;
+    int cp_res_cap;
+    /* 直接接口的已解析类缓存，长度为 cf.interfaces_count；NULL 表示尚未成功解析。 */
+    struct LoadedClass **iface_cache;
 } LoadedClass;
 
 typedef struct ClassLoader ClassLoader;

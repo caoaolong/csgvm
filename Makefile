@@ -1,6 +1,6 @@
 CC ?= cc
 CJSON_DIR := third_party/cJSON
-CFLAGS ?= -std=c11 -Wall -Wextra -g -O0 -Iinclude -I$(CJSON_DIR)
+CFLAGS ?= -std=c11 -Wall -Wextra -g -O2 -Iinclude -I$(CJSON_DIR)
 LDFLAGS ?=
 
 BUILD_DIR := build
@@ -44,7 +44,7 @@ $(BUILD_DIR)/csgc: $(COMMON_OBJ) $(CSGC_OBJ)
 
 $(BUILD_DIR)/csgv: $(COMMON_OBJ) $(CSGV_OBJ)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -lm -lws2_32
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -lm -lws2_32 -lwinmm
 
 $(BUILD_DIR)/csgp: $(COMMON_OBJ) $(CSGP_OBJ)
 	@mkdir -p $(dir $@)
