@@ -406,7 +406,8 @@ typedef enum {
     OBJ_URL_ENUM,         /* J4-D：ClassLoader.getResources() 返回的 URL 枚举 */
     OBJ_SERVICE_LOADER,   /* VM 轻量 ServiceLoader/Iterator：refs=提供者类名，native_aux=游标 */
     OBJ_PROXY,            /* 通用 JDK 动态代理：native_fd=InvocationHandler，refs=接口 Class 句柄 */
-    OBJ_GTYPE             /* VM 轻量泛型反射 Type：native_aux 1=ParameterizedType 2=GenericArrayType 3=WildcardType 4=TypeVariable */
+    OBJ_GTYPE,            /* VM 轻量泛型反射 Type：native_aux 1=ParameterizedType 2=GenericArrayType 3=WildcardType 4=TypeVariable */
+    OBJ_DIR_STREAM        /* JCE：Files.newDirectoryStream 轻量目录流/迭代器：refs=条目 Path 句柄，native_aux=游标 */
 } ObjKind;
 
 static int obj_is_prim_array(uint8_t kind) {
@@ -673,6 +674,13 @@ typedef struct CsgvThreadState {
     int holds_lock;
     HANDLE os_thread;
     int frame_count;
+    /* 异常分派序号 / 最近一次处理器帧下标：按线程隔离。
+       全局 VM 锁会在阻塞点被其它线程占用，若共用全局计数，别的线程分派一次异常后
+       本线程恢复执行会误判“我调用的方法把异常交给了外层处理器”（invoke_method_sync 返回 2），
+       从而跳过返回值压栈，紧接着 areturn 因栈空失败。 */
+    unsigned long exc_dispatch_seq;
+    int last_exc_handler_idx;
+    uint32_t saved_cur_at;
     Frame frames[CSGV_THREAD_SNAP_CAP];
 } CsgvThreadState;
 static CRITICAL_SECTION g_vm_cs;
@@ -718,12 +726,16 @@ static void vm_thread_save(Vm *vm, CsgvThreadState *ts) {
     if (n > CSGV_THREAD_SNAP_CAP) n = CSGV_THREAD_SNAP_CAP;
     ts->frame_count = n;
     if (n > 0) memcpy(ts->frames, vm->frames, (size_t)n * sizeof(Frame));
+    /* cur_at 是“当前指令偏移”，调用帧压栈时会作为新帧的 caller_at 保存；
+       线程切换不隔离会让恢复后的线程把别的线程的 pc 记成 caller_at。 */
+    ts->saved_cur_at = vm->cur_at;
     vm->frame_count = 0;
 }
 static void vm_thread_restore(Vm *vm, CsgvThreadState *ts) {
     int n = ts->frame_count;
     if (n > CSGV_THREAD_SNAP_CAP) n = CSGV_THREAD_SNAP_CAP;
     if (n > 0) memcpy(vm->frames, ts->frames, (size_t)n * sizeof(Frame));
+    vm->cur_at = ts->saved_cur_at;
     vm->frame_count = n;
     ts->frame_count = 0;
 }
@@ -1304,6 +1316,38 @@ static int alloc_fake_instance(Vm *vm, const char *class_name);
 static int record_invoke(Vm *vm, Frame *f, struct CsgCallSite *cs);
 static unsigned long g_exc_dispatch_seq = 0;
 static int g_last_exc_handler_idx = -1;
+
+/* 异常分派跟踪按线程隔离：Windows/Cygwin 下各 Java 线程共享同一 Vm，
+   全局计数会被其它线程（Quartz/Druid 后台线程）改写，导致 invoke_method_sync
+   误判异常已交给外层处理器。非 Windows 单线程回退到全局变量。 */
+static unsigned long exc_dispatch_seq_get(void) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    CsgvThreadState *ts = csgv_tls_get();
+    if (ts && ts->vm) return ts->exc_dispatch_seq;
+#endif
+    return g_exc_dispatch_seq;
+}
+
+static int exc_last_handler_idx_get(void) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    CsgvThreadState *ts = csgv_tls_get();
+    if (ts && ts->vm) return ts->last_exc_handler_idx;
+#endif
+    return g_last_exc_handler_idx;
+}
+
+static void exc_dispatch_note(int handler_idx) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    CsgvThreadState *ts = csgv_tls_get();
+    if (ts && ts->vm) {
+        ts->exc_dispatch_seq++;
+        ts->last_exc_handler_idx = handler_idx;
+        return;
+    }
+#endif
+    g_exc_dispatch_seq++;
+    g_last_exc_handler_idx = handler_idx;
+}
 
 /* 动态追加常量池项（合成类不会写回磁盘，只需让 VM 自己能解析） */
 static void syn_cp_ensure(ClassFile *cf) {
@@ -2390,8 +2434,7 @@ static int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc) {
                         fprintf(stderr, "[deliver] %s pc=%u->%u fc=%d idx=%d sp=%d\n",
                                 _dm, pc, f->pc, vm->frame_count, (int)(f - vm->frames), f->sp);
                 }
-                g_exc_dispatch_seq++;
-                g_last_exc_handler_idx = (int)(f - vm->frames);
+                exc_dispatch_note((int)(f - vm->frames));
                 return 0;
             }
         }
@@ -3741,6 +3784,15 @@ static int value_instanceof_cached(Vm *vm, const Value *val, const char *target,
                strcmp(target, "java/lang/Iterable") == 0 ||
                strcmp(target, "java/nio/file/Watchable") == 0 ||
                strcmp(target, "sun/nio/fs/WindowsPath") == 0;
+    }
+    if (o->kind == OBJ_DIR_STREAM) {
+        if (target[0] == '[') return 0;
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/nio/file/DirectoryStream") == 0 ||
+               strcmp(target, "java/lang/Iterable") == 0 ||
+               strcmp(target, "java/util/Iterator") == 0 ||
+               strcmp(target, "java/io/Closeable") == 0 ||
+               strcmp(target, "java/lang/AutoCloseable") == 0;
     }
     if (o->kind == OBJ_EMPTY_SET) {
         if (target[0] == '[') return 0;
@@ -5460,7 +5512,119 @@ static int native_classloader_defineclass1(Vm *vm, Frame *f, LoadedClass *decl,
     return 0;
 }
 
+/* ---- java/lang/Double / java/lang/Float 的位模式转换 native ----
+   真实 JDK17 里 doubleToRawLongBits / longBitsToDouble / floatToRawIntBits /
+   intBitsToFloat 声明为 native（HotSpot 内联）。csgv 之前没有注册，调用落入
+   lenient 桩恒返回 0，导致 FdLibm（pow/exp/log/cbrt/hypot）和所有依赖 IEEE
+   位模式的算法（BigDecimal、BigInteger.sqrt 等）全部算成 0。 */
+static int native_float_double_bits(Vm *vm, Frame *f, LoadedClass *decl,
+                                    const MethodInfo *m, int argc,
+                                    uint32_t call_pc) {
+    (void)vm; (void)call_pc; (void)argc; /* 注意：native_invoke 传的 argc 是参数槽位数 */
+    const char *name = cf_utf8(&decl->cf, m->name_index);
+    if (!name) return -1;
+    if (strcmp(name, "doubleToRawLongBits") == 0) {
+        double d = 0.0;
+        if (pop_double(f, &d) != 0) return -1;
+        int64_t bits = 0;
+        memcpy(&bits, &d, sizeof(bits));
+        return push_long(f, bits);
+    }
+    if (strcmp(name, "longBitsToDouble") == 0) {
+        int64_t bits = 0;
+        if (pop_long(f, &bits) != 0) return -1;
+        double d = 0.0;
+        memcpy(&d, &bits, sizeof(d));
+        return push_double(f, d);
+    }
+    if (strcmp(name, "floatToRawIntBits") == 0) {
+        if (f->sp < 1) return -1;
+        Value v = f->stack[--f->sp];
+        float fv = (v.kind == VAL_FLOAT) ? v.fdata : 0.0f;
+        int32_t bits = 0;
+        memcpy(&bits, &fv, sizeof(bits));
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_int(bits);
+        return 0;
+    }
+    if (strcmp(name, "intBitsToFloat") == 0) {
+        if (f->sp < 1) return -1;
+        int32_t bits = 0;
+        if (value_as_int(&f->stack[--f->sp], &bits) != 0) return -1;
+        float fv = 0.0f;
+        memcpy(&fv, &bits, sizeof(fv));
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_float(fv);
+        return 0;
+    }
+    return -1;
+}
+
+/* ---- java/lang/StrictMath 的 native 数学函数 ----
+   真实 JDK17 里 StrictMath 的 sin/cos/tan/asin/acos/atan/log/log10/sqrt/
+   IEEEremainder/atan2/sinh/cosh/tanh/expm1/log1p 都是 native（HotSpot 用
+   intrinsic 实现，class 文件里没有 Code）。csgv 之前没有注册这些 native，
+   落入 lenient 桩恒返回 0.0：BigInteger.sqrt() 拿到 0 → 除零，
+   RSAKeyPairGenerator.<clinit> 的 BigInteger.TWO.pow(2047).sqrt() 因此抛
+   ArithmeticException: BigInteger divide by zero。这里转发到 C math.h。 */
+static int native_strictmath(Vm *vm, Frame *f, LoadedClass *decl,
+                             const MethodInfo *m, int argc, uint32_t call_pc) {
+    (void)vm; (void)call_pc; (void)argc;
+    const char *name = cf_utf8(&decl->cf, m->name_index);
+    const char *desc = cf_utf8(&decl->cf, m->desc_index);
+    if (!name || !desc) return -1;
+    if (strcmp(desc, "(D)D") == 0) {
+        double a = 0.0, r = 0.0;
+        if (pop_double(f, &a) != 0) return -1;
+        if (strcmp(name, "sqrt") == 0) r = sqrt(a);
+        else if (strcmp(name, "sin") == 0) r = sin(a);
+        else if (strcmp(name, "cos") == 0) r = cos(a);
+        else if (strcmp(name, "tan") == 0) r = tan(a);
+        else if (strcmp(name, "asin") == 0) r = asin(a);
+        else if (strcmp(name, "acos") == 0) r = acos(a);
+        else if (strcmp(name, "atan") == 0) r = atan(a);
+        else if (strcmp(name, "log") == 0) r = log(a);
+        else if (strcmp(name, "log10") == 0) r = log10(a);
+        else if (strcmp(name, "sinh") == 0) r = sinh(a);
+        else if (strcmp(name, "cosh") == 0) r = cosh(a);
+        else if (strcmp(name, "tanh") == 0) r = tanh(a);
+        else if (strcmp(name, "expm1") == 0) r = expm1(a);
+        else if (strcmp(name, "log1p") == 0) r = log1p(a);
+        else return -1;
+        return push_double(f, r);
+    }
+    if (strcmp(desc, "(DD)D") == 0) {
+        double b = 0.0, a = 0.0, r = 0.0;
+        if (pop_double(f, &b) != 0 || pop_double(f, &a) != 0) return -1;
+        if (strcmp(name, "IEEEremainder") == 0) r = remainder(a, b);
+        else if (strcmp(name, "atan2") == 0) r = atan2(a, b);
+        else return -1;
+        return push_double(f, r);
+    }
+    return -1;
+}
+
 static const NativeEntry NATIVES[] = {
+    {"java/lang/Double", "doubleToRawLongBits", "(D)J", native_float_double_bits, 1},
+    {"java/lang/Double", "longBitsToDouble", "(J)D", native_float_double_bits, 1},
+    {"java/lang/Float", "floatToRawIntBits", "(F)I", native_float_double_bits, 1},
+    {"java/lang/Float", "intBitsToFloat", "(I)F", native_float_double_bits, 1},
+    {"java/lang/StrictMath", "sin", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "cos", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "tan", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "asin", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "acos", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "atan", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "log", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "log10", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "sqrt", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "sinh", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "cosh", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "tanh", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "expm1", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "log1p", "(D)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "IEEEremainder", "(DD)D", native_strictmath, 1},
+    {"java/lang/StrictMath", "atan2", "(DD)D", native_strictmath, 1},
     {"java/net/PlainSocketImpl", "initIDs", "()V", native_plain_socket, 1},
     {"java/net/PlainSocketImpl", "socket0", "(Z)I", native_plain_socket, 1},
     {"java/net/PlainSocketImpl", "bind0", "(ILjava/net/InetAddress;IZ)V", native_plain_socket, 1},
@@ -7212,10 +7376,37 @@ static int system_static_invoke(Vm *vm, Frame *f, const char *name,
         }
         return push_typed_result(f, desc_ret_type(desc), v_null());
     }
-    if (strcmp(name, "currentTimeMillis") == 0)
-        return push_typed_result(f, 'J', v_long((int64_t)time(NULL) * 1000));
-    if (strcmp(name, "nanoTime") == 0)
-        return push_typed_result(f, 'J', v_long((int64_t)time(NULL) * 1000000000LL));
+    if (strcmp(name, "currentTimeMillis") == 0) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        int64_t t = ((int64_t)ft.dwHighDateTime << 32) | (int64_t)ft.dwLowDateTime;
+        return push_typed_result(f, 'J', v_long((t - 116444736000000000LL) / 10000LL));
+#else
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        return push_typed_result(f, 'J', v_long((int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL));
+#endif
+    }
+    if (strcmp(name, "nanoTime") == 0) {
+        /* 必须是真正的纳秒级单调时钟。此前用 time(NULL)*1e9 只有 1 秒精度：
+           JDK 的 SeedGenerator$ThreadedSeedGenerator.run 靠 nanoTime 测量 250ms 自旋窗口，
+           秒级精度会让该循环白转近 1 秒（上亿条字节码），把主线程和 Druid CreateConnectionThread 饿死。 */
+#if defined(_WIN32) || defined(__CYGWIN__)
+        static LARGE_INTEGER s_freq;
+        if (s_freq.QuadPart == 0) QueryPerformanceFrequency(&s_freq);
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        int64_t sec = now.QuadPart / s_freq.QuadPart;
+        int64_t rem = now.QuadPart % s_freq.QuadPart;
+        int64_t ns = sec * 1000000000LL + (rem * 1000000000LL) / s_freq.QuadPart;
+        return push_typed_result(f, 'J', v_long(ns));
+#else
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return push_typed_result(f, 'J', v_long((int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec));
+#endif
+    }
     if (strcmp(name, "identityHashCode") == 0) {
         Value args[4]; int n = 0;
         if (pop_method_args(f, desc, args, &n) != 0) return -1;
@@ -9512,6 +9703,28 @@ static int make_empty_annotation_array(Vm *vm) {
     return ah;
 }
 
+static int filter_annotation_array_by_type(Vm *vm, int src_h, const char *want) {
+    Obj *src = src_h >= 0 ? heap_get(vm, src_h) : NULL;
+    int hs[64]; int n = 0;
+    if (src && src->refs && want) {
+        for (int i = 0; i < src->length && n < 64; i++) {
+            Obj *a = heap_get(vm, src->refs[i]);
+            if (a && a->kind == OBJ_ANNOTATION && a->elem_cls && strcmp(a->elem_cls, want) == 0)
+                hs[n++] = src->refs[i];
+        }
+    }
+    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    if (ah < 0) return -1;
+    Obj *ao = heap_at(vm, ah);
+    ao->length = n;
+    ao->elem_kind = OBJ_ANNOTATION;
+    ao->elem_cls = vm_dup_str((want && want[0]) ? want : "java/lang/annotation/Annotation");
+    ao->refs = malloc((size_t)(n > 0 ? n : 1) * sizeof(int32_t));
+    if (!ao->refs) return -1;
+    for (int i = 0; i < n; i++) ao->refs[i] = hs[i];
+    return ah;
+}
+
 static int make_ctor_obj(Vm *vm, LoadedClass *lc, int mi) {
     if (!lc || mi < 0 || mi >= (int)lc->cf.methods_count) return -1;
     int h = heap_alloc(vm, OBJ_CONSTRUCTOR);
@@ -9822,13 +10035,16 @@ static int invoke_ctor_sync(Vm *vm, LoadedClass *lc, const MethodInfo *m, int ob
         }
     }
     uint32_t saved_at = vm->cur_at;
-    unsigned long seq0 = g_exc_dispatch_seq;
+    unsigned long seq0 = exc_dispatch_seq_get();
     vm->frames[vm->frame_count++] = nf;
     int ir = exec_loop(vm, base);
     vm->cur_at = saved_at;
     if (ir != 0) return ir;
     if (vm->frame_count < base) return 2;
-    if (g_exc_dispatch_seq != seq0 && g_last_exc_handler_idx >= 0 && g_last_exc_handler_idx < base) return 2;
+    if (exc_dispatch_seq_get() != seq0) {
+        int hidx = exc_last_handler_idx_get();
+        if (hidx >= 0 && hidx < base) return 2;
+    }
     return 0;
 }
 
@@ -9920,7 +10136,7 @@ static int invoke_method_sync(Vm *vm, LoadedClass *lc, const MethodInfo *m, int 
         }
     }
     uint32_t saved_at = vm->cur_at;
-    unsigned long seq0 = g_exc_dispatch_seq;
+    unsigned long seq0 = exc_dispatch_seq_get();
     vm->frames[vm->frame_count++] = nf;
     int ir = exec_loop(vm, base);
     vm->cur_at = saved_at;
@@ -9928,7 +10144,10 @@ static int invoke_method_sync(Vm *vm, LoadedClass *lc, const MethodInfo *m, int 
     if (ir != 0) return ir;
     /* 异常已投递到调用者或更外层帧的处理器：目标帧已被弹出，不能按正常返回处理 */
     if (vm->frame_count < base) return 2;
-    if (g_exc_dispatch_seq != seq0 && g_last_exc_handler_idx >= 0 && g_last_exc_handler_idx < base) return 2;
+    if (exc_dispatch_seq_get() != seq0) {
+        int hidx = exc_last_handler_idx_get();
+        if (hidx >= 0 && hidx < base) return 2;
+    }
     char rt = desc_ret_type(desc);
     if (rt != 'V') {
         if (caller->sp > saved_sp) {
@@ -9960,6 +10179,7 @@ static void csgv_sched_begin_main(Vm *vm) {
     ts->thread_obj = -1;
     ts->is_main = 1;
     ts->alive = 1;
+    ts->last_exc_handler_idx = -1;
     ts->last_yield_tick = GetTickCount();
     ts->next = g_threads;
     g_threads = ts;
@@ -10050,6 +10270,7 @@ static int csgv_spawn_java_thread(Vm *vm, int thread_obj) {
     ts->thread_obj = thread_obj;
     ts->target_obj = target_obj;
     ts->alive = 1;
+    ts->last_exc_handler_idx = -1;
     ts->last_yield_tick = GetTickCount();
     ts->frame_count = 0;
     ts->next = g_threads;
@@ -10624,12 +10845,35 @@ static int make_path_obj(Vm *vm, const char *path) {
     return h;
 }
 
+static Value obj_field_value_any(Vm *vm, Obj *o, const char *name);
+/* 取 Path 参数的路径文本：兼容 VM 轻量 OBJ_PATH 与真实 sun.nio.fs.WindowsPath 实例
+   （真实实例由 Paths.get / Path.of 的 JDK 字节码创建，路径被拆成 root + path 两个字段）。
+   返回的指针指向 o->text / 字符串数据或内部静态缓冲，调用方应立即使用，勿长期持有。 */
 static const char *value_path_text(Vm *vm, const Value *v) {
+    static char wp_buf[2048];
     if (!v || v->kind != VAL_REF) return NULL;
     Obj *o = heap_get(vm, v->data);
     if (!o) return NULL;
     if (o->kind == OBJ_PATH) return o->text ? o->text : "";
     if (string_is_object(o)) return o->text ? o->text : string_text_slow(vm, o);
+    if (o->kind == OBJ_INSTANCE && o->inst_class && o->inst_class->name &&
+        strcmp(o->inst_class->name, "sun/nio/fs/WindowsPath") == 0) {
+        Value rv = obj_field_value_any(vm, o, "root");
+        Value pv = obj_field_value_any(vm, o, "path");
+        const char *rs = (rv.kind == VAL_REF) ? value_as_string(vm, &rv) : NULL;
+        const char *ps = (pv.kind == VAL_REF) ? value_as_string(vm, &pv) : NULL;
+        const char *use_p = ps ? ps : "";
+        int abs_already = (use_p[0] && (use_p[1] == ':' || use_p[0] == '\\' || use_p[0] == '/' ||
+                           (rs && rs[0] && strncmp(use_p, rs, strlen(rs)) == 0)));
+        if (!abs_already && rs && rs[0])
+            snprintf(wp_buf, sizeof(wp_buf), "%s%s", rs, use_p);
+        else
+            snprintf(wp_buf, sizeof(wp_buf), "%s", use_p);
+        if (getenv("CSG_DEBUG_PATH"))
+            fprintf(stderr, "[path] inst=%s rv.kind=%d pv.kind=%d rs=[%s] ps=[%s] -> [%s]\n",
+                    o->inst_class->name, (int)rv.kind, (int)pv.kind, rs ? rs : "(null)", ps ? ps : "(null)", wp_buf);
+        return wp_buf;
+    }
     return value_as_string(vm, v);
 }
 
@@ -10730,9 +10974,10 @@ static int make_service_loader(Vm *vm, const char *iface_name, int *out_h) {
                         cls[cn++] = (s[k] == '.') ? '/' : s[k];
                     cls[cn] = 0;
                     /* DriverManager 会通过 ServiceLoader 预加载全部 JDBC 驱动；CSG VM 目前无法承受 Oracle 等驱动的
-                       JMX/安全静态初始化，按当前 pig MySQL 启动路径只保留 MySQL 驱动。 */
+                       JMX/安全静态初始化，按当前默认数据源启动路径只保留 MySQL 与 CSDB 驱动。 */
                     if (strcmp(iface_name, "java/sql/Driver") == 0 &&
-                        strcmp(cls, "com/mysql/cj/jdbc/Driver") != 0) {
+                        strcmp(cls, "com/mysql/cj/jdbc/Driver") != 0 &&
+                        strcmp(cls, "edu/csdb/jdbc/CsdbDriver") != 0) {
                         pos = e + 1;
                         continue;
                     }
@@ -11489,6 +11734,95 @@ static int make_byte_array_input_stream(Vm *vm, const uint8_t *data, size_t len)
     return h;
 }
 
+/* ===== Files.newDirectoryStream 的轻量目录流（OBJ_DIR_STREAM） =====
+   简易 glob 匹配：* 任意序列、? 单字符、{a,b,c} 花括号分支（可嵌套）。 */
+static int csgv_glob_match_simple(const char *pat, const char *s) {
+    const char *p = pat, *q = s, *star = NULL, *ss = NULL;
+    while (*q) {
+        if (*p == '?' || *p == *q) { p++; q++; }
+        else if (*p == '*') { star = p++; ss = q; }
+        else if (star) { p = star + 1; q = ++ss; }
+        else return 0;
+    }
+    while (*p == '*') p++;
+    return *p == 0;
+}
+static int csgv_glob_match(const char *pat, const char *s) {
+    const char *lb = strchr(pat, '{');
+    if (!lb) return csgv_glob_match_simple(pat, s);
+    int depth = 0; const char *rb = NULL;
+    for (const char *p = lb; *p; p++) {
+        if (*p == '{') depth++;
+        else if (*p == '}') { depth--; if (depth == 0) { rb = p; break; } }
+    }
+    if (!rb) return csgv_glob_match_simple(pat, s);
+    size_t pre_len = (size_t)(lb - pat);
+    const char *suf = rb + 1;
+    const char *p = lb + 1;
+    while (p <= rb) {
+        const char *end = p;
+        int d2 = 0;
+        while (end < rb) {
+            if (*end == '{') d2++;
+            else if (*end == '}') d2--;
+            else if (*end == ',' && d2 == 0) break;
+            end++;
+        }
+        char cand[1024];
+        size_t alen = (size_t)(end - p);
+        if (pre_len + alen + strlen(suf) < sizeof(cand)) {
+            memcpy(cand, pat, pre_len);
+            memcpy(cand + pre_len, p, alen);
+            strcpy(cand + pre_len + alen, suf);
+            if (csgv_glob_match(cand, s)) return 1;
+        }
+        if (end >= rb) break;
+        p = end + 1;
+    }
+    return 0;
+}
+/* 枚举 dir 下（非 . / ..）且文件名匹配 glob（glob 为 NULL/空则全部）的条目，
+   每个条目生成 OBJ_PATH 句柄。返回 0 成功（*out_h），-1 表示目录无法打开。 */
+static int make_dir_stream(Vm *vm, const char *dir, const char *glob, int *out_h) {
+    char pat[2048];
+    size_t dl = dir ? strlen(dir) : 0;
+    if (dl == 0 || dl + 4 >= sizeof(pat)) return -1;
+    char sepc = (dir[dl - 1] == '\\' || dir[dl - 1] == '/') ? 0 : '\\';
+    if (sepc) snprintf(pat, sizeof(pat), "%s\\*", dir);
+    else snprintf(pat, sizeof(pat), "%s*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE fh = FindFirstFileA(pat, &fd);
+    if (fh == INVALID_HANDLE_VALUE) return -1;
+    int cap = 16, cnt = 0;
+    int32_t *handles = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+    if (!handles) { FindClose(fh); return -1; }
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        if (glob && glob[0] && !csgv_glob_match(glob, fd.cFileName)) continue;
+        char full[2048];
+        if (sepc) snprintf(full, sizeof(full), "%s\\%s", dir, fd.cFileName);
+        else snprintf(full, sizeof(full), "%s%s", dir, fd.cFileName);
+        int ph = make_path_obj(vm, full);
+        if (ph < 0) continue;
+        if (cnt >= cap) {
+            int ncap = cap * 2;
+            int32_t *nh = (int32_t *)realloc(handles, (size_t)ncap * sizeof(int32_t));
+            if (!nh) break;
+            handles = nh; cap = ncap;
+        }
+        handles[cnt++] = ph;
+    } while (FindNextFileA(fh, &fd));
+    FindClose(fh);
+    int sh = heap_alloc(vm, OBJ_DIR_STREAM);
+    if (sh < 0) { free(handles); return -1; }
+    Obj *so = heap_at(vm, sh);
+    so->refs = handles;
+    so->length = cnt;
+    so->native_aux = 0;
+    *out_h = sh;
+    return 0;
+}
+
 /* ===== J4-D：classpath 资源的 java.net.URL / URLConnection 轻量模型 =====
    内部 URL 文本格式为 "csgvcp://<rootIndex>/<resourceName>"，rootIndex 对应
    cp_find_resource_roots() 的 classpath 根下标；openConnection()/getInputStream()
@@ -11651,9 +11985,14 @@ static int proxy_class_handle(Vm *vm, Obj *po) {
     }
     return ch;
 }
-static int proxy_invoke(Vm *vm, Frame *f, int proxy_h, const char *owner,
-                        const char *name, const char *desc, int argc, uint32_t at) {
-    (void)at;
+/* 通用/反射式 JDK 动态代理调用：把 (owner,name,desc) 对应的接口方法分派给 InvocationHandler.invoke。
+   args 为已按描述符顺序准备好的参数值（引用为 VAL_REF/VAL_NULL，基本类型为未装箱值）。
+   成功返回 0，*ret_out 为按 desc 返回类型归一化后的结果（void 时全零）；
+   异常已被外层处理器接管返回 2；其它失败返回 -1。 */
+static int proxy_invoke_reflect(Vm *vm, int proxy_h, const char *owner,
+                                const char *name, const char *desc, Value *args, int nargs,
+                                Value *ret_out) {
+    if (ret_out) memset(ret_out, 0, sizeof(*ret_out));
     Obj *po = heap_get(vm, proxy_h);
     if (!po || po->kind != OBJ_PROXY) return -1;
     int hh = po->native_fd;
@@ -11664,7 +12003,7 @@ static int proxy_invoke(Vm *vm, Frame *f, int proxy_h, const char *owner,
     }
     /* 反射 Method 对象：优先在接口层次中找，Object 方法落到 java/lang/Object。 */
     LoadedClass *mlc = NULL; int mi = -1;
-    if (strcmp(owner, "java/lang/Object") == 0) {
+    if (owner && strcmp(owner, "java/lang/Object") == 0) {
         LoadedClass *olc = cl_load(vm->loader, "java/lang/Object");
         if (olc) {
             for (uint16_t i = 0; i < olc->cf.methods_count; i++) {
@@ -11699,16 +12038,15 @@ static int proxy_invoke(Vm *vm, Frame *f, int proxy_h, const char *owner,
         }
     }
     if (!mlc || mi < 0) {
-        fprintf(stderr, "csgv: proxy method not found %s.%s%s\n", owner, name, desc);
+        fprintf(stderr, "csgv: proxy method not found %s.%s%s\n", owner ? owner : "?", name, desc);
         return -1;
     }
     int method_h = make_method_obj(vm, mlc, mi);
     if (method_h < 0) return -1;
 
-    Value raw[64]; int an = 0;
-    if (pop_method_args(f, desc, raw, &an) != 0) return -1;
-    f->sp--; /* proxy receiver */
     char atypes[64]; int atn = desc_arg_types(desc, atypes, 64);
+    int an = (args && nargs > 0) ? nargs : 0;
+    if (an > 64) an = 64;
     int ah = heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
@@ -11718,7 +12056,7 @@ static int proxy_invoke(Vm *vm, Frame *f, int proxy_h, const char *owner,
     ao->refs = malloc((size_t)(an > 0 ? an : 1) * sizeof(int32_t));
     if (!ao->refs) return -1;
     for (int i = 0; i < an; i++) {
-        Value v = raw[i];
+        Value v = args[i];
         int oh = -1;
         if (v.kind == VAL_REF) oh = v.data;
         else if (v.kind == VAL_INT) {
@@ -11750,8 +12088,7 @@ static int proxy_invoke(Vm *vm, Frame *f, int proxy_h, const char *owner,
     char rt = desc_ret_type(desc);
     if (rt == 'V') return 0;
     if (rt == 'L' || rt == '[') {
-        if (f->sp >= f->stack_cap) return -1;
-        f->stack[f->sp++] = (rv.kind == VAL_REF || rv.kind == VAL_NULL) ? rv : v_null();
+        if (ret_out) *ret_out = (rv.kind == VAL_REF || rv.kind == VAL_NULL) ? rv : v_null();
         return 0;
     }
     Value uv; memset(&uv, 0, sizeof(uv));
@@ -11762,7 +12099,31 @@ static int proxy_invoke(Vm *vm, Frame *f, int proxy_h, const char *owner,
                rv.kind == VAL_FLOAT || rv.kind == VAL_DOUBLE) {
         uv = rv;
     }
-    return push_typed_result(f, rt, uv);
+    /* 归一化到与描述符返回类型匹配的 kind，调用方（栈压入或 Method.invoke 装箱）按此读取 */
+    if (rt == 'J' && uv.kind != VAL_LONG) uv = v_long(uv.kind == VAL_INT ? uv.data : 0);
+    else if (rt == 'D' && uv.kind != VAL_DOUBLE) uv = v_double(uv.kind == VAL_FLOAT ? (double)uv.fdata : 0.0);
+    else if (rt == 'F' && uv.kind != VAL_FLOAT) uv = v_float(uv.kind == VAL_DOUBLE ? (float)uv.ddata : 0.0f);
+    else if (rt != 'J' && rt != 'D' && rt != 'F' && uv.kind != VAL_INT) uv = v_int(0);
+    if (ret_out) *ret_out = uv;
+    return 0;
+}
+
+static int proxy_invoke(Vm *vm, Frame *f, int proxy_h, const char *owner,
+                        const char *name, const char *desc, int argc, uint32_t at) {
+    (void)at; (void)argc;
+    Value raw[64]; int an = 0;
+    if (pop_method_args(f, desc, raw, &an) != 0) return -1;
+    f->sp--; /* proxy receiver */
+    Value rv; memset(&rv, 0, sizeof(rv));
+    int ir = proxy_invoke_reflect(vm, proxy_h, owner, name, desc, raw, an, &rv);
+    if (ir != 0) return ir;
+    char rt = desc_ret_type(desc);
+    if (rt == 'L' || rt == '[') {
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = rv;
+        return 0;
+    }
+    return push_typed_result(f, rt, rv);
 }
 
 static int exec_fail_dbg(Vm *vm, int line) {
@@ -13183,8 +13544,9 @@ static int exec_loop(Vm *vm, int min_frames) {
                     Obj *po0 = heap_get(vm, recv0.data);
                     if (po0 && po0->kind == OBJ_PROXY &&
                         !(strcmp(name, "getClass") == 0 && argc == 0)) {
-                        if (proxy_invoke(vm, f, recv0.data, owner, name, desc, argc, at) != 0)
-                            return exec_fail_dbg(vm, __LINE__);
+                        int pir = proxy_invoke(vm, f, recv0.data, owner, name, desc, argc, at);
+                        if (pir == 2) break;
+                        if (pir != 0) return exec_fail_dbg(vm, __LINE__);
                         if (_mres && _mres->state == 1) _mres->state = 2;
                         break;
                     }
@@ -13984,6 +14346,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                         else if (o->kind == OBJ_PARAMETER) tname = "java/lang/reflect/Parameter";
                         else if (o->kind == OBJ_ANNOTATED_TYPE) tname = "java/lang/reflect/AnnotatedType";
                         else if (o->kind == OBJ_PATH) tname = "sun/nio/fs/WindowsPath";
+                        else if (o->kind == OBJ_DIR_STREAM) tname = "sun/nio/fs/WindowsDirectoryStream";
                         else if (o->kind == OBJ_ANNOTATION) tname = o->elem_cls ? o->elem_cls : "java/lang/annotation/Annotation";
                         else if (o->kind == OBJ_LOOKUP) tname = "java/lang/invoke/MethodHandles$Lookup";
                         else if (o->kind == OBJ_METHOD_TYPE) tname = "java/lang/invoke/MethodType";
@@ -14253,7 +14616,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                         free(cdata);
                     }
                 }
-                if (strcmp(owner, "org/springframework/context/annotation/ConfigurationClassEnhancer") == 0 &&
+                if (0 && strcmp(owner, "org/springframework/context/annotation/ConfigurationClassEnhancer") == 0 &&
                     strcmp(name, "enhance") == 0 && argc == 2) {
                     Value args[4]; int n = 0;
                     if (pop_method_args(f, desc, args, &n) != 0 || n < 1) return exec_fail_dbg(vm, __LINE__);
@@ -15325,8 +15688,16 @@ static int exec_loop(Vm *vm, int min_frames) {
                                 const char *_mname = cf_utf8(&mlc->cf, mi->name_index);
                                 LoadedClass *_use_lc = mlc;
                                 const MethodInfo *_use_mi = mi;
-                                if (!is_static && obj_h >= 0) {
-                                    Obj *_ro = heap_get(vm, obj_h);
+                                int _ret_pc = (int)f->pc; /* 反射调用前调用者帧的下一条指令位置 */
+                                int ir = 0;
+                                Obj *_ro = (!is_static && obj_h >= 0) ? heap_get(vm, obj_h) : NULL;
+                                if (_ro && _ro->kind == OBJ_PROXY) {
+                                    /* 反射调用落在 JDK 动态代理对象上（MyBatis 插件链、Spring AOP 等）：
+                                       接口方法没有字节码，直接走 invoke_method_sync 只会拿到 -1，
+                                       必须按接口名分派给 InvocationHandler.invoke。 */
+                                    ir = proxy_invoke_reflect(vm, obj_h, mlc->name, _mname ? _mname : "", md,
+                                                              call_args, ca, &retv);
+                                } else {
                                     if (_ro && _ro->inst_class) {
                                         const MethodInfo *_vm = NULL;
                                         /* 反射路径的名字/描述符可能是临时缓冲，
@@ -15334,10 +15705,27 @@ static int exec_loop(Vm *vm, int min_frames) {
                                         LoadedClass *_vd = method_owner_uncached(vm, _ro->inst_class, _mname ? _mname : "", md, &_vm);
                                         if (_vd && _vm) { _use_lc = _vd; _use_mi = _vm; }
                                     }
+                                    ir = invoke_method_sync(vm, _use_lc, _use_mi, obj_h, call_args, ca, &retv);
                                 }
-                                int ir = invoke_method_sync(vm, _use_lc, _use_mi, obj_h, call_args, ca, &retv);
-                                if (ir == 2) break; /* 异常已投递到外层处理器，直接继续该处理器 */
-                                if (ir != 0) return exec_fail_dbg(vm, __LINE__);
+                                if (ir == 2) {
+                                    /* 异常已投递到外层处理器。仅在调用者帧确实被弹出，或其 pc 已切到处理器入口时
+                                       才能直接 break；否则是误判，按空返回值继续，避免调用方 areturn 栈下溢。 */
+                                    int _fi = (int)(f - vm->frames);
+                                    if (vm->frame_count <= _fi || (int)f->pc != _ret_pc) break;
+                                    fprintf(stderr, "[method-invoke-guard] spurious ir=2 frame=%d %s.%s%s fc=%d sp=%d\n",
+                                            _fi, _use_lc && _use_lc->name ? _use_lc->name : "?", _mname ? _mname : "?", md ? md : "", vm->frame_count, f->sp);
+                                    fflush(stderr);
+                                    ir = 0;
+                                }
+                                if (ir != 0) {
+                                    fprintf(stderr, "[method-invoke-fail] ir=%d target_kind=%d target_cls=%s m=%s.%s%s has_code=%d\n",
+                                            ir, _ro ? (int)_ro->kind : -1,
+                                            (_ro && _ro->inst_class && _ro->inst_class->name) ? _ro->inst_class->name : "?",
+                                            _use_lc && _use_lc->name ? _use_lc->name : "?", _mname ? _mname : "?", md ? md : "",
+                                            (_use_mi && _use_mi->code) ? 1 : 0);
+                                    fflush(stderr);
+                                    return exec_fail_dbg(vm, __LINE__);
+                                }
                                 if (mrp[0] == 'V') {
                                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                                     f->stack[f->sp++] = v_null();
@@ -15346,8 +15734,10 @@ static int exec_loop(Vm *vm, int min_frames) {
                                     f->stack[f->sp++] = (retv.kind == VAL_REF || retv.kind == VAL_NULL) ? retv : v_null();
                                 } else {
                                     char bt = mrp[0];
-                                    int64_t biv = (retv.kind == VAL_INT) ? retv.data : (bt == 'Z' ? 1 : 0);
-                                    double bdv = (retv.kind == VAL_DOUBLE) ? retv.ddata : (retv.kind == VAL_FLOAT ? retv.fdata : 0.0);
+                                    int64_t biv = (retv.kind == VAL_INT) ? (int64_t)retv.data :
+                                                  (retv.kind == VAL_LONG) ? retv.ldata : (bt == 'Z' ? 1 : 0);
+                                    double bdv = (retv.kind == VAL_DOUBLE) ? retv.ddata :
+                                                 (retv.kind == VAL_FLOAT ? (double)retv.fdata : 0.0);
                                     int bh = box_primitive_value(vm, bt, biv, bdv);
                                     if (bh < 0) return exec_fail_dbg(vm, __LINE__);
                                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -15472,7 +15862,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                             break;
                         }
                         if ((strcmp(name, "getDeclaredAnnotations") == 0 || strcmp(name, "getAnnotations") == 0 ||
-                             strcmp(name, "getAnnotationsByType") == 0 || strcmp(name, "getParameterAnnotations") == 0)) {
+                             strcmp(name, "getParameterAnnotations") == 0)) {
                             int depth = strcmp(name, "getParameterAnnotations") == 0 ? argc : 0;
                             if (depth > 0) f->sp -= depth;
                             f->sp--;
@@ -15484,6 +15874,22 @@ static int exec_loop(Vm *vm, int min_frames) {
                             else {
                                 ah = build_annotation_array(vm, mlc, 1, cro->length);
                             }
+                            if (ah < 0) return exec_fail_dbg(vm, __LINE__);
+                            if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
+                            f->stack[f->sp++] = v_ref(ah);
+                            break;
+                        }
+                        if (strcmp(name, "getAnnotationsByType") == 0 && argc == 1) {
+                            Value cv = f->stack[--f->sp];
+                            f->sp--; /* receiver */
+                            const char *want = "";
+                            if (cv.kind == VAL_REF) {
+                                Obj *co = heap_get(vm, cv.data);
+                                if (co && co->kind == OBJ_CLASS && co->text) want = co->text;
+                            }
+                            LoadedClass *mlc = (cro->elem_cls && vm->loader) ? cl_load(vm->loader, cro->elem_cls) : NULL;
+                            int full = build_annotation_array(vm, mlc, 1, cro->length);
+                            int ah = filter_annotation_array_by_type(vm, full, want);
                             if (ah < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(ah);
@@ -16624,6 +17030,22 @@ static int exec_loop(Vm *vm, int min_frames) {
                             f->stack[f->sp++] = (ch >= 0) ? v_ref(ch) : v_null();
                             break;
                         }
+                        /* 轻量 Lookup 不支持真实 MethodHandle 反射解析：按 JDK 契约抛受检的
+                         * NoSuchMethodException，让 MyBatis Reflector 等调用方走 null 回退，
+                         * 避免进入真实 Lookup.findVirtual 内部实现时 NPE 导致类初始化失败。 */
+                        if ((strcmp(name, "findVirtual") == 0 ||
+                             strcmp(name, "findStatic") == 0 ||
+                             strcmp(name, "findSpecial") == 0 ||
+                             strcmp(name, "findConstructor") == 0 ||
+                             strcmp(name, "unreflect") == 0 ||
+                             strcmp(name, "unreflectSpecial") == 0) && argc >= 1) {
+                            if (getenv("CSG_DEBUG_MH") && argc >= 3)
+                                fprintf(stderr, "[lookup-mh] unsupported %s argc=%d\n", name, argc);
+                            f->sp -= argc + 1;
+                            if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NoSuchMethodException"), at) != 0)
+                                return exec_fail_dbg(vm, __LINE__);
+                            break;
+                        }
                         if ((strcmp(name, "findVarHandle") == 0 ||
                              strcmp(name, "findStaticVarHandle") == 0) && argc >= 3) {
                             Value typev = f->stack[--f->sp];
@@ -17172,6 +17594,121 @@ static int exec_loop(Vm *vm, int min_frames) {
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                         f->stack[f->sp++] = v_int(strcmp(name, "deleteIfExists") == 0 ? ok : 0);
                         if (strcmp(name, "delete") == 0) f->sp--;
+                        break;
+                    }
+                    if (strcmp(name, "notExists") == 0) {
+                        const char *pth = value_path_text(vm, &p0);
+                        int ex = (pth && pth[0] && GetFileAttributesA(pth) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+                        f->sp -= fac;
+                        if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
+                        f->stack[f->sp++] = v_int(ex ? 0 : 1);
+                        break;
+                    }
+                    if (strcmp(name, "isDirectory") == 0 || strcmp(name, "isRegularFile") == 0 ||
+                        strcmp(name, "isReadable") == 0 || strcmp(name, "isWritable") == 0 ||
+                        strcmp(name, "isExecutable") == 0 || strcmp(name, "isHidden") == 0 ||
+                        strcmp(name, "isSymbolicLink") == 0) {
+                        const char *pth = value_path_text(vm, &p0);
+                        int r = 0;
+                        if (pth && pth[0]) {
+                            DWORD at = GetFileAttributesA(pth);
+                            if (at != INVALID_FILE_ATTRIBUTES) {
+                                if (strcmp(name, "isDirectory") == 0) r = (at & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+                                else if (strcmp(name, "isRegularFile") == 0) r = (at & FILE_ATTRIBUTE_DIRECTORY) ? 0 : 1;
+                                else if (strcmp(name, "isReadable") == 0) r = 1;
+                                else if (strcmp(name, "isWritable") == 0 || strcmp(name, "isExecutable") == 0) {
+                                    HANDLE wh = CreateFileA(pth, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+                                    if (wh != INVALID_HANDLE_VALUE) { CloseHandle(wh); r = 1; }
+                                } else r = 0; /* isHidden/isSymbolicLink 未做完整判定，按 false */
+                            }
+                        }
+                        f->sp -= fac;
+                        if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
+                        f->stack[f->sp++] = v_int(r);
+                        break;
+                    }
+                    if (strcmp(name, "size") == 0) {
+                        const char *pth = value_path_text(vm, &p0);
+                        long sz = 0; int ok = 0;
+                        if (pth && pth[0]) {
+                            WIN32_FILE_ATTRIBUTE_DATA fad;
+                            if (GetFileAttributesExA(pth, GetFileExInfoStandard, &fad) &&
+                                !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                                sz = (long)(((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow);
+                                ok = 1;
+                            }
+                        }
+                        f->sp -= fac;
+                        if (!ok) {
+                            if (throw_exception_at(vm, vm_alloc_exception(vm, "java/nio/file/NoSuchFileException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                            break;
+                        }
+                        if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
+                        f->stack[f->sp++] = v_long((int64_t)sz);
+                        break;
+                    }
+                    if (strcmp(name, "newDirectoryStream") == 0) {
+                        /* 重载：(Path) / (Path,String glob) / (Path,Filter)；Filter 重载不单独支持，按全部条目处理 */
+                        Value globv; memset(&globv, 0, sizeof(globv));
+                        if (fac >= 2) globv = f->stack[f->sp - fac + 1];
+                        const char *dir = value_path_text(vm, &p0);
+                        char dirbuf[1024];
+                        snprintf(dirbuf, sizeof(dirbuf), "%s", dir ? dir : "");
+                        const char *glob = NULL;
+                        if (globv.kind == VAL_REF) {
+                            Obj *go = heap_get(vm, globv.data);
+                            if (go && string_is_object(go)) glob = value_as_string(vm, &globv);
+                        }
+                        f->sp -= fac;
+                        int dsh = -1;
+                        if (dirbuf[0] == 0 || make_dir_stream(vm, dirbuf, glob, &dsh) != 0) {
+                            if (throw_exception_at(vm, vm_alloc_exception(vm, "java/nio/file/NoSuchFileException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                            break;
+                        }
+                        if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
+                        f->stack[f->sp++] = v_ref(dsh);
+                        break;
+                    }
+                    if (strcmp(name, "newInputStream") == 0 || strcmp(name, "readAllBytes") == 0) {
+                        const char *pth = value_path_text(vm, &p0);
+                        char fbuf[1024];
+                        snprintf(fbuf, sizeof(fbuf), "%s", pth ? pth : "");
+                        f->sp -= fac;
+                        uint8_t *data = NULL; size_t got = 0;
+                        int ok = 0;
+                        if (fbuf[0]) {
+                            FILE *fp = fopen(fbuf, "rb");
+                            if (fp) {
+                                fseek(fp, 0, SEEK_END); long fsz = ftell(fp); fseek(fp, 0, SEEK_SET);
+                                if (fsz < 0) fsz = 0;
+                                data = (uint8_t *)malloc((size_t)fsz + 1);
+                                if (data) { got = (fsz > 0) ? fread(data, 1, (size_t)fsz, fp) : 0; ok = 1; }
+                                fclose(fp);
+                            }
+                        }
+                        if (!ok) {
+                            free(data);
+                            if (throw_exception_at(vm, vm_alloc_exception(vm, "java/nio/file/NoSuchFileException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                            break;
+                        }
+                        int rh = -1;
+                        if (strcmp(name, "newInputStream") == 0) {
+                            rh = make_byte_array_input_stream(vm, data, got);
+                        } else {
+                            rh = heap_alloc(vm, OBJ_BYTE_ARRAY);
+                            if (rh >= 0) {
+                                Obj *bo = heap_at(vm, rh);
+                                bo->length = (int32_t)got;
+                                bo->ints = (int32_t *)malloc((size_t)(got > 0 ? got : 1) * sizeof(int32_t));
+                                if (!bo->ints) rh = -1;
+                                else for (size_t bi = 0; bi < got; bi++) bo->ints[bi] = data[bi];
+                            }
+                        }
+                        free(data);
+                        if (rh < 0) return exec_fail_dbg(vm, __LINE__);
+                        if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
+                        f->stack[f->sp++] = v_ref(rh);
                         break;
                     }
                 }
@@ -17972,8 +18509,9 @@ static int exec_loop(Vm *vm, int min_frames) {
                     Obj *ipo = heap_get(vm, irecv.data);
                     if (ipo && ipo->kind == OBJ_PROXY &&
                         !(strcmp(name, "getClass") == 0 && argc == 0)) {
-                        if (proxy_invoke(vm, f, irecv.data, owner, name, desc, argc, at) != 0)
-                            return exec_fail_dbg(vm, __LINE__);
+                        int pir = proxy_invoke(vm, f, irecv.data, owner, name, desc, argc, at);
+                        if (pir == 2) break;
+                        if (pir != 0) return exec_fail_dbg(vm, __LINE__);
                         if (_mres && _mres->state == 1) _mres->state = 2;
                         break;
                     }
@@ -18498,6 +19036,7 @@ static int exec_loop(Vm *vm, int min_frames) {
                     }
                     if (io && io->kind == OBJ_CLASS &&
                         (strcmp(name, "getDeclaredAnnotations") == 0 || strcmp(name, "getAnnotations") == 0 ||
+                         strcmp(name, "getAnnotationsByType") == 0 ||
                          strcmp(name, "getAnnotation") == 0 || strcmp(name, "getDeclaredAnnotation") == 0 ||
                          strcmp(name, "isAnnotationPresent") == 0)) {
                         Value args[4]; int n = 0;
@@ -18507,6 +19046,19 @@ static int exec_loop(Vm *vm, int min_frames) {
                         LoadedClass *self = (raw[0] != '[' && vm->loader) ? cl_load(vm->loader, raw) : NULL;
                         if (strcmp(name, "getDeclaredAnnotations") == 0 || strcmp(name, "getAnnotations") == 0) {
                             int ah = build_annotation_array(vm, self, 0, 0);
+                            if (ah < 0) return exec_fail_dbg(vm, __LINE__);
+                            if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
+                            f->stack[f->sp++] = v_ref(ah);
+                            break;
+                        }
+                        if (strcmp(name, "getAnnotationsByType") == 0) {
+                            const char *want0 = "";
+                            if (args[0].kind == VAL_REF) {
+                                Obj *co = heap_get(vm, args[0].data);
+                                if (co && co->kind == OBJ_CLASS && co->text) want0 = co->text;
+                            }
+                            int full = build_annotation_array(vm, self, 0, 0);
+                            int ah = filter_annotation_array_by_type(vm, full, want0);
                             if (ah < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(ah);
@@ -19155,6 +19707,47 @@ static int exec_loop(Vm *vm, int min_frames) {
                             int _uh = io->refs[io->native_aux++];
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(_uh);
+                            break;
+                        }
+                    }
+                    if (io && io->kind == OBJ_DIR_STREAM &&
+                        (strcmp(owner, "java/nio/file/DirectoryStream") == 0 ||
+                         strcmp(owner, "java/lang/Iterable") == 0 ||
+                         strcmp(owner, "java/util/Iterator") == 0 ||
+                         strcmp(owner, "java/io/Closeable") == 0 ||
+                         strcmp(owner, "java/lang/AutoCloseable") == 0)) {
+                        if (strcmp(name, "iterator") == 0 && argc == 0) {
+                            /* 目录流自身充当 Iterator：游标归零后返回同一个对象 */
+                            io->native_aux = 0;
+                            f->sp--;
+                            if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
+                            f->stack[f->sp++] = v_ref(irecv.data);
+                            break;
+                        }
+                        if (strcmp(name, "close") == 0 && argc == 0) {
+                            f->sp--;
+                            break;
+                        }
+                        if (strcmp(name, "hasNext") == 0 && argc == 0) {
+                            f->sp--;
+                            if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
+                            f->stack[f->sp++] = v_int(io->native_aux < io->length);
+                            break;
+                        }
+                        if (strcmp(name, "next") == 0 && argc == 0) {
+                            f->sp--;
+                            if (io->native_aux >= io->length) {
+                                if (throw_exception_at(vm, vm_alloc_exception(
+                                        vm, "java/util/NoSuchElementException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                                break;
+                            }
+                            int _dh = io->refs[io->native_aux++];
+                            if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
+                            f->stack[f->sp++] = v_ref(_dh);
+                            break;
+                        }
+                        if (strcmp(name, "remove") == 0 && argc == 0) {
+                            f->sp--;
                             break;
                         }
                     }
