@@ -280,6 +280,7 @@ static LoadedClass *loader_new_class(ClassLoader *cl) {
     }
     LoadedClass *lc = calloc(1, sizeof(*lc));
     if (!lc) return NULL;
+    lc->classloader_handle = -1;
     cl->classes[cl->class_count++] = lc;
     return lc;
 }

@@ -45,7 +45,8 @@ typedef struct LoadedClass {
     uint8_t *bytes;   /* 原始文件缓冲，随 LoadedClass 释放 */
     size_t bytes_len; /* 原始文件字节数 */
     int prep_state;   /* CL_PREP_*：静态槽是否已分配默认值 */
-    int init_state;   /* CL_INIT_* */
+    volatile int init_state;   /* CL_INIT_* */
+    volatile unsigned long init_owner; /* 正在执行 <clinit> 的线程 ID（0 表示无） */
     ClValue *statics; /* 长度 = 静态槽数；未准备时为 NULL */
     /* 已链接的 invokedynamic 调用点，长度 = cf.cp_count；懒分配 */
     struct CsgCallSite *call_sites;
@@ -59,6 +60,10 @@ typedef struct LoadedClass {
     void *cp_method_res;
     void *cp_class_res;
     int cp_res_cap;
+    /* 定义该类的 Java ClassLoader 句柄；-1 表示由 VM 默认应用加载器加载。
+       通过 ClassLoader.defineClass1 动态定义的类记录调用者 ClassLoader 实例，
+       使 clearReferencesJdbc 中的 Class.getClassLoader() 身份比较保持稳定。 */
+    int classloader_handle;
     /* 直接接口的已解析类缓存，长度为 cf.interfaces_count；NULL 表示尚未成功解析。 */
     struct LoadedClass **iface_cache;
 } LoadedClass;

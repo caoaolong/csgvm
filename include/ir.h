@@ -501,6 +501,7 @@ typedef struct {
     int anno_count;
     IrTypeAnno *type_annos;
     int type_anno_count;
+    char *const_str;  /* 非 NULL：static final String 编译期常量，写 ConstantValue */
 } IrField;
 
 typedef struct {

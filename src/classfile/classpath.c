@@ -390,10 +390,10 @@ static void cp_prepare(const char *classpath) {
     g_cp->classpath = cp_strdup(cp);
     const char *p = cp;
     while (*p) {
-        while (*p && is_cp_sep(cp, p)) p++;
+        while (*p == ';' || *p == ':') p++;
         if (!*p) break;
         const char *start = p;
-        while (*p && !is_cp_sep(cp, p)) p++;
+        while (*p && !is_cp_sep(start, p)) p++;
         size_t n = (size_t)(p - start);
         while (n > 0 && (start[n - 1] == '/' || start[n - 1] == '\\')) n--;
         if (n == 0) continue;
@@ -1365,6 +1365,89 @@ static int cp_read_resources_impl(const char *classpath, const char *name,
     }
     *out_count = count;
     return 0;
+}
+
+int cp_find_resource_roots(const char *classpath, const char *name,
+                           int **out_roots, int *out_count) {
+    if (!out_roots || !out_count) return -1;
+    *out_roots = NULL;
+    *out_count = 0;
+    if (!name || !name[0]) return -1;
+    const char *nm = name;
+    while (*nm == '/') nm++;
+    if (!*nm) return -1;
+    cp_prepare(classpath);
+    int cap = 0, count = 0;
+    for (int i = 0; i < g_cp->root_count; i++) {
+        CpRoot *r = &g_cp->roots[i];
+        int exists = 0;
+        if (!r->is_archive) {
+            char path[1536];
+            int n = snprintf(path, sizeof(path), "%s%c%s", r->path, CP_PATH_SEP, nm);
+            if (n > 0 && (size_t)n < sizeof(path)) {
+                FILE *f = fopen(path, "rb");
+                if (f) { exists = 1; fclose(f); }
+            }
+        } else if (r->is_boot) {
+            if (cp_load_archive(r) == 0) {
+                CpZipEntry e;
+                if (cp_archive_lookup(r->path, nm, &e) == 0 ||
+                    cp_find_resource_first(r, nm) != NULL)
+                    exists = 1;
+            }
+        } else {
+            CpZipEntry e;
+            if (cp_archive_lookup(r->path, nm, &e) == 0) exists = 1;
+        }
+        if (exists) {
+            if (count >= cap) {
+                int nc = cap ? cap * 2 : 4;
+                int *nt = realloc(*out_roots, (size_t)nc * sizeof(int));
+                if (!nt) break;
+                *out_roots = nt;
+                cap = nc;
+            }
+            (*out_roots)[count++] = i;
+        }
+    }
+    *out_count = count;
+    return 0;
+}
+
+int cp_read_resource_by_root(const char *classpath, int root_index, const char *name,
+                             uint8_t **out, size_t *out_len) {
+    if (!name || !out) return -1;
+    const char *nm = name;
+    while (*nm == '/') nm++;
+    if (!*nm) return -1;
+    cp_prepare(classpath);
+    if (root_index < 0 || root_index >= g_cp->root_count) return -1;
+    CpRoot *r = &g_cp->roots[root_index];
+    if (!r->is_archive) {
+        char path[1536];
+        int n = snprintf(path, sizeof(path), "%s%c%s", r->path, CP_PATH_SEP, nm);
+        if (n <= 0 || (size_t)n >= sizeof(path)) return -1;
+        size_t len = 0;
+        uint8_t *data = cp_read_all(path, &len);
+        if (!data) return -1;
+        *out = data;
+        if (out_len) *out_len = len;
+        return 0;
+    }
+    if (r->is_boot) {
+        CpZipEntry e;
+        if (cp_archive_lookup(r->path, nm, &e) == 0 &&
+            cp_extract_entry(r->path, &e, out, out_len) == 0) return 0;
+        if (cp_load_archive(r) == 0) {
+            const CpZipEntry *re = cp_find_resource_first(r, nm);
+            if (re && cp_extract_root(r, re, out, out_len) == 0) return 0;
+        }
+        return -1;
+    }
+    CpZipEntry e;
+    if (cp_archive_lookup(r->path, nm, &e) == 0 &&
+        cp_extract_entry(r->path, &e, out, out_len) == 0) return 0;
+    return -1;
 }
 
 static int cp_list_archive_resources_impl(const char *classpath, const char *prefix,

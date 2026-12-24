@@ -29,6 +29,15 @@ int cp_read_resources(const char *classpath, const char *name,
 int cp_list_archive_resources(const char *classpath, const char *prefix,
                               const char *suffix, char ***out, int *out_count);
 
+/* 返回 classpath 中存在指定资源的所有 root 下标（按 classpath 顺序），
+   供运行时 ClassLoader.getResources 为每个命中生成一个 URL；调用方 free(*out_roots)。 */
+int cp_find_resource_roots(const char *classpath, const char *name,
+                           int **out_roots, int *out_count);
+
+/* 从指定 root（cp_find_resource_roots 返回的下标）读取资源；调用方 free(*out)。 */
+int cp_read_resource_by_root(const char *classpath, int root_index, const char *name,
+                             uint8_t **out, size_t *out_len);
+
 /* 枚举 Spring Boot fat jar 中 BOOT-INF/classes 下的应用类（返回无 .class 的二进制类名），
    用于 csgv 的控制器扫描；普通 jar/目录不返回。调用方逐项与数组释放。 */
 int cp_list_boot_app_classes(const char *classpath, char ***out, int *out_count);

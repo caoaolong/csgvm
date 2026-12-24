@@ -1769,6 +1769,15 @@ static int generic_view_assignable(const Sema *S, const char *dst_sig,
                                    const char *src_sig);
 
 /* 璧嬪€煎吋瀹规€э紙JLS 5.2 鐨勭畝鍖栫増锛夛細绐勬暣鏁板悓鏍堝垎绫讳簰閫氾紝鏀寔鏁板€煎鍖栵紱寮曠敤鎸夊瓙绫诲叧绯汇€?*/
+static int lenient_generic_erasure_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *v = getenv("CSGC_LENIENT_GENERICS");
+        enabled = (v && v[0] && v[0] != '0') ? 1 : 0;
+    }
+    return enabled;
+}
+
 static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     /* JLS 瑁呯涓婁笅鏂囷細鍘熷绫诲瀷鍙绠卞埌绮剧‘鍖呰绫诲瀷锛屾垨瑁呯鍚庡鍖栧埌
        Number/Serializable/Object锛沬nt鈫抣ong鈫扡ong 杩欑被瀹藉寲鍚庤绠变篃鍦ㄦ鍒ゅ畾銆?*/
@@ -1801,7 +1810,10 @@ static int ty_assignable(const Sema *S, AstTypeRef dst, AstTypeRef src) {
     if (dst.kind == AST_TY_OBJECT && src.kind == AST_TY_OBJECT &&
         dst.sig && src.cls) {
         int generic = generic_view_assignable(S, dst.sig, src.cls, src.sig);
-        if (generic >= 0) return generic;
+        if (generic > 0) return 1;
+        if (generic == 0 && !lenient_generic_erasure_enabled()) return 0;
+        /* In lenient mode an unresolved/invariant generic view falls through to
+           the erasure class check below; JVM descriptors do not retain type args. */
     }
     if (ty_same(dst, src)) return 1;
     /* null 瀛楅潰閲忥紙bottom锛歄BJECT 涓?cls==NULL锛夊彲璧嬬粰浠绘剰寮曠敤绫诲瀷 */
@@ -1891,7 +1903,39 @@ static int invocation_arg_compatible(const Sema *S, AstTypeRef dst, AstTypeRef s
     if (numeric_category(dst) >= 0 && numeric_category(src) >= 0) {
         return invocation_numeric_allowed(dst, src);
     }
-    return ty_assignable(S, dst, src);
+    if (ty_assignable(S, dst, src)) return 1;
+
+    /* Generic inference can leave a chained call as LambdaQueryWrapper<Object>
+       even when the target parameter is Wrapper<SysApiKey>.  JVM descriptors
+       and checkcasts use erasures, so a real raw subtype is still a legal call.
+       Keep the fallback limited to generic signatures and object types. */
+    if (lenient_generic_erasure_enabled() &&
+        dst.kind == AST_TY_OBJECT && src.kind == AST_TY_OBJECT &&
+        dst.cls && src.cls &&
+        ((dst.sig && strchr(dst.sig, '<')) ||
+         (src.sig && strchr(src.sig, '<'))) &&
+        class_name_is_sub((Sema *)S, src.cls, dst.cls)) {
+        if (getenv("CSGC_DEBUG_GENERIC_ERASURE")) {
+            fprintf(stderr,
+                    "GENERIC_ERASURE_FALLBACK dst=%s src=%s dstSig=%s srcSig=%s\n",
+                    dst.cls, src.cls, dst.sig ? dst.sig : "-",
+                    src.sig ? src.sig : "-");
+        }
+        return 1;
+    }
+
+    /* Lenient inference may bind a generic type variable to an outer cast
+       target while the argument static type is a supertype.  The source cast
+       makes narrowing intended; codegen emits checkcast and the JVM performs
+       the runtime validity check. */
+    if (lenient_generic_erasure_enabled() &&
+        dst.kind == AST_TY_OBJECT && src.kind == AST_TY_OBJECT &&
+        dst.cls && src.cls &&
+        (class_name_is_sub((Sema *)S, src.cls, dst.cls) ||
+         class_name_is_sub((Sema *)S, dst.cls, src.cls))) {
+        return 1;
+    }
+    return 0;
 }
 
 /* 鏁扮粍浜岃繘鍒跺悕锛圼I / [LFoo; / [[Ljava/lang/String; / [[[I 绛夛級鈫?AstTypeRef */
@@ -10663,6 +10707,16 @@ static int exception_handled_type(Sema *S, AstTypeRef ex) {
 static int check_checked_exception_type(Sema *S, AstTypeRef t, int line, int col) {
     if (!is_checked_exception_type(S, t)) return 0;
     if (exception_handled_type(S, t)) return 0;
+    /* Bytecode verification does not enforce Java checked-exception rules.
+       Generic throws inference (e.g. <Ex extends Exception>) can be incomplete;
+       lenient pig compilation may continue and emit the actual runtime throw. */
+    if (lenient_generic_erasure_enabled()) {
+        if (getenv("CSGC_DEBUG_GENERIC_ERASURE")) {
+            fprintf(stderr, "LENIENT_UNREPORTED_EXCEPTION line=%d col=%d cls=%s\n",
+                    line, col, t.cls ? t.cls : "-");
+        }
+        return 0;
+    }
     char msg[256];
     snprintf(msg, sizeof(msg),
              "unreported exception %s; must be caught or declared to be thrown",

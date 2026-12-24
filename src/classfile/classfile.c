@@ -1921,6 +1921,14 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                                    p->fields[i].type_anno_count, cp, &n);
                 add_signature_attr(&field_packs[i], p->fields[i].signature,
                                    cp, &n);
+                if (p->fields[i].const_str) {
+                    Buffer cvbody;
+                    buf_init(&cvbody);
+                    buf_u2(&cvbody, cp_string(cp, &n, p->fields[i].const_str));
+                    annpack_add_attr(&field_packs[i], cp, &n,
+                                     "ConstantValue", &cvbody);
+                    buf_free(&cvbody);
+                }
             }
         }
     }
@@ -2345,6 +2353,19 @@ static int parse_methods(const uint8_t *d, size_t len, size_t *pos, ClassFile *c
                         m->throws_types[ti] = rd_u2(d + p + 2 + (size_t)ti * 2);
                     }
                     m->throws_count = tn;
+                }
+            }
+            if (name && strcmp(name, "MethodParameters") == 0 && alen >= 1) {
+                uint16_t pn = d[p];
+                if (1u + (size_t)pn * 4u <= alen) {
+                    m->mp_name_indices = calloc(pn ? pn : 1, sizeof(uint16_t));
+                    m->mp_flags = calloc(pn ? pn : 1, sizeof(uint8_t));
+                    if (!m->mp_name_indices || !m->mp_flags) return -1;
+                    for (uint16_t pi = 0; pi < pn; pi++) {
+                        m->mp_name_indices[pi] = rd_u2(d + p + 1 + (size_t)pi * 4);
+                        m->mp_flags[pi] = d[p + 1 + (size_t)pi * 4 + 2];
+                    }
+                    m->mp_count = pn;
                 }
             }
             if (name && strcmp(name, "Code") == 0) {
@@ -3060,6 +3081,8 @@ void cf_free(ClassFile *cf) {
             free(cf->methods[i].code);
             free(cf->methods[i].exceptions);
             free(cf->methods[i].throws_types);
+            free(cf->methods[i].mp_name_indices);
+            free(cf->methods[i].mp_flags);
         }
         free(cf->methods);
     }

@@ -2834,9 +2834,8 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
             m->throws_count++;
         }
     }
-    /* 抽象方法与 native 方法都没有方法体：连 locals 都不用建，Code 属性也不会写出 */
-    if (am->is_abstract || am->is_native) return 0;
-
+    /* 抽象方法与 native 方法都没有方法体：不建 locals，但参数信息
+       （MethodParameters 与 RuntimeVisibleParameterAnnotations）仍须保留。 */
     if (am->param_count > 0) {
         m->params = calloc((size_t)am->param_count, sizeof(IrParam));
         if (!m->params) {
@@ -2854,6 +2853,7 @@ static int lower_method(Lower *L, const AstClass *cl, const AstMethod *am, IrMet
             m->param_count++;
         }
     }
+    if (am->is_abstract || am->is_native) return 0;
 
     m->locals.base = 0;
     int local_slots = am->is_static ? 0 : 1;
@@ -3105,6 +3105,64 @@ static int lower_type_anno_list(AstAnno **list, int count, int target_type,
     return 0;
 }
 
+/* 求值 String 编译期常量（当前模块内）：字符串字面量及 '+' 拼接，
+   以及同模块内 static final String 常量引用。跨模块常量由对方
+   class 的 ConstantValue 属性提供。 */
+static char *lower_const_string_expr(const AstProgram *prog,
+                                     const AstClass *cls,
+                                     const AstExpr *e, int depth) {
+    if (!e || depth > 16) return NULL;
+    if (e->kind == AST_EX_STRING)
+        return e->u.string ? dup_text(e->u.string) : NULL;
+    if (e->kind == AST_EX_NAME &&
+        e->u.name.is_field == 1 && e->u.name.name) {
+        const char *owner = e->u.name.owner;
+        if (!owner && cls) owner = cls->name;
+        const AstClass *oc = owner ? ast_find_class(prog, owner) : cls;
+        if (oc) {
+            for (int i = 0; i < oc->field_count; i++) {
+                const AstField *f = &oc->fields[i];
+                if (f->name && strcmp(f->name, e->u.name.name) == 0 &&
+                    f->is_static && f->is_final &&
+                    f->type.kind == AST_TY_STRING && f->init)
+                    return lower_const_string_expr(prog, oc, f->init, depth + 1);
+            }
+        }
+        return NULL;
+    }
+    if (e->kind == AST_EX_FIELD && e->u.field.is_static &&
+        e->u.field.name) {
+        const char *owner = e->u.field.decl_owner;
+        if (!owner && e->u.field.object &&
+            e->u.field.object->kind == AST_EX_NAME)
+            owner = e->u.field.object->u.name.name;
+        const AstClass *oc = owner ? ast_find_class(prog, owner) : NULL;
+        if (oc) {
+            for (int i = 0; i < oc->field_count; i++) {
+                const AstField *f = &oc->fields[i];
+                if (f->name && strcmp(f->name, e->u.field.name) == 0 &&
+                    f->is_static && f->is_final &&
+                    f->type.kind == AST_TY_STRING && f->init)
+                    return lower_const_string_expr(prog, oc, f->init, depth + 1);
+            }
+        }
+        return NULL;
+    }
+    if (e->kind == AST_EX_BIN && e->u.bin.op == AST_OP_ADD) {
+        char *l = lower_const_string_expr(prog, cls, e->u.bin.lhs, depth + 1);
+        char *r = lower_const_string_expr(prog, cls, e->u.bin.rhs, depth + 1);
+        if (!l || !r) { free(l); free(r); return NULL; }
+        size_t ln = strlen(l), rn = strlen(r);
+        char *s = malloc(ln + rn + 1);
+        if (!s) { free(l); free(r); return NULL; }
+        memcpy(s, l, ln);
+        memcpy(s + ln, r, rn + 1);
+        free(l); free(r);
+        return s;
+    }
+    return NULL;
+}
+
 int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
     memset(out, 0, sizeof(*out));
     if (!ast) return -1;
@@ -3197,6 +3255,11 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
             out->fields[i].is_final = ast->fields[i].is_final;
             out->fields[i].is_enum_constant = ast->fields[i].is_enum_constant;
             out->fields[i].access = ast->fields[i].access;
+            if (ast->fields[i].is_static && ast->fields[i].is_final &&
+                ast->fields[i].type.kind == AST_TY_STRING &&
+                ast->fields[i].init)
+                out->fields[i].const_str =
+                    lower_const_string_expr(prog, ast, ast->fields[i].init, 0);
             lower_anno_list(ast->fields[i].anno_list,
                             ast->fields[i].anno_count,
                             &out->fields[i].annos, &out->fields[i].anno_count);

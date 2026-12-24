@@ -51,6 +51,9 @@ typedef struct {
     uint16_t signature_index; /* 可选 Signature 属性（泛型签名）；0=无 */
     uint16_t *throws_types;   /* Exceptions 属性：CONSTANT_Class 下标数组 */
     uint16_t throws_count;
+    uint16_t mp_count;        /* MethodParameters 属性条目数 */
+    uint16_t *mp_name_indices;/* MethodParameters 名称下标（可 0） */
+    uint8_t *mp_flags;        /* MethodParameters flags（FINAL/SYNTHETIC/MANDATED） */
 } MethodInfo;
 
 typedef struct {
