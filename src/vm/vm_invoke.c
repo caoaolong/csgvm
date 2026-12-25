@@ -301,6 +301,39 @@ int vm_invokespecial_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
     return 0;
 }
 
+/* invokestatic 的 fast_tag=8 子操作（pad0）：结果与本文件慢路径中对应分支一致 */
+enum { SFB_NONE = 0, SFB_THREAD_CURRENT, SFB_SYSTEM };
+
+static uint8_t static_builtin_classify(const char *owner, const char *name, const char *desc) {
+    if (owner[0] != 'j' || strncmp(owner, "java/lang/", 10) != 0) return SFB_NONE;
+    if (strcmp(owner + 10, "Thread") == 0) {
+        if (strcmp(name, "currentThread") == 0 && strcmp(desc, "()Ljava/lang/Thread;") == 0)
+            return SFB_THREAD_CURRENT;
+        return SFB_NONE;
+    }
+    if (strcmp(owner + 10, "System") == 0) {
+        if (strcmp(name, "getProperties") != 0 && strcmp(name, "getenv") != 0 &&
+            strcmp(name, "currentThread") != 0)
+            return SFB_SYSTEM;
+    }
+    return SFB_NONE;
+}
+
+/* 调用方已把 pc 前移到下一条指令；返回 0=成功 非 0=失败 */
+int static_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr, uint32_t at) {
+    if (mr->pad0 == SFB_THREAD_CURRENT) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+        int th = csgv_current_thread_obj(vm);
+#else
+        int th = fake_main_thread_handle(vm);
+#endif
+        if (th < 0 || f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_ref(th);
+        return 0;
+    }
+    return system_static_invoke(vm, f, mr->name, mr->desc, mr->argc, at);
+}
+
 int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uint32_t at) {
     do {
                 f->pc += 2;
@@ -310,6 +343,26 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                 if (!name || !desc || !owner) {
                     fprintf(stderr, "csgv: bad invokestatic constant\n");
                     return exec_fail_dbg(vm, __LINE__);
+                }
+                if (_mres && _mres->fast_tag == 0 && _mres->state == 0) {
+                    uint8_t _sfb = static_builtin_classify(owner, name, desc);
+                    if (_sfb != SFB_NONE) {
+                        _mres->argc = desc_arg_slots(desc);
+                        _mres->name = name;
+                        _mres->desc = desc;
+                        _mres->owner = owner;
+                        _mres->pad0 = _sfb;
+                        _mres->fast_tag = 8;
+                    }
+                }
+                /* java/lang/System 静态调用早分派：本函数在 system_static_invoke 之前只对
+                   getProperties / getenv / currentThread 做了特判，其余直接交给它，结果等价。 */
+                if (owner[0] == 'j' && strcmp(owner, "java/lang/System") == 0 &&
+                    strcmp(name, "getProperties") != 0 && strcmp(name, "getenv") != 0 &&
+                    strcmp(name, "currentThread") != 0) {
+                    int _sr = system_static_invoke(vm, f, name, desc, desc_arg_slots(desc), at);
+                    if (_sr != 0) return exec_fail_dbg(vm, __LINE__);
+                    break;
                 }
                 if (getenv("CSG_DEBUG_TOMCAT") && (strstr(owner, "org/apache/catalina") || strstr(owner, "org/springframework/boot/tomcat"))) {
                     fprintf(stderr, "[tomcat-s] %s.%s%s\n", owner, name, desc);
@@ -2585,7 +2638,7 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                         if ((strcmp(name, "get") == 0 || strcmp(name, "containsKey") == 0 ||
                              strcmp(name, "getOrDefault") == 0) && n >= 1) {
                             const char *key = value_as_string(vm, &args[0]);
-                            const char *val = key ? getenv(key) : NULL;
+                            const char *val = key ? csg_getenv_cached(key) : NULL;
                             if (strcmp(name, "containsKey") == 0) {
                                 if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                                 f->stack[f->sp++] = v_int(val != NULL);

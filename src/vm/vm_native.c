@@ -2159,7 +2159,7 @@ int system_static_invoke(Vm *vm, Frame *f, const char *name,
         if (pop_method_args(f, desc, args, &n) != 0) return -1;
         if (n >= 1) {
             const char *key = value_as_string(vm, &args[0]);
-            const char *val = key ? getenv(key) : NULL;
+            const char *val = key ? csg_getenv_cached(key) : NULL;
             if (val) {
                 int sh = string_alloc(vm, val, strlen(val));
                 if (sh < 0) return -1;

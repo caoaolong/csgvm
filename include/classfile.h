@@ -54,6 +54,10 @@ typedef struct {
     uint16_t mp_count;        /* MethodParameters 属性条目数 */
     uint16_t *mp_name_indices;/* MethodParameters 名称下标（可 0） */
     uint8_t *mp_flags;        /* MethodParameters flags（FINAL/SYNTHETIC/MANDATED） */
+    /* CSIT 即时编译元数据：csit_meta 为单块 malloc，由 cf_free 直接释放 */
+    uint32_t csit_hits;
+    int8_t csit_state;        /* 0=未编译, 1=已编译, -1=不编译 */
+    void *csit_meta;
 } MethodInfo;
 
 typedef struct {

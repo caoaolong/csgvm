@@ -226,8 +226,9 @@ else {
             Write-Fail "javac/$name" "找不到主类 class：$main"
             continue
         }
+        # 引导类库由 CSG_BOOTSTRAP 指向 build\rt\bootstrap，经 Bootstrap 加载；
+        # App 类路径只放用例目录，避免把 bootstrap 子目录里的类文件再扫成用户类。
         $cp = $dest
-        if (Test-Path -LiteralPath $RtDir) { $cp = "$RtDir$sep$dest" }
         $run = Invoke-Native -Exe $csgv -ArgumentList @('-cp', $cp, $mainClass)
         if ($run.ExitCode -ne 0) {
             Write-Fail "javac/$name" 'csgv 运行失败' $run.StdErr

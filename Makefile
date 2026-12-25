@@ -22,7 +22,7 @@ CSGC_OBJ := $(CSGC_SRC:%.c=$(OBJ_DIR)/%.o)
 CSGV_OBJ := $(CSGV_SRC:%.c=$(OBJ_DIR)/%.o)
 CSGP_OBJ := $(CSGP_SRC:%.c=$(OBJ_DIR)/%.o)
 
-.PHONY: all csgc csgv csgp test test-p1 smoke springboot clean
+.PHONY: all csgc csgv csgp test test-p1 smoke csit springboot clean
 
 all: $(BUILD_DIR)/csgc $(BUILD_DIR)/csgv $(BUILD_DIR)/csgp
 
@@ -60,9 +60,13 @@ test: all
 	@$(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tests/test.ps1
 	@$(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tests/smoke.ps1
 	@$(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tests/p1-parse.ps1
+	@$(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tests/csit.ps1
 
 smoke: all
 	@$(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tests/smoke.ps1
+
+csit: all
+	@$(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tests/csit.ps1
 
 # P4：Spring Boot 3.0.13 核心模块批编译复现与度量（需先准备 java/ 与 build/deps）
 springboot: all

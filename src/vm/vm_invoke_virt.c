@@ -44,10 +44,15 @@ static int virt_special_call(const char *o, const char *name, const char *desc) 
                                 strcmp(name, "equals") == 0 || strcmp(name, "startsWith") == 0 ||
                                 strcmp(name, "endsWith") == 0 || strcmp(name, "indexOf") == 0 ||
                                 strcmp(name, "coder") == 0 || strcmp(name, "isLatin1") == 0 ||
-                                strcmp(name, "getBytes") == 0);
+                                /* 慢路径只特判返回 byte[] 的 getBytes（argc<=1），getBytes([BIIBI)V 等内部重载可走 PIC */
+                                (strcmp(name, "getBytes") == 0 && (!desc || strstr(desc, ")[B"))));
             }
             if (strcmp(o, "java/util/Base64$Encoder") == 0) {
                 return name && strcmp(name, "encodeBlock") == 0;
+            }
+            if (strcmp(o, "java/nio/ByteBuffer") == 0 || strcmp(o, "java/nio/HeapByteBuffer") == 0) {
+                /* 慢路径对这两个 owner 只特判 put(ByteBuffer)，其余方法可走 PIC */
+                return !name || strcmp(name, "put") == 0;
             }
             if (strncmp(o, "java/lang/reflect/", 18) == 0 ||
                 strncmp(o, "java/nio/channels/", 18) == 0 ||
@@ -61,7 +66,6 @@ static int virt_special_call(const char *o, const char *name, const char *desc) 
                     "java/lang/Thread", "java/lang/invoke/MethodHandle",
                     "java/lang/invoke/MethodHandles$Lookup", "java/lang/invoke/VarHandle",
                     "java/lang/module/Configuration", "java/lang/ref/ReferenceQueue",
-                    "java/nio/ByteBuffer", "java/nio/HeapByteBuffer",
                     "java/util/ResourceBundle", "java/util/ServiceLoader",
                     "java/util/concurrent/atomic/AtomicIntegerFieldUpdater",
                     "java/util/concurrent/atomic/AtomicLongFieldUpdater",
@@ -106,6 +110,421 @@ static int virt_special_call(const char *o, const char *name, const char *desc) 
     return 0;
 }
 
+/* invokevirtual 慢路径早分派（见调用处说明）。
+   返回 -1=失败 0=未处理（顺序执行） 1=已处理 2=跳 object_method_dispatch 3=跳 reflect_member_dispatch */
+static int virt_early_dispatch(Vm *vm, Frame *f, const char *owner, const char *name,
+                               int argc, Value recv0) {
+    if (strncmp(owner, "java/lang/", 10) != 0) return 0;
+    const char *o = owner + 10;
+    if (strcmp(o, "Boolean") == 0) {
+        if (strcmp(name, "booleanValue") != 0) return 0;
+        /* 与后段两处 Boolean.booleanValue 特判一致：null 接收者按 true，否则读 value 字段 */
+        f->sp -= 1;
+        int bvr = 1;
+        if (recv0.kind == VAL_REF) {
+            Obj *bo = heap_get(vm, recv0.data);
+            if (bo) {
+                Value bv = obj_field_value_any(vm, bo, "value");
+                bvr = (bv.kind != VAL_NULL && bv.kind != VAL_REF) ? (bv.data != 0) : 1;
+            }
+        }
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_int(bvr);
+        return 1;
+    }
+    if (strcmp(o, "ref/ReferenceQueue") == 0) {
+        if ((strcmp(name, "reallyPoll") == 0 || strcmp(name, "poll") == 0 ||
+             strcmp(name, "remove") == 0) && argc <= 1) {
+            f->sp -= argc + 1;
+            if (f->sp >= f->stack_cap) return -1;
+            f->stack[f->sp++] = v_null();
+            return 1;
+        }
+        return 0;
+    }
+    if (recv0.kind != VAL_REF) return 0;
+    Obj *ro = heap_get(vm, recv0.data);
+    if (!ro) return 0;
+    if (strcmp(o, "Class") == 0) {
+        /* 前段只有 equals（按名特判）与 CSG_DEBUG_BEANS 调试输出可能作用于 Class 接收者 */
+        if (ro->kind == OBJ_CLASS && strcmp(name, "equals") != 0 && !getenv("CSG_DEBUG_BEANS")) return 3;
+        return 0;
+    }
+    if (strcmp(o, "reflect/Method") == 0 || strcmp(o, "reflect/Executable") == 0) {
+        /* 正向名单：均不在前段 reflect_owner 注解/类型特判与 equals 特判之列 */
+        if (ro->kind == OBJ_METHOD && argc == 0 &&
+            (strcmp(name, "getName") == 0 || strcmp(name, "getDeclaringClass") == 0 ||
+             strcmp(name, "getModifiers") == 0 || strcmp(name, "isBridge") == 0 ||
+             strcmp(name, "isSynthetic") == 0 || strcmp(name, "isVarArgs") == 0 ||
+             strcmp(name, "isDefault") == 0 || strcmp(name, "getParameterCount") == 0 ||
+             strcmp(name, "getReturnType") == 0))
+            return 3;
+        return 0;
+    }
+    if (strcmp(o, "Object") == 0) {
+        if (argc != 0) return 0;
+        int is_get_class = strcmp(name, "getClass") == 0;
+        if (!is_get_class && strcmp(name, "hashCode") != 0 && strcmp(name, "toString") != 0) return 0;
+        if (ro->kind == OBJ_CLASS || ro->kind == OBJ_METHOD ||
+            ro->kind == OBJ_CONSTRUCTOR || ro->kind == OBJ_FIELD)
+            return 2;
+        /* 实例只放行 getClass：排除前段 inet_invoke_try（Inet*）与 string_virtual_builtin（字符串） */
+        if (ro->kind == OBJ_INSTANCE) {
+            const char *cn = ro->inst_class ? ro->inst_class->name : NULL;
+            if (!is_get_class || !cn || strncmp(cn, "java/net/Inet", 13) == 0 ||
+                string_is_object(ro))
+                return 0;
+            return 2;
+        }
+        if (is_get_class && (obj_is_prim_array(ro->kind) || obj_is_ref_array(ro->kind))) return 2;
+        return 0;
+    }
+    return 0;
+}
+
+/* Class.isAssignableFrom 的判定（慢路径与 fast_tag=7 快路径共用） */
+static int class_assignable_from(Vm *vm, Obj *cro, Value arg) {
+    int r = 0;
+    if (arg.kind == VAL_REF) {
+        Obj *ao2 = heap_get(vm, arg.data);
+        if (ao2 && ao2->kind == OBJ_CLASS && ao2->text && cro->text) {
+            if (strcmp(ao2->text, cro->text) == 0 ||
+                strcmp(cro->text, "java/lang/Object") == 0) r = 1;
+            else if (ao2->native_aux == 1 && ao2->refs) {
+                /* 合成代理类：只要实现（或继承自）任一接口即视为可赋值。 */
+                LoadedClass *sup = class_obj_lc(vm, cro);
+                for (int ii = 0; ii < ao2->length && !r; ii++) {
+                    Obj *ico = ao2->refs[ii] >= 0 ? heap_get(vm, ao2->refs[ii]) : NULL;
+                    if (!ico || ico->kind != OBJ_CLASS || !ico->text) continue;
+                    if (strcmp(ico->text, cro->text) == 0) { r = 1; break; }
+                    LoadedClass *ilc = class_obj_lc(vm, ico);
+                    if (ilc && sup && class_is_subtype(vm, ilc, sup)) r = 1;
+                }
+            }
+            else {
+                LoadedClass *sub = class_obj_lc(vm, ao2);
+                LoadedClass *sup = class_obj_lc(vm, cro);
+                if (sub && sup) r = class_is_subtype(vm, sub, sup);
+            }
+        }
+    }
+    return r;
+}
+
+/* Class.getInterfaces 的结果数组（慢路径与 fast_tag=7 快路径共用），返回句柄，<0 失败 */
+static int class_get_interfaces(Vm *vm, Obj *cro) {
+    int count = 0;
+    LoadedClass *self = NULL;
+    if (cro->kind == OBJ_CLASS && cro->native_aux == 1 && cro->refs) {
+        count = cro->length;
+        int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+        if (ah < 0) return -1;
+        Obj *ao = &(*heap_at(vm, ah));
+        ao->length = count;
+        ao->elem_kind = OBJ_INSTANCE;
+        ao->elem_cls = vm_dup_str("java/lang/Class");
+        if (!ao->elem_cls) return -1;
+        ao->refs = malloc((size_t)(count > 0 ? count : 1) * sizeof(int32_t));
+        if (!ao->refs) return -1;
+        for (int i = 0; i < count; i++) ao->refs[i] = cro->refs[i];
+        return ah;
+    }
+    self = class_obj_lc(vm, cro);
+    if (self) count = self->cf.interfaces_count;
+    if (count == 0) return make_param_types_array(vm, "()V");
+    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    if (ah < 0) return -1;
+    Obj *ao = &(*heap_at(vm, ah));
+    ao->length = count;
+    ao->elem_kind = OBJ_INSTANCE;
+    ao->elem_cls = vm_dup_str("java/lang/Class");
+    if (!ao->elem_cls) return -1;
+    ao->refs = malloc((size_t)count * sizeof(int32_t));
+    if (!ao->refs) return -1;
+    for (int i = 0; i < count; i++) {
+        const char *iname = cp_class_utf8(&self->cf, self->cf.interfaces[i]);
+        int ih = iname ? intern_class_obj(vm, iname) : -1;
+        ao->refs[i] = ih >= 0 ? ih : -1;
+    }
+    return ah;
+}
+
+/* fast_tag=7 子操作：调用点首次进入慢路径时按 (owner, name, desc) 归类一次，
+   之后由 exec_loop 直接调用 virt_fast_builtin，省掉慢路径的整串 strcmp。
+   各子操作的结果与慢路径中对应分支完全一致；接收者不满足条件时返回 0 回落慢路径。 */
+enum {
+    VFB_NONE = 0,
+    VFB_OBJ_GETCLASS,
+    VFB_OBJ_HASHCODE,
+    VFB_BOOL_VALUE,
+    VFB_REFQ_POLL,
+    VFB_CLS_GETNAME,
+    VFB_CLS_ISARRAY,
+    VFB_CLS_ISPRIMITIVE,
+    VFB_CLS_ISINTERFACE,
+    VFB_CLS_GETMODIFIERS,
+    VFB_CLS_GETSUPERCLASS,
+    VFB_CLS_ASSIGNABLE,
+    VFB_CLS_GETINTERFACES,
+    VFB_MTH_GETNAME,
+    VFB_MTH_GETMODIFIERS,
+    VFB_MTH_GETDECLCLASS,
+    VFB_MTH_PARAMCOUNT,
+    VFB_MTH_ISBRIDGE,
+    VFB_MTH_PARAMTYPES,
+    VFB_MTH_RETTYPE,
+    VFB_STR_GETBYTES
+};
+
+static uint8_t virt_builtin_classify(const char *owner, const char *name, const char *desc) {
+    if (strncmp(owner, "java/lang/", 10) != 0) return VFB_NONE;
+    const char *o = owner + 10;
+    if (strcmp(o, "String") == 0) {
+        if (strcmp(name, "getBytes") == 0 &&
+            (strcmp(desc, "()[B") == 0 || strcmp(desc, "(Ljava/lang/String;)[B") == 0 ||
+             strcmp(desc, "(Ljava/nio/charset/Charset;)[B") == 0))
+            return VFB_STR_GETBYTES;
+        return VFB_NONE;
+    }
+    if (strcmp(o, "Object") == 0) {
+        if (strcmp(name, "getClass") == 0 && strcmp(desc, "()Ljava/lang/Class;") == 0) return VFB_OBJ_GETCLASS;
+        if (strcmp(name, "hashCode") == 0 && strcmp(desc, "()I") == 0) return VFB_OBJ_HASHCODE;
+        return VFB_NONE;
+    }
+    if (strcmp(o, "Boolean") == 0) {
+        if (strcmp(name, "booleanValue") == 0 && strcmp(desc, "()Z") == 0) return VFB_BOOL_VALUE;
+        return VFB_NONE;
+    }
+    if (strcmp(o, "ref/ReferenceQueue") == 0) {
+        if ((strcmp(name, "poll") == 0 || strcmp(name, "reallyPoll") == 0) &&
+            strcmp(desc, "()Ljava/lang/ref/Reference;") == 0) return VFB_REFQ_POLL;
+        return VFB_NONE;
+    }
+    if (strcmp(o, "Class") == 0) {
+        if (strcmp(desc, "()Ljava/lang/String;") == 0 && strcmp(name, "getName") == 0) return VFB_CLS_GETNAME;
+        if (strcmp(desc, "()Z") == 0) {
+            if (strcmp(name, "isArray") == 0) return VFB_CLS_ISARRAY;
+            if (strcmp(name, "isPrimitive") == 0) return VFB_CLS_ISPRIMITIVE;
+            if (strcmp(name, "isInterface") == 0) return VFB_CLS_ISINTERFACE;
+        }
+        if (strcmp(name, "getModifiers") == 0 && strcmp(desc, "()I") == 0) return VFB_CLS_GETMODIFIERS;
+        if (strcmp(name, "getSuperclass") == 0 && strcmp(desc, "()Ljava/lang/Class;") == 0) return VFB_CLS_GETSUPERCLASS;
+        if (strcmp(name, "isAssignableFrom") == 0 && strcmp(desc, "(Ljava/lang/Class;)Z") == 0) return VFB_CLS_ASSIGNABLE;
+        if ((strcmp(name, "getInterfaces") == 0 || strcmp(name, "getInterfaces0") == 0) &&
+            strcmp(desc, "()[Ljava/lang/Class;") == 0) return VFB_CLS_GETINTERFACES;
+        return VFB_NONE;
+    }
+    if (strcmp(o, "reflect/Method") == 0 || strcmp(o, "reflect/Executable") == 0) {
+        if (strcmp(name, "getName") == 0 && strcmp(desc, "()Ljava/lang/String;") == 0) return VFB_MTH_GETNAME;
+        if (strcmp(name, "getModifiers") == 0 && strcmp(desc, "()I") == 0) return VFB_MTH_GETMODIFIERS;
+        if (strcmp(name, "getDeclaringClass") == 0 && strcmp(desc, "()Ljava/lang/Class;") == 0) return VFB_MTH_GETDECLCLASS;
+        if (strcmp(name, "getParameterCount") == 0 && strcmp(desc, "()I") == 0) return VFB_MTH_PARAMCOUNT;
+        if (strcmp(name, "isBridge") == 0 && strcmp(desc, "()Z") == 0) return VFB_MTH_ISBRIDGE;
+        if (strcmp(name, "getParameterTypes") == 0 && strcmp(desc, "()[Ljava/lang/Class;") == 0) return VFB_MTH_PARAMTYPES;
+        if (strcmp(name, "getReturnType") == 0 && strcmp(desc, "()Ljava/lang/Class;") == 0) return VFB_MTH_RETTYPE;
+        return VFB_NONE;
+    }
+    return VFB_NONE;
+}
+
+static int vfb_push(Frame *f, Value v) {
+    if (f->sp >= f->stack_cap) return -1;
+    f->stack[f->sp++] = v;
+    return 1;
+}
+
+/* 返回 1=已处理（结果已入栈） 0=条件不满足（栈未改动，调用方走原路径） -1=失败 */
+int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
+    if (vm->trace) return 0;
+    uint8_t op = mr->pad0;
+    int argc = mr->argc;
+    if (f->sp < argc + 1) return 0;
+    Value recv = f->stack[f->sp - 1 - argc];
+    if (op == VFB_STR_GETBYTES) {
+        /* 慢路径对 String.getBytes 的处理同样是直接交给 native_string_get_bytes */
+        return native_string_get_bytes(vm, f, NULL, NULL, argc, 0) != 0 ? -1 : 1;
+    }
+    if (op == VFB_REFQ_POLL) {
+        f->sp -= 1;
+        return vfb_push(f, v_null());
+    }
+    if (recv.kind != VAL_REF) {
+        if (op == VFB_BOOL_VALUE && recv.kind == VAL_NULL) {
+            /* 与慢路径 Boolean.booleanValue 特判一致：null 接收者按 true */
+            f->sp -= 1;
+            return vfb_push(f, v_int(1));
+        }
+        return 0;
+    }
+    Obj *ro = heap_get(vm, recv.data);
+    if (!ro) return 0;
+    switch (op) {
+        case VFB_OBJ_GETCLASS: {
+            int ch = -1;
+            if (ro->kind == OBJ_INSTANCE) {
+                LoadedClass *lc = ro->inst_class;
+                if (!lc || !lc->name) return 0;
+                if (lc->class_obj_h1 > 0) {
+                    ch = lc->class_obj_h1 - 1;
+                } else {
+                    if (strncmp(lc->name, "java/net/Inet", 13) == 0 || string_is_object(ro)) return 0;
+                    ch = intern_class_obj(vm, lc->name);
+                    if (ch < 0) return 0;
+                    lc->class_obj_h1 = ch + 1;
+                }
+            } else if (ro->kind == OBJ_CLASS) {
+                ch = intern_class_obj(vm, "java/lang/Class");
+            } else if (obj_is_prim_array(ro->kind) || obj_is_ref_array(ro->kind)) {
+                char abuf[256];
+                const char *tname = obj_array_binary_name(ro, abuf, sizeof(abuf));
+                if (!tname) return 0;
+                ch = intern_class_obj(vm, tname);
+            } else {
+                return 0;
+            }
+            if (ch < 0) return -1;
+            f->sp -= 1;
+            return vfb_push(f, v_ref(ch));
+        }
+        case VFB_OBJ_HASHCODE: {
+            /* 与 object_method_dispatch 的 hashCode 分支一致：未覆写的实例及
+               Class/Constructor/Field 用身份哈希；覆写者、字符串、Inet* 与 Method 回落原路径 */
+            if (ro->kind == OBJ_INSTANCE) {
+                LoadedClass *lc = ro->inst_class;
+                if (!lc || !lc->name) return 0;
+                if (lc->hash_impl == 0) {
+                    if (strncmp(lc->name, "java/net/Inet", 13) == 0 || string_is_object(ro)) return 0;
+                    const MethodInfo *om = NULL;
+                    LoadedClass *od = find_concrete_method(vm, lc, "hashCode", "()I", &om);
+                    if (!od || !od->name) return 0;
+                    lc->hash_impl = strcmp(od->name, "java/lang/Object") != 0 ? 2 : 1;
+                }
+                if (lc->hash_impl != 1) return 0;
+            } else if (ro->kind != OBJ_CLASS && ro->kind != OBJ_CONSTRUCTOR && ro->kind != OBJ_FIELD) {
+                return 0;
+            }
+            f->sp -= 1;
+            return vfb_push(f, v_int((int32_t)(recv.data + 1)));
+        }
+        case VFB_BOOL_VALUE: {
+            Value bv = obj_field_value_any(vm, ro, "value");
+            f->sp -= 1;
+            return vfb_push(f, v_int((bv.kind != VAL_NULL && bv.kind != VAL_REF) ? (bv.data != 0) : 1));
+        }
+        default:
+            break;
+    }
+    if (op >= VFB_CLS_GETNAME && op <= VFB_CLS_GETINTERFACES) {
+        if (ro->kind != OBJ_CLASS || getenv("CSG_DEBUG_BEANS")) return 0;
+        const char *raw = ro->text ? ro->text : "";
+        switch (op) {
+            case VFB_CLS_GETNAME: {
+                char buf[512];
+                size_t oi = 0;
+                for (size_t i = 0; raw[i] && oi + 1 < sizeof(buf); i++)
+                    buf[oi++] = raw[i] == '/' ? '.' : raw[i];
+                buf[oi] = 0;
+                int sh = string_alloc(vm, buf, oi);
+                if (sh < 0) return -1;
+                f->sp -= 1;
+                return vfb_push(f, v_ref(sh));
+            }
+            case VFB_CLS_ISARRAY:
+                f->sp -= 1;
+                return vfb_push(f, v_int(raw[0] == '[' ? 1 : 0));
+            case VFB_CLS_ISPRIMITIVE: {
+                int val = (strcmp(raw, "int") == 0 || strcmp(raw, "boolean") == 0 || strcmp(raw, "byte") == 0 ||
+                           strcmp(raw, "char") == 0 || strcmp(raw, "short") == 0 || strcmp(raw, "long") == 0 ||
+                           strcmp(raw, "float") == 0 || strcmp(raw, "double") == 0 || strcmp(raw, "void") == 0) ? 1 : 0;
+                f->sp -= 1;
+                return vfb_push(f, v_int(val));
+            }
+            case VFB_CLS_ISINTERFACE:
+            case VFB_CLS_GETMODIFIERS: {
+                LoadedClass *self = class_obj_lc(vm, ro);
+                int val = 0;
+                if (self) {
+                    uint16_t af = self->cf.access_flags;
+                    val = (op == VFB_CLS_ISINTERFACE) ? ((af & ACC_INTERFACE) ? 1 : 0) : (int)(af & 0xFFFF);
+                }
+                f->sp -= 1;
+                return vfb_push(f, v_int(val));
+            }
+            case VFB_CLS_GETSUPERCLASS: {
+                int sh = -1;
+                if (ro->native_aux == 1)
+                    sh = intern_class_obj(vm, "java/lang/Object");
+                else {
+                    LoadedClass *self = class_obj_lc(vm, ro);
+                    LoadedClass *sup = self ? ensure_super(vm, self) : NULL;
+                    if (sup && sup->name) sh = intern_class_obj(vm, sup->name);
+                }
+                f->sp -= 1;
+                return vfb_push(f, sh < 0 ? v_null() : v_ref(sh));
+            }
+            case VFB_CLS_ASSIGNABLE: {
+                Value arg = f->stack[f->sp - 1];
+                int r = class_assignable_from(vm, ro, arg);
+                f->sp -= 2;
+                return vfb_push(f, v_int(r));
+            }
+            case VFB_CLS_GETINTERFACES: {
+                int ah = class_get_interfaces(vm, ro);
+                if (ah < 0) return -1;
+                f->sp -= 1;
+                return vfb_push(f, v_ref(ah));
+            }
+            default:
+                return 0;
+        }
+    }
+    if (op >= VFB_MTH_GETNAME && op <= VFB_MTH_RETTYPE) {
+        if (ro->kind != OBJ_METHOD) return 0;
+        switch (op) {
+            case VFB_MTH_GETNAME: {
+                const char *fn = ro->text ? ro->text : "";
+                int sh = string_alloc(vm, fn, strlen(fn));
+                if (sh < 0) return -1;
+                f->sp -= 1;
+                return vfb_push(f, v_ref(sh));
+            }
+            case VFB_MTH_GETMODIFIERS:
+                f->sp -= 1;
+                return vfb_push(f, v_int((int32_t)ro->cp_index));
+            case VFB_MTH_GETDECLCLASS: {
+                int ch = intern_class_obj(vm, ro->elem_cls ? ro->elem_cls : "");
+                if (ch < 0) return -1;
+                f->sp -= 1;
+                return vfb_push(f, v_ref(ch));
+            }
+            case VFB_MTH_PARAMCOUNT:
+                f->sp -= 1;
+                return vfb_push(f, v_int(count_desc_params(ro->field_desc)));
+            case VFB_MTH_ISBRIDGE:
+                f->sp -= 1;
+                return vfb_push(f, v_int((ro->cp_index & 0x0040) ? 1 : 0));
+            case VFB_MTH_PARAMTYPES: {
+                /* 与慢路径 reflect_owner 段 getParameterTypes 一致：每次新建数组 */
+                int ah = make_param_types_array(vm, ro->field_desc);
+                if (ah < 0) return -1;
+                f->sp -= 1;
+                return vfb_push(f, v_ref(ah));
+            }
+            case VFB_MTH_RETTYPE: {
+                char cb[256];
+                int ch = -1;
+                if (desc_return_to_class_name(ro->field_desc, cb, sizeof(cb)) == 0)
+                    ch = intern_class_obj(vm, cb);
+                f->sp -= 1;
+                return vfb_push(f, ch < 0 ? v_null() : v_ref(ch));
+            }
+            default:
+                return 0;
+        }
+    }
+    return 0;
+}
+
 int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uint32_t at) {
     do {
                 f->pc += 2;
@@ -123,6 +542,28 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                 int argc = desc_arg_slots(desc);
                 if (f->sp < argc + 1) return exec_fail_dbg(vm, __LINE__);
                 Value recv0 = f->stack[f->sp - 1 - argc];
+                /* 高频 VM 轻量对象调用的早分派。下列 (owner, name, 接收者) 组合在本函数中
+                   从这里到各自目标标签之间没有任何会命中的特判分支，直接跳过去与顺序执行等价，
+                   省掉每次上千次 strcmp。新增前段特判时需同步核对这里的排除名单。 */
+                if (!vm->trace && owner[0] == 'j') {
+                    if (_mres && _mres->fast_tag == 0) {
+                        uint8_t _vfb = virt_builtin_classify(owner, name, desc);
+                        if (_vfb != VFB_NONE) {
+                            _mres->argc = argc;
+                            _mres->pad0 = _vfb;
+                            _mres->fast_tag = 7;
+                        }
+                    } else if (_mres && _mres->fast_tag == 1 && _mres->pad0 == 0) {
+                        /* String 内建标记的 Object 调用点遇到非字符串接收者时，在 exec_loop 中接着试 fast_tag=7 子操作 */
+                        uint8_t _vfb = virt_builtin_classify(owner, name, desc);
+                        if (_vfb == VFB_OBJ_GETCLASS || _vfb == VFB_OBJ_HASHCODE) _mres->pad0 = _vfb;
+                    }
+                    int _vr = virt_early_dispatch(vm, f, owner, name, argc, recv0);
+                    if (_vr < 0) return exec_fail_dbg(vm, __LINE__);
+                    if (_vr == 1) break;
+                    if (_vr == 2) goto object_method_dispatch;
+                    if (_vr == 3) goto reflect_member_dispatch;
+                }
                 if (strcmp(owner, "jdk/internal/misc/Unsafe") == 0) {
                     if (_mres) {
                         _mres->argc = argc;
@@ -1219,6 +1660,7 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                     f->stack[f->sp++] = v_ref(ch);
                     break;
                 }
+object_method_dispatch: ;
                 Obj *recv_obj0 = recv0.kind == VAL_REF ? heap_get(vm, recv0.data) : NULL;
                 if (strcmp(owner, "java/lang/Object") == 0 &&
                     (strcmp(name, "hashCode") == 0 || strcmp(name, "equals") == 0) &&
@@ -3868,47 +4310,8 @@ class_only_dispatch:
                         if ((strcmp(name, "getInterfaces0") == 0 ||
                              strcmp(name, "getInterfaces") == 0) && argc == 0) {
                             f->sp--; /* receiver */
-                            int count = 0;
-                            LoadedClass *self = NULL;
-                            if (cro->kind == OBJ_CLASS && cro->native_aux == 1 && cro->refs) {
-                                count = cro->length;
-                                int ah = heap_alloc(vm, OBJ_REF_ARRAY);
-                                if (ah < 0) return exec_fail_dbg(vm, __LINE__);
-                                Obj *ao = &(*heap_at(vm, ah));
-                                ao->length = count;
-                                ao->elem_kind = OBJ_INSTANCE;
-                                ao->elem_cls = vm_dup_str("java/lang/Class");
-                                if (!ao->elem_cls) return exec_fail_dbg(vm, __LINE__);
-                                ao->refs = malloc((size_t)(count > 0 ? count : 1) * sizeof(int32_t));
-                                if (!ao->refs) return exec_fail_dbg(vm, __LINE__);
-                                for (int i = 0; i < count; i++) ao->refs[i] = cro->refs[i];
-                                if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
-                                f->stack[f->sp++] = v_ref(ah);
-                                break;
-                            }
-                            self = class_obj_lc(vm, cro);
-                            if (self) count = self->cf.interfaces_count;
-                            if (count == 0) {
-                                int eh = make_param_types_array(vm, "()V");
-                                if (eh < 0) return exec_fail_dbg(vm, __LINE__);
-                                if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
-                                f->stack[f->sp++] = v_ref(eh);
-                                break;
-                            }
-                            int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+                            int ah = class_get_interfaces(vm, cro);
                             if (ah < 0) return exec_fail_dbg(vm, __LINE__);
-                            Obj *ao = &(*heap_at(vm, ah));
-                            ao->length = count;
-                            ao->elem_kind = OBJ_INSTANCE;
-                            ao->elem_cls = vm_dup_str("java/lang/Class");
-                            if (!ao->elem_cls) return exec_fail_dbg(vm, __LINE__);
-                            ao->refs = malloc((size_t)count * sizeof(int32_t));
-                            if (!ao->refs) return exec_fail_dbg(vm, __LINE__);
-                            for (int i = 0; i < count; i++) {
-                                const char *iname = cp_class_utf8(&self->cf, self->cf.interfaces[i]);
-                                int ih = iname ? intern_class_obj(vm, iname) : -1;
-                                ao->refs[i] = ih >= 0 ? ih : -1;
-                            }
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(ah);
                             break;
@@ -3931,30 +4334,7 @@ class_only_dispatch:
                         if (strcmp(name, "isAssignableFrom") == 0 && argc == 1) {
                             Value arg = f->stack[--f->sp];
                             f->sp--; /* receiver */
-                            int r = 0;
-                            if (arg.kind == VAL_REF) {
-                                Obj *ao2 = heap_get(vm, arg.data);
-                                if (ao2 && ao2->kind == OBJ_CLASS && ao2->text && cro->text) {
-                                    if (strcmp(ao2->text, cro->text) == 0 ||
-                                        strcmp(cro->text, "java/lang/Object") == 0) r = 1;
-                                    else if (ao2->native_aux == 1 && ao2->refs) {
-                                        /* 合成代理类：只要实现（或继承自）任一接口即视为可赋值。 */
-                                        LoadedClass *sup = class_obj_lc(vm, cro);
-                                        for (int ii = 0; ii < ao2->length && !r; ii++) {
-                                            Obj *ico = ao2->refs[ii] >= 0 ? heap_get(vm, ao2->refs[ii]) : NULL;
-                                            if (!ico || ico->kind != OBJ_CLASS || !ico->text) continue;
-                                            if (strcmp(ico->text, cro->text) == 0) { r = 1; break; }
-                                            LoadedClass *ilc = class_obj_lc(vm, ico);
-                                            if (ilc && sup && class_is_subtype(vm, ilc, sup)) r = 1;
-                                        }
-                                    }
-                                    else {
-                                        LoadedClass *sub = class_obj_lc(vm, ao2);
-                                        LoadedClass *sup = class_obj_lc(vm, cro);
-                                        if (sub && sup) r = class_is_subtype(vm, sub, sup);
-                                    }
-                                }
-                            }
+                            int r = class_assignable_from(vm, cro, arg);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_int(r);
                             break;

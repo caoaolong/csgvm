@@ -1,4 +1,5 @@
 #include "vm_internal.h"
+#include "csit.h"
 
 
 /* 启动剖析开关（CSG_PROF=1）：解释循环里做热点方法采样与周期快照 */
@@ -67,12 +68,13 @@ void frame_release(Frame *f) {
 }
 
 /* 按 Code 属性的 max_stack / max_locals 建槽；失败时 nf 已清空指针 */
+static inline int frame_slot_round(int n);
+
 int frame_alloc_slots(Frame *f, const MethodInfo *m) {
     if (!f || !m) return -1;
-    int sc = (int)m->max_stack;
-    int lc = (int)m->max_locals;
-    if (sc > 0 && sc < 8) sc = 8;
-    if (lc > 0 && lc < 8) lc = 8;
+    /* 按帧槽缓存的容量级取整，归还后可被同级任意方法复用 */
+    int sc = frame_slot_round((int)m->max_stack);
+    int lc = frame_slot_round((int)m->max_locals);
     f->stack_cap = sc;
     f->locals_cap = lc;
     f->stack = NULL;
@@ -733,9 +735,51 @@ static size_t frame_slot_bytes(int locals_cap, int stack_cap) {
            (size_t)(stack_cap > 0 ? stack_cap : 0) * sizeof(Value);
 }
 
+/* 容量分级：需求向上取级（取块），已有容量向下取级（放块），保证取出的块容量 >= 需求 */
+static inline int frame_slot_class_up(int n) {
+    if (n <= 8) return 0;
+    if (n <= 16) return 1;
+    if (n <= 32) return 2;
+    if (n <= 64) return 3;
+    if (n <= 128) return 4;
+    return -1;
+}
+
+static inline int frame_slot_class_down(int n) {
+    if (n >= 128) return 4;
+    if (n >= 64) return 3;
+    if (n >= 32) return 2;
+    if (n >= 16) return 1;
+    if (n >= 8) return 0;
+    return -1;
+}
+
+static inline int frame_slot_round(int n) {
+    if (n <= 0) return n;
+    if (n <= 8) return 8;
+    if (n <= 16) return 16;
+    if (n <= 32) return 32;
+    if (n <= 64) return 64;
+    if (n <= 128) return 128;
+    return n;
+}
+
 static int frame_cache_take(Vm *vm, int locals_need, int stack_need,
                             FrameSlotBlock *out) {
-    if (!vm || !out || vm->frame_cache_n <= 0) return 0;
+    if (!vm || !out) return 0;
+    {
+        int cl = frame_slot_class_up(locals_need), cs = frame_slot_class_up(stack_need);
+        if (cl >= 0 && cs >= 0) {
+            uint8_t n = vm->frame_bin_n[cl][cs];
+            if (n > 0) {
+                *out = vm->frame_bins[cl][cs][n - 1];
+                vm->frame_bin_n[cl][cs] = (uint8_t)(n - 1);
+                vm->frame_cache_bytes -= out->bytes;
+                return 1;
+            }
+        }
+    }
+    if (vm->frame_cache_n <= 0) return 0;
     /* LIFO 栈顶快路径：刚退出的热槽大概率容量合适且仍在 L1 Cache 中 */
     int top_idx = vm->frame_cache_n - 1;
     const FrameSlotBlock *tb = &vm->frame_cache[top_idx];
@@ -772,6 +816,24 @@ static int frame_cache_take(Vm *vm, int locals_need, int stack_need,
 static void frame_cache_store(Vm *vm, Frame *f) {
     if (!f) return;
     size_t bytes = frame_slot_bytes(f->locals_cap, f->stack_cap);
+    if (vm && f->locals && f->stack &&
+        vm->frame_cache_bytes + bytes <= FRAME_SLOT_CACHE_BYTES) {
+        int cl = frame_slot_class_down(f->locals_cap), cs = frame_slot_class_down(f->stack_cap);
+        if (cl >= 0 && cs >= 0 && vm->frame_bin_n[cl][cs] < FRAME_SLOT_CLASS_DEPTH) {
+            FrameSlotBlock *b = &vm->frame_bins[cl][cs][vm->frame_bin_n[cl][cs]++];
+            b->locals = f->locals;
+            b->stack = f->stack;
+            b->locals_cap = f->locals_cap;
+            b->stack_cap = f->stack_cap;
+            b->bytes = bytes;
+            vm->frame_cache_bytes += bytes;
+            f->locals = NULL;
+            f->stack = NULL;
+            f->locals_cap = 0;
+            f->stack_cap = 0;
+            return;
+        }
+    }
     if (vm && (f->locals || f->stack) &&
         vm->frame_cache_n < FRAME_SLOT_CACHE_N &&
         vm->frame_cache_bytes + bytes <= FRAME_SLOT_CACHE_BYTES) {
@@ -798,6 +860,15 @@ static void frame_cache_free(Vm *vm) {
         free(vm->frame_cache[i].stack);
     }
     vm->frame_cache_n = 0;
+    for (int cl = 0; cl < FRAME_SLOT_CLASSES; cl++) {
+        for (int cs = 0; cs < FRAME_SLOT_CLASSES; cs++) {
+            for (int i = 0; i < vm->frame_bin_n[cl][cs]; i++) {
+                free(vm->frame_bins[cl][cs][i].locals);
+                free(vm->frame_bins[cl][cs][i].stack);
+            }
+            vm->frame_bin_n[cl][cs] = 0;
+        }
+    }
     vm->frame_cache_bytes = 0;
 }
 
@@ -2570,6 +2641,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace) {
     vm.classpath = cp;
     load_app_properties(cp);
     vm.trace = trace;
+    csit_reset_run();
 
     if (ensure_initialized(&vm, main_lc) != 0) {
         heap_release(&vm);
@@ -2607,6 +2679,8 @@ static int vm_run_once(const char *classpath, const char *entry, int trace) {
     csgv_sched_begin_main(&vm);
 #endif
     int rc = execute(&vm);
+    csit_dump_stats_if_enabled();
+    if (prof_enabled()) prof_dump();
     for (int i = 0; i < vm.frame_count; i++)
         frame_release(&vm.frames[i]);
     vm.frame_count = 0;
@@ -2654,6 +2728,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace) {
            带着当前退出码结束，由 OS 回收全部线程与内存。 */
         if (getenv("CSG_DEBUG_EXIT"))
             fprintf(stderr, "[exit] %d background thread(s) still alive, skip heap release, rc=%d\n", _remain_threads, rc);
+        csit_dump_stats_if_enabled();
         fflush(stdout);
         fflush(stderr);
 #if defined(__CYGWIN__)

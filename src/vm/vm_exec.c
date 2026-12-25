@@ -1,4 +1,5 @@
 #include "vm_internal.h"
+#include "csit.h"
 
 int exec_loop(Vm *vm, int min_frames) {
 
@@ -14,14 +15,23 @@ int exec_loop(Vm *vm, int min_frames) {
     static int g_sample = -1;
     static int s_dbg_nio = -1;
     static int s_dbg_is = -1;
+    static int s_prof_pc_only = 0;
     if (__builtin_expect(s_dbg_ts < 0, 0)) {
+        /* 原生 PC 采样不需要逐条字节码的钩子；关掉钩子才能测到快速内循环的真实开销 */
+        s_prof_pc_only = getenv("CSG_PROF_PC") ? 1 : 0;
         s_dbg_ts = getenv("CSG_DBG_TS") ? 1 : 0;
         s_trace_tom = getenv("CSG_TRACE_TOM") ? 1 : 0;
         g_sample = getenv("CSG_SAMPLE") ? 1 : 0;
         s_dbg_nio = getenv("CSG_DEBUG_NIO") ? 1 : 0;
         s_dbg_is = getenv("CSG_DEBUG_IS") ? 1 : 0;
     }
-    const int any_slow_hook = g_prof_on | s_dbg_ts | s_trace_tom | g_sample | vm->trace;
+    const int any_slow_hook = (g_prof_on && !s_prof_pc_only) | s_dbg_ts | s_trace_tom | g_sample | vm->trace;
+#if CSIT_ARCH_X64
+    /* CSIT 只在无逐条字节码钩子的普通执行下启用（--trace/逐指令采样需解释器可见） */
+    const int csit_on = !any_slow_hook && csit_enabled();
+#else
+    const int csit_on = 0;
+#endif
 #if defined(_WIN32) || defined(__CYGWIN__)
     /* 线程身份在本次 exec_loop 激活期间不变：主线程不自我抢占，
        无需每条字节码都做一次 TlsGetValue。 */
@@ -76,6 +86,340 @@ int exec_loop(Vm *vm, int min_frames) {
         if (__builtin_expect(f->pc >= f->code_len, 0)) {
             fprintf(stderr, "csgv: method fell off the end\n");
             return exec_fail_dbg(vm, __LINE__);
+        }
+        /* CSIT 即时编译：先尝试进入栈顶帧的原生机器码；未编译的热方法累计命中，
+           达到阈值后编译，并在后续循环头直接进入。 */
+        if (csit_on) {
+            MethodInfo *cm_ = (MethodInfo *)f->method;
+            if (cm_ && cm_->csit_state == 1 && cm_->csit_meta) {
+                csit_stat_enter();
+                int cr_ = csit_try_enter(vm, f, preempt_on);
+                if (cr_ == CSIT_RET_DONE) return 0;
+                if (cr_ == CSIT_RET_ERR) return exec_fail_dbg(vm, __LINE__);
+                if (cr_ == CSIT_RET_CONT) continue;
+                if (cr_ == CSIT_RET_DEOPT) csit_stat_deopt();
+                /* DEOPT：f->pc/f->sp 已精确写回，落到下方解释器执行当前指令 */
+            } else if (cm_ && cm_->csit_state == 0) {
+                if (++cm_->csit_hits >= csit_threshold() && f->owner &&
+                    &f->owner->cf == f->clazz) {
+                    csit_compile_method(vm, f->owner, cm_);
+                }
+            }
+        }
+        /* 快速内循环：连续执行不换帧、不抛异常、不调外部函数的简单字节码，省掉每条指令的
+           循环头开销（帧重取、越界检查、cur_at、调试钩子判断与 switch 分派）。
+           任一前置条件不满足时 pc/sp 原样写回，交给下面的通用 switch 按原语义执行或报错；
+           向后跳转后回到循环头，保证循环每轮仍经过抢占检查。 */
+        if (__builtin_expect(!any_slow_hook, 1)) {
+            static void *s_qtab[256];
+            if (__builtin_expect(!s_qtab[0], 0)) {
+                for (int qi = 0; qi < 256; qi++) s_qtab[qi] = &&q_out;
+                s_qtab[0x01] = &&q_aconst_null;
+                for (int qi = 0x02; qi <= 0x08; qi++) s_qtab[qi] = &&q_iconst;
+                s_qtab[0x10] = &&q_bipush;
+                s_qtab[0x11] = &&q_sipush;
+                s_qtab[0x15] = &&q_load;
+                s_qtab[0x19] = &&q_load;
+                for (int qi = 0x1a; qi <= 0x1d; qi++) s_qtab[qi] = &&q_iload_n;
+                for (int qi = 0x2a; qi <= 0x2d; qi++) s_qtab[qi] = &&q_aload_n;
+                s_qtab[0x36] = &&q_store;
+                s_qtab[0x3a] = &&q_store;
+                for (int qi = 0x3b; qi <= 0x3e; qi++) s_qtab[qi] = &&q_istore_n;
+                for (int qi = 0x4b; qi <= 0x4e; qi++) s_qtab[qi] = &&q_astore_n;
+                s_qtab[0x57] = &&q_pop;
+                s_qtab[0x59] = &&q_dup;
+                s_qtab[0x60] = &&q_iadd;
+                s_qtab[0x64] = &&q_isub;
+                s_qtab[0x68] = &&q_imul;
+                s_qtab[0x78] = &&q_ishl;
+                s_qtab[0x7a] = &&q_ishr;
+                s_qtab[0x7c] = &&q_iushr;
+                s_qtab[0x7e] = &&q_iand;
+                s_qtab[0x80] = &&q_ior;
+                s_qtab[0x82] = &&q_ixor;
+                s_qtab[0x84] = &&q_iinc;
+                for (int qi = 0x99; qi <= 0x9e; qi++) s_qtab[qi] = &&q_if;
+                for (int qi = 0x9f; qi <= 0xa4; qi++) s_qtab[qi] = &&q_if_icmp;
+                s_qtab[0xa5] = &&q_if_acmp;
+                s_qtab[0xa6] = &&q_if_acmp;
+                s_qtab[0xa7] = &&q_goto;
+                s_qtab[0xb4] = &&q_getfield;
+                s_qtab[0xb5] = &&q_putfield;
+                s_qtab[0xb2] = &&q_getstatic;
+                s_qtab[0x32] = &&q_aaload;
+                s_qtab[0x2e] = &&q_iaload;
+                s_qtab[0x33] = &&q_iaload;
+                s_qtab[0x34] = &&q_iaload;
+                s_qtab[0x35] = &&q_iaload;
+                s_qtab[0xc0] = &&q_checkcast;
+                s_qtab[0xbe] = &&q_arraylength;
+                s_qtab[0xc6] = &&q_ifnull;
+                s_qtab[0xc7] = &&q_ifnull;
+            }
+            const uint8_t *qc = f->code;
+            const uint32_t qlen = f->code_len;
+            Value *qs = f->stack;
+            Value *ql = f->locals;
+            const int qcap = f->stack_cap;
+            const unsigned qlcap = (unsigned)f->locals_cap;
+            LoadedClass *qown = (f->owner && f->clazz && &f->owner->cf == f->clazz && vm->loader) ? f->owner : NULL;
+            int sp = f->sp;
+            uint32_t pc = f->pc;
+            uint8_t qop;
+            int16_t qoff;
+#define Q_NEXT() do { if (__builtin_expect(pc >= qlen, 0)) goto q_out; qop = qc[pc]; goto *s_qtab[qop]; } while (0)
+            /* 条件跳转：目标越界时不改任何状态退回 switch 报错；向后跳转回循环头 */
+#define Q_BRANCH(cond, npop) do { \
+                if (pc + 3 > qlen) goto q_out; \
+                qoff = (int16_t)vm_u2(qc + pc + 1); \
+                if (cond) { \
+                    int32_t _qt = (int32_t)pc + qoff; \
+                    if (_qt < 0 || (uint32_t)_qt >= qlen) goto q_out; \
+                    sp -= (npop); \
+                    pc = (uint32_t)_qt; \
+                    if (qoff <= 0) goto q_flush; \
+                } else { \
+                    sp -= (npop); \
+                    pc += 3; \
+                } \
+                Q_NEXT(); \
+            } while (0)
+#define Q_IBIN(expr) do { \
+                if (sp < 2 || qs[sp - 1].kind != VAL_INT || qs[sp - 2].kind != VAL_INT) goto q_out; \
+                int32_t a = qs[sp - 2].data, b = qs[sp - 1].data; \
+                (void)a; (void)b; \
+                qs[sp - 2] = v_int((int32_t)(expr)); \
+                sp--; pc++; \
+                Q_NEXT(); \
+            } while (0)
+            Q_NEXT();
+        q_aconst_null:
+            if (sp >= qcap) goto q_out;
+            qs[sp++] = v_null(); pc++;
+            Q_NEXT();
+        q_iconst:
+            if (sp >= qcap) goto q_out;
+            qs[sp++] = v_int((int32_t)qop - 0x03); pc++;
+            Q_NEXT();
+        q_bipush:
+            if (sp >= qcap || pc + 2 > qlen) goto q_out;
+            qs[sp++] = v_int((int8_t)qc[pc + 1]); pc += 2;
+            Q_NEXT();
+        q_sipush:
+            if (sp >= qcap || pc + 3 > qlen) goto q_out;
+            qs[sp++] = v_int((int16_t)vm_u2(qc + pc + 1)); pc += 3;
+            Q_NEXT();
+        q_load: {
+            if (sp >= qcap || pc + 2 > qlen) goto q_out;
+            unsigned ix = qc[pc + 1];
+            if (ix >= qlcap) goto q_out;
+            qs[sp++] = ql[ix]; pc += 2;
+            Q_NEXT();
+        }
+        q_iload_n: {
+            unsigned ix = (unsigned)qop - 0x1a;
+            if (sp >= qcap || ix >= qlcap) goto q_out;
+            qs[sp++] = ql[ix]; pc++;
+            Q_NEXT();
+        }
+        q_aload_n: {
+            unsigned ix = (unsigned)qop - 0x2a;
+            if (sp >= qcap || ix >= qlcap) goto q_out;
+            qs[sp++] = ql[ix]; pc++;
+            Q_NEXT();
+        }
+        q_store: {
+            if (sp < 1 || pc + 2 > qlen) goto q_out;
+            unsigned ix = qc[pc + 1];
+            if (ix >= qlcap) goto q_out;
+            ql[ix] = qs[--sp]; pc += 2;
+            Q_NEXT();
+        }
+        q_istore_n: {
+            unsigned ix = (unsigned)qop - 0x3b;
+            if (sp < 1 || ix >= qlcap) goto q_out;
+            ql[ix] = qs[--sp]; pc++;
+            Q_NEXT();
+        }
+        q_astore_n: {
+            unsigned ix = (unsigned)qop - 0x4b;
+            if (sp < 1 || ix >= qlcap) goto q_out;
+            ql[ix] = qs[--sp]; pc++;
+            Q_NEXT();
+        }
+        q_pop:
+            if (sp < 1) goto q_out;
+            sp--; pc++;
+            Q_NEXT();
+        q_dup:
+            if (sp < 1 || sp >= qcap) goto q_out;
+            qs[sp] = qs[sp - 1]; sp++; pc++;
+            Q_NEXT();
+        q_iadd: Q_IBIN((uint32_t)a + (uint32_t)b);
+        q_isub: Q_IBIN((uint32_t)a - (uint32_t)b);
+        q_imul: Q_IBIN((uint32_t)a * (uint32_t)b);
+        q_ishl: Q_IBIN((uint32_t)a << (b & 0x1f));
+        q_ishr: Q_IBIN(a >> (b & 0x1f));
+        q_iushr: Q_IBIN((uint32_t)a >> (b & 0x1f));
+        q_iand: Q_IBIN(a & b);
+        q_ior: Q_IBIN(a | b);
+        q_ixor: Q_IBIN(a ^ b);
+        q_iinc: {
+            if (pc + 3 > qlen) goto q_out;
+            unsigned ix = qc[pc + 1];
+            if (ix >= qlcap || ql[ix].kind != VAL_INT) goto q_out;
+            ql[ix] = v_int((int32_t)((uint32_t)ql[ix].data + (uint32_t)(int32_t)(int8_t)qc[pc + 2]));
+            pc += 3;
+            Q_NEXT();
+        }
+        q_if: {
+            if (sp < 1 || qs[sp - 1].kind != VAL_INT) goto q_out;
+            int32_t a = qs[sp - 1].data;
+            int c;
+            switch (qop) {
+                case 0x99: c = a == 0; break;
+                case 0x9a: c = a != 0; break;
+                case 0x9b: c = a < 0; break;
+                case 0x9c: c = a >= 0; break;
+                case 0x9d: c = a > 0; break;
+                default: c = a <= 0; break;
+            }
+            Q_BRANCH(c, 1);
+        }
+        q_if_icmp: {
+            if (sp < 2 || qs[sp - 1].kind != VAL_INT || qs[sp - 2].kind != VAL_INT) goto q_out;
+            int32_t a = qs[sp - 2].data, b = qs[sp - 1].data;
+            int c;
+            switch (qop) {
+                case 0x9f: c = a == b; break;
+                case 0xa0: c = a != b; break;
+                case 0xa1: c = a < b; break;
+                case 0xa2: c = a >= b; break;
+                case 0xa3: c = a > b; break;
+                default: c = a <= b; break;
+            }
+            Q_BRANCH(c, 2);
+        }
+        q_if_acmp: {
+            if (sp < 2) goto q_out;
+            const Value *av = &qs[sp - 2], *bv = &qs[sp - 1];
+            int same = (av->kind == VAL_NULL && bv->kind == VAL_NULL) ||
+                       (av->kind == VAL_REF && bv->kind == VAL_REF && av->data == bv->data);
+            Q_BRANCH(qop == 0xa5 ? same : !same, 2);
+        }
+        q_ifnull: {
+            if (sp < 1) goto q_out;
+            int is_null = qs[sp - 1].kind == VAL_NULL;
+            Q_BRANCH(qop == 0xc6 ? is_null : !is_null, 1);
+        }
+        q_goto:
+            Q_BRANCH(1, 0);
+        q_getfield: {
+            if (!qown || sp < 1 || pc + 3 > qlen || qs[sp - 1].kind != VAL_REF) goto q_out;
+            CpFieldRes *fr = cp_field_slot(qown, vm_u2(qc + pc + 1));
+            if (!fr || fr->state != 1 || fr->is_static) goto q_out;
+            Obj *io = heap_get(vm, qs[sp - 1].data);
+            if (!io || !io->slots || fr->slot < 0 || fr->slot >= io->slot_count) goto q_out;
+            const ClValue *sv = &io->slots[fr->slot];
+            switch (sv->kind) {
+                case VAL_INT: qs[sp - 1] = v_int(sv->data); break;
+                case VAL_REF: qs[sp - 1] = v_ref(sv->data); break;
+                case VAL_FLOAT: qs[sp - 1] = v_float(sv->fdata); break;
+                case VAL_LONG:
+                case VAL_DOUBLE: goto q_out;
+                default: qs[sp - 1] = v_null(); break;
+            }
+            pc += 3;
+            Q_NEXT();
+        }
+        q_putfield: {
+            if (!qown || sp < 2 || pc + 3 > qlen || qs[sp - 2].kind != VAL_REF) goto q_out;
+            CpFieldRes *fr = cp_field_slot(qown, vm_u2(qc + pc + 1));
+            if (!fr || fr->state != 1 || fr->is_static || fr->kind == 'J' || fr->kind == 'D') goto q_out;
+            Obj *io = heap_get(vm, qs[sp - 2].data);
+            if (!io || !io->slots || fr->slot < 0 || fr->slot >= io->slot_count) goto q_out;
+            ClValue *sv = &io->slots[fr->slot];
+            const Value *vv = &qs[sp - 1];
+            sv->kind = vv->kind;
+            if (vv->kind == VAL_FLOAT) sv->fdata = vv->fdata;
+            else sv->data = vv->data;
+            sp -= 2; pc += 3;
+            Q_NEXT();
+        }
+        q_getstatic: {
+            if (!qown || sp >= qcap || pc + 3 > qlen) goto q_out;
+            CpFieldRes *fr = cp_field_slot(qown, vm_u2(qc + pc + 1));
+            if (!fr || fr->state != 1 || !fr->is_static || !fr->decl ||
+                fr->decl->init_state != CL_INIT_DONE || !fr->decl->statics) goto q_out;
+            const ClValue *sv = &fr->decl->statics[fr->slot];
+            switch (sv->kind) {
+                case VAL_INT: qs[sp++] = v_int(sv->data); break;
+                case VAL_REF: qs[sp++] = v_ref(sv->data); break;
+                case VAL_FLOAT: qs[sp++] = v_float(sv->fdata); break;
+                case VAL_LONG:
+                case VAL_DOUBLE: goto q_out;
+                default: qs[sp++] = v_null(); break;
+            }
+            pc += 3;
+            Q_NEXT();
+        }
+        q_aaload: {
+            if (sp < 2 || qs[sp - 1].kind != VAL_INT || qs[sp - 2].kind != VAL_REF) goto q_out;
+            Obj *o = heap_get(vm, qs[sp - 2].data);
+            int32_t ix = qs[sp - 1].data;
+            if (!o || !obj_is_ref_array(o->kind) || !o->refs || ix < 0 || ix >= o->length) goto q_out;
+            int32_t h = o->refs[ix];
+            qs[sp - 2] = h < 0 ? v_null() : v_ref(h);
+            sp--; pc++;
+            Q_NEXT();
+        }
+        q_iaload: {
+            if (sp < 2 || qs[sp - 1].kind != VAL_INT || qs[sp - 2].kind != VAL_REF) goto q_out;
+            Obj *o = heap_get(vm, qs[sp - 2].data);
+            int32_t ix = qs[sp - 1].data;
+            ObjKind want = qop == 0x2e ? OBJ_INT_ARRAY : qop == 0x33 ? OBJ_BYTE_ARRAY
+                         : qop == 0x34 ? OBJ_CHAR_ARRAY : OBJ_SHORT_ARRAY;
+            if (!o || o->kind != want || !o->ints || ix < 0 || ix >= o->length) goto q_out;
+            int32_t x = o->ints[ix];
+            if (qop == 0x33) x = (int32_t)(int8_t)x;
+            else if (qop == 0x34) x = (int32_t)(uint16_t)x;
+            else if (qop == 0x35) x = (int32_t)(int16_t)x;
+            qs[sp - 2] = v_int(x);
+            sp--; pc++;
+            Q_NEXT();
+        }
+        q_checkcast: {
+            /* 只处理 null（常量池项已解析过）与单态 IC 命中且结果为真的情形 */
+            if (!qown || sp < 1 || pc + 3 > qlen) goto q_out;
+            CpClassRes *cr = cp_class_slot(qown, vm_u2(qc + pc + 1));
+            if (!cr || !cr->lc) goto q_out;
+            const Value *tv = &qs[sp - 1];
+            if (tv->kind != VAL_NULL) {
+                if (tv->kind != VAL_REF || !cr->sub_ready || !cr->sub_result) goto q_out;
+                Obj *o = heap_get(vm, tv->data);
+                if (!o || o->kind != OBJ_INSTANCE || !o->inst_class || cr->sub_recv != o->inst_class) goto q_out;
+            }
+            pc += 3;
+            Q_NEXT();
+        }
+        q_arraylength: {
+            if (sp < 1 || qs[sp - 1].kind != VAL_REF) goto q_out;
+            Obj *o = heap_get(vm, qs[sp - 1].data);
+            if (!o || (!obj_is_prim_array(o->kind) && !obj_is_ref_array(o->kind))) goto q_out;
+            qs[sp - 1] = v_int(o->length); pc++;
+            Q_NEXT();
+        }
+#undef Q_NEXT
+#undef Q_BRANCH
+#undef Q_IBIN
+        q_flush:
+            f->sp = sp;
+            f->pc = pc;
+            continue;
+        q_out:
+            f->sp = sp;
+            f->pc = pc;
+            if (pc >= qlen) continue;
         }
         uint32_t at = f->pc;
         vm->cur_at = at;
@@ -1334,10 +1678,24 @@ int exec_loop(Vm *vm, int min_frames) {
                 if (_mres) {
                     if (_mres->fast_tag != 0 && f->sp >= _mres->argc + 1) {
                         if (_mres->fast_tag == 1) {
+                            unsigned long _es = exc_dispatch_seq_get();
                             int _sbi = string_virtual_builtin(vm, f, _mres->owner, _mres->name,
                                                               _mres->desc, _mres->argc, at);
                             if (_sbi < 0) return exec_fail_dbg(vm, __LINE__);
-                            if (_sbi > 0) { f->pc += 2; break; }
+                            if (_sbi > 0) {
+                                /* 内建可能以抛异常作为处理结果：异常分派已把 pc 改为 handler */
+                                if (exc_dispatch_seq_get() == _es) f->pc += 2;
+                                break;
+                            }
+                            if (_mres->pad0) {
+                                int _vfr = virt_fast_builtin(vm, f, _mres);
+                                if (_vfr < 0) return exec_fail_dbg(vm, __LINE__);
+                                if (_vfr > 0) { f->pc += 2; break; }
+                            }
+                        } else if (_mres->fast_tag == 7) {
+                            int _vfr = virt_fast_builtin(vm, f, _mres);
+                            if (_vfr < 0) return exec_fail_dbg(vm, __LINE__);
+                            if (_vfr > 0) { f->pc += 2; break; }
                         } else if (_mres->fast_tag == 3) {
                             f->pc += 2;
                             if (unsafe_invoke_fast(vm, f, _mres, at) != 0) return exec_fail_dbg(vm, __LINE__);
@@ -1484,12 +1842,20 @@ int exec_loop(Vm *vm, int min_frames) {
                             vm->frames[vm->frame_count++] = _nf;
                             break;
                         }
+                    } else if (_mres->fast_tag == 8 && f->sp >= _mres->argc) {
+                        f->pc += 2;
+                        if (static_fast_builtin(vm, f, _mres, at) != 0) return exec_fail_dbg(vm, __LINE__);
+                        break;
                     } else if (_mres->fast_tag == 2 && _mres->lc &&
                                _mres->lc->init_state == CL_INIT_DONE && f->sp >= _mres->argc) {
+                        unsigned long _es = exc_dispatch_seq_get();
                         int _sbi = string_static_builtin(vm, f, _mres->owner, _mres->name,
                                                          _mres->desc, _mres->argc);
                         if (_sbi < 0) return exec_fail_dbg(vm, __LINE__);
-                        if (_sbi > 0) { f->pc += 2; break; }
+                        if (_sbi > 0) {
+                            if (exc_dispatch_seq_get() == _es) f->pc += 2;
+                            break;
+                        }
                     }
                 }
                 { int _sr = vm_invokestatic_slow(vm, f, idx, _mres, at); if (_sr != 0) return _sr; break; }

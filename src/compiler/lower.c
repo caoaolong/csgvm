@@ -395,7 +395,10 @@ static int locals_find(IrLocals *l, const char *name) {
 static IrExpr *this_local_expr(Lower *L, int line, int col) {
     IrExpr *n = new_ir(EX_LOCAL);
     if (!n) { fail_at(L, line, col, "out of memory"); return NULL; }
-    n->u.slot = L->method->locals.base;
+    /* lambda 合成方法是 static 的，捕获的 this 只是按捕获顺序排列的普通参数，
+       不一定在 slot 0；必须按名字取真实槽位。 */
+    int slot = locals_find(&L->method->locals, "this");
+    n->u.slot = slot >= 0 ? slot : L->method->locals.base;
     n->local_type = TY_OBJECT;
     return n;
 }

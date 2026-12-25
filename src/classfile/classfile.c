@@ -3083,6 +3083,7 @@ void cf_free(ClassFile *cf) {
             free(cf->methods[i].throws_types);
             free(cf->methods[i].mp_name_indices);
             free(cf->methods[i].mp_flags);
+            free(cf->methods[i].csit_meta);
         }
         free(cf->methods);
     }

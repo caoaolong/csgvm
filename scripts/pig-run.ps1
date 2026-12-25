@@ -1,7 +1,8 @@
-param(
+﻿param(
     [int]$RunId = 123,
     [switch]$LegacyNio,
     [switch]$Prof,
+    [switch]$ProfPc,
     [switch]$DebugTrace,
     [switch]$StopExisting = $true
 )
@@ -32,6 +33,10 @@ $env:CSG_R3_LEGACY = if ($LegacyNio) { '1' } else { '0' }
 if ($Prof) {
     $env:CSG_PROF = '1'
     $env:CSG_WATCHDOG = '1'
+}
+if ($ProfPc) {
+    $env:CSG_PROF = '1'
+    $env:CSG_PROF_PC = '1'
 }
 if ($DebugTrace) {
     $env:CSG_FATAL_FRAMES = '100'
@@ -88,4 +93,8 @@ $p = Start-Process -FilePath (Join-Path $root 'build\csgv.exe') `
     -RedirectStandardError $errFile `
     -PassThru -WindowStyle Hidden
 $p.Id | Out-File -LiteralPath $pidFile -Encoding ascii
+# 子进程已继承环境；清掉本会话里的 CSG_* 开关，避免影响之后在同一终端运行的测试/程序
+Get-ChildItem Env: | Where-Object { $_.Name -like 'CSG_*' } | ForEach-Object {
+    Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue
+}
 Write-Output "PIG_PID=$($p.Id) RUN=$RunId OUT=$outFile ERR=$errFile"

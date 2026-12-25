@@ -665,7 +665,8 @@ static void boot_set_info(const char *path, const char *source, const char *mode
     g_boot_path = dup_str(path ? path : "");
     g_boot_source = dup_str(source ? source : "unknown");
     g_boot_mode = dup_str(mode ? mode : "unknown");
-    if (source && (strcmp(source, "CSG_BOOTSTRAP") == 0 || strcmp(source, "explicit argument") == 0)) {
+    if (source && (strcmp(source, "CSG_BOOTSTRAP") == 0 || strcmp(source, "explicit argument") == 0) &&
+        getenv("CSG_DEBUG_BOOTSTRAP")) {
         fprintf(stderr, "csgv: bootstrap override source=%s mode=%s\n", g_boot_source, g_boot_mode);
     }
     if (getenv("CSG_DEBUG_BOOTSTRAP")) {

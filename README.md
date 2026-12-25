@@ -79,7 +79,9 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 已有：类/继承/接口/虚分派、`long`/`float`/`double`、一至三维（矩形+锯齿）数组（含 `Object[]`/类数组与协变）、字符串拼接（`makeConcatWithConstants`）、`instanceof`/`checkcast`、try/catch/finally（永久简化）、`synchronized`（单线程可重入）、重载 / for-each（数组）/ assert / varargs / enum 半步、StackMap、教学双亲委派（Bootstrap+App）与 Prepare/Initialize 拆分、最小 `java/lang/Object` 桩、**`package` 声明 + JLS 简化版名称解析**、**`java/lang/*` 异常层次进 Bootstrap**、**lambda 与方法引用**（`LambdaMetafactory` + 运行时合成代理类）、**native 机制与 `System`/`PrintStream` 类文件化**（原生注册表代替 JNI）、**`String` 第一阶段对象化**（`char[] value` + `length`/`equals`/`hashCode`/`charAt`）、**标量 `char` 编译链**、**`byte/short/char` 数值宽化、常量窄化赋值、复合赋值与调用实参边界**、**基本类型 varargs**、**三元表达式数值提升、分支降级、包装/原始混合与双包装 lub 转换**、**构造器参数分支的 `uninitialized@NEW` StackMap 帧与 `<init>` 别名初始化**、**嵌套调用三元目标传播与引用汇合统一补型**、**StackMap 公共类/接口合并**、**显式包装装箱/拆箱 cast、兄弟包装不可转换检查与 JLS 组合边界**、**`++/--` 前缀后缀与字段/数组更新**、**整数/`long`/`boolean` 常量变量与 `switch` 常量标签**、**实例方法空接收者 NPE 异常化**、**Java 语法完整性：`do-while`、`continue`、带标签 `break`/`continue`/块、单语句体、multi-catch、try-with-resources（含 Java 9 资源变量复用与关闭优先级）与 `throws`/受检异常传播检查（含外部 classfile `Exceptions` 属性）**。
 
-长期可不做满：产品级 GC、JIT、模块系统、完整反射/Unsafe、全量 `java.*`、完整字节码验证器、`jsr`/`ret` 遗产路径。
+长期可不做满：产品级 GC、完整 JIT 优化（当前只做 x86_64 基线 CSIT）、模块系统、完整反射/Unsafe、全量 `java.*`、完整字节码验证器、`jsr`/`ret` 遗产路径。
+
+**CSIT 基线 JIT（Windows x86_64 / MS x64 ABI）**：csgv 在解释器循环头部统计方法热度，达到阈值（默认 64，可用 `CSG_CSIT_THRESHOLD` 调整）后把字节码直接编译为原生机器码并挂到 `MethodInfo.csit_meta`，后续进入该方法时优先执行原生代码。已覆盖数组/栈操作、整数/`long`/浮点算术与类型转换、比较与分支/`tableswitch`/`lookupswitch`、字段与静态字段、`invokevirtual`/`invokespecial`/`invokestatic`/`invokeinterface`/`invokedynamic`、对象/数组创建、`checkcast`/`instanceof`、类初始化检查与常用 `String` 内建；遇未覆盖指令、未解析常量池项或异常/同步等复杂路径时通过 deopt 桩回到解释器并保持 `pc/sp` 一致。原生代码由 `VirtualAlloc` 4MB 分块管理，支持原生嵌套驱动子帧；`CSG_CSIT=0` 关闭 JIT，`CSG_PROF=1`/`--trace` 自动禁用，`CSG_CSIT_STATS=1` 输出 `[csit]` 编译/进入/回退统计。`tests/csit.ps1` 以解释器为参照做差分与热循环基准回归。
 
 ### 分层
 
@@ -177,7 +179,7 @@ flowchart TB
 | GC | 标记清除或复制，先单线程 STW |
 | 校验加强 | 在现有 StackMap 上扩类型格 |
 | JNI | 保持内建即可 |
-| JIT | 默认不做 |
+| JIT | 基线已做：x86_64 热方法 CSIT（见下）；寄存器分配、内联、OSR 等优化待后续 |
 | 调试属性 | `LineNumberTable` / `LocalVariableTable` 便于教学 |
 
 ### 里程碑
@@ -233,6 +235,7 @@ flowchart TB
 | **S5f-array-ifaces-uninit-this** | 数组类型在 sema 赋值模型中直接实现 `java/io/Serializable` 与 `java/lang/Cloneable`，覆盖局部/字段/数组写入、返回、方法/构造器实参与 poly 三元目标类型推断；不同数组分支按目标接口补 `checkcast`，字段与数组写入也通过 `type_of_expected` 下传目标类型；新增内置 `rt/java/lang/Cloneable.java`，csgv 数组 `instanceof/checkcast` 同步识别两接口。StackMap 构造器入口将 `local0` 建模为 `uninitializedThis`，经 `aload/astore/dup/分支合并` 跟踪别名；`invokespecial <init>` 校验 `new` 对象类或本类/直接父类目标，初始化后统一替换局部与栈中的别名；未初始化接收者禁止普通调用与对象操作，异常边未初始化槽继续失效为 `TOP`。新增 `CtorUninit`、`ArrayInterfaces` smoke 双轨覆盖 | **数组接口赋值与构造器 uninitializedThis 常用全链路已完成**；完整多接口交叉类型表示与混合初始化路径上更细的 `flagThisUninit` 验证规则仍待后续 |
 | **Syntax-flow** | `do-while`、`continue`、带标签 `break`/`continue` 与标签块、`if/while/for/else` 单语句体；lower 保留 `ST_FOR` 独立 init/cond/update 块保证 `continue` 跳更新表达式；codegen 统一 `CgFrame` 解析多标签 break/continue patche，并扩展不可达/终止分析 | **循环与标签控制流完整常用路径已完成** | smoke `SyntaxFlow`；`for_scope`、`foreach_array`、`loop_backedge`、`loop_true_return`、`switch_break_out` |
 | **MultiCatch-TWR-Throws** | multi-catch 多异常表项共享 handler、备选公共上界与互为子类编译期拒绝；try-with-resources 支持声明资源、Java 9 资源变量复用、资源预置 null/逆序关闭/先于用户 catch·finally 关闭、`return`/`break`/`continue` 穿过内联关闭、finally 异常边帧；`throws` 解析与 classfile `Exceptions` 属性读写、受检异常传播检查（方法 throws、catch、外部 classfile 与 TWR 隐式 close），新增 `AutoCloseable`/`IOException`/`Error` 引导类 | **核心语法与常用受检异常检查已完成**；关闭异常抑制（`addSuppressed`）、资源变量 effectively final 精确诊断待后续 | smoke `MultiCatch`、`TryWithResources`、`TryWithResourcesFinally`、`TryWithResourcesVarRef`、`ThrowsChecked`；`multi_catch_related`、`throws_unreported`、`throws_not_throwable`、`twr_not_autocloseable`、`twr_unreported_close`、`twr_resource_reassign` |
+| **CSIT** | x86_64 基线即时编译器：热方法计数、`csit_x64` 机器码生成、`csit_runtime` 运行期辅助与原生嵌套调用、deopt 回退解释器、可执行内存管理、统计与开关 | **已完成（基线）**；寄存器分配、方法内联、OSR 与 Linux/macOS 后端待后续 | `tests/csit.ps1`（`ArithOps`/`HotLoops`/`LambdaExceptions` 差分 + `Bench` 基准） |
 | **M5** | 选修：generics 擦除 / record / GC 或验证器 | 待定 |
 
 **硬原则**

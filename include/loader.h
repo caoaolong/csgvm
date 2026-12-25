@@ -74,6 +74,10 @@ typedef struct LoadedClass {
     int inst_slot_ready;
     int inst_slot_count;
     ClValue *inst_slot_proto;
+    /* 该类对应 java/lang/Class 对象的堆句柄 + 1（0 表示未缓存），供 getClass 快路径复用 */
+    int class_obj_h1;
+    /* hashCode()I 的实现归属：0=未判定 1=继承自 Object（身份哈希） 2=被覆写 */
+    int hash_impl;
 } LoadedClass;
 
 typedef struct ClassLoader ClassLoader;

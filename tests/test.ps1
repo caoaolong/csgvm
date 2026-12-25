@@ -37,6 +37,9 @@ $ErrorActionPreference = 'Stop'
 # 脚本本身是 UTF-8；统一输出编码，避免 Git Bash / 重定向时中文乱码
 try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }
 
+# 回归用例要求「未注册 native」明确报错（见 native_iface）：测试进程启用严格 native 模式
+$env:CSG_STRICT_NATIVES = '1'
+
 $Root    = Split-Path -Parent $PSScriptRoot
 $CaseDir = Join-Path $Root 'tests\cases'
 $WorkDir = Join-Path $Root 'build\tests'

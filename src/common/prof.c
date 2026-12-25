@@ -102,6 +102,176 @@ static unsigned prof_hash(const char *s) {
     return h;
 }
 
+/* ---------------- 原生 PC 采样（CSG_PROF_PC=1） ----------------
+   后台 Win32 线程每 ~1ms 挂起首个调用 prof_enabled 的线程（解释主线程），读取 RIP
+   记入直方图；快照写入 build/tmp/pcprof.txt（模块内偏移 + 样本数），离线用 addr2line 解析。
+   采样线程不调用任何 CRT/Cygwin 函数，只读写静态表。 */
+#if defined(_WIN32) || defined(__CYGWIN__)
+#define PROF_PC_BUCKETS 262144
+#define PROF_PC_DEPTH_MAX 48
+typedef struct {
+    unsigned long long pc;
+    long samples;
+} ProfPc;
+static ProfPc g_pc[PROF_PC_BUCKETS];       /* 叶子 PC */
+static ProfPc g_pc_exe[PROF_PC_BUCKETS];   /* 叶子在 DLL 时，回溯到的首个 exe 内调用点 */
+static ProfPc g_pc_incl[PROF_PC_BUCKETS];  /* 包含式：每个样本栈上的 exe 内返回地址（同样本去重） */
+static ProfPc g_pc_scan[3][PROF_PC_BUCKETS]; /* 叶子在 DLL 时，原始栈扫描到的前 3 个 exe 内地址 */
+static unsigned long long g_pc_stack_hi = 0;
+#define PROF_PC_RAW 400
+static unsigned long long g_pc_raw[PROF_PC_RAW][PROF_PC_DEPTH_MAX];
+static int g_pc_raw_depth[PROF_PC_RAW];
+static int g_pc_raw_n = 0;
+static volatile long g_pc_total = 0;
+static volatile LONG g_pc_stop = 0;
+static HANDLE g_pc_target = NULL;
+static unsigned long long g_pc_base = 0;
+static unsigned long long g_pc_end = 0;
+
+static void prof_pc_hit(ProfPc *tab, unsigned long long pc) {
+    unsigned h = (unsigned)((pc >> 2) * 2654435761u) & (PROF_PC_BUCKETS - 1);
+    for (int probe = 0; probe < 128; probe++) {
+        ProfPc *b = &tab[(h + (unsigned)probe) & (PROF_PC_BUCKETS - 1)];
+        if (b->pc == pc) { b->samples++; return; }
+        if (b->pc == 0) { b->pc = pc; b->samples = 1; return; }
+    }
+}
+
+#define PROF_PC_DEPTH 48
+
+static DWORD WINAPI prof_pc_thread(LPVOID arg) {
+    (void)arg;
+    static CONTEXT ctx;
+    unsigned long long stk[PROF_PC_DEPTH];
+    for (;;) {
+        Sleep(1);
+        /* 退出阶段目标线程会持有加载器锁，此时挂起再展开栈会与 RtlLookupFunctionEntry 互锁 */
+        if (g_pc_stop) return 0;
+        if (SuspendThread(g_pc_target) == (DWORD)-1) continue;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.ContextFlags = CONTEXT_FULL;
+        BOOL ok = GetThreadContext(g_pc_target, &ctx);
+        int depth = 0;
+        unsigned long long rsp0 = ok ? (unsigned long long)ctx.Rsp : 0;
+        unsigned long long scan[3] = {0, 0, 0};
+        if (ok) {
+            /* 目标线程挂起期间沿 .pdata 展开调用栈（gcc/MSVC 模块都有 x64 unwind 信息） */
+            for (; depth < PROF_PC_DEPTH; depth++) {
+                unsigned long long pc = (unsigned long long)ctx.Rip;
+                if (!pc) break;
+                stk[depth] = pc;
+                DWORD64 img = 0;
+                PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(ctx.Rip, &img, NULL);
+                if (!fe) {
+                    if (!ctx.Rsp) break;
+                    ctx.Rip = *(DWORD64 *)(size_t)ctx.Rsp;
+                    ctx.Rsp += 8;
+                } else {
+                    PVOID hd = NULL;
+                    DWORD64 est = 0;
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, ctx.Rip, fe, &ctx, &hd, &est, NULL);
+                }
+            }
+            int leaf_exe0 = depth > 0 && stk[0] >= g_pc_base && stk[0] < g_pc_end;
+            if (!leaf_exe0 && rsp0 && g_pc_stack_hi > rsp0) {
+                unsigned long long hi = g_pc_stack_hi;
+                if (hi - rsp0 > 256 * 1024) hi = rsp0 + 256 * 1024;
+                int ns = 0;
+                for (unsigned long long p = rsp0 & ~7ULL; p + 8 <= hi && ns < 3; p += 8) {
+                    unsigned long long v = *(volatile unsigned long long *)(size_t)p;
+                    if (v >= g_pc_base && v < g_pc_end) scan[ns++] = v;
+                }
+            }
+        }
+        ResumeThread(g_pc_target);
+        if (!ok || depth == 0) continue;
+        prof_pc_hit(g_pc, stk[0]);
+        int leaf_in_exe = stk[0] >= g_pc_base && stk[0] < g_pc_end;
+        for (int i = 0; i < 3; i++) if (scan[i]) prof_pc_hit(g_pc_scan[i], scan[i]);
+        if (!leaf_in_exe && (g_pc_total % 97) == 0 && g_pc_raw_n < PROF_PC_RAW) {
+            memcpy(g_pc_raw[g_pc_raw_n], stk, (size_t)depth * sizeof(stk[0]));
+            g_pc_raw_depth[g_pc_raw_n] = depth;
+            g_pc_raw_n++;
+        }
+        int exe_seen = 0;
+        for (int i = 0; i < depth; i++) {
+            unsigned long long pc = stk[i];
+            if (pc < g_pc_base || pc >= g_pc_end) continue;
+            if (!leaf_in_exe && !exe_seen) prof_pc_hit(g_pc_exe, pc);
+            exe_seen = 1;
+            int dup = 0;
+            for (int j = 0; j < i; j++) if (stk[j] == pc) { dup = 1; break; }
+            if (!dup) prof_pc_hit(g_pc_incl, pc);
+        }
+        g_pc_total++;
+    }
+    return 0;
+}
+
+static void prof_pc_start(void) {
+    const char *env = getenv("CSG_PROF_PC");
+    if (!env || !env[0] || strcmp(env, "0") == 0) return;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                         &g_pc_target, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0))
+        return;
+    g_pc_base = (unsigned long long)(size_t)GetModuleHandleA(NULL);
+    {
+        const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)(size_t)g_pc_base;
+        const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const char *)dos + dos->e_lfanew);
+        g_pc_end = g_pc_base + nt->OptionalHeader.SizeOfImage;
+    }
+    g_pc_stack_hi = (unsigned long long)(size_t)((NT_TIB *)NtCurrentTeb())->StackBase;
+    HANDLE th = CreateThread(NULL, 0, prof_pc_thread, NULL, 0, NULL);
+    if (th) {
+        SetThreadPriority(th, THREAD_PRIORITY_TIME_CRITICAL);
+        CloseHandle(th);
+    }
+}
+
+static int prof_cmp_pc(const void *a, const void *b) {
+    const ProfPc *x = a, *y = b;
+    if (x->samples > y->samples) return -1;
+    if (x->samples < y->samples) return 1;
+    return 0;
+}
+
+static void prof_pc_write_tab(FILE *fp, const char *tag, const ProfPc *tab, int limit) {
+    static ProfPc snap[PROF_PC_BUCKETS];
+    int m = 0;
+    for (int i = 0; i < PROF_PC_BUCKETS; i++)
+        if (tab[i].pc) snap[m++] = tab[i];
+    qsort(snap, (size_t)m, sizeof(ProfPc), prof_cmp_pc);
+    int show = m < limit ? m : limit;
+    for (int i = 0; i < show; i++)
+        fprintf(fp, "%s 0x%llx %ld\n", tag, snap[i].pc, snap[i].samples);
+}
+
+static void prof_pc_write(void) {
+    static int s_written = 0;
+    if (!g_pc_target || g_pc_total == 0 || s_written) return;
+    s_written = 1;
+    const char *out = getenv("CSG_PROF_PC_OUT");
+    FILE *fp = fopen(out && out[0] ? out : "build/tmp/pcprof.txt", "w");
+    if (!fp) return;
+    fprintf(fp, "# base=0x%llx end=0x%llx total=%ld\n", g_pc_base, g_pc_end, (long)g_pc_total);
+    prof_pc_write_tab(fp, "leaf", g_pc, 4000);
+    prof_pc_write_tab(fp, "caller", g_pc_exe, 4000);
+    prof_pc_write_tab(fp, "incl", g_pc_incl, 8000);
+    prof_pc_write_tab(fp, "scan1", g_pc_scan[0], 2000);
+    prof_pc_write_tab(fp, "scan2", g_pc_scan[1], 2000);
+    prof_pc_write_tab(fp, "scan3", g_pc_scan[2], 2000);
+    for (int i = 0; i < g_pc_raw_n; i++) {
+        fprintf(fp, "#raw");
+        for (int j = 0; j < g_pc_raw_depth[i]; j++) fprintf(fp, " 0x%llx", g_pc_raw[i][j]);
+        fprintf(fp, "\n");
+    }
+    fclose(fp);
+}
+#else
+static void prof_pc_start(void) {}
+static void prof_pc_write(void) {}
+#endif
+
 int prof_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -111,6 +281,7 @@ int prof_enabled(void) {
             g_prof_start_ms = prof_qpc_ms();
             g_prof_last_dump_ms = g_prof_start_ms;
             atexit(prof_dump);
+            prof_pc_start();
         }
     }
     return cached;
@@ -279,6 +450,8 @@ static void prof_print_locked(int top_methods) {
         }
     }
     fflush(stderr);
+    /* PC 采样表只在采样停止后落盘：周期快照全量重写会把文件 IO 计入主线程样本 */
+    if (g_pc_stop) prof_pc_write();
 }
 
 void prof_mark(const char *tag) {
@@ -295,6 +468,10 @@ void prof_mark(const char *tag) {
 
 void prof_dump(void) {
     if (!prof_enabled()) return;
+#if defined(_WIN32) || defined(__CYGWIN__)
+    InterlockedExchange(&g_pc_stop, 1);
+    Sleep(5);
+#endif
     prof_lock();
     prof_print_locked(25);
     prof_unlock();

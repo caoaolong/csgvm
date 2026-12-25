@@ -279,8 +279,17 @@ const char *string_text_slow(Vm *vm, Obj *o) {
 
 static LoadedClass *string_class(Vm *vm) {
     if (!vm || !vm->loader) return NULL;
+    /* 同一加载器内 java/lang/String 的绑定不会变：按加载器缓存一次校验结果，
+       省掉每次字符串分配都按名查一遍加载器链 */
+    static ClassLoader *s_checked_loader = NULL;
+    static LoadedClass *s_checked_lc = NULL;
+    if (g_str_layout_lc && g_str_layout_lc == s_checked_lc && vm->loader == s_checked_loader &&
+        g_str_layout_lc->init_state == CL_INIT_DONE)
+        return g_str_layout_lc;
     if (g_str_layout_lc && g_str_layout_lc->init_state == CL_INIT_DONE &&
         cl_find_any(vm->loader, "java/lang/String") == g_str_layout_lc) {
+        s_checked_loader = vm->loader;
+        s_checked_lc = g_str_layout_lc;
         return g_str_layout_lc;
     }
     LoadedClass *lc = cl_load(vm->loader, "java/lang/String");

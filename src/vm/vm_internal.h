@@ -25,7 +25,17 @@
 #endif
 
 char *csg_getenv_cached(const char *name);
-#define getenv(name) csg_getenv_cached(name)
+/* 调试开关散布在解释器热路径上：字面量键按调用点缓存，命中后只剩一次分支；
+   "" name "" 强制键为字符串字面量，动态键须直接调用 csg_getenv_cached。 */
+#define getenv(name) (__extension__({                                          \
+    static char *_csg_env_v;                                                   \
+    static volatile int _csg_env_ready;                                        \
+    if (__builtin_expect(!_csg_env_ready, 0)) {                                \
+        _csg_env_v = csg_getenv_cached("" name "");                            \
+        __atomic_store_n(&_csg_env_ready, 1, __ATOMIC_RELEASE);                \
+    }                                                                          \
+    _csg_env_v;                                                                \
+}))
 
 #define FRAME_CAP 512
 #define HEAP_BLOCK_SIZE 65536
@@ -126,6 +136,9 @@ typedef struct {
 
 #define FRAME_SLOT_CACHE_N 32
 #define FRAME_SLOT_CACHE_BYTES (32u * 1024u * 1024u)
+/* locals / stack 容量各分 8,16,32,64,128 五级；超过 128 的槽不进缓存 */
+#define FRAME_SLOT_CLASSES 5
+#define FRAME_SLOT_CLASS_DEPTH 64
 
 typedef struct {
     Value *locals;
@@ -346,6 +359,9 @@ typedef struct {
     FrameSlotBlock frame_cache[FRAME_SLOT_CACHE_N];
     int frame_cache_n;
     size_t frame_cache_bytes;
+    /* 按 (locals 级, stack 级) 分桶的 LIFO 空闲表：取/放都是 O(1)，不再线性扫描 */
+    FrameSlotBlock frame_bins[FRAME_SLOT_CLASSES][FRAME_SLOT_CLASSES][FRAME_SLOT_CLASS_DEPTH];
+    uint8_t frame_bin_n[FRAME_SLOT_CLASSES][FRAME_SLOT_CLASSES];
 } Vm;
 
 /* ===== 常量池级解析缓存（CP resolve cache）=====
@@ -383,7 +399,7 @@ typedef struct {
     LoadedClass *pic_decl[CP_PIC_EXTRA];
     const MethodInfo *pic_m[CP_PIC_EXTRA];
     uint8_t pic_next;
-    uint8_t fast_tag; /* 0=无, 1=String virt, 2=String* static, 3=Unsafe, 4=Base64, 5=VarHandle, 6=FieldUpdater */
+    uint8_t fast_tag; /* 0=无, 1=String virt, 2=String* static, 3=Unsafe, 4=Base64, 5=VarHandle, 6=FieldUpdater, 7=VM 内建虚方法, 8=VM 内建静态方法（7/8 的子操作见 pad0） */
 } CpMethodRes;
 
 /* 在调用点内联缓存中按接收者实际类查找已选中的实现（命中扩展项时前移至首项）。 */
@@ -885,6 +901,8 @@ int r3_legacy_enabled(void);
 
 /* 方法调用指令慢路径（见 vm_invoke_virt.c / vm_invoke.c） */
 int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uint32_t at);
+int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr);
+int static_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr, uint32_t at);
 int vm_invokespecial_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uint32_t at);
 int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uint32_t at);
 int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uint32_t at);
