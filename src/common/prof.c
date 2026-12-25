@@ -83,6 +83,16 @@ typedef struct {
 static ProfHist g_hist[PROF_HIST_BUCKETS];
 static long g_hist_total = 0;
 
+/* 原生方法表：key -> (累计 ms, 调用次数) */
+typedef struct {
+    char *key;
+    double ms;
+    long calls;
+} ProfNative;
+
+static ProfNative g_native[PROF_HIST_BUCKETS];
+static double g_native_total_ms = 0.0;
+
 static unsigned prof_hash(const char *s) {
     unsigned h = 2166136261u;
     while (*s) {
@@ -170,6 +180,40 @@ void prof_sample_method(const char *owner, const char *method) {
     prof_unlock();
 }
 
+void prof_sample_native(const char *owner, const char *method, double ms) {
+    if (!prof_enabled()) return;
+    char key[512];
+    snprintf(key, sizeof(key), "%s.%s",
+             owner && owner[0] ? owner : "?",
+             method && method[0] ? method : "?");
+    unsigned h = prof_hash(key) % PROF_HIST_BUCKETS;
+    prof_lock();
+    for (int probe = 0; probe < 64; probe++) {
+        ProfNative *b = &g_native[(h + (unsigned)probe) % PROF_HIST_BUCKETS];
+        if (!b->key) {
+            b->key = prof_strdup(key);
+            b->ms = ms;
+            b->calls = 1;
+            g_native_total_ms += ms;
+            break;
+        }
+        if (strcmp(b->key, key) == 0) {
+            b->ms += ms;
+            b->calls++;
+            g_native_total_ms += ms;
+            break;
+        }
+    }
+    prof_unlock();
+}
+
+static int prof_cmp_native(const void *a, const void *b) {
+    const ProfNative *x = a, *y = b;
+    if (x->ms > y->ms) return -1;
+    if (x->ms < y->ms) return 1;
+    return 0;
+}
+
 static int prof_cmp_slot(const void *a, const void *b) {
     const ProfSlot *x = a, *y = b;
     if (x->ms > y->ms) return -1;
@@ -210,12 +254,28 @@ static void prof_print_locked(int top_methods) {
         }
         qsort(hs, (size_t)m, sizeof(ProfHist), prof_cmp_hist);
         int show = m < top_methods ? m : top_methods;
-        fprintf(stderr, "[prof] hot methods (samples=%ld, top %d):\n",
+        fprintf(stderr, "[prof] hot methods by bytecode samples (1/2048 ops, samples=%ld, top %d):\n",
                 g_hist_total, show);
         for (int i = 0; i < show; i++) {
             fprintf(stderr, "[prof]   %6.2f%%  %-8ld %s\n",
                     100.0 * (double)hs[i].samples / (double)g_hist_total,
                     hs[i].samples, hs[i].key);
+        }
+    }
+
+    if (g_native_total_ms > 0.0 && top_methods > 0) {
+        static ProfNative ns[PROF_HIST_BUCKETS];
+        int m = 0;
+        for (int i = 0; i < PROF_HIST_BUCKETS; i++) {
+            if (g_native[i].key) ns[m++] = g_native[i];
+        }
+        qsort(ns, (size_t)m, sizeof(ProfNative), prof_cmp_native);
+        int show = m < top_methods ? m : top_methods;
+        fprintf(stderr, "[prof] native methods by time (total=%.1f ms, top %d; 含阻塞等待):\n",
+                g_native_total_ms, show);
+        for (int i = 0; i < show; i++) {
+            fprintf(stderr, "[prof]   %10.1f ms  %10ld calls  %s\n",
+                    ns[i].ms, ns[i].calls, ns[i].key);
         }
     }
     fflush(stderr);

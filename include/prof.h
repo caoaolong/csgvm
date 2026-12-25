@@ -19,6 +19,9 @@ void prof_dump(void);
 /* 热点采样：owner/method 可为 NULL */
 void prof_sample_method(const char *owner, const char *method);
 
+/* 原生方法统计（与字节码采样分表）：按累计耗时排序，同时记录调用次数 */
+void prof_sample_native(const char *owner, const char *method, double ms);
+
 /* 便捷宏：只在启用时取时间 */
 #define PROF_T0() (prof_enabled() ? prof_now_ms() : 0.0)
 #define PROF_ADD(slot, t0, count)                        \

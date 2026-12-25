@@ -37,7 +37,13 @@ struct ClassLoader {
        key 直接指向 LoadedClass.name，生命周期与 classes 一致。 */
     struct ClNameEntry *name_hash;
     int name_hash_cap;
+    /* 负向查找缓存（已确认不存在的类名），避免 @ConditionalOnClass 等重复触发跨库探测。 */
+    char **miss_hash;
+    int miss_count;
+    int miss_cap;
 };
+
+#define CL_MISS_TOMB ((char *)(uintptr_t)1)
 
 typedef struct ClNameEntry {
     const char *key;
@@ -114,17 +120,99 @@ static char *dup_str(const char *s) {
     return p;
 }
 
-int cl_is_bootstrap_name(const char *binary_name) {
-    if (!binary_name) return 0;
-    static const char *const prefixes[] = {
-        "java/", "javax/", "jdk/", "sun/", "com/sun/",
-        "org/w3c/dom/", "org/xml/sax/", "org/ietf/jgss/", NULL
-    };
-    for (int i = 0; prefixes[i]; i++) {
-        size_t n = strlen(prefixes[i]);
-        if (strncmp(binary_name, prefixes[i], n) == 0) return 1;
+static int cl_miss_has(const ClassLoader *cl, const char *name) {
+    if (!cl || !cl->miss_hash || cl->miss_cap <= 0 || !name) return 0;
+    unsigned mask = (unsigned)(cl->miss_cap - 1);
+    unsigned pos = cl_name_hash(name) & mask;
+    for (int probe = 0; probe < cl->miss_cap; probe++) {
+        char *k = cl->miss_hash[pos];
+        if (!k) return 0;
+        if (k != CL_MISS_TOMB && strcmp(k, name) == 0) return 1;
+        pos = (pos + 1u) & mask;
     }
     return 0;
+}
+
+static void cl_miss_remove(ClassLoader *cl, const char *name) {
+    if (!cl || !cl->miss_hash || cl->miss_cap <= 0 || !name) return;
+    unsigned mask = (unsigned)(cl->miss_cap - 1);
+    unsigned pos = cl_name_hash(name) & mask;
+    for (int probe = 0; probe < cl->miss_cap; probe++) {
+        char *k = cl->miss_hash[pos];
+        if (!k) return;
+        if (k != CL_MISS_TOMB && strcmp(k, name) == 0) {
+            free(k);
+            cl->miss_hash[pos] = CL_MISS_TOMB;
+            return;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static void cl_miss_add(ClassLoader *cl, const char *name) {
+    if (!cl || !name || !name[0]) return;
+    if (cl_miss_has(cl, name)) return;
+    if (cl->miss_cap == 0 || (long)(cl->miss_count + 1) * 10 >= (long)cl->miss_cap * 6) {
+        int ncap = cl->miss_cap ? cl->miss_cap * 2 : 256;
+        char **nt = calloc((size_t)ncap, sizeof(char *));
+        if (!nt) return;
+        int ncnt = 0;
+        unsigned nmask = (unsigned)(ncap - 1);
+        for (int i = 0; i < cl->miss_cap; i++) {
+            char *k = cl->miss_hash[i];
+            if (!k || k == CL_MISS_TOMB) continue;
+            unsigned p = cl_name_hash(k) & nmask;
+            while (nt[p]) p = (p + 1u) & nmask;
+            nt[p] = k;
+            ncnt++;
+        }
+        free(cl->miss_hash);
+        cl->miss_hash = nt;
+        cl->miss_cap = ncap;
+        cl->miss_count = ncnt;
+    }
+    char *cp = dup_str(name);
+    if (!cp) return;
+    unsigned mask = (unsigned)(cl->miss_cap - 1);
+    unsigned pos = cl_name_hash(name) & mask;
+    int tomb = -1;
+    while (cl->miss_hash[pos]) {
+        if (cl->miss_hash[pos] == CL_MISS_TOMB) {
+            if (tomb < 0) tomb = (int)pos;
+        } else if (strcmp(cl->miss_hash[pos], name) == 0) {
+            free(cp);
+            return;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    if (tomb >= 0) {
+        cl->miss_hash[tomb] = cp;
+    } else {
+        cl->miss_hash[pos] = cp;
+        cl->miss_count++;
+    }
+}
+
+int cl_is_bootstrap_name(const char *binary_name) {
+    if (!binary_name) return 0;
+    switch (binary_name[0]) {
+        case 'j':
+            if (strncmp(binary_name, "java/", 5) == 0) return 1;
+            if (strncmp(binary_name, "javax/", 6) == 0) return 1;
+            if (strncmp(binary_name, "jdk/", 4) == 0) return 1;
+            return 0;
+        case 's':
+            return strncmp(binary_name, "sun/", 4) == 0;
+        case 'c':
+            return strncmp(binary_name, "com/sun/", 8) == 0;
+        case 'o':
+            if (strncmp(binary_name, "org/w3c/dom/", 12) == 0) return 1;
+            if (strncmp(binary_name, "org/xml/sax/", 12) == 0) return 1;
+            if (strncmp(binary_name, "org/ietf/jgss/", 14) == 0) return 1;
+            return 0;
+        default:
+            return 0;
+    }
 }
 
 int cl_is_bootstrap_whitelist(const char *binary_name) {
@@ -317,6 +405,7 @@ LoadedClass *cl_define_synthetic(ClassLoader *cl, ClassFile *cf, const char *nam
     cf->field_idx = NULL;
     lc->bytes = NULL;
     lc->bytes_len = 0;
+    cl_miss_remove(cl, lc->name);
     cl_hash_insert(cl, lc);
     return lc;
 }
@@ -335,6 +424,7 @@ static LoadedClass *ensure_synthetic_object(ClassLoader *boot) {
 }
 
 static LoadedClass *load_from_own_roots(ClassLoader *cl, const char *binary_name, int report_missing);
+static LoadedClass *cl_load_bootstrap(ClassLoader *boot, const char *binary_name);
 
 static ClassLoader *cl_alloc_empty(void) {
     ClassLoader *cl = calloc(1, sizeof(*cl));
@@ -539,6 +629,13 @@ static char *boot_resolve_jdk_value(const char *value, const char *cache, int al
         return boot_list_expanded_dirs(value);
     }
     if (boot_path_is_dir(value)) {
+        const char *custom_cache = getenv("CSG_JDK17_CACHE");
+        int force_cache = (custom_cache && custom_cache[0]);
+        /* 未显式要求解包到指定缓存目录时，优先直接 mmap 读取 JDK 自带的 jmods，
+           避免在 Windows/Cygwin 上扫描展开目录中的数万个独立 .class 小文件。 */
+        if (!force_cache && boot_join(jmods, sizeof(jmods), value, "jmods") && boot_is_jmods_dir(jmods)) {
+            return dup_str(jmods);
+        }
         if (allow_extract && boot_is_expanded_jdk(cache)) {
             char *list = boot_list_expanded_dirs(cache);
             if (list) return list;
@@ -779,10 +876,19 @@ void cl_free(ClassLoader *cl) {
         free(lc->cp_method_res);
         free(lc->cp_class_res);
         free(lc->iface_cache);
+        free(lc->refl_cache);
+        free(lc->inst_slot_proto);
         free(lc);
     }
     free(cl->classes);
     free(cl->name_hash);
+    if (cl->miss_hash) {
+        for (int i = 0; i < cl->miss_cap; i++) {
+            if (cl->miss_hash[i] && cl->miss_hash[i] != CL_MISS_TOMB)
+                free(cl->miss_hash[i]);
+        }
+        free(cl->miss_hash);
+    }
     free(cl->classpath);
     free_roots(cl);
     free(cl);
@@ -954,13 +1060,19 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
     }
     /* App 不得定义引导类（即使用户 cl_load_file 指过去） */
     if (!cl->is_bootstrap && cl_is_bootstrap_name(real)) {
-        fprintf(stderr, "loader: bootstrap class '%s' must be defined by Bootstrap\n",
-                real);
-        cf_free(&lc->cf);
-        cl->class_count--;
-        free(data);
-        free(lc);
-        return NULL;
+        ClassLoader *boot = cl->parent;
+        while (boot && boot->parent) boot = boot->parent;
+        int allow_ext_javax = (strncmp(real, "javax/", 6) == 0 &&
+                               (!boot || cl_load_bootstrap(boot, real) == NULL));
+        if (!allow_ext_javax) {
+            fprintf(stderr, "loader: bootstrap class '%s' must be defined by Bootstrap\n",
+                    real);
+            cf_free(&lc->cf);
+            cl->class_count--;
+            free(data);
+            free(lc);
+            return NULL;
+        }
     }
     /* 已按真实类名缓存则复用而丢弃本次读入 */
     LoadedClass *hit = cl_find(cl, real);
@@ -985,6 +1097,7 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
         if (s_slot == -2) s_slot = prof_slot("define_class(cf_read parse)");
         prof_add(s_slot, prof_now_ms() - _pt0, 1);
     }
+    cl_miss_remove(cl, lc->name);
     cl_hash_insert(cl, lc);
     return lc;
 }
@@ -1047,6 +1160,7 @@ static LoadedClass *cl_load_bootstrap(ClassLoader *boot, const char *binary_name
     if (!boot || !binary_name) return NULL;
     LoadedClass *hit = cl_find(boot, binary_name);
     if (hit) return hit;
+    if (cl_miss_has(boot, binary_name)) return NULL;
 
     /* 引导类以磁盘为准：rt/java/lang 由 csgc 编译到 build/rt/bootstrap/java/lang。
        java/lang/Object 没有源文件，由 VM 合成。 */
@@ -1054,6 +1168,7 @@ static LoadedClass *cl_load_bootstrap(ClassLoader *boot, const char *binary_name
     if (hit) return hit;
     if (strcmp(binary_name, "java/lang/Object") == 0)
         return ensure_synthetic_object(boot);
+    cl_miss_add(boot, binary_name);
     if (loader_classload_debug())
         fprintf(stderr, "loader: bootstrap class not found: %s\n", binary_name);
     return NULL;
@@ -1102,6 +1217,15 @@ LoadedClass *cl_load(ClassLoader *cl, const char *binary_name) {
             return NULL;
         }
         res = cl_load_bootstrap(boot, binary_name);
+        if (!res && !cl->is_bootstrap) {
+            /* 运行期通过 ClassDefiner / Unsafe 定义在应用加载器中的 jdk.internal.reflect.Generated* 等动态类 */
+            res = cl_find(cl, binary_name);
+            /* JDK 9+ 移出平台模块的 javax.* 扩展包（如 javax.annotation / javax.validation / javax.servlet）位于应用 jar */
+            if (!res && strncmp(binary_name, "javax/", 6) == 0 && !cl_miss_has(cl, binary_name)) {
+                res = load_from_own_roots(cl, binary_name, 0);
+                if (!res) cl_miss_add(cl, binary_name);
+            }
+        }
         if (_pt0 > 0.0) {
             static int s_boot = -2;
             if (s_boot == -2) s_boot = prof_slot("cl_load[bootstrap]");
@@ -1112,7 +1236,9 @@ LoadedClass *cl_load(ClassLoader *cl, const char *binary_name) {
 
     if (cl->is_bootstrap) {
         /* 作为 parent 被询问非 java 名：静默未命中 */
+        if (cl_miss_has(cl, binary_name)) return NULL;
         res = load_from_own_roots(cl, binary_name, 0);
+        if (!res) cl_miss_add(cl, binary_name);
         if (_pt0 > 0.0) {
             static int s_pb = -2;
             if (s_pb == -2) s_pb = prof_slot("cl_load[parent-asked]");
@@ -1130,6 +1256,7 @@ LoadedClass *cl_load(ClassLoader *cl, const char *binary_name) {
         }
         return hit;
     }
+    if (cl_miss_has(cl, binary_name)) return NULL;
 
     /* 引导类已在上面分流；应用类不再让 Bootstrap 扫描自己的 root 表。 */
     if (cl->parent && !cl->parent->is_bootstrap) {
@@ -1145,6 +1272,7 @@ LoadedClass *cl_load(ClassLoader *cl, const char *binary_name) {
     }
 
     res = load_from_own_roots(cl, binary_name, 1);
+    if (!res) cl_miss_add(cl, binary_name);
     if (_pt0 > 0.0) {
         static int s_app = -2;
         if (s_app == -2) s_app = prof_slot("cl_load[app-miss+read]");

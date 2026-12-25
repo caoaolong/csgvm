@@ -1,0 +1,979 @@
+#ifndef VM_INTERNAL_H
+#define VM_INTERNAL_H
+
+#include "vm.h"
+#include "classfile.h"
+#include "csg.h"
+#include "loader.h"
+#include "classpath.h"
+#include "prof.h"
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#if defined(_WIN32) || defined(__CYGWIN__)
+#include <winsock2.h>
+#include <windows.h>
+#if defined(__CYGWIN__)
+#include <unistd.h>
+#endif
+#endif
+
+char *csg_getenv_cached(const char *name);
+#define getenv(name) csg_getenv_cached(name)
+
+#define FRAME_CAP 512
+#define HEAP_BLOCK_SIZE 65536
+
+typedef struct VmArenaChunk {
+    struct VmArenaChunk *next;
+    size_t used;
+    size_t cap;
+    uint64_t data[];
+} VmArenaChunk;
+
+typedef enum {
+    VAL_INT = 0,
+    VAL_REF = 1,
+    VAL_NULL = 2,
+    VAL_LONG = 3,
+    VAL_TOP = 4,
+    VAL_FLOAT = 5,
+    VAL_DOUBLE = 6
+} ValueKind;
+
+typedef struct {
+    uint8_t kind;
+    union {
+        int32_t data;
+        int64_t ldata;
+        float fdata;
+        double ddata;
+    };
+} Value;
+
+static inline Value v_int(int32_t x) {
+    Value v;
+    v.kind = VAL_INT;
+    v.data = x;
+    return v;
+}
+
+static inline Value v_long(int64_t x) {
+    Value v;
+    v.kind = VAL_LONG;
+    v.ldata = x;
+    return v;
+}
+
+static inline Value v_float(float x) {
+    Value v;
+    v.kind = VAL_FLOAT;
+    v.fdata = x;
+    return v;
+}
+
+static inline Value v_double(double x) {
+    Value v;
+    v.kind = VAL_DOUBLE;
+    v.ddata = x;
+    return v;
+}
+
+static inline Value v_top(void) {
+    Value v;
+    v.kind = VAL_TOP;
+    v.data = 0;
+    return v;
+}
+
+static inline Value v_ref(int32_t handle) {
+    Value v;
+    v.kind = VAL_REF;
+    v.data = handle;
+    return v;
+}
+
+static inline Value v_null(void) {
+    Value v;
+    v.kind = VAL_NULL;
+    v.data = 0;
+    return v;
+}
+
+typedef struct {
+    Value *locals;             /* 局部变量表（按 max_locals 分配） */
+    Value *stack;              /* 操作数栈（按 max_stack 分配） */
+    int locals_cap;
+    int stack_cap;
+    int sp;                    /* 操作数栈顶下标 */
+    const MethodInfo *method;  /* 当前正在执行的方法元信息 */
+    ClassFile *clazz;          /* 当前方法所属类 */
+    LoadedClass *owner;        /* clazz 对应的已加载类，invokedynamic 的调用点缓存挂在它身上 */
+    const uint8_t *code;       /* 方法字节码起始指针 */
+    uint32_t code_len;         /* 字节码长度 */
+    uint32_t pc;               /* 程序计数器 */
+    uint32_t caller_at;        /* 调用本帧的 invoke 指令 pc（栈展开用） */
+    int sync_handle;           /* ACC_SYNCHRONIZED 实例锁句柄；-1=无 */
+    LoadedClass *sync_class;   /* ACC_SYNCHRONIZED 静态锁；NULL=无 */
+    int is_clinit;
+} Frame;
+
+#define FRAME_SLOT_CACHE_N 32
+#define FRAME_SLOT_CACHE_BYTES (32u * 1024u * 1024u)
+
+typedef struct {
+    Value *locals;
+    Value *stack;
+    int locals_cap;
+    int stack_cap;
+    size_t bytes;
+} FrameSlotBlock;
+
+static inline int push_long(Frame *f, int64_t x) {
+    if (f->sp + 2 > f->stack_cap) return -1;
+    f->stack[f->sp++] = v_long(x);
+    f->stack[f->sp++] = v_top();
+    return 0;
+}
+
+static inline int pop_long(Frame *f, int64_t *out) {
+    if (f->sp < 2) return -1;
+    Value top = f->stack[--f->sp];
+    Value v = f->stack[--f->sp];
+    if (top.kind != VAL_TOP || v.kind != VAL_LONG) return -1;
+    if (out) *out = v.ldata;
+    return 0;
+}
+
+static inline int store_long_local(Frame *f, int slot, int64_t x) {
+    if (slot < 0 || slot + 1 >= f->locals_cap) return -1;
+    f->locals[slot] = v_long(x);
+    f->locals[slot + 1] = v_top();
+    return 0;
+}
+
+static inline int load_long_local(Frame *f, int slot) {
+    if (slot < 0 || slot + 1 >= f->locals_cap) return -1;
+    if (f->locals[slot].kind != VAL_LONG) return -1;
+    return push_long(f, f->locals[slot].ldata);
+}
+
+static inline int push_double(Frame *f, double x) {
+    if (f->sp + 2 > f->stack_cap) return -1;
+    f->stack[f->sp++] = v_double(x);
+    f->stack[f->sp++] = v_top();
+    return 0;
+}
+
+/* 字段槽 → 操作数栈（与解释器 getfield/getstatic 原压栈分支等价） */
+static inline int push_clvalue(Frame *f, const ClValue *sv) {
+    switch (sv->kind) {
+        case VAL_LONG: return push_long(f, sv->ldata);
+        case VAL_DOUBLE: return push_double(f, sv->ddata);
+        case VAL_FLOAT: f->stack[f->sp++] = v_float(sv->fdata); return 0;
+        case VAL_INT: f->stack[f->sp++] = v_int(sv->data); return 0;
+        case VAL_REF: f->stack[f->sp++] = v_ref(sv->data); return 0;
+        default: f->stack[f->sp++] = v_null(); return 0;
+    }
+}
+
+static inline int pop_double(Frame *f, double *out) {
+    if (f->sp < 2) return -1;
+    Value top = f->stack[--f->sp];
+    Value v = f->stack[--f->sp];
+    if (top.kind != VAL_TOP || v.kind != VAL_DOUBLE) return -1;
+    if (out) *out = v.ddata;
+    return 0;
+}
+
+static inline int store_double_local(Frame *f, int slot, double x) {
+    if (slot < 0 || slot + 1 >= f->locals_cap) return -1;
+    f->locals[slot] = v_double(x);
+    f->locals[slot + 1] = v_top();
+    return 0;
+}
+
+static inline int load_double_local(Frame *f, int slot) {
+    if (slot < 0 || slot + 1 >= f->locals_cap) return -1;
+    if (f->locals[slot].kind != VAL_DOUBLE) return -1;
+    return push_double(f, f->locals[slot].ddata);
+}
+
+static inline int value_as_float(const Value *v, float *out) {
+    if (!v || v->kind != VAL_FLOAT) return -1;
+    if (out) *out = v->fdata;
+    return 0;
+}
+
+/* 教学运行时的浮点排版：常见有限值与 Java String.valueOf 对齐。
+   完整的最短十进制/科学计数法选择尚未实现；非整数仍沿用 %.9g。 */
+static inline int fcmp_result(float a, float b, int nan_pos) {
+    if (isnan(a) || isnan(b)) return nan_pos ? 1 : -1;
+    if (a > b) return 1;
+    if (a < b) return -1;
+    return 0;
+}
+
+static inline int dcmp_result(double a, double b, int nan_pos) {
+    if (isnan(a) || isnan(b)) return nan_pos ? 1 : -1;
+    if (a > b) return 1;
+    if (a < b) return -1;
+    return 0;
+}
+
+typedef enum {
+    OBJ_FREE = 0,
+    OBJ_STRING,
+    OBJ_INT_ARRAY,
+    OBJ_BYTE_ARRAY,
+    OBJ_CHAR_ARRAY,
+    OBJ_SHORT_ARRAY,
+    OBJ_LONG_ARRAY,
+    OBJ_FLOAT_ARRAY,
+    OBJ_DOUBLE_ARRAY,
+    OBJ_STRING_ARRAY,
+    OBJ_REF_ARRAY,        /* 二维外层等：refs[] 存子数组句柄 */
+    OBJ_INSTANCE,
+    OBJ_CLASS,            /* ldc Class：text=二进制名 */
+    OBJ_METHOD_TYPE,      /* ldc MethodType：text=方法描述符 */
+    OBJ_METHOD_HANDLE,    /* ldc MethodHandle：text=可读摘要 */
+    OBJ_LOOKUP,           /* VM 轻量 MethodHandles.Lookup */
+    OBJ_VAR_HANDLE,       /* VM 轻量 VarHandle：elem_cls=字段所属类，text=字段名 */
+    OBJ_EMPTY_ITERABLE,   /* VM 轻量 ServiceLoader 占位 */
+    OBJ_EMPTY_ITERATOR,   /* VM 轻量空迭代器 */
+    OBJ_SYS_PROPS,        /* VM 轻量系统 Properties 视图 */
+    OBJ_JLA,              /* VM 轻量 JavaLangAccess */
+    OBJ_EMPTY_ENUMERATION,/* VM 轻量空 Enumeration */
+    OBJ_ENV_MAP,          /* VM 轻量 System.getenv() 映射 */
+    OBJ_EMPTY_SET,        /* VM 轻量空集合 */
+    OBJ_FIELD,            /* VM 轻量 java.lang.reflect.Field */
+    OBJ_CONSTRUCTOR,      /* VM 轻量 java.lang.reflect.Constructor */
+    OBJ_METHOD,           /* VM 轻量 java.lang.reflect.Method */
+    OBJ_ANNOTATION,       /* VM 轻量注解实例 */
+    OBJ_PARAMETER,        /* VM 轻量 java.lang.reflect.Parameter */
+    OBJ_ANNOTATED_TYPE,   /* VM 轻量 java.lang.reflect.AnnotatedType */
+    OBJ_PATH,             /* VM 轻量 java.nio.file.Path：text=文件系统路径 */
+    OBJ_NIO_KEY_SET,      /* J4-B：Selector keys/selectedKeys Set 快照 */
+    OBJ_NIO_ITER,         /* J4-B：上述 Set 的 Iterator */
+    OBJ_URL_ENUM,         /* J4-D：ClassLoader.getResources() 返回的 URL 枚举 */
+    OBJ_SERVICE_LOADER,   /* VM 轻量 ServiceLoader/Iterator：refs=提供者类名，native_aux=游标 */
+    OBJ_PROXY,            /* 通用 JDK 动态代理：native_fd=InvocationHandler，refs=接口 Class 句柄 */
+    OBJ_GTYPE,            /* VM 轻量泛型反射 Type：native_aux 1=ParameterizedType 2=GenericArrayType 3=WildcardType 4=TypeVariable */
+    OBJ_DIR_STREAM        /* JCE：Files.newDirectoryStream 轻量目录流/迭代器：refs=条目 Path 句柄，native_aux=游标 */
+} ObjKind;
+
+static inline int obj_is_prim_array(uint8_t kind) {
+    return kind == OBJ_INT_ARRAY || kind == OBJ_BYTE_ARRAY ||
+           kind == OBJ_CHAR_ARRAY || kind == OBJ_SHORT_ARRAY ||
+           kind == OBJ_LONG_ARRAY || kind == OBJ_FLOAT_ARRAY ||
+           kind == OBJ_DOUBLE_ARRAY;
+}
+
+static inline int obj_is_ref_array(uint8_t kind) {
+    return kind == OBJ_STRING_ARRAY || kind == OBJ_REF_ARRAY;
+}
+
+typedef struct {
+    uint8_t kind;
+    uint8_t is_fake;      /* 1 表示由 alloc_fake_instance 创建的轻量占位实例 */
+    uint8_t elem_kind;    /* OBJ_REF_ARRAY：子元素期望的 ObjKind（二维外层/一维引用） */
+    uint8_t text_owned;   /* 1 表示 text 是 malloc 出来的（拼接结果），需要释放 */
+    uint16_t cp_index;    /* OBJ_STRING 的常量池下标，用于去重 */
+    int32_t length;       /* 数组长度 */
+    const char *text;     /* OBJ_STRING 的文本 */
+    union {
+        int32_t *ints;    /* 基本类型数组元素（int/byte/char/short，窄类型按槽存扩展值） */
+        int64_t *longs;   /* OBJ_LONG_ARRAY */
+        float *floats;    /* OBJ_FLOAT_ARRAY */
+        double *doubles;  /* OBJ_DOUBLE_ARRAY */
+        int32_t *refs;    /* OBJ_STRING_ARRAY / OBJ_REF_ARRAY：句柄，-1 表示 null */
+    };
+    char *elem_cls;       /* 引用组件类二进制名；1D Object[]/Foo[] 或 2D Foo[][] */
+    const char *field_desc; /* OBJ_FIELD 字段描述符 */
+    LoadedClass *inst_class; /* OBJ_INSTANCE 所属类 */
+    LoadedClass *owner_lc;   /* OBJ_METHOD / OBJ_CONSTRUCTOR 的声明类 */
+    int slot_count;
+    int monitor_count;    /* synchronized 单线程可重入计数 */
+    int ann_n;            /* OBJ_ANNOTATION 属性个数 */
+    int native_fd;        /* 原生资源句柄：-1 表示无（NIO SocketChannel/ServerSocketChannel 等） */
+    int native_aux;       /* J4-B：NIO 迭代器等辅助游标 */
+    intptr_t native_handle; /* J4-B：真实 SOCKET 句柄（-1 表示无效） */
+    void *native_ptr;     /* J4-B：NIO Selector / SelectionKey 原生状态 */
+    union {
+        ClValue *slots;   /* OBJ_INSTANCE 非 static 字段槽（由 vm_arena_alloc 分配） */
+        struct {
+            char **ann_keys;
+            uint8_t *ann_tags;
+            int32_t *ann_refs;
+            int64_t *ann_ints;
+            double *ann_dbls;
+        };
+    };
+} Obj;
+enum { GT_PARAM = 1, GT_ARRAY = 2, GT_WILDCARD = 3, GT_VAR = 4 };
+
+typedef struct {
+    ClassLoader *loader;       /* 应用类加载器 */
+    const char *classpath;     /* 运行期应用 classpath（仅生命周期内借用） */
+    Frame frames[FRAME_CAP];   /* 调用栈 */
+    int frame_count;           /* 当前有效帧数 */
+    int trace;                 /* 非 0 时打印字节码执行踪迹 */
+    volatile int stopping;     /* VM 退出清理阶段：通知后台 Java 线程停止 */
+    int system_classloader_h;  /* 稳定的默认应用 ClassLoader Java 句柄，-1 表示尚未分配 */
+    Obj **heap_blocks;         /* 分块动态堆：块内地址稳定，块表可增长 */
+    int heap_block_count;      /* 已分配堆块数 */
+    int heap_block_cap;        /* heap_blocks 指针表容量 */
+    int heap_count;            /* 已分配堆对象数量 */
+    VmArenaChunk *arena_head;  /* 实例槽位线性分配池（4MB 分块，随 VM 一次性释放） */
+    int *intern_cls_tab;       /* 类对象驻留哈希表：存句柄 */
+    int intern_cls_cap;
+    int intern_cls_n;
+    int *intern_str_tab;       /* 字符串驻留哈希表：存句柄 */
+    int intern_str_cap;
+    int intern_str_n;
+    uint32_t cur_at;           /* 当前正在执行的字节码偏移 */
+    int pending_clinit_exc;
+    Value pending_exc;
+
+    /* 正常返回帧的 locals/stack 容量缓存。调用深度呈 LIFO，兄弟调用经常复用
+       同一组 max_locals/max_stack；缓存可避免每次 invoke 都 calloc/free。 */
+    FrameSlotBlock frame_cache[FRAME_SLOT_CACHE_N];
+    int frame_cache_n;
+    size_t frame_cache_bytes;
+} Vm;
+
+/* ===== 常量池级解析缓存（CP resolve cache）=====
+   同一个常量池项在一次运行里永远解析到同一个类/字段/方法（类只增不减，
+   字段槽位在类链接后固定），因此把解析结果按 cp 下标缓存在 LoadedClass 上。
+   失败/特判路径不写缓存，仍走原解释路径（语义完全不变）。 */
+typedef struct {
+    uint8_t state;      /* 0=未解析 1=已解析 */
+    uint8_t is_static;
+    uint8_t kind;       /* 描述符首字符 */
+    uint8_t pad0;
+    int32_t slot;       /* 实例：已含父类基址的绝对槽位；静态：static_slot_index */
+    LoadedClass *decl;
+} CpFieldRes;
+
+typedef struct {
+    uint8_t state;      /* 0=未解析 1=可走快速路径 2=每次都走原慢路径（含特判/失败） */
+    uint8_t kind;       /* 0=invokevirtual 1=invokespecial 2=invokestatic 3=invokeinterface */
+    uint8_t is_static;  /* 目标方法是否为 static */
+    uint8_t pad0;
+    int32_t argc;
+    const char *name;
+    const char *desc;
+    const char *owner;
+    LoadedClass *lc;    /* 常量池点名的类（cl_load(owner)） */
+    LoadedClass *decl;  /* 静态/特殊绑定的目标声明类 */
+    const MethodInfo *m;
+    /* 单态内联缓存（invokevirtual / invokeinterface）：接收者实际类 → 选中实现 */
+    LoadedClass *ic_recv;
+    LoadedClass *ic_decl;
+    const MethodInfo *ic_m;
+    /* 多态扩展项：ic_* 为首项，其余接收者类按轮转写入（Spring 中常见 2~8 态调用点） */
+#define CP_PIC_EXTRA 7
+    LoadedClass *pic_recv[CP_PIC_EXTRA];
+    LoadedClass *pic_decl[CP_PIC_EXTRA];
+    const MethodInfo *pic_m[CP_PIC_EXTRA];
+    uint8_t pic_next;
+    uint8_t fast_tag; /* 0=无, 1=String virt, 2=String* static, 3=Unsafe, 4=Base64, 5=VarHandle, 6=FieldUpdater */
+} CpMethodRes;
+
+/* 在调用点内联缓存中按接收者实际类查找已选中的实现（命中扩展项时前移至首项）。 */
+static inline int cp_pic_lookup(CpMethodRes *r, const LoadedClass *recv,
+                                LoadedClass **decl, const MethodInfo **m) {
+    if (r->ic_recv == recv && r->ic_m) { *decl = r->ic_decl; *m = r->ic_m; return 1; }
+    for (int i = 0; i < CP_PIC_EXTRA; i++) {
+        if (r->pic_recv[i] == recv && r->pic_m[i]) {
+            LoadedClass *hr = r->pic_recv[i], *hd = r->pic_decl[i];
+            const MethodInfo *hm = r->pic_m[i];
+            r->pic_recv[i] = r->ic_recv; r->pic_decl[i] = r->ic_decl; r->pic_m[i] = r->ic_m;
+            r->ic_recv = hr; r->ic_decl = hd; r->ic_m = hm;
+            *decl = hd; *m = hm;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 记录一次慢路径选中的实现：已存在则更新，否则写入空位，满了按轮转替换扩展项。 */
+static inline void cp_pic_record(CpMethodRes *r, LoadedClass *recv,
+                                 LoadedClass *decl, const MethodInfo *m) {
+    if (!r->ic_recv || r->ic_recv == recv) {
+        r->ic_recv = recv; r->ic_decl = decl; r->ic_m = m;
+        return;
+    }
+    for (int i = 0; i < CP_PIC_EXTRA; i++) {
+        if (r->pic_recv[i] == recv || !r->pic_recv[i]) {
+            r->pic_recv[i] = recv; r->pic_decl[i] = decl; r->pic_m[i] = m;
+            return;
+        }
+    }
+    int k = r->pic_next++ % CP_PIC_EXTRA;
+    r->pic_recv[k] = recv; r->pic_decl[k] = decl; r->pic_m[k] = m;
+}
+
+typedef struct {
+    LoadedClass *lc;       /* 类符号解析结果（数组/失败不缓存） */
+    int32_t ldc_handle;    /* ldc String/Class/MethodType 的常驻堆对象 */
+    uint8_t ldc_ready;
+    uint8_t pad0[3];
+    /* checkcast/instanceof 单态结果 IC：目标类固定为 lc，只缓存一个实际类。 */
+    LoadedClass *sub_recv;
+    uint8_t sub_ready;
+    uint8_t sub_result;
+    uint8_t sub_pad[6];
+} CpClassRes;
+
+int cp_res_ensure(LoadedClass *lc, uint32_t need);
+static inline CpFieldRes *cp_field_slot(LoadedClass *lc, uint16_t idx) {
+    if (!lc || idx == 0 || idx >= lc->cf.cp_count) return NULL;
+    if (lc->cp_res_cap < (int)lc->cf.cp_count && !cp_res_ensure(lc, lc->cf.cp_count)) return NULL;
+    return &((CpFieldRes *)lc->cp_field_res)[idx];
+}
+
+static inline CpMethodRes *cp_method_slot(LoadedClass *lc, uint16_t idx) {
+    if (!lc || idx == 0 || idx >= lc->cf.cp_count) return NULL;
+    if (lc->cp_res_cap < (int)lc->cf.cp_count && !cp_res_ensure(lc, lc->cf.cp_count)) return NULL;
+    return &((CpMethodRes *)lc->cp_method_res)[idx];
+}
+
+static inline CpClassRes *cp_class_slot(LoadedClass *lc, uint16_t idx) {
+    if (!lc || idx == 0 || idx >= lc->cf.cp_count) return NULL;
+    if (lc->cp_res_cap < (int)lc->cf.cp_count && !cp_res_ensure(lc, lc->cf.cp_count)) return NULL;
+    return &((CpClassRes *)lc->cp_class_res)[idx];
+}
+/* ===== 可运行 Java 线程调度（Windows/Cygwin）：全局 VM 锁 + 每线程帧栈快照 ===== */
+#if defined(_WIN32) || defined(__CYGWIN__)
+#define CSGV_THREAD_SNAP_CAP FRAME_CAP
+typedef struct CsgvThreadState {
+    struct CsgvThreadState *next;
+    Vm *vm;
+    int thread_obj;   /* java.lang.Thread 对象句柄 */
+    int target_obj;   /* run() 所在 Runnable 对象句柄 */
+    int alive;
+    volatile int stop_requested;
+    int ticks;
+    int is_main;
+    DWORD last_yield_tick;
+    int holds_lock;
+    HANDLE os_thread;
+    int frame_count;
+    /* 异常分派序号 / 最近一次处理器帧下标：按线程隔离。
+       全局 VM 锁会在阻塞点被其它线程占用，若共用全局计数，别的线程分派一次异常后
+       本线程恢复执行会误判“我调用的方法把异常交给了外层处理器”（invoke_method_sync 返回 2），
+       从而跳过返回值压栈，紧接着 areturn 因栈空失败。 */
+    unsigned long exc_dispatch_seq;
+    int last_exc_handler_idx;
+    uint32_t saved_cur_at;
+    /* LockSupport.park/unpark：许可位 + 自动复位事件（持 VM 锁时惰性创建） */
+    volatile LONG park_permit;
+    HANDLE park_event;
+    Frame frames[CSGV_THREAD_SNAP_CAP];
+} CsgvThreadState;
+#else
+typedef struct CsgvThreadState { int unused; } CsgvThreadState;
+#endif
+static inline Obj *heap_at(Vm *vm, int handle) {
+    if (!vm || handle < 0) return NULL;
+    int block = handle / HEAP_BLOCK_SIZE;
+    if (block < 0 || block >= vm->heap_block_count) return NULL;
+    return &vm->heap_blocks[block][handle % HEAP_BLOCK_SIZE];
+}
+
+static inline Obj *heap_get(Vm *vm, int handle) {
+    if (handle < 0 || handle >= vm->heap_count) return NULL;
+    Obj *o = heap_at(vm, handle);
+    if (!o) return NULL;
+    return o->kind == OBJ_FREE ? NULL : o;
+}
+
+/* S3 起字符串是 java/lang/String 的真实实例；OBJ_STRING 仅作为迁移期旧形态保留。 */
+static inline int string_is_real(const Obj *o) {
+    return o && o->kind == OBJ_INSTANCE && o->inst_class &&
+           o->inst_class->name &&
+           strcmp(o->inst_class->name, "java/lang/String") == 0;
+}
+
+static inline int string_is_object(const Obj *o) {
+    return o && (o->kind == OBJ_STRING || string_is_real(o));
+}
+
+static inline const char *string_text_of(const Obj *o) {
+    if (!string_is_object(o)) return NULL;
+    if (o->text) return o->text;
+    /* 真实 java/lang/String 可能只有 value[]/coder，文本缓存尚未解码；
+       返回 NULL 让调用方回退 string_text_slow，不能把“未解码”当成空串。 */
+    return o->kind == OBJ_STRING ? "" : NULL;
+}
+
+static inline const char *ref_full(ClassFile *cf, uint16_t index, const char **desc_out) {
+    if (!cf || index == 0 || index >= cf->cp_count) return NULL;
+    CpEntry *e = &cf->cp[index];
+    if (e->tag != 9 && e->tag != 10 && e->tag != 11) return NULL;
+    uint16_t ni = e->u.ref.name_and_type_index;
+    if (ni == 0 || ni >= cf->cp_count) return NULL;
+    CpEntry *nat = &cf->cp[ni];
+    if (nat->tag != 12) return NULL;
+    if (desc_out) *desc_out = cf_utf8(cf, nat->u.nat.desc_index);
+    return cf_utf8(cf, nat->u.nat.name_index);
+}
+
+static inline const char *ref_name(ClassFile *cf, uint16_t index) {
+    return ref_full(cf, index, NULL);
+}
+
+/* ---------------- invokedynamic 调用点 ---------------- */
+
+#define INDY_MAX_ARGS 32
+#define INDY_MAX_CONSTS 16
+
+/* HotSpot 把解析结果缓存在常量池项的 ConstantPoolCacheEntry 里：
+   引导方法只在第一次执行该 invokedynamic 时调用一次，之后直接调用目标。
+   这里按常量池下标缓存，数组挂在 LoadedClass 上，随类一起释放。 */
+struct CsgCallSite {
+    uint8_t state;                 /* INDY_LINK_NONE / OK / BAD */
+    uint8_t kind;                  /* INDY_KIND_* */
+    uint8_t arg_count;
+    char arg_kind[INDY_MAX_ARGS];  /* 'I'/'J'/'F'/'D'/'Z'/'S' */
+    const char *recipe;            /* 指向常量池 UTF8，随类存活 */
+    uint16_t recipe_len;
+    const char *kconst[INDY_MAX_CONSTS]; /* recipe 里 \u0002 对应的常量 */
+    uint8_t kconst_count;
+    LoadedClass *lambda_class;     /* INDY_KIND_LAMBDA：运行时合成的代理类 */
+    uint8_t lambda_bound_receiver; /* 绑定方法引用：创建时检查接收者非 null */
+    uint8_t rec_op;                /* INDY_KIND_RECORD：1=hashCode 2=equals 3=toString */
+};
+
+enum { INDY_LINK_NONE = 0, INDY_LINK_OK = 1, INDY_LINK_BAD = 2 };
+enum { INDY_KIND_CONCAT_CONST = 1, INDY_KIND_CONCAT = 2, INDY_KIND_LAMBDA = 3, INDY_KIND_RECORD = 4 };
+
+/* 分配一个新的非驻留字符串（拼接结果每次都是新对象）。 */
+static inline const char *cp_class_utf8(const ClassFile *cf, uint16_t index) {
+    if (!cf || index == 0 || index >= cf->cp_count) return NULL;
+    CpEntry *e = &cf->cp[index];
+    if (e->tag != 7) return NULL;
+    return cf_utf8(cf, e->u.class_ref.name_index);
+}
+
+static inline char *vm_dup_str(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+#if defined(_WIN32) || defined(__CYGWIN__)
+/* ===== J4-B：最小真实 NIO 适配（Winsock + VM 可运行线程调度） ===== */
+typedef struct CsgvNioKeyState {
+    struct CsgvNioKeyState *next;
+    int key_h;
+    int selector_h;
+    int channel_h;
+    int ops;          /* interestOps: OP_READ=1 OP_WRITE=4 OP_CONNECT=8 OP_ACCEPT=16 */
+    int ready;        /* readyOps */
+    int attachment;   /* heap handle, -1 = null */
+    int valid;
+    int reported;     /* [nio-stage] select-ready 只打印一次，ready 清零后复位 */
+} CsgvNioKeyState;
+
+typedef struct CsgvSelectorState {
+    CsgvNioKeyState *keys;
+    int wake;
+} CsgvSelectorState;
+
+#endif
+static inline Value slot_to_value(const ClValue *cv) {
+    switch (cv->kind) {
+        case VAL_REF: return v_ref(cv->data);
+        case VAL_NULL: return v_null();
+        case VAL_LONG: return v_long(cv->ldata);
+        case VAL_DOUBLE: return v_double(cv->ddata);
+        case VAL_FLOAT: return v_float(cv->fdata);
+        default: return v_int(cv->data);
+    }
+}
+
+static inline void value_to_slot(ClValue *cv, const Value *v) {
+    cv->kind = v->kind;
+    cv->data = v->data;
+    if (v->kind == VAL_LONG) cv->ldata = v->ldata;
+    else if (v->kind == VAL_DOUBLE) cv->ddata = v->ddata;
+    else if (v->kind == VAL_FLOAT) cv->fdata = v->fdata;
+}
+
+#if defined(_WIN32) || defined(__CYGWIN__)
+/* ===== J4-C：SocketChannel.read/write(ByteBuffer) 原生适配 ===== */
+typedef struct NioByteView {
+    int pos;
+    int lim;
+    int off;
+    int is_array;
+    Obj *arr;          /* HeapByteBuffer.hb -> byte[] */
+    int hb_handle;
+    char *raw;         /* DirectByteBuffer.address + position */
+} NioByteView;
+
+#endif
+typedef struct { uint8_t tag; int ref; int64_t iv; double dv; } AnnVal;
+
+/* ---- 跨子模块共享状态 ---- */
+extern int g_prof_on;
+extern double g_prof_last_mark_ms;
+extern CsgvThreadState *g_threads;
+extern volatile int g_r3_stopping;
+extern int g_fake_main_thread;
+#if defined(_WIN32) || defined(__CYGWIN__)
+extern volatile LONG g_r3_http_served;
+extern volatile LONG g_vm_waiters;
+extern volatile LONG g_vm_lock_gen;
+extern int g_nio_server_bound;
+extern int g_r3_route_count;
+#endif
+
+/* ---- 跨子模块内部函数原型 ---- */
+int alloc_fake_instance(Vm *vm, const char *class_name);
+int alloc_lookup_obj(Vm *vm, const char *lookup_class);
+int alloc_var_handle(Vm *vm, const char *owner, const char *field, int is_static);
+Obj *array_of(Vm *vm, const Value *v, ObjKind want, const char *what);
+int binary_int(Vm *vm, Frame *f, uint8_t op, uint32_t at);
+int box_primitive_value(Vm *vm, char t, int64_t iv, double dv);
+int branch_cond(uint8_t op, int32_t a, int32_t b);
+int build_annotation_array(Vm *vm, LoadedClass *lc, int is_method, int mi);
+int build_parameter_annotations_matrix(Vm *vm, LoadedClass *lc, int is_method, int mi, int param_count);
+int build_parameter_reflect_annotations(Vm *vm, Obj *po);
+int build_parameter_type_annotations(Vm *vm, Obj *po);
+int byte_order_is_big(Vm *vm, Value ordv);
+int class_is_or_extends(Vm *vm, LoadedClass *lc, const char *target);
+int class_is_subtype(Vm *vm, LoadedClass *sub, LoadedClass *sup);
+int class_obj_classloader_handle(Vm *vm, Value recv);
+int classpath_file_exists(Vm *vm, const char *path);
+int count_desc_params(const char *desc);
+void cp_field_fill(LoadedClass *lc, uint16_t idx, LoadedClass *decl, int slot, int is_static, char kind);
+int cp_name_in(const char *s, const char *const *list, size_t n);
+int cp_owner_risky_prefix(const char *o);
+int cp_res_ensure(LoadedClass *lc, uint32_t need);
+int create_and_invoke_ctor(Vm *vm, LoadedClass *lc, int mi, Value *args, int nargs, int *obj_h);
+void csg_log_emit(Vm *vm, Frame *f, const char *logger_hint, const char *level, const char *msg);
+unsigned long csg_log_pid(void);
+void csg_log_source_location(Vm *vm, char *out, size_t n);
+void csg_log_working_dir(char *out, size_t n);
+int desc_arg_slots(const char *d);
+int desc_arg_types(const char *desc, char *types, int max);
+int desc_is_wide(const char *desc);
+char desc_ret_type(const char *desc);
+int desc_return_to_class_name(const char *desc, char *buf, size_t cap);
+int desc_slot_width(const char *desc);
+int desc_to_class_name(const char *desc, char *buf, size_t cap);
+int ensure_initialized(Vm *vm, LoadedClass *lc);
+int ensure_prepared(Vm *vm, LoadedClass *lc);
+LoadedClass *ensure_super(Vm *vm, LoadedClass *lc);
+unsigned long exc_dispatch_seq_get(void);
+int exc_last_handler_idx_get(void);
+int exec_fail_dbg(Vm *vm, int line);
+int exec_loop(Vm *vm, int min_frames);
+int execute(Vm *vm);
+int fake_main_thread_handle(Vm *vm);
+int field_find_by_name(Vm *vm, LoadedClass *lc, const char *name, int public_only, int include_super, LoadedClass **out_owner, int *out_fi);
+int field_find_chain(Vm *vm, LoadedClass *lc, const char *name, LoadedClass **owner, int *index);
+int field_is_static(const ClassFile *cf, int field_index);
+int field_updater_invoke(Vm *vm, Frame *f, const char *name, const char *desc, int argc);
+int filter_annotation_array_by_type(Vm *vm, int src_h, const char *want);
+int find_annotation_in_array(Vm *vm, int arr_h, const char *want);
+LoadedClass *find_concrete_method(Vm *vm, LoadedClass *lc, const char *name, const char *desc, const MethodInfo **out);
+int find_ctor_method_index(LoadedClass *lc, const char *desc);
+int find_field_index(const ClassFile *cf, const char *name);
+int find_reflect_method(Vm *vm, LoadedClass *self, const char *mname, int want_n, Obj *pva, int pub, LoadedClass **out_lc);
+void format_finite_float(char *buf, size_t n, double x);
+int frame_alloc_slots(Frame *f, const MethodInfo *m);
+int frame_begin_call(Vm *vm, Frame *nf, const MethodInfo *callee, LoadedClass *decl, Frame *caller, int argc, int has_this, uint32_t caller_at);
+int frame_enter_sync(Vm *vm, Frame *nf);
+void frame_leave_sync(Vm *vm, Frame *f);
+void frame_pop(Vm *vm, Frame *f);
+void frame_release(Frame *f);
+int get_static_ref_field(Vm *vm, const char *cls, const char *fld, Value *out);
+int gtype_invoke(Vm *vm, Frame *f, Obj *o, const char *owner, const char *name, const char *desc, int argc);
+int gtype_make_type_array(Vm *vm, const int *hs, int n);
+void *vm_arena_alloc(Vm *vm, size_t bytes);
+int heap_alloc(Vm *vm, ObjKind kind);
+int heap_new_string(Vm *vm, const char *text, size_t len);
+void heap_release(Vm *vm);
+int iface_implements(Vm *vm, LoadedClass *lc, LoadedClass *sup, int depth);
+LoadedClass *iface_resolve(Vm *vm, LoadedClass *iface, const char *name, const char *desc, const MethodInfo **out);
+int indy_invoke(Vm *vm, Frame *f, struct CsgCallSite *cs);
+int indy_link(Vm *vm, LoadedClass *lc, uint16_t cp_index, struct CsgCallSite **out);
+int inet_invoke_try(Vm *vm, Frame *f, const char *owner, const char *name, const char *desc, int argc, int has_recv);
+int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc);
+int instance_base(Vm *vm, LoadedClass *lc);
+Obj *instance_of(Vm *vm, const Value *v, const char *opname);
+int instance_slot_index(const ClassFile *cf, int field_index);
+int intern_class_obj(Vm *vm, const char *binary_name);
+int intern_string(Vm *vm, ClassFile *cf, uint16_t cp_index);
+int intern_tab_insert(Vm *vm, int **tab, int *cap, int *count, const char *text, int handle, int cls_mode);
+int intern_tab_lookup(Vm *vm, int *tab, int cap, int cls_mode, const char *text);
+int invoke_ctor_sync(Vm *vm, LoadedClass *lc, const MethodInfo *m, int obj_h, Value *args, int nargs);
+int invoke_method_sync(Vm *vm, LoadedClass *lc, const MethodInfo *m, int obj_h, Value *args, int nargs, Value *ret_out);
+void load_app_properties(const char *classpath);
+int load_method_annotation_default(Vm *vm, LoadedClass *lc, int mi, AnnVal *out);
+int make_annotated_param_types_array(Vm *vm, LoadedClass *lc, int mi, const char *desc);
+int make_annotated_type_obj(Vm *vm, const char *class_name);
+int make_byte_array_input_stream(Vm *vm, const uint8_t *data, size_t len);
+int make_classpath_resources(Vm *vm, const char *pattern, int *out_h);
+int make_ctor_array(Vm *vm, LoadedClass *lc, int public_only);
+int make_ctor_obj(Vm *vm, LoadedClass *lc, int mi);
+int make_declared_classes_array(Vm *vm, LoadedClass *lc);
+int make_dir_stream(Vm *vm, const char *dir, const char *glob, int *out_h);
+int make_empty_annotation_array(Vm *vm);
+int make_empty_ref_array(Vm *vm, const char *elem_cls);
+int make_enum_constant_by_name(Vm *vm, const char *tn, const char *want, Value *out);
+int make_enum_constants_array(Vm *vm, const char *raw);
+int make_factories_map(Vm *vm, const char *resource, int *out_h);
+int make_field_array(Vm *vm, LoadedClass *lc, int public_only, int include_super);
+int make_field_obj(Vm *vm, LoadedClass *lc, int fi);
+int make_file_instance(Vm *vm, const char *path, int *out_h);
+int make_generic_field_type(Vm *vm, const char *cls_name, int fi, const char *desc);
+int make_generic_interfaces_array(Vm *vm, LoadedClass *self);
+int make_generic_param_type(Vm *vm, LoadedClass *owner_lc, int mi, const char *desc, int idx);
+int make_generic_param_types_array(Vm *vm, LoadedClass *owner_lc, int mi, const char *desc);
+int make_generic_return_type(Vm *vm, LoadedClass *owner_lc, int mi, const char *desc);
+int make_generic_superclass(Vm *vm, LoadedClass *self);
+int make_instance_noarg(Vm *vm, const char *cls, int *out_h);
+int make_method_array(Vm *vm, LoadedClass *lc, int public_only, int include_super);
+int make_method_obj(Vm *vm, LoadedClass *lc, int mi);
+int make_param_types_array(Vm *vm, const char *desc);
+int refl_shallow_clone_array(Vm *vm, int proto_h);
+int make_parameter_array(Vm *vm, int parent_h);
+int make_path_obj(Vm *vm, const char *path);
+int make_service_loader(Vm *vm, const char *iface_name, int *out_h);
+int make_string_arraylist(Vm *vm, const char **items, int n, int *out_h);
+int make_synthesized_annotation(Vm *vm, Value handler_v, int *out_h);
+int make_url_connection(Vm *vm, const char *url_text);
+int make_url_enum(Vm *vm, const char *name, int single_root, int *out_h);
+int make_url_obj(Vm *vm, int root_idx, const char *name);
+int make_url_stream(Vm *vm, const char *url_text);
+LoadedClass *method_owner_cached(Vm *vm, LoadedClass *lc, const char *name, const char *desc, const MethodInfo **out);
+LoadedClass *method_owner_uncached(Vm *vm, LoadedClass *lc, const char *name, const char *desc, const MethodInfo **out);
+int method_type_ctor_descriptor(Vm *vm, Value mtv, char *out, size_t cap);
+int method_type_full_descriptor(Vm *vm, Value mtv, char *out, size_t cap);
+int monitor_enter_ref(Vm *vm, Value v, uint32_t at);
+int monitor_exit_ref(Vm *vm, Value v, uint32_t at);
+int native_bignum(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+int native_invoke(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, int has_receiver, uint32_t call_pc);
+int native_printstream(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+int native_string_char_at(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+int native_string_concat(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+int native_string_equals(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+int native_string_get_bytes(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+int native_string_hash_code(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+int native_string_index_of(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+int native_string_index_of_from(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+int native_string_intern(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+int native_string_length(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+int native_string_substring(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+int native_string_substring_range(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+const char *obj_array_binary_name(const Obj *o, char *buf, size_t cap);
+int obj_field_access(Vm *vm, const Value *objv, const char *field_name, Obj **out_obj, int *out_si, const char **out_desc);
+Value obj_field_value_any(Vm *vm, Obj *o, const char *fld);
+LoadedClass *obj_meta_class(Vm *vm, Obj *o);
+const char *obj_string_field(Vm *vm, Obj *o, const char *clsname, const char *fld);
+int object_clone(Vm *vm, Value recv);
+int param_desc_at(const char *desc, int idx, char *out, size_t cap);
+int param_type_name_matches(const char *desc_type, const char *cls_text);
+int parameter_reflect_equal(Vm *vm, Obj *a, Obj *b);
+int parameter_reflect_hash(Obj *p);
+const char *parameter_reflect_name(Vm *vm, Obj *po, int *present);
+int parse_csgv_url(const char *t, int *root_idx, char *name_out, size_t name_cap);
+int pop_method_args(Frame *f, const char *desc, Value *args, int *out_n);
+int primitive_class_binary_name(const char *name);
+const char *primitive_wrapper_internal(char desc);
+void print_double(double x);
+void print_float(float x);
+int printstream_invoke(Vm *vm, Frame *f, const char *name, const char *desc, int argc);
+int proxy_class_handle(Vm *vm, Obj *po);
+int proxy_implements(Vm *vm, Obj *po, const char *target, LoadedClass *target_lc);
+int proxy_invoke(Vm *vm, Frame *f, int proxy_h, const char *owner, const char *name, const char *desc, int argc, uint32_t at);
+int proxy_invoke_reflect(Vm *vm, int proxy_h, const char *owner, const char *name, const char *desc, Value *args, int nargs, Value *ret_out);
+int push_ann_val(Vm *vm, Frame *f, AnnVal *av, const char *rp);
+int push_annotation_result(Vm *vm, Frame *f, Obj *ao, const char *mname, const char *rp, LoadedClass *dlc, int mi, int boxed);
+int push_clvalue_for_desc(Frame *f, const char *desc, const ClValue *cv, int vm_kind, int data);
+int push_default_for_desc(Vm *vm, Frame *f, const char *rp);
+int push_ldc(Vm *vm, Frame *f, uint16_t idx);
+int push_typed_result(Frame *f, char t, Value v);
+int read_classpath_file(Vm *vm, const char *path, uint8_t **out, size_t *out_len);
+int reflect_exec_equal(Vm *vm, Obj *a, Obj *b);
+int reflect_exec_hash(Obj *p);
+int reflect_new_array(Vm *vm, const char *cls_name, int32_t len);
+int reflect_new_multi_array(Vm *vm, const char *cls_name, const int32_t *dims, int ndims);
+int select_impl(Vm *vm, LoadedClass *cls, const char *name, const char *desc, LoadedClass **owner_out, const MethodInfo **out);
+int select_impl_cached(Vm *vm, LoadedClass *cls, const char *name, const char *desc, LoadedClass **owner_out, const MethodInfo **out);
+int service_loader_try_invoke(Vm *vm, Frame *f, Obj *lo, const char *name, int argc);
+void start_r3_http_server_once(void);
+int static_ref_field_value(Vm *vm, const char *cls, const char *fld);
+int static_slot_index(const ClassFile *cf, int field_index);
+int string_alloc(Vm *vm, const char *text, size_t len);
+int string_static_builtin(Vm *vm, Frame *f, const char *owner, const char *name, const char *desc, int argc);
+const char *string_text_slow(Vm *vm, Obj *o);
+int string_virtual_builtin(Vm *vm, Frame *f, const char *owner, const char *name, const char *desc, int argc, uint32_t call_pc);
+int system_static_invoke(Vm *vm, Frame *f, const char *name, const char *desc, int argc, uint32_t at);
+int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc);
+int throw_null_pointer(Vm *vm, uint32_t at);
+int try_bind_string_convert(Vm *vm, Value val, Value rt, Value *out_val);
+int base64_encode_block_fast(Vm *vm, Frame *f);
+int unsafe_classify_fast(const char *name, const char *desc);
+int unsafe_invoke(Vm *vm, Frame *f, const char *name, const char *desc, int argc);
+int unsafe_invoke_fast(Vm *vm, Frame *f, CpMethodRes *mr, uint32_t at);
+int value_as_int(const Value *v, int32_t *out);
+const char *value_as_string(Vm *vm, const Value *v);
+int value_instanceof(Vm *vm, const Value *val, const char *target);
+int value_instanceof_ic(Vm *vm, const Value *val, const char *target, LoadedClass *target_lc, CpClassRes *cr);
+const char *value_path_text(Vm *vm, const Value *v);
+int var_handle_invoke(Vm *vm, Frame *f, const char *name, const char *desc, int argc);
+Value vm_alloc_exception(Vm *vm, const char *class_name);
+int vm_block_begin(Vm *vm);
+void vm_block_end(Vm *vm, int token);
+int vm_find_main_class_obj(Vm *vm);
+int vm_sched_quantum_expired(Vm *vm);
+const char *vm_sysprop(const char *key);
+int vm_system_classloader_handle(Vm *vm);
+int wrapper_field_to_value(Vm *vm, Obj *w, char want, Value *out);
+#if defined(_WIN32) || defined(__CYGWIN__)
+int csgv_current_thread_obj(Vm *vm);
+CsgvThreadState *csgv_find_thread_state(int thread_obj);
+void csgv_sched_begin_main(Vm *vm);
+void csgv_serve_http_from_vm(Vm *vm);
+int csgv_spawn_java_thread(Vm *vm, int thread_obj);
+int csgv_stop_java_threads(Vm *vm);
+int csgv_thread_is_alive(int thread_obj);
+int csgv_thread_join_obj(Vm *vm, int thread_obj, long timeout_ms);
+CsgvThreadState *csgv_tls_get(void);
+void csgv_tomcat_temp_path(char *out, size_t cap, const char *prefix);
+int native_plain_socket(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t call_pc);
+int nio_bb_commit_pos(Vm *vm, int buf_h, int pos);
+int nio_bb_view(Vm *vm, int buf_h, NioByteView *bv);
+CsgvNioKeyState *nio_find_key_for(Vm *vm, int sel_h, int chan_h);
+CsgvNioKeyState *nio_key_state(Vm *vm, int key_h);
+int nio_make_key_iter(Vm *vm, int set_h);
+int nio_make_key_set(Vm *vm, int sel_h, int selected_only);
+int nio_new_client_socket_channel(Vm *vm);
+int nio_new_inet_addr(Vm *vm, int port);
+int nio_new_selector(Vm *vm);
+int nio_new_server_channel(Vm *vm);
+int nio_obj_valid_fd(Vm *vm, int h, SOCKET *out);
+int nio_real_enabled(void);
+int nio_selector_register(Vm *vm, int sel_h, int chan_h, int ops, int att_h);
+int nio_selector_select(Vm *vm, int sel_h, long timeout_ms, int is_now);
+CsgvSelectorState *nio_selector_state(Vm *vm, int sel_h);
+int nio_server_accept(Vm *vm, int ch_h, int block);
+int nio_server_bind(Vm *vm, int ch_h, int port, int backlog, int *out_port);
+void nio_set_fd(Vm *vm, int h, SOCKET s);
+int nio_set_ref_field(Vm *vm, Obj *o, const char *fld, int ref_h);
+int nio_socket_connect(Vm *vm, int ch_h, int addr_h, uint32_t call_pc);
+int nio_socket_read_bb(Vm *vm, int ch_h, int buf_h);
+long long nio_socket_read_bb_array(Vm *vm, int ch_h, int arr_h, int start, int len);
+int nio_socket_write_bb(Vm *vm, int ch_h, int buf_h);
+long long nio_socket_write_bb_array(Vm *vm, int ch_h, int arr_h, int start, int len);
+void r3_ensure_routes(Vm *vm);
+int r3_legacy_enabled(void);
+#endif
+
+/* 方法调用指令慢路径（见 vm_invoke_virt.c / vm_invoke.c） */
+int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uint32_t at);
+int vm_invokespecial_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uint32_t at);
+int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uint32_t at);
+int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uint32_t at);
+
+#define ENSURE_INIT_OR_BREAK(vm_, lc_) { \
+    int _eir = ensure_initialized((vm_), (lc_)); \
+    if (_eir != 0) { if (getenv("CSG_DEBUG_DELIVER")) fprintf(stderr, "[init-ret=%d] %s fc=%d\n", _eir, ((lc_) && (lc_)->name) ? (lc_)->name : "?", (vm_)->frame_count); if (_eir == 2) break; return -1; } \
+}
+
+/* 剖析模式下的低开销计数：每 4096 次才加锁提交一次（计数会有至多 4095 的尾差）。 */
+#define PROF_COUNT(label) do {                                              \
+        if (g_prof_on > 0) {                                                \
+            static int _pc_slot = -2; static long _pc_n = 0;                \
+            if (++_pc_n >= 4096) {                                          \
+                if (_pc_slot == -2) _pc_slot = prof_slot(label);            \
+                prof_add(_pc_slot, 0.0, _pc_n); _pc_n = 0;                  \
+            }                                                               \
+        }                                                                   \
+    } while (0)
+
+
+static inline uint16_t vm_u2(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static inline uint32_t vm_u4(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* 零栈帧微方法内联：空方法、单指令常量返回、单字段 Getter/Setter */
+static inline int vm_try_trivial_call(Frame *f, const MethodInfo *tm,
+                                      LoadedClass *td, Obj *recv_inst,
+                                      int argc, int has_this) {
+    if ((tm->access_flags & (ACC_SYNCHRONIZED | ACC_NATIVE | ACC_ABSTRACT)) || !tm->code)
+        return 0;
+    const uint8_t *c = tm->code;
+    uint32_t clen = tm->code_len;
+    int pop_slots = argc + (has_this ? 1 : 0);
+    if (clen == 1 && c[0] == 0xb1) {
+        f->sp -= pop_slots;
+        return 1;
+    }
+    if (clen == 2) {
+        uint8_t op0 = c[0], op1 = c[1];
+        if (op0 == 0x01 && op1 == 0xb0) {
+            f->sp -= pop_slots;
+            if (f->sp >= f->stack_cap) return -1;
+            f->stack[f->sp++] = v_null();
+            return 1;
+        }
+        if (op0 >= 0x02 && op0 <= 0x08 && op1 == 0xac) {
+            f->sp -= pop_slots;
+            if (f->sp >= f->stack_cap) return -1;
+            f->stack[f->sp++] = v_int((int32_t)op0 - 3);
+            return 1;
+        }
+    }
+    if (clen == 5 && has_this && argc == 0 && recv_inst &&
+        c[0] == 0x2a && c[1] == 0xb4 && c[4] >= 0xac && c[4] <= 0xb0 && td) {
+        uint16_t fidx = vm_u2(c + 2);
+        if (td->cp_res_cap > (int)fidx && td->cp_field_res) {
+            const CpFieldRes *fr = &((const CpFieldRes *)td->cp_field_res)[fidx];
+            if (fr->state == 1 && !fr->is_static && fr->slot >= 0 &&
+                fr->slot < recv_inst->slot_count && recv_inst->slots) {
+                f->sp -= 1;
+                if (push_clvalue(f, &recv_inst->slots[fr->slot]) != 0) return -1;
+                return 1;
+            }
+        }
+    }
+    if (clen == 6 && has_this && argc == 1 && recv_inst &&
+        c[0] == 0x2a && (c[1] == 0x1b || c[1] == 0x23 || c[1] == 0x2b) &&
+        c[2] == 0xb5 && c[5] == 0xb1 && td) {
+        uint16_t fidx = vm_u2(c + 3);
+        if (td->cp_res_cap > (int)fidx && td->cp_field_res) {
+            const CpFieldRes *fr = &((const CpFieldRes *)td->cp_field_res)[fidx];
+            if (fr->state == 1 && !fr->is_static && fr->kind != 'J' && fr->kind != 'D' &&
+                fr->slot >= 0 && fr->slot < recv_inst->slot_count && recv_inst->slots) {
+                Value val = f->stack[f->sp - 1];
+                value_to_slot(&recv_inst->slots[fr->slot], &val);
+                f->sp -= 2;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+#define CSGV_URL_PREFIX "csgvcp://"
+
+#endif /* VM_INTERNAL_H */

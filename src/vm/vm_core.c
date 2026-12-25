@@ -1,0 +1,2743 @@
+#include "vm_internal.h"
+
+
+/* 启动剖析开关（CSG_PROF=1）：解释循环里做热点方法采样与周期快照 */
+int g_prof_on = -1;
+double g_prof_last_mark_ms = 0.0;
+/* Windows CRT 的 getenv 每次都加锁并线性扫描整个环境块，而解释器热路径（invoke 慢路径、
+ * 异常分派等）上有大量调试开关检查。VM 运行期间从不修改环境变量，因此按键内容缓存首次
+ * 查询结果；键按内容比较，System.getenv(动态键) 也能正确命中。 */
+#define CSG_ENV_CACHE_CAP 1024
+typedef struct {
+    char *volatile key;
+    char *val;
+    unsigned hash;
+} CsgEnvEntry;
+static CsgEnvEntry g_env_cache[CSG_ENV_CACHE_CAP];
+static volatile long g_env_cache_lock = 0;
+
+static char *csg_env_dup(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+char *csg_getenv_cached(const char *name) {
+    if (!name) return NULL;
+    unsigned h = 2166136261u;
+    for (const char *p = name; *p; p++) { h ^= (unsigned char)*p; h *= 16777619u; }
+    unsigned start = h & (CSG_ENV_CACHE_CAP - 1);
+    for (unsigned n = 0, i = start; n < CSG_ENV_CACHE_CAP; n++, i = (i + 1) & (CSG_ENV_CACHE_CAP - 1)) {
+        CsgEnvEntry *e = &g_env_cache[i];
+        char *k = e->key;
+        if (!k) break;
+        if (e->hash == h && strcmp(k, name) == 0) return e->val;
+    }
+    char *v = (getenv)(name);
+    while (__sync_lock_test_and_set(&g_env_cache_lock, 1)) { }
+    char *res = v;
+    for (unsigned n = 0, i = start; n < CSG_ENV_CACHE_CAP; n++, i = (i + 1) & (CSG_ENV_CACHE_CAP - 1)) {
+        CsgEnvEntry *e = &g_env_cache[i];
+        if (e->key) {
+            if (e->hash == h && strcmp(e->key, name) == 0) { res = e->val; break; }
+            continue;
+        }
+        char *kd = csg_env_dup(name);
+        char *vd = v ? csg_env_dup(v) : NULL;
+        if (!kd || (v && !vd)) { free(kd); free(vd); break; }
+        e->val = vd;
+        e->hash = h;
+        __sync_synchronize();
+        e->key = kd;
+        res = vd;
+        break;
+    }
+    __sync_lock_release(&g_env_cache_lock);
+    return res;
+}
+void frame_release(Frame *f) {
+    if (!f) return;
+    free(f->locals);
+    free(f->stack);
+    f->locals = NULL;
+    f->stack = NULL;
+    f->locals_cap = 0;
+    f->stack_cap = 0;
+}
+
+/* 按 Code 属性的 max_stack / max_locals 建槽；失败时 nf 已清空指针 */
+int frame_alloc_slots(Frame *f, const MethodInfo *m) {
+    if (!f || !m) return -1;
+    int sc = (int)m->max_stack;
+    int lc = (int)m->max_locals;
+    if (sc > 0 && sc < 8) sc = 8;
+    if (lc > 0 && lc < 8) lc = 8;
+    f->stack_cap = sc;
+    f->locals_cap = lc;
+    f->stack = NULL;
+    f->locals = NULL;
+    if (f->stack_cap > 0) {
+        f->stack = malloc((size_t)f->stack_cap * sizeof(Value));
+        if (!f->stack) {
+            fprintf(stderr, "csgv: out of memory allocating operand stack\n");
+            return -1;
+        }
+    }
+    if (f->locals_cap > 0) {
+        f->locals = calloc((size_t)f->locals_cap, sizeof(Value));
+        if (!f->locals) {
+            free(f->stack);
+            f->stack = NULL;
+            f->stack_cap = 0;
+            fprintf(stderr, "csgv: out of memory allocating locals\n");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+void format_finite_float(char *buf, size_t n, double x) {
+    if (isnan(x)) {
+        snprintf(buf, n, "NaN");
+    } else if (isinf(x)) {
+        snprintf(buf, n, "%sInfinity", x < 0 ? "-" : "");
+    } else if (x == trunc(x) && fabs(x) < 1.0e7) {
+        snprintf(buf, n, "%.1f", x);
+    } else {
+        snprintf(buf, n, "%.9g", x);
+    }
+}
+
+void print_float(float x) {
+    char buf[64];
+    format_finite_float(buf, sizeof(buf), (double)x);
+    printf("%s\n", buf);
+}
+
+void print_double(double x) {
+    char buf[64];
+    format_finite_float(buf, sizeof(buf), x);
+    printf("%s\n", buf);
+}
+
+int cp_res_ensure(LoadedClass *lc, uint32_t need) {
+    if (!lc || need == 0) return 0;
+    if (lc->cp_res_cap >= (int)need) return 1;
+    int ncap = lc->cp_res_cap > 0 ? lc->cp_res_cap : 64;
+    while (ncap < (int)need) ncap *= 2;
+    CpFieldRes *nf = (CpFieldRes *)realloc(lc->cp_field_res, (size_t)ncap * sizeof(CpFieldRes));
+    CpMethodRes *nm = (CpMethodRes *)realloc(lc->cp_method_res, (size_t)ncap * sizeof(CpMethodRes));
+    CpClassRes *nc = (CpClassRes *)realloc(lc->cp_class_res, (size_t)ncap * sizeof(CpClassRes));
+    if (!nf || !nm || !nc) return 0;
+    int old = lc->cp_res_cap;
+    lc->cp_field_res = nf;
+    lc->cp_method_res = nm;
+    lc->cp_class_res = nc;
+    memset(nf + old, 0, (size_t)(ncap - old) * sizeof(CpFieldRes));
+    memset(nm + old, 0, (size_t)(ncap - old) * sizeof(CpMethodRes));
+    memset(nc + old, 0, (size_t)(ncap - old) * sizeof(CpClassRes));
+    lc->cp_res_cap = ncap;
+    return 1;
+}
+
+
+void cp_field_fill(LoadedClass *lc, uint16_t idx, LoadedClass *decl,
+                          int slot, int is_static, char kind) {
+    CpFieldRes *r = cp_field_slot(lc, idx);
+    if (!r || r->state) return;
+    r->decl = decl;
+    r->slot = slot;
+    r->is_static = (uint8_t)(is_static ? 1 : 0);
+    r->kind = (uint8_t)kind;
+    r->state = 1;
+}
+
+void *vm_arena_alloc(Vm *vm, size_t bytes) {
+    if (!vm || bytes == 0) return NULL;
+    size_t aligned = (bytes + 7u) & ~(size_t)7u;
+    VmArenaChunk *c = vm->arena_head;
+    if (!c || c->used + aligned > c->cap) {
+        size_t chunk_cap = (4u * 1024u * 1024u);
+        if (aligned > chunk_cap) chunk_cap = aligned;
+        VmArenaChunk *nc = (VmArenaChunk *)malloc(sizeof(VmArenaChunk) + chunk_cap);
+        if (!nc) return NULL;
+        nc->used = 0;
+        nc->cap = chunk_cap;
+        nc->next = vm->arena_head;
+        vm->arena_head = nc;
+        c = nc;
+    }
+    void *p = (uint8_t *)c->data + c->used;
+    c->used += aligned;
+    return p;
+}
+
+int heap_alloc(Vm *vm, ObjKind kind) {
+    int handle = vm->heap_count;
+    int block = handle / HEAP_BLOCK_SIZE;
+    if (block >= vm->heap_block_count) {
+        if (block >= vm->heap_block_cap) {
+            int ncap = vm->heap_block_cap ? vm->heap_block_cap * 2 : 64;
+            while (ncap <= block) ncap *= 2;
+            Obj **nb = realloc(vm->heap_blocks, (size_t)ncap * sizeof(Obj *));
+            if (!nb) {
+                fprintf(stderr, "csgv: out of memory growing heap\n");
+                return -1;
+            }
+            vm->heap_blocks = nb;
+            vm->heap_block_cap = ncap;
+        }
+        Obj *entries = calloc(HEAP_BLOCK_SIZE, sizeof(Obj));
+        if (!entries) {
+            fprintf(stderr, "csgv: out of memory allocating heap block\n");
+            return -1;
+        }
+        vm->heap_blocks[block] = entries;
+        vm->heap_block_count = block + 1;
+    }
+    Obj *o = heap_at(vm, handle);
+    /* heap_blocks 由 calloc 整块清零且 heap_count 单调递增，无需逐对象重复 memset */
+    o->kind = (uint8_t)kind;
+    o->native_fd = -1;
+    o->native_handle = -1;
+    o->native_aux = -1;
+    vm->heap_count++;
+    return handle;
+}
+
+void heap_release(Vm *vm) {
+    for (int i = 0; i < vm->heap_count; i++) {
+        Obj *o = heap_at(vm, i);
+        if (!o) continue;
+        if (o->text_owned) free((char *)o->text);
+        /* ints/longs/floats/doubles/refs 共用同一匿名 union 槽位，仅释放一次 */
+        free(o->ints);
+        free(o->elem_cls);
+        if (o->kind == OBJ_ANNOTATION && o->ann_keys) {
+            for (int k = 0; k < o->ann_n; k++) free(o->ann_keys[k]);
+            free(o->ann_keys);
+            free(o->ann_tags);
+            free(o->ann_refs);
+            free(o->ann_ints);
+            free(o->ann_dbls);
+        }
+        if (o->native_ptr) free(o->native_ptr);
+        o->native_ptr = NULL;
+    }
+    for (int b = 0; b < vm->heap_block_count; b++) {
+        free(vm->heap_blocks[b]);
+    }
+    free(vm->heap_blocks);
+    vm->heap_blocks = NULL;
+    vm->heap_block_count = 0;
+    vm->heap_block_cap = 0;
+    vm->heap_count = 0;
+    VmArenaChunk *ac = vm->arena_head;
+    while (ac) {
+        VmArenaChunk *nx = ac->next;
+        free(ac);
+        ac = nx;
+    }
+    vm->arena_head = NULL;
+}
+
+int value_as_int(const Value *v, int32_t *out) {
+    if (v->kind != VAL_INT) {
+        fprintf(stderr, "csgv: expected int value, got %s\n",
+                v->kind == VAL_REF ? "reference" : "null");
+        return -1;
+    }
+    *out = v->data;
+    return 0;
+}
+
+
+/* 取数组对象并校验类型：null、非数组、元素类型不符分别报错 */
+Obj *array_of(Vm *vm, const Value *v, ObjKind want, const char *what) {
+    if (v->kind == VAL_NULL) {
+        (void)what;
+        return NULL;
+    }
+    Obj *o = heap_get(vm, v->data);
+    if (!o) {
+        fprintf(stderr, "csgv: invalid reference value in %s\n", what);
+        return NULL;
+    }
+    if (o->kind != want) {
+        fprintf(stderr, "csgv: array type mismatch in %s (got kind=%d want=%d)\n",
+                what, (int)o->kind, (int)want);
+        return NULL;
+    }
+    return o;
+}
+
+static unsigned long g_exc_dispatch_seq = 0;
+static int g_last_exc_handler_idx = -1;
+
+/* 异常分派跟踪按线程隔离：Windows/Cygwin 下各 Java 线程共享同一 Vm，
+   全局计数会被其它线程（Quartz/Druid 后台线程）改写，导致 invoke_method_sync
+   误判异常已交给外层处理器。非 Windows 单线程回退到全局变量。 */
+unsigned long exc_dispatch_seq_get(void) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    CsgvThreadState *ts = csgv_tls_get();
+    if (ts && ts->vm) return ts->exc_dispatch_seq;
+#endif
+    return g_exc_dispatch_seq;
+}
+
+int exc_last_handler_idx_get(void) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    CsgvThreadState *ts = csgv_tls_get();
+    if (ts && ts->vm) return ts->last_exc_handler_idx;
+#endif
+    return g_last_exc_handler_idx;
+}
+
+static void exc_dispatch_note(int handler_idx) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    CsgvThreadState *ts = csgv_tls_get();
+    if (ts && ts->vm) {
+        ts->exc_dispatch_seq++;
+        ts->last_exc_handler_idx = handler_idx;
+        return;
+    }
+#endif
+    g_exc_dispatch_seq++;
+    g_last_exc_handler_idx = handler_idx;
+}
+
+/* 参数占用的局部/栈槽数：J 占 2 */
+int desc_arg_slots(const char *d) {
+    int slots = 0;
+    const char *p = d ? strchr(d, '(') : NULL;
+    if (!p) return 0;
+    p++;
+    while (*p && *p != ')') {
+        if (*p == 'J' || *p == 'D') {
+            slots += 2;
+            p++;
+            continue;
+        }
+        while (*p == '[') p++;
+        if (*p == 'L') {
+            while (*p && *p != ';') p++;
+            if (*p == ';') p++;
+            slots += 1;
+        } else if (*p) {
+            p++;
+            slots += 1;
+        }
+    }
+    return slots;
+}
+
+/* 类别 2：long / double 占两槽 */
+int desc_is_wide(const char *desc) {
+    return desc && (desc[0] == 'J' || desc[0] == 'D');
+}
+
+int desc_slot_width(const char *desc) {
+    return desc_is_wide(desc) ? 2 : 1;
+}
+
+int branch_cond(uint8_t op, int32_t a, int32_t b) {
+    switch (op) {
+        case 0x99: return a == 0;
+        case 0x9a: return a != 0;
+        case 0x9b: return a < 0;
+        case 0x9c: return a >= 0;
+        case 0x9d: return a > 0;
+        case 0x9e: return a <= 0;
+        case 0x9f: return a == b;
+        case 0xa0: return a != b;
+        case 0xa1: return a < b;
+        case 0xa2: return a >= b;
+        case 0xa3: return a > b;
+        case 0xa4: return a <= b;
+        default: return 0;
+    }
+}
+
+int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc);
+int value_instanceof(Vm *vm, const Value *val, const char *target);
+static LoadedClass *iface_at(Vm *vm, LoadedClass *lc, int i);
+static const char *cp_class_utf8(const ClassFile *cf, uint16_t index);
+void frame_leave_sync(Vm *vm, Frame *f);
+void frame_pop(Vm *vm, Frame *f);
+
+Value vm_alloc_exception(Vm *vm, const char *class_name) {
+    if (!vm || !vm->loader || !class_name) return v_null();
+    LoadedClass *lc = cl_load(vm->loader, class_name);
+    if (!lc) return v_null();
+    int h = heap_alloc(vm, OBJ_INSTANCE);
+    if (h < 0) return v_null();
+    (*heap_at(vm, h)).inst_class = lc;
+    if (init_instance_slots(vm, &(*heap_at(vm, h)), lc) != 0) return v_null();
+    return v_ref(h);
+}
+
+int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc) {
+    uint32_t pc = throw_pc;
+    if (exc.kind == VAL_REF) {
+        Obj *neo = heap_get(vm, exc.data);
+        if (getenv("CSG_NPE") && neo && neo->inst_class && (strstr(neo->inst_class->name, "NullPointerException") || strstr(neo->inst_class->name, "ClassCastException") || strstr(neo->inst_class->name, "IllegalArgumentException"))) {
+            fprintf(stderr, "[NPE] frames=%d\n", vm->frame_count);
+            for (int fi = vm->frame_count - 1, c = 0; fi >= 0 && c < 16; fi--, c++) {
+                Frame *ff = &vm->frames[fi];
+                const char *cn = "?";
+                if (ff->clazz && ff->clazz->this_class < ff->clazz->cp_count) {
+                    uint16_t ni = ff->clazz->cp[ff->clazz->this_class].u.class_ref.name_index;
+                    cn = cf_utf8(ff->clazz, ni);
+                }
+                const char *_mn = "?";
+                if (ff->clazz && ff->method) { const char *_t = cf_utf8(ff->clazz, ff->method->name_index); if (_t) _mn = _t; }
+                fprintf(stderr, "  #%s.%s pc=%d sp=%d\n", cn ? cn : "?", _mn, (int)ff->pc, ff->sp);
+            }
+        }
+    }
+    {
+        const char *key = getenv("CSG_THROW_KEY");
+        if (key && exc.kind == VAL_REF) {
+            Obj *keo = heap_get(vm, exc.data);
+            const char *ken = (keo && keo->inst_class && keo->inst_class->name) ? keo->inst_class->name : "";
+            if (strstr(ken, key)) {
+                fprintf(stderr, "[throw-key] %s pc=%u frames=%d\n", ken, throw_pc, vm->frame_count);
+                Value mv = obj_field_value_any(vm, keo, "detailMessage");
+                if (mv.kind == VAL_REF) { const char *ms = value_as_string(vm, &mv); if (ms) fprintf(stderr, "    msg=%s\n", ms); }
+                for (int di = vm->frame_count - 1, c = 0; di >= 0 && c < 14; di--, c++) {
+                    Frame *df = &vm->frames[di];
+                    const char *dcn = (df->owner && df->owner->name) ? df->owner->name : "?";
+                    const char *dmn = (df->method && df->clazz) ? cf_utf8(df->clazz, df->method->name_index) : "?";
+                    fprintf(stderr, "    #%s.%s pc=%u\n", dcn, dmn ? dmn : "?", df->pc);
+                }
+            }
+        }
+    }
+    if (getenv("CSG_THROW")) {
+        const char *en0 = "?";
+        if (exc.kind == VAL_REF) { Obj *eo0 = heap_get(vm, exc.data); if (eo0 && eo0->inst_class && eo0->inst_class->name) en0 = eo0->inst_class->name; }
+        fprintf(stderr, "[throw] %s pc=%u frames=%d\n", en0, throw_pc, vm->frame_count);
+        if (exc.kind == VAL_REF) {
+            Obj *eo0 = heap_get(vm, exc.data);
+            if (eo0 && eo0->inst_class) {
+                for (int si = 0; si < eo0->slot_count && si < 64; si++) {
+                    if (eo0->slots[si].kind == VAL_REF) {
+                        Obj *so = heap_get(vm, eo0->slots[si].data);
+                        if (so && string_is_object(so)) {
+                            const char *ss = so->text ? so->text : string_text_slow(vm, so);
+                            fprintf(stderr, "    msg[%d]=%s\n", si, ss ? ss : "?");
+                        }
+                    }
+                }
+                if (strstr(en0, "ConverterNotFoundException")) {
+                    Value stv = obj_field_value_any(vm, eo0, "sourceType");
+                    Value ttv = obj_field_value_any(vm, eo0, "targetType");
+                    const char *sn = "?", *tn = "?";
+                    if (stv.kind == VAL_REF) { Obj *sdo = heap_get(vm, stv.data); if (sdo && sdo->kind == OBJ_INSTANCE) { Value x = obj_field_value_any(vm, sdo, "type"); if (x.kind == VAL_REF) { Obj *co = heap_get(vm, x.data); if (co && co->text) sn = co->text; } } }
+                    if (ttv.kind == VAL_REF) { Obj *tdo = heap_get(vm, ttv.data); if (tdo && tdo->kind == OBJ_INSTANCE) { Value x = obj_field_value_any(vm, tdo, "type"); if (x.kind == VAL_REF) { Obj *co = heap_get(vm, x.data); if (co && co->text) tn = co->text; } } }
+                    fprintf(stderr, "    conv-dbg source=%s target=%s\n", sn, tn);
+                }
+            }
+        }
+        for (int di = vm->frame_count - 1; di >= 0 && di >= vm->frame_count - 12; di--) {
+            Frame *df = &vm->frames[di];
+            const char *dcn = (df->owner && df->owner->name) ? df->owner->name : "?";
+            const char *dmn = (df->method && df->clazz) ? cf_utf8(df->clazz, df->method->name_index) : "?";
+            fprintf(stderr, "    #%s.%s pc=%u sp=%d op=%02x\n", dcn, dmn ? dmn : "?", df->pc, df->sp, (df->pc < df->code_len) ? df->code[df->pc] : 0);
+        }
+    }
+    if (getenv("CSG_DEBUG_TOMCAT_EXC") && exc.kind == VAL_REF && vm->frame_count > 0) {
+        Obj *teo = heap_get(vm, exc.data);
+        const char *ten = (teo && teo->inst_class && teo->inst_class->name) ? teo->inst_class->name : "?";
+        Frame *ttf = &vm->frames[vm->frame_count - 1];
+        const char *tto = (ttf->owner && ttf->owner->name) ? ttf->owner->name : "?";
+        const char *ttm = (ttf->method && ttf->clazz) ? cf_utf8(ttf->clazz, ttf->method->name_index) : "?";
+        int _expected_lifecycle = (strcmp(tto, "org/apache/catalina/util/LifecycleBase") == 0 &&
+                                   strcmp(ttm, "invalidTransition") == 0);
+        if (!_expected_lifecycle &&
+            (strstr(tto, "catalina") || strstr(tto, "tomcat") || strstr(tto, "coyote") ||
+            strstr(tto, "FutureTask") || strstr(tto, "Feign") || strstr(tto, "feign") ||
+            strstr(ten, "LifecycleException") || strstr(ten, "WebServerException") ||
+            strstr(ten, "MultiThrowable") || strstr(ten, "FactoryBean") ||
+            strstr(ten, "Feign"))) {
+            Value tmv = teo ? obj_field_value_any(vm, teo, "detailMessage") : v_null();
+            const char *tms = (tmv.kind == VAL_REF) ? value_as_string(vm, &tmv) : NULL;
+            fprintf(stderr, "[tomcat-exc] %s: %s at %s.%s pc=%u fc=%d\n",
+                    ten, tms ? tms : "(null)", tto, ttm ? ttm : "?", throw_pc, vm->frame_count);
+            Value tcv = teo ? obj_field_value_any(vm, teo, "cause") : v_null();
+            for (int cdi = 0; cdi < 8 && tcv.kind == VAL_REF && tcv.data; cdi++) {
+                Obj *tco = heap_get(vm, tcv.data);
+                if (!tco) break;
+                const char *tcn = (tco->inst_class && tco->inst_class->name)
+                                      ? tco->inst_class->name : "?";
+                Value tcmv = obj_field_value_any(vm, tco, "detailMessage");
+                const char *tcms = (tcmv.kind == VAL_REF) ? value_as_string(vm, &tcmv) : NULL;
+                fprintf(stderr, "    caused-by %s: %s\n", tcn, tcms ? tcms : "(null)");
+                tcv = obj_field_value_any(vm, tco, "cause");
+            }
+            for (int di = vm->frame_count - 1; di >= 0 && di >= vm->frame_count - 16; di--) {
+                Frame *df = &vm->frames[di];
+                const char *dcn = (df->owner && df->owner->name) ? df->owner->name : "?";
+                const char *dmn = (df->method && df->clazz) ? cf_utf8(df->clazz, df->method->name_index) : "?";
+                fprintf(stderr, "    #%s.%s pc=%u\n", dcn, dmn ? dmn : "?", df->pc);
+            }
+            fflush(stderr);
+        }
+    }
+    if (getenv("CSG_DEBUG_FATAL_EXC") && exc.kind == VAL_REF && vm->frame_count > 0) {
+        Obj *feo = heap_get(vm, exc.data);
+        const char *fen = (feo && feo->inst_class && feo->inst_class->name) ? feo->inst_class->name : "?";
+        if (strstr(fen, "BeanCreationException") || strstr(fen, "BeanDefinitionStoreException") ||
+            strstr(fen, "WebServerException") || strstr(fen, "LifecycleException") ||
+            strstr(fen, "UnsatisfiedDependencyException") || strstr(fen, "BeanNotOfRequiredTypeException") ||
+            strstr(fen, "ConversionNotSupportedException") || strstr(fen, "TypeMismatchException") ||
+            strstr(fen, "ConversionFailedException") || strstr(fen, "NoClassDefFoundError") ||
+            strstr(fen, "ExceptionInInitializerError") || strstr(fen, "NoSuchMethodError") ||
+            strstr(fen, "AbstractMethodError") || strstr(fen, "StackOverflowError") ||
+            strstr(fen, "OutOfMemoryError") || strstr(fen, "BeanInstantiationException")) {
+            Value fmv = feo ? obj_field_value_any(vm, feo, "detailMessage") : v_null();
+            const char *fms = (fmv.kind == VAL_REF) ? value_as_string(vm, &fmv) : NULL;
+            fprintf(stderr, "[fatal-exc] %s: %s fc=%d pc=%u\n", fen, fms ? fms : "(null)", vm->frame_count, throw_pc);
+            Value fcv = feo ? obj_field_value_any(vm, feo, "cause") : v_null();
+            for (int fci = 0; fci < 6 && fcv.kind == VAL_REF && fcv.data; fci++) {
+                Obj *fco = heap_get(vm, fcv.data);
+                if (!fco) break;
+                const char *fcn = (fco->inst_class && fco->inst_class->name) ? fco->inst_class->name : "?";
+                Value fcmv = obj_field_value_any(vm, fco, "detailMessage");
+                const char *fcms = (fcmv.kind == VAL_REF) ? value_as_string(vm, &fcmv) : NULL;
+                fprintf(stderr, "    cause %s: %s\n", fcn, fcms ? fcms : "(null)");
+                fcv = obj_field_value_any(vm, fco, "cause");
+            }
+            for (int fdi = vm->frame_count - 1; fdi >= 0 && fdi >= vm->frame_count - 22; fdi--) {
+                Frame *fdf = &vm->frames[fdi];
+                const char *fdcn = (fdf->owner && fdf->owner->name) ? fdf->owner->name : "?";
+                const char *fdmn = (fdf->method && fdf->clazz) ? cf_utf8(fdf->clazz, fdf->method->name_index) : "?";
+                fprintf(stderr, "    #%s.%s pc=%u\n", fdcn, fdmn ? fdmn : "?", fdf->pc);
+            }
+            fflush(stderr);
+        }
+    }
+    if ((vm->trace || getenv("CSG_TRACE_EXC")) && vm->frame_count > 0) {
+        Frame *tf = &vm->frames[vm->frame_count - 1];
+        const char *cn = (tf->owner && tf->owner->name) ? tf->owner->name : "?";
+        const char *mn = (tf->method && tf->clazz)
+                             ? cf_utf8(tf->clazz, tf->method->name_index) : "?";
+        const char *en = "?";
+        if (exc.kind == VAL_REF) {
+            Obj *eo = heap_get(vm, exc.data);
+            if (eo && eo->inst_class && eo->inst_class->name) en = eo->inst_class->name;
+        }
+        fprintf(stderr, "  throw %s at %s.%s pc=%u\n", en, cn, mn ? mn : "?", throw_pc);
+        for (int di = vm->frame_count - 1; di >= 0 && di >= vm->frame_count - 8; di--) {
+            Frame *df = &vm->frames[di];
+            const char *dcn = (df->owner && df->owner->name) ? df->owner->name : "?";
+            const char *dmn = (df->method && df->clazz)
+                                  ? cf_utf8(df->clazz, df->method->name_index) : "?";
+            fprintf(stderr, "    #%s.%s pc=%u\n", dcn, dmn ? dmn : "?", df->pc);
+        }
+    }
+    while (vm->frame_count > 0) {
+        Frame *f = &vm->frames[vm->frame_count - 1];
+        const MethodInfo *m = f->method;
+        if (m && m->exceptions && m->exception_count > 0 && f->clazz) {
+            for (uint16_t i = 0; i < m->exception_count; i++) {
+                ExceptionEntry *e = &m->exceptions[i];
+                if (pc < e->start_pc || pc >= e->end_pc) continue;
+                if (e->catch_type != 0) {
+                    const char *catch_name = cp_class_utf8(f->clazz, e->catch_type);
+                    if (!catch_name || !value_instanceof(vm, &exc, catch_name)) continue;
+                }
+                if (f->stack_cap < 1) {
+                    fprintf(stderr, "csgv: max_stack=0 cannot deliver exception\n");
+                    return -1;
+                }
+                if (getenv("CSG_DEBUG_REFRESH") && f->owner && f->owner->name &&
+                    strstr(f->owner->name, "AbstractApplicationContext") && f->method) {
+                    const char *_rfn = cf_utf8(f->clazz, f->method->name_index);
+                    if (_rfn && strcmp(_rfn, "refresh") == 0) {
+                        Obj *_rex = exc.kind == VAL_REF ? heap_get(vm, exc.data) : NULL;
+                        const char *_ren = (_rex && _rex->inst_class && _rex->inst_class->name)
+                                               ? _rex->inst_class->name : "?";
+                        Value _rmv = _rex ? obj_field_value_any(vm, _rex, "detailMessage") : v_null();
+                        const char *_rms = (_rmv.kind == VAL_REF) ? value_as_string(vm, &_rmv) : NULL;
+                        fprintf(stderr, "[refresh-catch] %s: %s handler_pc=%u throw_pc=%u fc=%d\n",
+                                _ren, _rms ? _rms : "(null)", e->handler_pc, pc, vm->frame_count);
+                        Value _rcv = _rex ? obj_field_value_any(vm, _rex, "cause") : v_null();
+                        for (int _rci = 0; _rci < 10 && _rcv.kind == VAL_REF && _rcv.data; _rci++) {
+                            Obj *_rco = heap_get(vm, _rcv.data);
+                            if (!_rco) break;
+                            const char *_rcn = (_rco->inst_class && _rco->inst_class->name)
+                                                   ? _rco->inst_class->name : "?";
+                            Value _rcmv = obj_field_value_any(vm, _rco, "detailMessage");
+                            const char *_rcms = (_rcmv.kind == VAL_REF) ? value_as_string(vm, &_rcmv) : NULL;
+                            fprintf(stderr, "    refresh-cause %s: %s\n", _rcn, _rcms ? _rcms : "(null)");
+                            _rcv = obj_field_value_any(vm, _rco, "cause");
+                        }
+                        for (int _rdi = vm->frame_count - 1; _rdi >= 0 && _rdi >= vm->frame_count - 24; _rdi--) {
+                            Frame *_rdf = &vm->frames[_rdi];
+                            const char *_rdcn = (_rdf->owner && _rdf->owner->name) ? _rdf->owner->name : "?";
+                            const char *_rdmn = (_rdf->method && _rdf->clazz)
+                                                    ? cf_utf8(_rdf->clazz, _rdf->method->name_index) : "?";
+                            fprintf(stderr, "    #%s.%s pc=%u\n", _rdcn, _rdmn ? _rdmn : "?", _rdf->pc);
+                        }
+                        fflush(stderr);
+                    }
+                }
+                f->sp = 0;
+                f->stack[f->sp++] = exc;
+                f->pc = e->handler_pc;
+                if (getenv("CSG_DEBUG_DELIVER")) {
+                    const char *_dm = (f->method && f->clazz) ? cf_utf8(f->clazz, f->method->name_index) : "?";
+                    if (_dm && strstr(_dm, "instantiateWithFactoryMethod"))
+                        fprintf(stderr, "[deliver] %s pc=%u->%u fc=%d idx=%d sp=%d\n",
+                                _dm, pc, f->pc, vm->frame_count, (int)(f - vm->frames), f->sp);
+                }
+                exc_dispatch_note((int)(f - vm->frames));
+                return 0;
+            }
+        }
+        if (f->is_clinit) {
+            vm->pending_clinit_exc = 1;
+            vm->pending_exc = exc;
+            frame_pop(vm, f);
+            return 0;
+        }
+        if (vm->frame_count <= 1) break;
+        pc = f->caller_at;
+        frame_pop(vm, f);
+    }
+    const char *ename = "java/lang/Throwable";
+    if (exc.kind == VAL_REF) {
+        Obj *o = heap_get(vm, exc.data);
+        if (o && o->inst_class && o->inst_class->name) ename = o->inst_class->name;
+    }
+    if (vm->trace) {
+        for (int i = vm->frame_count - 1; i >= 0 && i >= vm->frame_count - 16; i--) {
+            Frame *ff = &vm->frames[i];
+            const char *cn = (ff->owner && ff->owner->name) ? ff->owner->name : "?";
+            const char *mn = (ff->method && ff->clazz)
+                                 ? cf_utf8(ff->clazz, ff->method->name_index) : "?";
+            fprintf(stderr, "  at %s.%s pc=%u\n", cn, mn ? mn : "?", ff->pc);
+        }
+    }
+    fprintf(stderr, "%s\n", ename);
+    if (getenv("CSG_EXC") && exc.kind == VAL_REF) {
+        Value cur = exc;
+        for (int depth = 0; depth < 32 && cur.kind == VAL_REF; depth++) {
+            Obj *eo = heap_get(vm, cur.data);
+            if (!eo || !eo->inst_class) break;
+            Value mv = obj_field_value_any(vm, eo, "detailMessage");
+            const char *ms = (mv.kind == VAL_REF) ? value_as_string(vm, &mv) : NULL;
+            fprintf(stderr, "[exc] %s: %s\n", eo->inst_class->name ? eo->inst_class->name : "?", ms ? ms : "(null)");
+            Value cv = obj_field_value_any(vm, eo, "cause");
+            if (cv.kind != VAL_REF || cv.data == cur.data) break;
+            cur = cv;
+        }
+    }
+    if (getenv("CSG_STACK")) {
+        for (int i = vm->frame_count - 1; i >= 0 && i >= vm->frame_count - 24; i--) {
+            Frame *ff = &vm->frames[i];
+            const char *cn = (ff->owner && ff->owner->name) ? ff->owner->name : "?";
+            const char *mn = (ff->method && ff->clazz)
+                                 ? cf_utf8(ff->clazz, ff->method->name_index) : "?";
+            fprintf(stderr, "  at %s.%s pc=%u\n", cn, mn ? mn : "?", ff->pc);
+        }
+    }
+    return -1;
+}
+
+/* 方法调用/字段访问等字节码在 null 接收者上抛出的 JVM 异常。 */
+int throw_null_pointer(Vm *vm, uint32_t at) {
+    return throw_exception_at(
+        vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at);
+}
+
+/* 单线程可重入：仅维护持有计数，无等待队列 */
+int monitor_enter_ref(Vm *vm, Value v, uint32_t at) {
+    if (v.kind == VAL_NULL) {
+        return throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at);
+    }
+    if (v.kind != VAL_REF) {
+        fprintf(stderr, "csgv: monitorenter requires a reference\n");
+        return -1;
+    }
+    Obj *o = heap_get(vm, v.data);
+    if (!o) {
+        Frame *cf_ = vm->frame_count > 0 ? &vm->frames[vm->frame_count - 1] : NULL;
+        const char *cn_ = (cf_ && cf_->owner && cf_->owner->name) ? cf_->owner->name : "?";
+        const char *mn_ = (cf_ && cf_->method && cf_->clazz) ? cf_utf8(cf_->clazz, cf_->method->name_index) : "?";
+        fprintf(stderr, "csgv: monitorenter bad reference h=%d at %s.%s pc=%u frames=%d\n",
+                (int)v.data, cn_, mn_ ? mn_ : "?", cf_ ? cf_->pc : 0, vm->frame_count);
+        return -1;
+    }
+    o->monitor_count++;
+    return 0;
+}
+
+int monitor_exit_ref(Vm *vm, Value v, uint32_t at) {
+    if (v.kind == VAL_NULL) {
+        return throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at);
+    }
+    if (v.kind != VAL_REF) {
+        fprintf(stderr, "csgv: monitorexit requires a reference\n");
+        return -1;
+    }
+    Obj *o = heap_get(vm, v.data);
+    if (!o || o->monitor_count <= 0) {
+        fprintf(stderr, "csgv: monitorexit: object not locked\n");
+        return -1;
+    }
+    o->monitor_count--;
+    (void)at;
+    return 0;
+}
+
+int frame_enter_sync(Vm *vm, Frame *nf) {
+    nf->sync_handle = -1;
+    nf->sync_class = NULL;
+    if (!nf->method || !(nf->method->access_flags & ACC_SYNCHRONIZED)) return 0;
+    if (nf->method->access_flags & ACC_STATIC) {
+        if (!nf->owner) return -1;
+        nf->sync_class = nf->owner;
+        nf->owner->monitor_count++;
+        return 0;
+    }
+    if (nf->locals[0].kind != VAL_REF) {
+        fprintf(stderr, "csgv: synchronized instance method without this\n");
+        return -1;
+    }
+    nf->sync_handle = nf->locals[0].data;
+    Obj *o = heap_get(vm, nf->sync_handle);
+    if (!o) return -1;
+    o->monitor_count++;
+    return 0;
+}
+
+void frame_leave_sync(Vm *vm, Frame *f) {
+    if (!f) return;
+    if (f->sync_class) {
+        if (f->sync_class->monitor_count > 0) f->sync_class->monitor_count--;
+        f->sync_class = NULL;
+    }
+    if (f->sync_handle >= 0) {
+        Obj *o = heap_get(vm, f->sync_handle);
+        if (o && o->monitor_count > 0) o->monitor_count--;
+        f->sync_handle = -1;
+    }
+}
+
+/* 从调用者栈弹参并建帧。has_this=1 时 locals[0]=this、参数从 1 起。 */
+static size_t frame_slot_bytes(int locals_cap, int stack_cap) {
+    return (size_t)(locals_cap > 0 ? locals_cap : 0) * sizeof(Value) +
+           (size_t)(stack_cap > 0 ? stack_cap : 0) * sizeof(Value);
+}
+
+static int frame_cache_take(Vm *vm, int locals_need, int stack_need,
+                            FrameSlotBlock *out) {
+    if (!vm || !out || vm->frame_cache_n <= 0) return 0;
+    /* LIFO 栈顶快路径：刚退出的热槽大概率容量合适且仍在 L1 Cache 中 */
+    int top_idx = vm->frame_cache_n - 1;
+    const FrameSlotBlock *tb = &vm->frame_cache[top_idx];
+    if (tb->locals_cap >= locals_need && tb->stack_cap >= stack_need &&
+        tb->locals_cap <= locals_need + 16 && tb->stack_cap <= stack_need + 16) {
+        *out = *tb;
+        vm->frame_cache_n = top_idx;
+        vm->frame_cache_bytes -= out->bytes;
+        return 1;
+    }
+    int best = -1;
+    size_t best_waste = ~(size_t)0;
+    for (int i = 0; i < vm->frame_cache_n; i++) {
+        const FrameSlotBlock *b = &vm->frame_cache[i];
+        if (b->locals_cap < locals_need || b->stack_cap < stack_need) continue;
+        size_t waste =
+            (size_t)(b->locals_cap - locals_need) * sizeof(Value) +
+            (size_t)(b->stack_cap - stack_need) * sizeof(Value);
+        if (waste < best_waste) {
+            best_waste = waste;
+            best = i;
+            if (waste == 0) break;
+        }
+    }
+    if (best < 0) return 0;
+    *out = vm->frame_cache[best];
+    int last = vm->frame_cache_n - 1;
+    if (best != last) vm->frame_cache[best] = vm->frame_cache[last];
+    vm->frame_cache_n--;
+    vm->frame_cache_bytes -= out->bytes;
+    return 1;
+}
+
+static void frame_cache_store(Vm *vm, Frame *f) {
+    if (!f) return;
+    size_t bytes = frame_slot_bytes(f->locals_cap, f->stack_cap);
+    if (vm && (f->locals || f->stack) &&
+        vm->frame_cache_n < FRAME_SLOT_CACHE_N &&
+        vm->frame_cache_bytes + bytes <= FRAME_SLOT_CACHE_BYTES) {
+        FrameSlotBlock *b = &vm->frame_cache[vm->frame_cache_n++];
+        b->locals = f->locals;
+        b->stack = f->stack;
+        b->locals_cap = f->locals_cap;
+        b->stack_cap = f->stack_cap;
+        b->bytes = bytes;
+        vm->frame_cache_bytes += bytes;
+        f->locals = NULL;
+        f->stack = NULL;
+        f->locals_cap = 0;
+        f->stack_cap = 0;
+        return;
+    }
+    frame_release(f);
+}
+
+static void frame_cache_free(Vm *vm) {
+    if (!vm) return;
+    for (int i = 0; i < vm->frame_cache_n; i++) {
+        free(vm->frame_cache[i].locals);
+        free(vm->frame_cache[i].stack);
+    }
+    vm->frame_cache_n = 0;
+    vm->frame_cache_bytes = 0;
+}
+
+int frame_begin_call(Vm *vm, Frame *nf, const MethodInfo *callee,
+                            LoadedClass *decl, Frame *caller, int argc,
+                            int has_this, uint32_t caller_at) {
+    memset(nf, 0, sizeof(*nf));
+    int locals_need = (int)callee->max_locals;
+    int stack_need = (int)callee->max_stack;
+    FrameSlotBlock reused;
+    int got_cache = frame_cache_take(vm, locals_need, stack_need, &reused);
+    int need = argc + (has_this ? 1 : 0);
+    if (got_cache) {
+        nf->locals = reused.locals;
+        nf->stack = reused.stack;
+        nf->locals_cap = reused.locals_cap;
+        nf->stack_cap = reused.stack_cap;
+        /* 操作数栈由 sp=0 后逐条压入覆盖，不需要清旧内容；locals 仅清零 need 之后的非入参槽，
+           避免未完整实现 definite-assignment 校验时读到上一次调用的残留。 */
+        if (locals_need > need)
+            memset(nf->locals + need, 0, (size_t)(locals_need - need) * sizeof(Value));
+    } else if (frame_alloc_slots(nf, callee) != 0) {
+        return -1;
+    }
+    if (need > nf->locals_cap) {
+        fprintf(stderr, "csgv: max_locals=%d too small for %d arg slots\n",
+                nf->locals_cap, need);
+        frame_release(nf);
+        return -1;
+    }
+    if (!caller || caller->sp < need) {
+        if (getenv("CSG_DEBUG_IS"))
+            fprintf(stderr, "[fbc-fail] caller=%s sp=%d need=%d argc=%d\n",
+                    (caller && caller->owner && caller->owner->name) ? caller->owner->name : "?",
+                    caller ? caller->sp : -1, need, argc);
+        frame_release(nf);
+        return -1;
+    }
+    if (has_this) {
+        for (int i = argc - 1; i >= 0; i--)
+            nf->locals[i + 1] = caller->stack[--caller->sp];
+        nf->locals[0] = caller->stack[--caller->sp];
+    } else {
+        for (int i = argc - 1; i >= 0; i--)
+            nf->locals[i] = caller->stack[--caller->sp];
+    }
+    nf->sp = 0;
+    nf->method = callee;
+    nf->clazz = &decl->cf;
+    nf->owner = decl;
+    nf->code = callee->code;
+    nf->code_len = callee->code_len;
+    nf->pc = 0;
+    nf->caller_at = caller_at;
+    nf->sync_handle = -1;
+    nf->sync_class = NULL;
+    return 0;
+}
+
+void frame_pop(Vm *vm, Frame *f) {
+    frame_leave_sync(vm, f);
+    frame_cache_store(vm, f);
+    vm->frame_count--;
+}
+
+int binary_int(Vm *vm, Frame *f, uint8_t op, uint32_t at) {
+    if (f->sp < 2) return -1;
+    Value bv = f->stack[--f->sp];
+    Value av = f->stack[--f->sp];
+    int32_t a, b;
+    if (value_as_int(&av, &a) || value_as_int(&bv, &b)) return -1;
+    int32_t r = 0;
+    switch (op) {
+        case 0x60: r = a + b; break;
+        case 0x64: r = a - b; break;
+        case 0x68: r = a * b; break;
+        case 0x6c:
+            if (b == 0) {
+                /* 抛出后不压结果：栈上只留 handler 需要的异常对象 */
+                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArithmeticException"), at) != 0) return -1;
+                return 0;
+            }
+            r = (a == INT32_MIN && b == -1) ? INT32_MIN : a / b;
+            break;
+        case 0x70:
+            if (b == 0) {
+                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArithmeticException"), at) != 0) return -1;
+                return 0;
+            }
+            r = (a == INT32_MIN && b == -1) ? 0 : a % b;
+            break;
+        case 0x78: /* ishl */ r = (int32_t)((uint32_t)a << (b & 0x1f)); break;
+        case 0x7a: /* ishr */ r = a >> (b & 0x1f); break;
+        case 0x7c: /* iushr */ r = (int32_t)((uint32_t)a >> (b & 0x1f)); break;
+        case 0x7e: /* iand */ r = a & b; break;
+        case 0x80: /* ior */ r = a | b; break;
+        case 0x82: /* ixor */ r = a ^ b; break;
+        default: return -1;
+    }
+    f->stack[f->sp++] = v_int(r);
+    return 0;
+}
+
+int find_field_index(const ClassFile *cf, const char *name) {
+    if (!cf || !name) return -1;
+    double _pt0 = PROF_T0();
+    int _fi = cf_find_field_index(cf, name);
+    if (_pt0 > 0.0) {
+        static int s_slot = -2;
+        if (s_slot == -2) s_slot = prof_slot("find_field_index(indexed)");
+        prof_add(s_slot, prof_now_ms() - _pt0, 1);
+    }
+    return _fi;
+}
+
+int field_is_static(const ClassFile *cf, int field_index) {
+    if (!cf || field_index < 0 || (uint16_t)field_index >= cf->fields_count) return 0;
+    return (cf->fields[field_index].access_flags & ACC_STATIC) != 0;
+}
+
+int static_slot_index(const ClassFile *cf, int field_index) {
+    if (!cf || field_index < 0) return -1;
+    int slot = 0;
+    for (uint16_t i = 0; (int)i < field_index; i++) {
+        if (!(cf->fields[i].access_flags & ACC_STATIC)) continue;
+        const char *d = cf_utf8(cf, cf->fields[i].desc_index);
+        slot += desc_slot_width(d);
+    }
+    return field_is_static(cf, field_index) ? slot : -1;
+}
+
+int instance_slot_index(const ClassFile *cf, int field_index) {
+    if (!cf || field_index < 0) return -1;
+    if (field_is_static(cf, field_index)) return -1;
+    int slot = 0;
+    for (uint16_t i = 0; (int)i < field_index; i++) {
+        if (cf->fields[i].access_flags & ACC_STATIC) continue;
+        const char *d = cf_utf8(cf, cf->fields[i].desc_index);
+        slot += desc_slot_width(d);
+    }
+    return slot;
+}
+
+static int count_instance_slots(const ClassFile *cf) {
+    int n = 0;
+    if (!cf) return 0;
+    for (uint16_t i = 0; i < cf->fields_count; i++) {
+        if (cf->fields[i].access_flags & ACC_STATIC) continue;
+        const char *d = cf_utf8(cf, cf->fields[i].desc_index);
+        n += desc_slot_width(d);
+    }
+    return n;
+}
+
+static int count_static_slots(const ClassFile *cf) {
+    int n = 0;
+    if (!cf) return 0;
+    for (uint16_t i = 0; i < cf->fields_count; i++) {
+        if (!(cf->fields[i].access_flags & ACC_STATIC)) continue;
+        const char *d = cf_utf8(cf, cf->fields[i].desc_index);
+        n += desc_slot_width(d);
+    }
+    return n;
+}
+
+/* ---------- 类层次：父类解析、字段布局、方法解析 ---------- */
+
+/* 懒解析父类。NULL 表示没有父类（java/lang/Object）或父类不在 classpath 上。 */
+LoadedClass *ensure_super(Vm *vm, LoadedClass *lc) {
+    if (!lc) return NULL;
+    if (lc->super_linked) return lc->super;
+    lc->super_linked = 1;
+    if (!vm->loader) return NULL;
+    if (lc->cf.super_class == 0 || lc->cf.super_class >= lc->cf.cp_count) return NULL;
+    if (lc->cf.cp[lc->cf.super_class].tag != 7) return NULL;
+    const char *name = cf_utf8(&lc->cf,
+                               lc->cf.cp[lc->cf.super_class].u.class_ref.name_index);
+    if (!name) return NULL;
+    lc->super = cl_load(vm->loader, name);
+    return lc->super;
+}
+
+/* 沿父类链查字段；成功时 owner 与 index 指向真正声明它的类 */
+static int field_find_resolve(Vm *vm, LoadedClass *lc, const char *name,
+                              LoadedClass **owner, int *index, int depth) {
+    if (!lc || depth > 32) return -1;
+    int fi = find_field_index(&lc->cf, name);
+    if (fi >= 0) {
+        if (owner) *owner = lc;
+        if (index) *index = fi;
+        return 0;
+    }
+    /* JVMS 5.4.3.2：先递归查找直接父接口，再查找父类 */
+    for (uint16_t i = 0; i < lc->cf.interfaces_count; i++) {
+        LoadedClass *il = iface_at(vm, lc, i);
+        if (!il) continue;
+        if (field_find_resolve(vm, il, name, owner, index, depth + 1) == 0) return 0;
+    }
+    LoadedClass *sup = ensure_super(vm, lc);
+    if (sup) return field_find_resolve(vm, sup, name, owner, index, depth + 1);
+    return -1;
+}
+
+int field_find_chain(Vm *vm, LoadedClass *lc, const char *name,
+                            LoadedClass **owner, int *index) {
+    return field_find_resolve(vm, lc, name, owner, index, 0);
+}
+
+/* 类层次判断：lc 是否为 target 或 target 的子类（供 Thread 子类等虚方法拦截用）。 */
+int class_is_or_extends(Vm *vm, LoadedClass *lc, const char *target) {
+    for (int depth = 0; lc && depth < 64; depth++) {
+        if (lc->name && strcmp(lc->name, target) == 0) return 1;
+        lc = ensure_super(vm, lc);
+    }
+    return 0;
+}
+
+
+int instance_base(Vm *vm, LoadedClass *lc) {
+    if (!lc) return 0;
+    if (lc->inst_base_ready) return lc->inst_base;
+    int total = 0;
+    int guard = 0;
+    LoadedClass *s = ensure_super(vm, lc);
+    while (s && guard++ < 64) {
+        total += count_instance_slots(&s->cf);
+        s = ensure_super(vm, s);
+    }
+    lc->inst_base = total;
+    lc->inst_base_ready = 1;
+    return total;
+}
+
+/* 把一个类自己声明的实例字段写进对象槽（引用类型置 null） */
+static int init_own_slots_buf(Vm *vm, ClValue *slots, int slot_count, LoadedClass *lc) {
+    int base = instance_base(vm, lc);
+    const ClassFile *cf = &lc->cf;
+    for (uint16_t fi = 0; fi < cf->fields_count; fi++) {
+        if (cf->fields[fi].access_flags & ACC_STATIC) continue;
+        int si = base + instance_slot_index(cf, (int)fi);
+        if (si < 0 || si >= slot_count) return -1;
+        const char *desc = cf_utf8(cf, cf->fields[fi].desc_index);
+        slots[si].kind = VAL_INT;
+        slots[si].data = 0;
+        if (desc && desc[0] == 'J') {
+            slots[si].kind = VAL_LONG;
+            slots[si].ldata = 0;
+            if (si + 1 < slot_count) {
+                slots[si + 1].kind = VAL_TOP;
+                slots[si + 1].data = 0;
+            }
+        } else if (desc && desc[0] == 'D') {
+            slots[si].kind = VAL_DOUBLE;
+            slots[si].ddata = 0.0;
+            if (si + 1 < slot_count) {
+                slots[si + 1].kind = VAL_TOP;
+                slots[si + 1].data = 0;
+            }
+        } else if (desc && desc[0] == 'F') {
+            slots[si].kind = VAL_FLOAT;
+            slots[si].fdata = 0.0f;
+        } else if (desc && (desc[0] == 'L' || desc[0] == '[')) {
+            slots[si].kind = VAL_NULL;
+            slots[si].data = 0;
+        }
+    }
+    return 0;
+}
+
+int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc) {
+    if (!lc->inst_slot_ready) {
+        int n = instance_base(vm, lc) + count_instance_slots(&lc->cf);
+        ClValue *proto = NULL;
+        if (n > 0) {
+            proto = calloc((size_t)n, sizeof(ClValue));
+            if (!proto) return -1;
+            for (int i = 0; i < n; i++) {
+                proto[i].kind = VAL_INT;
+                proto[i].data = 0;
+            }
+            /* 父类槽位按各自声明初始化：引用类型必须是 null 而不是 0 */
+            int guard = 0;
+            LoadedClass *s = ensure_super(vm, lc);
+            while (s && guard++ < 64) {
+                if (init_own_slots_buf(vm, proto, n, s) != 0) { free(proto); return -1; }
+                s = ensure_super(vm, s);
+            }
+            if (init_own_slots_buf(vm, proto, n, lc) != 0) { free(proto); return -1; }
+        }
+        lc->inst_slot_count = n;
+        lc->inst_slot_proto = proto;
+        lc->inst_slot_ready = 1;
+    }
+    int n = lc->inst_slot_count;
+    o->slot_count = n;
+    if (n <= 0) {
+        o->slots = NULL;
+        return 0;
+    }
+    size_t bsz = (size_t)n * sizeof(ClValue);
+    o->slots = (ClValue *)vm_arena_alloc(vm, bsz);
+    if (!o->slots) return -1;
+    memcpy(o->slots, lc->inst_slot_proto, bsz);
+    return 0;
+}
+
+/* 接口列表里的第 i 项解析成 LoadedClass（cf.interfaces[i] 是 Class 下标） */
+static LoadedClass *iface_at(Vm *vm, LoadedClass *lc, int i) {
+    if (!vm->loader || !lc) return NULL;
+    if (i < 0 || (uint16_t)i >= lc->cf.interfaces_count) return NULL;
+
+    uint16_t count = lc->cf.interfaces_count;
+    if (!lc->iface_cache) {
+        lc->iface_cache = calloc(count ? count : 1, sizeof(*lc->iface_cache));
+        if (!lc->iface_cache) return NULL;
+    }
+
+    LoadedClass *cached = lc->iface_cache[i];
+    if (cached) return cached;
+
+    uint16_t ci = lc->cf.interfaces[i];
+    if (ci == 0 || ci >= lc->cf.cp_count || lc->cf.cp[ci].tag != 7) return NULL;
+    const char *name = cf_utf8(&lc->cf, lc->cf.cp[ci].u.class_ref.name_index);
+    if (!name) return NULL;
+
+    /* 解析失败不写缓存：保持历史行为，允许后续类路径/初始化状态变化后重试。 */
+    LoadedClass *resolved = cl_load(vm->loader, name);
+    if (resolved) lc->iface_cache[i] = resolved;
+    return resolved;
+}
+
+/* 在 lc 的直接父接口（递归下去）里找方法。
+   prefer_concrete=1 时跳过 abstract 声明——用于「挑默认实现」；
+   为 0 时按解析语义返回第一个声明，abstract 也算解析到了。 */
+static LoadedClass *iface_find(Vm *vm, LoadedClass *lc, const char *name,
+                               const char *desc, int prefer_concrete,
+                               const MethodInfo **out, int depth) {
+    if (!lc || depth > 32) return NULL;
+    for (int i = 0; i < (int)lc->cf.interfaces_count; i++) {
+        LoadedClass *iface = iface_at(vm, lc, i);
+        if (!iface) continue;
+        const MethodInfo *m = cf_find_method(&iface->cf, name, desc);
+        if (m && (!prefer_concrete || !(m->access_flags & ACC_ABSTRACT))) {
+            if (out) *out = m;
+            return iface;
+        }
+        LoadedClass *r = iface_find(vm, iface, name, desc, prefer_concrete, out,
+                                    depth + 1);
+        if (r) return r;
+    }
+    return NULL;
+}
+
+/* 类的整条父链上所有直接接口的并集（JVMS 5.4.3.3 第 3 步） */
+static LoadedClass *iface_find_all(Vm *vm, LoadedClass *lc, const char *name,
+                                   const char *desc, int prefer_concrete,
+                                   const MethodInfo **out) {
+    int guard = 0;
+    for (LoadedClass *c = lc; c && guard++ < 64; c = ensure_super(vm, c)) {
+        LoadedClass *r = iface_find(vm, c, name, desc, prefer_concrete, out, 0);
+        if (r) return r;
+    }
+    return NULL;
+}
+
+/* 接口方法解析（JVMS 5.4.3.4）：接口自身 → 父接口 → Object 的公有实例方法。
+   本实现的 Object 没有可调用的用户方法，最后一步省略。 */
+LoadedClass *iface_resolve(Vm *vm, LoadedClass *iface, const char *name,
+                                  const char *desc, const MethodInfo **out) {
+    const MethodInfo *m = cf_find_method(&iface->cf, name, desc);
+    if (m) {
+        if (out) *out = m;
+        return iface;
+    }
+    return iface_find(vm, iface, name, desc, 0, out, 0);
+}
+
+/* 沿父类链查方法（JVMS 5.4.3.3 的方法解析顺序）：类链优先，再接口。
+   抽象方法也视为「解析成功」——能不能调用由选择阶段判断。 */
+LoadedClass *method_owner_uncached(Vm *vm, LoadedClass *lc,
+                                         const char *name, const char *desc,
+                                         const MethodInfo **out) {
+    int guard = 0;
+    for (LoadedClass *c = lc; c && guard++ < 64; c = ensure_super(vm, c)) {
+        const MethodInfo *m = cf_find_method(&c->cf, name, desc);
+        if (m) {
+            if (out) *out = m;
+            return c;
+        }
+    }
+    return iface_find_all(vm, lc, name, desc, 0, out);
+}
+
+/* 符号方法解析的跨调用点缓存。每个常量池调用点自身已有 CpMethodRes，但不同
+   类中大量重复的 JDK/Spring 符号引用仍会重复走父链和接口查找。类层次在类
+   加载后固定，因此 (点名类, name, desc) 的成功解析结果可全局共享。 */
+#define METHOD_LINK_CACHE_SHIFT 14
+#define METHOD_LINK_CACHE_SIZE (1u << METHOD_LINK_CACHE_SHIFT)
+struct MethodLinkEntry {
+    LoadedClass *owner;
+    LoadedClass *decl;
+    const MethodInfo *m;
+    const char *name;
+    const char *desc;
+    uint32_t hash;
+};
+static struct MethodLinkEntry g_method_link_cache[METHOD_LINK_CACHE_SIZE];
+
+static uint32_t method_link_hash(const LoadedClass *owner, const char *name,
+                                 const char *desc) {
+    uint32_t h = (uint32_t)((uintptr_t)owner >> 4) * 2654435761u;
+    if (name) {
+        while (*name) {
+            h ^= (unsigned char)*name++;
+            h *= 16777619u;
+        }
+    }
+    h ^= 0x85ebca6bu;
+    if (desc) {
+        while (*desc) {
+            h ^= (unsigned char)*desc++;
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
+LoadedClass *method_owner_cached(Vm *vm, LoadedClass *lc,
+                                        const char *name, const char *desc,
+                                        const MethodInfo **out) {
+    if (!lc || !name || !desc) {
+        return method_owner_uncached(vm, lc, name, desc, out);
+    }
+
+    uint32_t h = method_link_hash(lc, name, desc);
+    struct MethodLinkEntry *e =
+        &g_method_link_cache[h & (METHOD_LINK_CACHE_SIZE - 1)];
+    if (e->hash == h && e->owner == lc && e->decl && e->m && e->name &&
+        e->desc && strcmp(e->name, name) == 0 &&
+        strcmp(e->desc, desc) == 0) {
+        if (out) *out = e->m;
+        return e->decl;
+    }
+
+    double _pt0 = PROF_T0();
+    LoadedClass *decl = method_owner_uncached(vm, lc, name, desc, out);
+    if (_pt0 > 0.0) {
+        static int s_slot = -2;
+        if (s_slot == -2) s_slot = prof_slot("method_owner(resolve)");
+        prof_add(s_slot, prof_now_ms() - _pt0, 1);
+    }
+
+    if (decl && out && *out) {
+        e->hash = h;
+        e->owner = lc;
+        e->decl = decl;
+        e->m = *out;
+        e->name = name;
+        e->desc = desc;
+    }
+    return decl;
+}
+
+/* 一个「接口方法声明」候选 */
+typedef struct {
+    LoadedClass *iface;
+    const MethodInfo *m;
+} IfaceMethod;
+
+int iface_implements(Vm *vm, LoadedClass *lc, LoadedClass *sup, int depth);
+
+/* 收集 lc 的整条父链上所有（传递）父接口里 name/desc 匹配的**非抽象**方法。
+   菱形继承会让同一个接口被走到两次，所以按接口去重。 */
+static void collect_defaults(Vm *vm, LoadedClass *lc, const char *name,
+                             const char *desc, IfaceMethod *out, int *count,
+                             int cap, int depth) {
+    if (!lc || depth > 32) return;
+    for (int i = 0; i < (int)lc->cf.interfaces_count; i++) {
+        LoadedClass *iface = iface_at(vm, lc, i);
+        if (!iface) continue;
+        int dup = 0;
+        for (int k = 0; k < *count; k++) {
+            if (out[k].iface == iface) { dup = 1; break; }
+        }
+        if (!dup && *count < cap) {
+            const MethodInfo *m = cf_find_method(&iface->cf, name, desc);
+            if (m && !(m->access_flags & ACC_ABSTRACT) &&
+                !(m->access_flags & ACC_STATIC)) {
+                out[*count].iface = iface;
+                out[*count].m = m;
+                (*count)++;
+            }
+        }
+        collect_defaults(vm, iface, name, desc, out, count, cap, depth + 1);
+    }
+}
+
+/* 接口默认方法的选择（JVMS 5.4.3.3 / 6.5 invokeinterface）：
+   在接收者类的整个接口闭包里找默认实现，只保留「极大特化」的那些——
+   声明它的接口不被另一个同样声明它的接口特化。正好剩下一个才算选中。
+   这对应真实 JVM 的 itable：接口表里更具体的实现覆盖更一般的。
+   返回 1=唯一命中，0=没有默认实现，-1=多个互不相关的默认实现。 */
+static int iface_pick_default(Vm *vm, LoadedClass *cls, const char *name,
+                              const char *desc, LoadedClass **owner_out,
+                              const MethodInfo **out) {
+    IfaceMethod cands[64];
+    int n = 0;
+    int guard = 0;
+    for (LoadedClass *c = cls; c && guard++ < 64; c = ensure_super(vm, c)) {
+        collect_defaults(vm, c, name, desc, cands, &n, 64, 0);
+    }
+    int best = -1;
+    int best_count = 0;
+    for (int i = 0; i < n; i++) {
+        int shadowed = 0;
+        for (int j = 0; j < n && !shadowed; j++) {
+            if (i == j || cands[i].iface == cands[j].iface) continue;
+            if (iface_implements(vm, cands[j].iface, cands[i].iface, 0)) {
+                shadowed = 1;
+            }
+        }
+        if (shadowed) continue;
+        best = i;
+        best_count++;
+    }
+    if (best_count == 1) {
+        if (owner_out) *owner_out = cands[best].iface;
+        if (out) *out = cands[best].m;
+        return 1;
+    }
+    if (best_count == 0) return 0;
+    fprintf(stderr, "csgv: %d unrelated default methods named %s\n", best_count,
+            name ? name : "?");
+    return -1;
+}
+
+/* 运行期方法选择（JVMS 5.4.6）：从接收者的实际类出发，
+   先找类层次里最具体的声明（抽象声明也会被选中，随后报 AbstractMethodError），
+   类里都没有才去找接口的默认方法。这等价于 vtable 命中后再查 itable。 */
+int select_impl(Vm *vm, LoadedClass *cls, const char *name,
+                       const char *desc, LoadedClass **owner_out,
+                       const MethodInfo **out) {
+    int guard = 0;
+    for (LoadedClass *c = cls; c && guard++ < 64; c = ensure_super(vm, c)) {
+        const MethodInfo *m = cf_find_method(&c->cf, name, desc);
+        if (m) {
+            if (owner_out) *owner_out = c;
+            if (out) *out = m;
+            return 1;
+        }
+    }
+    return iface_pick_default(vm, cls, name, desc, owner_out, out);
+}
+
+/* 多态方法选择的全局直接映射缓存。
+   单调用点 IC 只保留一个 receiver；Spring/Tomcat 中常见 bimorphic/megamorphic
+   调用点会在少数实际类之间反复切换。类加载后类层次和 MethodInfo 地址固定，
+   因此 (实际接收者类, name, desc) 的成功选择结果可跨调用点复用。
+   只缓存唯一/成功选中的结果；默认方法冲突或暂时解析失败仍每次重走原逻辑。 */
+#define METHOD_SEL_CACHE_SHIFT 14
+#define METHOD_SEL_CACHE_SIZE (1u << METHOD_SEL_CACHE_SHIFT)
+struct MethodSelEntry {
+    LoadedClass *recv;
+    LoadedClass *decl;
+    const MethodInfo *m;
+    const char *name;
+    const char *desc;
+    uint32_t hash;
+};
+static struct MethodSelEntry g_method_sel_cache[METHOD_SEL_CACHE_SIZE];
+
+static uint32_t method_sel_hash(const LoadedClass *cls, const char *name,
+                                const char *desc) {
+    uint32_t h = (uint32_t)((uintptr_t)cls >> 4) * 2654435761u;
+    if (name) {
+        while (*name) {
+            h ^= (unsigned char)*name++;
+            h *= 16777619u;
+        }
+    }
+    h ^= 0x9e3779b9u;
+    if (desc) {
+        while (*desc) {
+            h ^= (unsigned char)*desc++;
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
+int select_impl_cached(Vm *vm, LoadedClass *cls, const char *name,
+                              const char *desc, LoadedClass **owner_out,
+                              const MethodInfo **out) {
+    if (!cls || !name || !desc) {
+        return select_impl(vm, cls, name, desc, owner_out, out);
+    }
+
+    uint32_t h = method_sel_hash(cls, name, desc);
+    struct MethodSelEntry *e =
+        &g_method_sel_cache[h & (METHOD_SEL_CACHE_SIZE - 1)];
+    if (e->hash == h && e->recv == cls && e->m && e->name && e->desc &&
+        strcmp(e->name, name) == 0 && strcmp(e->desc, desc) == 0) {
+        if (owner_out) *owner_out = e->decl;
+        if (out) *out = e->m;
+        return 1;
+    }
+
+    double _pt0 = PROF_T0();
+    int rc = select_impl(vm, cls, name, desc, owner_out, out);
+    if (_pt0 > 0.0) {
+        static int s_slot = -2;
+        if (s_slot == -2) s_slot = prof_slot("select_impl(resolve)");
+        prof_add(s_slot, prof_now_ms() - _pt0, 1);
+    }
+
+    if (rc == 1 && out && *out && owner_out && *owner_out) {
+        e->hash = h;
+        e->recv = cls;
+        e->decl = *owner_out;
+        e->m = *out;
+        /* 字符串来自接收者/调用点常量池，类卸载前有效；这里只做内容比较，
+           不依赖两个 ClassFile 中 UTF8 指针相同。 */
+        e->name = name;
+        e->desc = desc;
+    }
+    return rc;
+}
+
+/* lc 或它的任一（传递）父接口是不是 sup */
+int iface_implements(Vm *vm, LoadedClass *lc, LoadedClass *sup, int depth) {
+    if (!lc || depth > 32) return 0;
+    for (int i = 0; i < (int)lc->cf.interfaces_count; i++) {
+        LoadedClass *iface = iface_at(vm, lc, i);
+        if (!iface) continue;
+        if (iface == sup) return 1;
+        if (iface_implements(vm, iface, sup, depth + 1)) return 1;
+    }
+    LoadedClass *s = ensure_super(vm, lc);
+    return s ? iface_implements(vm, s, sup, depth + 1) : 0;
+}
+
+/* sub 是否是 sup 的同类、子类，或实现了 sup 这个接口。
+   cl_load 按类名缓存，所以指针比较是可靠的。 */
+int class_is_subtype(Vm *vm, LoadedClass *sub, LoadedClass *sup) {
+    if (sub && sup && sup->name && strcmp(sup->name, "java/lang/Object") == 0)
+        return 1;
+    int guard = 0;
+    for (LoadedClass *c = sub; c && guard++ < 64; c = ensure_super(vm, c)) {
+        if (c == sup) return 1;
+    }
+    return iface_implements(vm, sub, sup, 0);
+}
+
+
+/* 数组对象 → JVM 二进制名；buf 仅拼描述符时使用 */
+const char *obj_array_binary_name(const Obj *o, char *buf, size_t cap) {
+    if (!o) return NULL;
+    switch (o->kind) {
+        case OBJ_INT_ARRAY: return "[I";
+        case OBJ_LONG_ARRAY: return "[J";
+        case OBJ_FLOAT_ARRAY: return "[F";
+        case OBJ_DOUBLE_ARRAY: return "[D";
+        case OBJ_BYTE_ARRAY: return "[B";
+        case OBJ_CHAR_ARRAY: return "[C";
+        case OBJ_SHORT_ARRAY: return "[S";
+        case OBJ_STRING_ARRAY: return "[Ljava/lang/String;";
+        case OBJ_REF_ARRAY: {
+            if (o->elem_cls) {
+                if (!buf || cap < 8) return NULL;
+                /* elem_cls 以 '[' 开头：存的是完整组件二进制名（三维外层等） */
+                if (o->elem_cls[0] == '[') {
+                    snprintf(buf, cap, "[%s", o->elem_cls);
+                    return buf;
+                }
+                if (o->elem_kind == OBJ_REF_ARRAY)
+                    snprintf(buf, cap, "[[L%s;", o->elem_cls);
+                else
+                    snprintf(buf, cap, "[L%s;", o->elem_cls);
+                return buf;
+            }
+            const char *inner = NULL;
+            switch (o->elem_kind) {
+                case OBJ_INT_ARRAY: inner = "[I"; break;
+                case OBJ_LONG_ARRAY: inner = "[J"; break;
+                case OBJ_FLOAT_ARRAY: inner = "[F"; break;
+                case OBJ_DOUBLE_ARRAY: inner = "[D"; break;
+                case OBJ_BYTE_ARRAY: inner = "[B"; break;
+                case OBJ_CHAR_ARRAY: inner = "[C"; break;
+                case OBJ_SHORT_ARRAY: inner = "[S"; break;
+                case OBJ_STRING_ARRAY: inner = "[Ljava/lang/String;"; break;
+                default: return NULL;
+            }
+            if (!buf || cap < 3) return NULL;
+            snprintf(buf, cap, "[%s", inner);
+            return buf;
+        }
+        default: return NULL;
+    }
+}
+
+/* 引用数组协变：组件 S <: T ⇒ [LS; <: [LT;；二维递归 */
+static int array_binary_is_subtype(Vm *vm, const char *sub, const char *sup) {
+    if (!sub || !sup) return 0;
+    if (strcmp(sub, sup) == 0) return 1;
+    if (sub[0] != '[' || sup[0] != '[') return 0;
+    if (sub[1] == '[' && sup[1] == '[')
+        return array_binary_is_subtype(vm, sub + 1, sup + 1);
+    if (sub[1] == '[' && sup[1] == 'L') {
+        /* 多维数组的组件本身是数组类，它可赋给 Object/Cloneable/Serializable 的组件位置 */
+        const char *pe = strchr(sup + 2, ';');
+        if (!pe) return 0;
+        size_t pn = (size_t)(pe - (sup + 2));
+        return (pn == 16 && strncmp(sup + 2, "java/lang/Object", 16) == 0) ||
+               (pn == 19 && strncmp(sup + 2, "java/lang/Cloneable", 19) == 0) ||
+               (pn == 20 && strncmp(sup + 2, "java/io/Serializable", 20) == 0);
+    }
+    if (sub[1] != 'L' || sup[1] != 'L') return 0;
+    const char *se = strchr(sub + 2, ';');
+    const char *pe = strchr(sup + 2, ';');
+    if (!se || !pe) return 0;
+    size_t sn = (size_t)(se - (sub + 2));
+    size_t pn = (size_t)(pe - (sup + 2));
+    char sname[256], pname[256];
+    if (sn >= sizeof(sname) || pn >= sizeof(pname)) return 0;
+    memcpy(sname, sub + 2, sn); sname[sn] = 0;
+    memcpy(pname, sup + 2, pn); pname[pn] = 0;
+    if (strcmp(pname, "java/lang/Object") == 0) return 1;
+    if (strcmp(sname, pname) == 0) return 1;
+    /* 引导类（java/lang 下）同样走真实类层次（父类由 Bootstrap 从 build/rt/bootstrap 加载），
+       不再对引导类名做特判——这正是 catch (java/lang/X) 能匹配的前提。 */
+    LoadedClass *sc = cl_load(vm->loader, sname);
+    LoadedClass *pc = cl_load(vm->loader, pname);
+    if (!sc || !pc) return 0;
+    return class_is_subtype(vm, sc, pc);
+}
+
+/* instanceof / checkcast：Object/String 特判；引用数组按组件子类型（协变）。
+   target_lc 为调用点常量池缓存的类符号，可为 NULL。 */
+static int value_instanceof_cached(Vm *vm, const Value *val, const char *target,
+                                   LoadedClass *target_lc) {
+    if (!target || val->kind == VAL_NULL) return 0;
+    if (val->kind != VAL_REF) return 0;
+    Obj *o = heap_get(vm, val->data);
+    if (!o) return 0;
+    if (o->kind == OBJ_INSTANCE && o->inst_class) {
+        if (target[0] == '[') return 0;
+        if (strcmp(target, "java/lang/Object") == 0) return 1;
+        LoadedClass *lc = target_lc ? target_lc : cl_load(vm->loader, target);
+        if (!lc) return 0;
+        return class_is_subtype(vm, o->inst_class, lc);
+    }
+    if (o->kind == OBJ_PROXY) {
+        if (target[0] == '[') return 0;
+        return proxy_implements(vm, o, target, target_lc);
+    }
+    if (o->kind == OBJ_GTYPE) {
+        if (target[0] == '[') return 0;
+        if (strcmp(target, "java/lang/Object") == 0 || strcmp(target, "java/lang/reflect/Type") == 0 ||
+            strcmp(target, "java/io/Serializable") == 0)
+            return 1;
+        if (o->native_aux == GT_PARAM)
+            return strcmp(target, "java/lang/reflect/ParameterizedType") == 0;
+        if (o->native_aux == GT_ARRAY)
+            return strcmp(target, "java/lang/reflect/GenericArrayType") == 0;
+        if (o->native_aux == GT_WILDCARD)
+            return strcmp(target, "java/lang/reflect/WildcardType") == 0;
+        if (o->native_aux == GT_VAR)
+            return strcmp(target, "java/lang/reflect/TypeVariable") == 0 ||
+                   strcmp(target, "java/lang/reflect/AnnotatedElement") == 0;
+        return 0;
+    }
+    if (o->kind == OBJ_STRING) {
+        if (target[0] == '[') return 0;
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/lang/String") == 0;
+    }
+    if (o->kind == OBJ_SYS_PROPS) {
+        if (target[0] == '[') return 0;
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/util/Properties") == 0 ||
+               strcmp(target, "java/util/Hashtable") == 0 ||
+               strcmp(target, "java/util/Map") == 0 ||
+               strcmp(target, "java/util/Dictionary") == 0 ||
+               strcmp(target, "java/lang/Cloneable") == 0 ||
+               strcmp(target, "java/io/Serializable") == 0;
+    }
+    if (o->kind == OBJ_ENV_MAP) {
+        if (target[0] == '[') return 0;
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/util/Map") == 0 ||
+               strcmp(target, "java/io/Serializable") == 0;
+    }
+    if (o->kind == OBJ_ANNOTATION) {
+        if (target[0] == '[') return 0;
+        if (strcmp(target, "java/lang/Object") == 0 ||
+            strcmp(target, "java/lang/annotation/Annotation") == 0) return 1;
+        return o->elem_cls && strcmp(target, o->elem_cls) == 0;
+    }
+    if (o->kind == OBJ_METHOD) {
+        if (target[0] == '[') return 0;
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/lang/reflect/Method") == 0 ||
+               strcmp(target, "java/lang/reflect/Executable") == 0 ||
+               strcmp(target, "java/lang/reflect/AccessibleObject") == 0 ||
+               strcmp(target, "java/lang/reflect/Member") == 0 ||
+               strcmp(target, "java/lang/reflect/AnnotatedElement") == 0 ||
+               strcmp(target, "java/lang/reflect/GenericDeclaration") == 0;
+    }
+    if (o->kind == OBJ_CONSTRUCTOR) {
+        if (target[0] == '[') return 0;
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/lang/reflect/Constructor") == 0 ||
+               strcmp(target, "java/lang/reflect/Executable") == 0 ||
+               strcmp(target, "java/lang/reflect/AccessibleObject") == 0 ||
+               strcmp(target, "java/lang/reflect/Member") == 0 ||
+               strcmp(target, "java/lang/reflect/AnnotatedElement") == 0 ||
+               strcmp(target, "java/lang/reflect/GenericDeclaration") == 0;
+    }
+    if (o->kind == OBJ_FIELD) {
+        if (target[0] == '[') return 0;
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/lang/reflect/Field") == 0 ||
+               strcmp(target, "java/lang/reflect/AccessibleObject") == 0 ||
+               strcmp(target, "java/lang/reflect/Member") == 0 ||
+               strcmp(target, "java/lang/reflect/AnnotatedElement") == 0;
+    }
+    if (o->kind == OBJ_PARAMETER) {
+        if (target[0] == '[') return 0;
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/lang/reflect/Parameter") == 0 ||
+               strcmp(target, "java/lang/reflect/AnnotatedElement") == 0;
+    }
+    if (o->kind == OBJ_ANNOTATED_TYPE) {
+        if (target[0] == '[') return 0;
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/lang/reflect/AnnotatedType") == 0 ||
+               strcmp(target, "java/lang/reflect/AnnotatedElement") == 0;
+    }
+    if (o->kind == OBJ_PATH) {
+        if (target[0] == '[') return 0;
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/nio/file/Path") == 0 ||
+               strcmp(target, "java/lang/Comparable") == 0 ||
+               strcmp(target, "java/lang/Iterable") == 0 ||
+               strcmp(target, "java/nio/file/Watchable") == 0 ||
+               strcmp(target, "sun/nio/fs/WindowsPath") == 0;
+    }
+    if (o->kind == OBJ_DIR_STREAM) {
+        if (target[0] == '[') return 0;
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/nio/file/DirectoryStream") == 0 ||
+               strcmp(target, "java/lang/Iterable") == 0 ||
+               strcmp(target, "java/util/Iterator") == 0 ||
+               strcmp(target, "java/io/Closeable") == 0 ||
+               strcmp(target, "java/lang/AutoCloseable") == 0;
+    }
+    if (o->kind == OBJ_EMPTY_SET) {
+        if (target[0] == '[') return 0;
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/util/Set") == 0 ||
+               strcmp(target, "java/util/Collection") == 0 ||
+               strcmp(target, "java/lang/Iterable") == 0;
+    }
+    if (o->kind == OBJ_SERVICE_LOADER) {
+        if (target[0] == '[') return 0;
+        return strcmp(target, "java/lang/Object") == 0 ||
+               strcmp(target, "java/util/ServiceLoader") == 0 ||
+               strcmp(target, "java/lang/Iterable") == 0 ||
+               strcmp(target, "java/util/Iterator") == 0;
+    }
+    if (o->kind == OBJ_CLASS || o->kind == OBJ_METHOD_TYPE ||
+        o->kind == OBJ_METHOD_HANDLE || o->kind == OBJ_LOOKUP ||
+        o->kind == OBJ_VAR_HANDLE || o->kind == OBJ_EMPTY_ITERABLE ||
+        o->kind == OBJ_EMPTY_ITERATOR) {
+        if (target[0] == '[') return 0;
+        if (strcmp(target, "java/lang/Object") == 0) return 1;
+        const char *mine = o->kind == OBJ_CLASS ? "java/lang/Class"
+                          : (o->kind == OBJ_METHOD_TYPE ? "java/lang/invoke/MethodType"
+                          : o->kind == OBJ_METHOD_HANDLE ? "java/lang/invoke/MethodHandle"
+                          : o->kind == OBJ_LOOKUP ? "java/lang/invoke/MethodHandles$Lookup"
+                          : o->kind == OBJ_VAR_HANDLE ? "java/lang/invoke/VarHandle"
+                          : o->kind == OBJ_EMPTY_ITERABLE ? "java/util/ServiceLoader"
+                                                          : "java/util/Iterator");
+        if (strcmp(target, mine) == 0) return 1;
+        LoadedClass *actual = o->inst_class ? o->inst_class : cl_load(vm->loader, mine);
+        LoadedClass *t = target_lc ? target_lc : cl_load(vm->loader, target);
+        if (!actual || !t) return 0;
+        return class_is_subtype(vm, actual, t);
+    }
+    if (obj_is_prim_array(o->kind) || obj_is_ref_array(o->kind)) {
+        if (strcmp(target, "java/lang/Object") == 0 ||
+            strcmp(target, "java/lang/Cloneable") == 0 ||
+            strcmp(target, "java/io/Serializable") == 0) return 1;
+        char buf[256];
+        const char *mine = obj_array_binary_name(o, buf, sizeof(buf));
+        if (!mine) return 0;
+        if (target[0] != '[') return 0;
+        return array_binary_is_subtype(vm, mine, target);
+    }
+    return 0;
+}
+
+int value_instanceof(Vm *vm, const Value *val, const char *target) {
+    return value_instanceof_cached(vm, val, target, NULL);
+}
+
+/* checkcast/instanceof 调用点单态缓存。只缓存普通实例；数组、JDK 元对象和
+   解析失败目标继续走完整语义路径，避免把特殊 ObjKind 的硬编码判断短路掉。 */
+int value_instanceof_ic(Vm *vm, const Value *val, const char *target,
+                               LoadedClass *target_lc, CpClassRes *cr) {
+    LoadedClass *recv = NULL;
+    if (val && val->kind == VAL_REF) {
+        Obj *o = heap_get(vm, val->data);
+        if (o && o->kind == OBJ_INSTANCE) recv = o->inst_class;
+    }
+
+    if (cr && recv && target_lc && cr->sub_ready &&
+        cr->lc == target_lc && cr->sub_recv == recv) {
+        return cr->sub_result;
+    }
+
+    int yes = value_instanceof_cached(vm, val, target, target_lc);
+    if (cr && recv && target_lc) {
+        cr->sub_ready = 1;
+        cr->sub_recv = recv;
+        cr->sub_result = (uint8_t)(yes ? 1 : 0);
+    }
+    return yes;
+}
+
+/* 统一对象模型：Class / MethodType / MethodHandle 元对象也携带 inst_class，
+   与普通实例共享字段访问和方法分派路径。 */
+LoadedClass *obj_meta_class(Vm *vm, Obj *o) {
+    if (!o) return NULL;
+    if (o->inst_class) return o->inst_class;
+    const char *name = NULL;
+    switch (o->kind) {
+        case OBJ_INSTANCE: name = o->inst_class ? o->inst_class->name : NULL; break;
+        case OBJ_STRING: name = "java/lang/String"; break;
+        case OBJ_CLASS: name = "java/lang/Class"; break;
+        case OBJ_METHOD_TYPE: name = "java/lang/invoke/MethodType"; break;
+        case OBJ_METHOD_HANDLE: name = "java/lang/invoke/MethodHandle"; break;
+        case OBJ_LOOKUP: name = "java/lang/invoke/MethodHandles$Lookup"; break;
+        case OBJ_VAR_HANDLE: name = "java/lang/invoke/VarHandle"; break;
+        default: break;
+    }
+    if (!name || !vm->loader) return NULL;
+    LoadedClass *lc = cl_load(vm->loader, name);
+    if (!lc) return NULL;
+    o->inst_class = lc;
+    if (!o->slots && init_instance_slots(vm, o, lc) != 0) {
+        o->inst_class = NULL;
+        return NULL;
+    }
+    return lc;
+}
+
+Obj *instance_of(Vm *vm, const Value *v, const char *opname) {
+    if (v->kind == VAL_NULL) {
+        fprintf(stderr, "csgv: null pointer in %s\n", opname ? opname : "instance op");
+        return NULL;
+    }
+    if (v->kind != VAL_REF) {
+        fprintf(stderr, "csgv: expected reference in %s\n", opname ? opname : "instance op");
+        return NULL;
+    }
+    Obj *o = heap_get(vm, v->data);
+    if (!o || !(o->kind == OBJ_INSTANCE || o->kind == OBJ_CLASS ||
+                o->kind == OBJ_METHOD_TYPE || o->kind == OBJ_METHOD_HANDLE ||
+                o->kind == OBJ_LOOKUP || o->kind == OBJ_VAR_HANDLE)) {
+        fprintf(stderr, "csgv: expected instance object in %s (kind=%d)\n",
+                opname ? opname : "instance op", o ? (int)o->kind : -1);
+        return NULL;
+    }
+    if (o->kind != OBJ_INSTANCE && !obj_meta_class(vm, o)) {
+        fprintf(stderr, "csgv: missing class metadata for object in %s\n",
+                opname ? opname : "instance op");
+        return NULL;
+    }
+    return o;
+}
+
+int intern_class_obj(Vm *vm, const char *binary_name) {
+    if (!vm || !binary_name) return -1;
+    if (getenv("CSG_DEBUG_INTERN")) fprintf(stderr, "[ic] lookup %s cap=%d n=%d\n", binary_name, vm->intern_cls_cap, vm->intern_cls_n);
+    int found = intern_tab_lookup(vm, vm->intern_cls_tab, vm->intern_cls_cap, 1,
+                                  binary_name);
+    if (found >= 0) { if (getenv("CSG_DEBUG_INTERN")) fprintf(stderr, "[ic] found %d\n", found); return found; }
+    int handle = heap_alloc(vm, OBJ_CLASS);
+    if (getenv("CSG_DEBUG_INTERN")) fprintf(stderr, "[ic] alloc %d heap=%d\n", handle, vm->heap_count);
+    if (handle < 0) return -1;
+    char *copy = vm_dup_str(binary_name);
+    if (!copy) {
+        fprintf(stderr, "csgv: out of memory for Class\n");
+        return -1;
+    }
+    (*heap_at(vm, handle)).text = copy;
+    (*heap_at(vm, handle)).text_owned = 1;
+    int ins = intern_tab_insert(vm, &vm->intern_cls_tab, &vm->intern_cls_cap,
+                             &vm->intern_cls_n, binary_name, handle, 1);
+    if (getenv("CSG_DEBUG_INTERN")) fprintf(stderr, "[ic] insert -> %d cap=%d n=%d\n", ins, vm->intern_cls_cap, vm->intern_cls_n);
+    return ins;
+}
+
+static int intern_method_type(Vm *vm, const char *desc) {
+    if (!vm || !desc) return -1;
+    for (int i = 0; i < vm->heap_count; i++) {
+        if ((*heap_at(vm, i)).kind == OBJ_METHOD_TYPE && (*heap_at(vm, i)).text &&
+            strcmp((*heap_at(vm, i)).text, desc) == 0) {
+            return i;
+        }
+    }
+    int handle = heap_alloc(vm, OBJ_METHOD_TYPE);
+    if (handle < 0) return -1;
+    char *copy = vm_dup_str(desc);
+    if (!copy) {
+        fprintf(stderr, "csgv: out of memory for MethodType\n");
+        return -1;
+    }
+    (*heap_at(vm, handle)).text = copy;
+    (*heap_at(vm, handle)).text_owned = 1;
+    return handle;
+}
+
+static int make_method_handle(Vm *vm, ClassFile *cf, uint16_t idx) {
+    uint8_t kind = 0;
+    uint16_t ref = 0;
+    if (cf_method_handle(cf, idx, &kind, &ref) != 0) {
+        fprintf(stderr, "csgv: bad MethodHandle constant\n");
+        return -1;
+    }
+    if (ref == 0 || ref >= cf->cp_count) return -1;
+    CpEntry *re = &cf->cp[ref];
+    const char *owner = NULL;
+    const char *name = NULL;
+    const char *desc = NULL;
+    if (re->tag == 9 || re->tag == 10 || re->tag == 11) {
+        owner = cf_ref_class_name(cf, ref);
+        uint16_t nat = re->u.ref.name_and_type_index;
+        if (nat == 0 || nat >= cf->cp_count || cf->cp[nat].tag != 12) return -1;
+        name = cf_utf8(cf, cf->cp[nat].u.nat.name_index);
+        desc = cf_utf8(cf, cf->cp[nat].u.nat.desc_index);
+    } else {
+        fprintf(stderr, "csgv: MethodHandle ref tag %d unsupported\n", re->tag);
+        return -1;
+    }
+    if (!owner || !name || !desc) return -1;
+    char buf[512];
+    snprintf(buf, sizeof(buf), "kind=%u %s.%s:%s", (unsigned)kind, owner, name, desc);
+    int handle = heap_alloc(vm, OBJ_METHOD_HANDLE);
+    if (handle < 0) return -1;
+    char *copy = vm_dup_str(buf);
+    if (!copy) {
+        fprintf(stderr, "csgv: out of memory for MethodHandle\n");
+        return -1;
+    }
+    (*heap_at(vm, handle)).text = copy;
+    (*heap_at(vm, handle)).text_owned = 1;
+    return handle;
+}
+
+/* ConstantValue：Prepare 时写入静态槽（JVMS 4.7.2 / 5.4.2） */
+static int apply_constantvalue(Vm *vm, LoadedClass *lc, int field_index, int si,
+                               int nstatic) {
+    FieldInfo *fi = &lc->cf.fields[field_index];
+    uint16_t cvi = fi->constantvalue_index;
+    if (cvi == 0) return 0;
+    if (cvi >= lc->cf.cp_count) {
+        fprintf(stderr, "csgv: bad ConstantValue index\n");
+        return -1;
+    }
+    const char *desc = cf_utf8(&lc->cf, fi->desc_index);
+    if (!desc || !desc[0]) {
+        fprintf(stderr, "csgv: ConstantValue field missing descriptor\n");
+        return -1;
+    }
+    CpEntry *e = &lc->cf.cp[cvi];
+    if (desc[0] == 'I' || desc[0] == 'Z' || desc[0] == 'B' || desc[0] == 'C' ||
+        desc[0] == 'S') {
+        if (e->tag != 3) {
+            fprintf(stderr, "csgv: ConstantValue type mismatch for int-like field\n");
+            return -1;
+        }
+        lc->statics[si].kind = VAL_INT;
+        lc->statics[si].data =
+            (int32_t)(((uint32_t)e->u.integer.hi << 16) | e->u.integer.lo);
+        return 0;
+    }
+    if (desc[0] == 'J') {
+        if (e->tag != 5) {
+            fprintf(stderr, "csgv: ConstantValue type mismatch for long field\n");
+            return -1;
+        }
+        lc->statics[si].kind = VAL_LONG;
+        lc->statics[si].ldata =
+            ((int64_t)(uint64_t)e->u.lval.hi << 32) | (int64_t)(uint64_t)e->u.lval.lo;
+        if (si + 1 < nstatic) {
+            lc->statics[si + 1].kind = VAL_TOP;
+            lc->statics[si + 1].data = 0;
+        }
+        return 0;
+    }
+    if (desc[0] == 'F') {
+        if (e->tag != 4) {
+            fprintf(stderr, "csgv: ConstantValue type mismatch for float field\n");
+            return -1;
+        }
+        uint32_t bits =
+            ((uint32_t)e->u.integer.hi << 16) | (uint32_t)e->u.integer.lo;
+        float fv = 0.0f;
+        memcpy(&fv, &bits, sizeof(fv));
+        lc->statics[si].kind = VAL_FLOAT;
+        lc->statics[si].fdata = fv;
+        return 0;
+    }
+    if (desc[0] == 'D') {
+        if (e->tag != 6) {
+            fprintf(stderr, "csgv: ConstantValue type mismatch for double field\n");
+            return -1;
+        }
+        uint64_t bits = ((uint64_t)e->u.lval.hi << 32) | (uint64_t)e->u.lval.lo;
+        double dv = 0.0;
+        memcpy(&dv, &bits, sizeof(dv));
+        lc->statics[si].kind = VAL_DOUBLE;
+        lc->statics[si].ddata = dv;
+        if (si + 1 < nstatic) {
+            lc->statics[si + 1].kind = VAL_TOP;
+            lc->statics[si + 1].data = 0;
+        }
+        return 0;
+    }
+    if (strcmp(desc, "Ljava/lang/String;") == 0) {
+        if (e->tag != 8) {
+            fprintf(stderr, "csgv: ConstantValue type mismatch for String field\n");
+            return -1;
+        }
+        int h = intern_string(vm, &lc->cf, cvi);
+        if (h < 0) return -1;
+        lc->statics[si].kind = VAL_REF;
+        lc->statics[si].data = h;
+        return 0;
+    }
+    fprintf(stderr, "csgv: unsupported ConstantValue descriptor %s\n", desc);
+    return -1;
+}
+
+static int prepare_statics(Vm *vm, LoadedClass *lc) {
+    if (!lc) return -1;
+    if (lc->statics) return 0;
+    int nstatic = count_static_slots(&lc->cf);
+    if (nstatic == 0) {
+        lc->statics = NULL;
+        return 0;
+    }
+    lc->statics = calloc((size_t)nstatic, sizeof(ClValue));
+    if (!lc->statics) {
+        fprintf(stderr, "csgv: out of memory initializing statics\n");
+        return -1;
+    }
+    for (int i = 0; i < nstatic; i++) {
+        lc->statics[i].kind = VAL_INT;
+        lc->statics[i].data = 0;
+    }
+    for (uint16_t i = 0; i < lc->cf.fields_count; i++) {
+        if (!(lc->cf.fields[i].access_flags & ACC_STATIC)) continue;
+        int si = static_slot_index(&lc->cf, (int)i);
+        const char *desc = cf_utf8(&lc->cf, lc->cf.fields[i].desc_index);
+        if (desc && desc[0] == 'J') {
+            lc->statics[si].kind = VAL_LONG;
+            lc->statics[si].ldata = 0;
+            if (si + 1 < nstatic) {
+                lc->statics[si + 1].kind = VAL_TOP;
+                lc->statics[si + 1].data = 0;
+            }
+        } else if (desc && desc[0] == 'D') {
+            lc->statics[si].kind = VAL_DOUBLE;
+            lc->statics[si].ddata = 0.0;
+            if (si + 1 < nstatic) {
+                lc->statics[si + 1].kind = VAL_TOP;
+                lc->statics[si + 1].data = 0;
+            }
+        } else if (desc && desc[0] == 'F') {
+            lc->statics[si].kind = VAL_FLOAT;
+            lc->statics[si].fdata = 0.0f;
+        } else if (desc && (desc[0] == 'L' || desc[0] == '[')) {
+            lc->statics[si].kind = VAL_NULL;
+            lc->statics[si].data = 0;
+        }
+        if (apply_constantvalue(vm, lc, (int)i, si, nstatic) != 0) return -1;
+    }
+    return 0;
+}
+
+/* ldc / ldc_w：Integer/Float/String/Class/MethodType/MethodHandle */
+int push_ldc(Vm *vm, Frame *f, uint16_t idx) {
+    if (idx == 0 || idx >= f->clazz->cp_count) return -1;
+    CpEntry *e = &f->clazz->cp[idx];
+    CpClassRes *cr = (f->owner && &f->owner->cf == f->clazz)
+                         ? cp_class_slot(f->owner, idx) : NULL;
+    if (cr && cr->ldc_ready && (e->tag == 7 || e->tag == 8 || e->tag == 16)) {
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_ref(cr->ldc_handle);
+        return 0;
+    }
+    if (e->tag == 3) {
+        f->stack[f->sp++] =
+            v_int((int32_t)(((uint32_t)e->u.integer.hi << 16) | e->u.integer.lo));
+        return 0;
+    }
+    if (e->tag == 4) {
+        uint32_t bits =
+            ((uint32_t)e->u.integer.hi << 16) | (uint32_t)e->u.integer.lo;
+        float fv = 0.0f;
+        memcpy(&fv, &bits, sizeof(fv));
+        f->stack[f->sp++] = v_float(fv);
+        return 0;
+    }
+    if (e->tag == 8) {
+        int handle = intern_string(vm, f->clazz, idx);
+        if (handle < 0) return -1;
+        if (cr) { cr->ldc_handle = handle; cr->ldc_ready = 1; }
+        f->stack[f->sp++] = v_ref(handle);
+        return 0;
+    }
+    if (e->tag == 7) {
+        const char *name = cf_utf8(f->clazz, e->u.class_ref.name_index);
+        if (!name) {
+            fprintf(stderr, "csgv: bad Class constant\n");
+            return -1;
+        }
+        int handle = intern_class_obj(vm, name);
+        if (handle < 0) return -1;
+        if (cr) { cr->ldc_handle = handle; cr->ldc_ready = 1; }
+        f->stack[f->sp++] = v_ref(handle);
+        return 0;
+    }
+    if (e->tag == 16) {
+        const char *desc = cf_utf8(f->clazz, e->u.class_ref.name_index);
+        if (!desc) {
+            fprintf(stderr, "csgv: bad MethodType constant\n");
+            return -1;
+        }
+        int handle = intern_method_type(vm, desc);
+        if (handle < 0) return -1;
+        if (cr) { cr->ldc_handle = handle; cr->ldc_ready = 1; }
+        f->stack[f->sp++] = v_ref(handle);
+        return 0;
+    }
+    if (e->tag == 15) {
+        int handle = make_method_handle(vm, f->clazz, idx);
+        if (handle < 0) return -1;
+        f->stack[f->sp++] = v_ref(handle);
+        return 0;
+    }
+    fprintf(stderr, "csgv: unsupported ldc constant (tag %d)\n", e->tag);
+    return -1;
+}
+
+int make_enum_constants_array(Vm *vm, const char *raw) {
+    LoadedClass *self = NULL;
+    if (raw && raw[0] && raw[0] != '[' && vm->loader) self = cl_load(vm->loader, raw);
+    int count = 0;
+    if (self && (self->cf.access_flags & ACC_ENUM)) {
+        if (ensure_initialized(vm, self) != 0) count = 0;
+        else {
+            for (uint16_t i = 0; i < self->cf.fields_count; i++) {
+                uint16_t af = self->cf.fields[i].access_flags;
+                if ((af & ACC_STATIC) && (af & 0x4000)) count++;
+            }
+        }
+    }
+    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    if (ah < 0) return -1;
+    Obj *ao = &(*heap_at(vm, ah));
+    ao->length = count;
+    ao->elem_kind = OBJ_INSTANCE;
+    ao->elem_cls = vm_dup_str((raw && raw[0] && raw[0] != '[') ? raw : "java/lang/Object");
+    if (!ao->elem_cls) return -1;
+    ao->refs = malloc((size_t)(count > 0 ? count : 1) * sizeof(int32_t));
+    if (!ao->refs) return -1;
+    int outi = 0;
+    if (self && count > 0) {
+        for (uint16_t i = 0; i < self->cf.fields_count && outi < count; i++) {
+            uint16_t af = self->cf.fields[i].access_flags;
+            if (!((af & ACC_STATIC) && (af & 0x4000))) continue;
+            int ss = static_slot_index(&self->cf, (int)i);
+            if (ss >= 0 && self->statics && self->statics[ss].kind == VAL_REF)
+                ao->refs[outi++] = self->statics[ss].data;
+            else ao->refs[outi++] = -1;
+        }
+    }
+    return ah;
+}
+
+int make_field_obj(Vm *vm, LoadedClass *lc, int fi) {
+    if (!lc || fi < 0 || fi >= (int)lc->cf.fields_count) return -1;
+    int h = heap_alloc(vm, OBJ_FIELD);
+    if (h < 0) return -1;
+    Obj *o = heap_at(vm, h);
+    o->elem_cls = vm_dup_str(lc->name);
+    o->text = cf_utf8(&lc->cf, lc->cf.fields[fi].name_index);
+    o->field_desc = cf_utf8(&lc->cf, lc->cf.fields[fi].desc_index);
+    o->length = fi;
+    o->cp_index = lc->cf.fields[fi].access_flags;
+    return h;
+}
+
+int make_field_array(Vm *vm, LoadedClass *lc, int public_only, int include_super) {
+    int hs[1024]; int n = 0;
+    int guard = 0;
+    for (LoadedClass *c = lc; c && guard++ < 64; c = (include_super ? ensure_super(vm, c) : NULL)) {
+        for (uint16_t i = 0; i < c->cf.fields_count && n < 1024; i++) {
+            uint16_t af = c->cf.fields[i].access_flags;
+            if (public_only && !(af & ACC_PUBLIC)) continue;
+            int fh = make_field_obj(vm, c, (int)i);
+            if (fh < 0) return -1;
+            hs[n++] = fh;
+        }
+    }
+    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    if (ah < 0) return -1;
+    Obj *ao = heap_at(vm, ah);
+    ao->length = n;
+    ao->elem_kind = OBJ_FIELD;
+    ao->elem_cls = vm_dup_str("java/lang/reflect/Field");
+    ao->refs = malloc((size_t)(n > 0 ? n : 1) * sizeof(int32_t));
+    if (!ao->refs) return -1;
+    for (int i = 0; i < n; i++) ao->refs[i] = hs[i];
+    return ah;
+}
+
+int field_find_by_name(Vm *vm, LoadedClass *lc, const char *name,
+                              int public_only, int include_super,
+                              LoadedClass **out_owner, int *out_fi) {
+    int guard = 0;
+    for (LoadedClass *c = lc; c && guard++ < 64; c = (include_super ? ensure_super(vm, c) : NULL)) {
+        for (uint16_t i = 0; i < c->cf.fields_count; i++) {
+            uint16_t af = c->cf.fields[i].access_flags;
+            if (public_only && !(af & ACC_PUBLIC)) continue;
+            const char *fn = cf_utf8(&c->cf, c->cf.fields[i].name_index);
+            if (fn && name && strcmp(fn, name) == 0) {
+                if (out_owner) *out_owner = c;
+                if (out_fi) *out_fi = (int)i;
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+int push_clvalue_for_desc(Frame *f, const char *desc, const ClValue *cv, int vm_kind, int data) {
+    if (!desc) return -1;
+    char t = desc[0];
+    if (t == 'J') return push_long(f, cv ? cv->ldata : 0);
+    if (t == 'D') return push_double(f, cv ? cv->ddata : 0.0);
+    if (t == 'F') {
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_float(cv ? cv->fdata : 0.0f);
+        return 0;
+    }
+    if (t == 'L' || t == '[') {
+        if (f->sp >= f->stack_cap) return -1;
+        int is_ref = cv ? (cv->kind == VAL_REF) : (vm_kind == VAL_REF);
+        int val = cv ? cv->data : data;
+        f->stack[f->sp++] = is_ref ? v_ref(val) : v_null();
+        return 0;
+    }
+    if (f->sp >= f->stack_cap) return -1;
+    f->stack[f->sp++] = v_int(cv ? cv->data : data);
+    return 0;
+}
+
+int desc_to_class_name(const char *desc, char *buf, size_t cap) {
+    if (!desc || !desc[0]) return -1;
+    if (desc[0] == 'L') {
+        const char *e = strchr(desc, ';');
+        if (!e) return -1;
+        size_t n = (size_t)(e - desc - 1);
+        if (n + 1 > cap) return -1;
+        memcpy(buf, desc + 1, n); buf[n] = 0; return 0;
+    }
+    if (desc[0] == '[') {
+        size_t n = strlen(desc);
+        if (n + 1 > cap) return -1;
+        memcpy(buf, desc, n + 1); return 0;
+    }
+    const char *map = desc[0] == 'Z' ? "boolean" : desc[0] == 'B' ? "byte" :
+        desc[0] == 'C' ? "char" : desc[0] == 'S' ? "short" : desc[0] == 'I' ? "int" :
+        desc[0] == 'J' ? "long" : desc[0] == 'F' ? "float" : desc[0] == 'D' ? "double" : "void";
+    snprintf(buf, cap, "%s", map);
+    return 0;
+}
+
+int exec_loop(Vm *vm, int min_frames);
+
+/* 带 @IntrinsicCandidate 的 JDK 方法改走原生注册表（实现见 native_bignum）。
+   必须与 NATIVES 中的条目一一对应：打上 ACC_NATIVE 后查不到实现会落入 lenient 桩。 */
+static const struct { const char *owner, *name, *desc; } BIGNUM_INTRINSICS[] = {
+    {"java/math/BigInteger", "implMultiplyToLen", "([II[II[I)[I"},
+    {"java/math/BigInteger", "implSquareToLen", "([II[II)[I"},
+    {"java/math/BigInteger", "implMulAdd", "([I[IIII)I"},
+    {"java/math/BigInteger", "addOne", "([IIII)I"},
+    {"java/math/BigInteger", "shiftLeftImplWorker", "([I[IIII)V"},
+    {"java/math/BigInteger", "implMontgomeryMultiply", "([I[I[IIJ[I)[I"},
+    {"java/math/BigInteger", "implMontgomerySquare", "([I[IIJ[I)[I"},
+    {"java/math/MutableBigInteger", "mulsub", "([I[IIII)I"},
+};
+
+static void mark_intrinsics(LoadedClass *lc) {
+    if (!lc->name || strncmp(lc->name, "java/math/", 10) != 0) return;
+    if (getenv("CSG_NO_INTRINSICS")) return;
+    for (uint16_t i = 0; i < lc->cf.methods_count; i++) {
+        MethodInfo *mi = &lc->cf.methods[i];
+        const char *mn = cf_utf8(&lc->cf, mi->name_index);
+        const char *md = cf_utf8(&lc->cf, mi->desc_index);
+        if (!mn || !md) continue;
+        for (size_t k = 0; k < sizeof(BIGNUM_INTRINSICS) / sizeof(BIGNUM_INTRINSICS[0]); k++) {
+            if (strcmp(BIGNUM_INTRINSICS[k].owner, lc->name) == 0 &&
+                strcmp(BIGNUM_INTRINSICS[k].name, mn) == 0 &&
+                strcmp(BIGNUM_INTRINSICS[k].desc, md) == 0) {
+                mi->access_flags |= ACC_NATIVE;
+                break;
+            }
+        }
+    }
+}
+
+/* 准备：分配静态槽默认值；不跑 <clinit>。幂等。 */
+int ensure_prepared(Vm *vm, LoadedClass *lc) {
+    if (!lc) return -1;
+    if (lc->prep_state == CL_PREP_DONE) return 0;
+    mark_intrinsics(lc);
+    if (prepare_statics(vm, lc) != 0) return -1;
+    lc->prep_state = CL_PREP_DONE;
+    return 0;
+}
+
+static unsigned long clinit_current_thread_id(void) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    return (unsigned long)GetCurrentThreadId();
+#else
+    return 0;
+#endif
+}
+
+static void clinit_wait_other_thread(Vm *vm, LoadedClass *lc, unsigned long me) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    int token = vm_block_begin(vm);
+    while (lc->init_state == CL_INIT_BUSY && lc->init_owner != me) Sleep(1);
+    if (token) vm_block_end(vm, token);
+#else
+    (void)vm; (void)lc; (void)me;
+#endif
+}
+
+int ensure_initialized(Vm *vm, LoadedClass *lc) {
+    if (!vm || !lc) return -1;
+    if (lc->init_state == CL_INIT_DONE) return 0;
+    if (lc->init_state == 2) return -1; /* 初始化失败 */
+
+    unsigned long me = clinit_current_thread_id();
+    if (lc->init_state == CL_INIT_BUSY) {
+        if (lc->init_owner == me) return 0; /* 同线程递归初始化：使用默认值 */
+        while (lc->init_state == CL_INIT_BUSY) {
+            if (lc->init_owner == me) return 0;
+            clinit_wait_other_thread(vm, lc, me);
+        }
+        if (lc->init_state == CL_INIT_DONE) return 0;
+        if (lc->init_state == 2) return -1;
+    }
+
+    if (ensure_prepared(vm, lc) != 0) return -1;
+
+    /* JLS 12.4：先初始化直接超类（java/lang/Object 无超类） */
+    if (lc->cf.super_class != 0 && lc->cf.super_class < lc->cf.cp_count &&
+        lc->cf.cp[lc->cf.super_class].tag == 7) {
+        const char *sname = cf_utf8(&lc->cf,
+                                    lc->cf.cp[lc->cf.super_class].u.class_ref.name_index);
+        if (sname && sname[0]) {
+            /* 引导类（java/lang 下）与普通类同一套规则：加载并初始化父类。
+               java/lang/Object 由 VM 合成，同样走这里。 */
+            LoadedClass *sup = cl_load(vm->loader, sname);
+            if (!sup) return -1;
+            int sr = ensure_initialized(vm, sup);
+            if (sr == 2) return 2;
+            if (sr != 0) return -1;
+        }
+    }
+
+    lc->init_owner = me;
+    lc->init_state = CL_INIT_BUSY;
+
+    const MethodInfo *clinit = cf_find_method_named(&lc->cf, "<clinit>");
+    if (clinit && clinit->code) {
+        if (getenv("CSG_DEBUG_CLINIT")) { extern long g_cl_find_calls, g_cl_find_iters; fprintf(stderr, "[clinit t=%.2f fc=%ld fi=%ld] %s\n", (double)clock()/CLOCKS_PER_SEC, g_cl_find_calls, g_cl_find_iters, cp_class_utf8(&lc->cf, lc->cf.this_class)); }
+        if (vm->frame_count >= FRAME_CAP) {
+            fprintf(stderr, "csgv: call stack overflow in <clinit>\n");
+            lc->init_state = 2; lc->init_owner = 0;
+            return -1;
+        }
+        int base = vm->frame_count;
+        Frame nf;
+        memset(&nf, 0, sizeof(nf));
+        if (frame_alloc_slots(&nf, clinit) != 0) {
+            lc->init_state = 2; lc->init_owner = 0;
+            return -1;
+        }
+        nf.method = clinit;
+        nf.clazz = &lc->cf;
+        nf.owner = lc;
+        nf.code = clinit->code;
+        nf.code_len = clinit->code_len;
+        nf.pc = 0;
+        nf.sp = 0;
+        nf.sync_handle = -1;
+        nf.is_clinit = 1;
+        nf.caller_at = vm->cur_at;
+        if (frame_enter_sync(vm, &nf) != 0) {
+            frame_release(&nf);
+            lc->init_state = 2; lc->init_owner = 0;
+            return -1;
+        }
+        vm->frames[vm->frame_count++] = nf;
+        if (exec_loop(vm, base) != 0) {
+            lc->init_state = 2; lc->init_owner = 0;
+            return -1;
+        }
+        if (getenv("CSG_TRACE_ONREF") && (vm->pending_clinit_exc || vm->frame_count < base)) fprintf(stderr, "[x-clinit] %s fc=%d base=%d pend=%d\n", cp_class_utf8(&lc->cf, lc->cf.this_class), vm->frame_count, base, vm->pending_clinit_exc);
+        if (vm->pending_clinit_exc) {
+            vm->pending_clinit_exc = 0;
+            lc->init_state = 2; lc->init_owner = 0;
+            Value exc = vm->pending_exc;
+            int rr = throw_exception_at(vm, exc, nf.caller_at);
+            if (rr == 0) return 2;
+            return -1;
+        }
+    }
+
+    lc->init_state = CL_INIT_DONE;
+    lc->init_owner = 0;
+    return 0;
+}
+
+CsgvThreadState *g_threads;
+static Vm *g_watch_vm = NULL;
+#if defined(_WIN32) || defined(__CYGWIN__)
+static DWORD WINAPI csgv_watchdog_thread(LPVOID arg) {
+    (void)arg;
+    for (;;) {
+        Sleep(15000);
+        Vm *vm = g_watch_vm;
+        if (!vm) continue;
+        int fc = vm->frame_count;
+        if (getenv("CSG_WATCHDOG_THREADS")) {
+            fprintf(stderr, "[watchdog-threads] vm_fc=%d\n", fc);
+            for (CsgvThreadState *ts = g_threads; ts; ts = ts->next) {
+                fprintf(stderr, "  [thread] obj=%d main=%d alive=%d lock=%d saved_fc=%d os=%p\n",
+                        ts->thread_obj, ts->is_main, ts->alive, ts->holds_lock,
+                        ts->frame_count, (void *)ts->os_thread);
+                int sn = ts->frame_count < 20 ? ts->frame_count : 20;
+                for (int ti = ts->frame_count - 1; ti >= 0 && ti >= ts->frame_count - sn; ti--) {
+                    Frame *tf = &ts->frames[ti];
+                    const char *tcn = (tf->owner && tf->owner->name) ? tf->owner->name : "?";
+                    const char *tmn = (tf->method && tf->clazz) ? cf_utf8(tf->clazz, tf->method->name_index) : "?";
+                    fprintf(stderr, "      #%s.%s pc=%u sp=%d\n", tcn, tmn ? tmn : "?", tf->pc, tf->sp);
+                }
+            }
+            fflush(stderr);
+        }
+        if (fc <= 0 || fc > FRAME_CAP) {
+            fprintf(stderr, "[watchdog] fc=%d\n", fc);
+            fflush(stderr);
+            continue;
+        }
+        int n = fc < 30 ? fc : 30;
+        fprintf(stderr, "[watchdog] fc=%d top=%d heap=%d intern_str=%d\n",
+                fc, n, vm->heap_count, vm->intern_str_n);
+        for (int di = fc - 1; di >= fc - n; di--) {
+            Frame *df = &vm->frames[di];
+            const char *dcn = (df->owner && df->owner->name) ? df->owner->name : "?";
+            const char *dmn = (df->method && df->clazz) ? cf_utf8(df->clazz, df->method->name_index) : "?";
+            if (df->pc <= df->code_len)
+                fprintf(stderr, "    #%s.%s pc=%u op=%02x sp=%d\n", dcn, dmn ? dmn : "?", df->pc,
+                        (df->pc < df->code_len) ? df->code[df->pc] : 0, df->sp);
+        }
+        if (prof_enabled()) prof_dump();
+        fflush(stderr);
+    }
+    return 0;
+}
+#endif
+
+int execute(Vm *vm) {
+    if (getenv("CSG_WATCHDOG") && !g_watch_vm) {
+        g_watch_vm = vm;
+#if defined(_WIN32) || defined(__CYGWIN__)
+        CreateThread(NULL, 0, csgv_watchdog_thread, NULL, 0, NULL);
+#endif
+    }
+    int r = exec_loop(vm, 0);
+    if (r != 0) {
+        int dump_n = 12;
+        const char *denv = getenv("CSG_FATAL_FRAMES");
+        if (denv && denv[0]) dump_n = atoi(denv);
+        fprintf(stderr, "[fatal] exec_loop returned %d frames=%d\n", r, vm->frame_count);
+        for (int di = vm->frame_count - 1; di >= 0 && di >= vm->frame_count - dump_n; di--) {
+            Frame *df = &vm->frames[di];
+            const char *dcn = (df->owner && df->owner->name) ? df->owner->name : "?";
+            const char *dmn = (df->method && df->clazz) ? cf_utf8(df->clazz, df->method->name_index) : "?";
+            fprintf(stderr, "    #%s.%s pc=%u sp=%d op=%02x locals_cap=%d\n", dcn, dmn ? dmn : "?", df->pc, df->sp, (df->pc < df->code_len) ? df->code[df->pc] : 0, df->locals_cap);
+        }
+    }
+    return r;
+}
+
+int exec_fail_dbg(Vm *vm, int line) {
+    if (getenv("CSG_EXEC_FAIL") && vm && vm->frame_count > 0) {
+        Frame *f = &vm->frames[vm->frame_count - 1];
+        const char *cn = (f->owner && f->owner->name) ? f->owner->name : "?";
+        const char *mn = (f->method && f->clazz) ? cf_utf8(f->clazz, f->method->name_index) : "?";
+        fprintf(stderr, "[exec-fail] line=%d fc=%d top=%s.%s pc=%u code_len=%u sp=%d stack_cap=%d locals_cap=%d\n", line, vm->frame_count, cn, mn?mn:"?", f->pc, f->code_len, f->sp, f->stack_cap, f->locals_cap);
+        fflush(stderr);
+    }
+    return -1;
+}
+
+/* 入口帧的参数没有调用者传值 */
+static void init_root_params(Vm *vm, Frame *f, const MethodInfo *m, ClassFile *cf) {
+    const char *desc = cf_utf8(cf, m->desc_index);
+    const char *p = desc ? strchr(desc, '(') : NULL;
+    if (!p) return;
+    p++;
+    int slot = 0;
+    while (*p && *p != ')' && slot < f->locals_cap) {
+        int dims = 0;
+        int is_ref = 0;
+        char elem = 0;
+        while (*p == '[') { p++; dims++; }
+        elem = *p;
+        if (*p == 'L') {
+            is_ref = 1;
+            while (*p && *p != ';') p++;
+            if (*p == ';') p++;
+        } else if (*p) {
+            p++;
+        }
+        if (dims > 0) {
+            /* 数组参数给空数组而不是 null：java 启动 main 时 args 恒非 null，
+               长度可以是 0，访问 args.length 才是合法的。 */
+            ObjKind kind = OBJ_STRING_ARRAY;
+            if (elem == 'I') kind = OBJ_INT_ARRAY;
+            else if (elem == 'B') kind = OBJ_BYTE_ARRAY;
+            else if (elem == 'C') kind = OBJ_CHAR_ARRAY;
+            else if (elem == 'S') kind = OBJ_SHORT_ARRAY;
+            else if (elem == 'J') kind = OBJ_LONG_ARRAY;
+            else if (elem == 'F') kind = OBJ_FLOAT_ARRAY;
+            else if (elem == 'D') kind = OBJ_DOUBLE_ARRAY;
+            int h = heap_alloc(vm, kind);
+            if (h < 0) { f->locals[slot++] = v_null(); continue; }
+            (*heap_at(vm, h)).length = 0;
+            if (kind == OBJ_LONG_ARRAY) {
+                (*heap_at(vm, h)).longs = calloc(1, sizeof(int64_t));
+                if (!(*heap_at(vm, h)).longs) {
+                    fprintf(stderr, "csgv: out of memory\n");
+                    f->locals[slot++] = v_null();
+                    continue;
+                }
+            } else if (kind == OBJ_FLOAT_ARRAY) {
+                (*heap_at(vm, h)).floats = calloc(1, sizeof(float));
+                if (!(*heap_at(vm, h)).floats) {
+                    fprintf(stderr, "csgv: out of memory\n");
+                    f->locals[slot++] = v_null();
+                    continue;
+                }
+            } else if (kind == OBJ_DOUBLE_ARRAY) {
+                (*heap_at(vm, h)).doubles = calloc(1, sizeof(double));
+                if (!(*heap_at(vm, h)).doubles) {
+                    fprintf(stderr, "csgv: out of memory\n");
+                    f->locals[slot++] = v_null();
+                    continue;
+                }
+            }
+            f->locals[slot++] = v_ref(h);
+        } else {
+            f->locals[slot++] = is_ref ? v_null() : v_int(0);
+        }
+    }
+}
+
+/* 从入口路径推断默认 classpath（文件所在目录；纯类名则用 "."） */
+static void default_cp_from_entry(const char *entry, char *buf, size_t cap) {
+    if (!entry || !buf || cap == 0) return;
+    const char *slash = strrchr(entry, '/');
+    const char *bslash = strrchr(entry, '\\');
+    const char *sep = NULL;
+    if (slash && bslash) sep = slash > bslash ? slash : bslash;
+    else sep = slash ? slash : bslash;
+    if (!sep) {
+        snprintf(buf, cap, ".");
+        return;
+    }
+    size_t n = (size_t)(sep - entry);
+    if (n == 0) n = 1; /* "/" 根 */
+    if (n >= cap) n = cap - 1;
+    memcpy(buf, entry, n);
+    buf[n] = 0;
+}
+
+static int vm_run_once(const char *classpath, const char *entry, int trace) {
+    if (!entry) return -1;
+#if defined(_WIN32) || defined(__CYGWIN__)
+    g_nio_server_bound = 0;
+#endif
+
+    char cp_buf[1024];
+    const char *cp = classpath;
+    if (!cp || !cp[0]) {
+        default_cp_from_entry(entry, cp_buf, sizeof(cp_buf));
+        cp = cp_buf;
+    }
+
+    /* 创建类加载器 */
+    ClassLoader *loader = cl_create(cp);
+    if (!loader) {
+        fprintf(stderr, "csgv: cannot create class loader\n");
+        return -1;
+    }
+
+    /* 加载类 */
+    int entry_is_path = 0;
+    {
+        size_t n = strlen(entry);
+        if ((n > 6 && strcmp(entry + n - 6, ".class") == 0) ||
+            strchr(entry, '/') || strchr(entry, '\\')) {
+            entry_is_path = 1;
+        }
+    }
+    LoadedClass *main_lc = NULL;
+    if (entry_is_path) main_lc = cl_load_file(loader, entry);
+    if (!main_lc && !strchr(entry, '/') && !strchr(entry, '\\')) {
+        /* CLI dotted form: demo.R1Application -> demo/R1Application */
+        char binary[1024];
+        size_t n = strlen(entry);
+        if (n > 0 && n < sizeof(binary)) {
+            for (size_t i = 0; i <= n; i++) {
+                binary[i] = (entry[i] == '.') ? '/' : entry[i];
+            }
+            main_lc = cl_load(loader, binary);
+        }
+    }
+    if (!main_lc && !entry_is_path) main_lc = cl_load(loader, entry);
+    if (!main_lc) {
+        cl_free(loader);
+        return -1;
+    }
+
+    /* 查找 main 方法 */
+    const MethodInfo *m = cf_find_method_named(&main_lc->cf, "main");
+    if (!m || !m->code) {
+        fprintf(stderr, "csgv: no main method in %s\n",
+                main_lc->name ? main_lc->name : entry);
+        cl_free(loader);
+        return -1;
+    }
+
+    Vm vm;
+    memset(&vm, 0, sizeof(vm));
+    vm.system_classloader_h = -1;
+    vm.loader = loader;
+    vm.classpath = cp;
+    load_app_properties(cp);
+    vm.trace = trace;
+
+    if (ensure_initialized(&vm, main_lc) != 0) {
+        heap_release(&vm);
+        cl_free(loader);
+        return -1;
+    }
+
+    Frame *root = &vm.frames[0];
+    memset(root, 0, sizeof(*root));
+    if (frame_alloc_slots(root, m) != 0) {
+        heap_release(&vm);
+        cl_free(loader);
+        return -1;
+    }
+    root->method = m;
+    root->clazz = &main_lc->cf;
+    root->owner = main_lc;
+    root->code = m->code;
+    root->code_len = m->code_len;
+    root->pc = 0;
+    root->sp = 0;
+    root->sync_handle = -1;
+    root->sync_class = NULL;
+    vm.frame_count = 1;
+    init_root_params(&vm, root, m, &main_lc->cf);
+    if (frame_enter_sync(&vm, root) != 0) {
+        frame_release(root);
+        vm.frame_count = 0;
+        heap_release(&vm);
+        cl_free(loader);
+        return -1;
+    }
+
+#if defined(_WIN32) || defined(__CYGWIN__)
+    csgv_sched_begin_main(&vm);
+#endif
+    int rc = execute(&vm);
+    for (int i = 0; i < vm.frame_count; i++)
+        frame_release(&vm.frames[i]);
+    vm.frame_count = 0;
+    frame_cache_free(&vm);
+#if defined(_WIN32) || defined(__CYGWIN__)
+    if (rc == 0) {
+        r3_ensure_routes(&vm);
+        if (g_r3_route_count > 0 || (!r3_legacy_enabled() && g_nio_server_bound > 0)) {
+            if (r3_legacy_enabled()) {
+                fprintf(stderr, "[r3-stage] startup pipeline=transition-legacy transport=c-http-thread connector=fake-nio legacy=1 routes=%d\n",
+                        g_r3_route_count);
+                fflush(stderr);
+                start_r3_http_server_once();
+                /* legacy 过渡路径也必须等待请求/显式停止，不能 15 秒超时后释放共享堆，
+                   否则后台 Tomcat 线程仍在使用已释放对象，会出现大量非法 handle/字节码错误。 */
+                while (!g_r3_stopping) {
+                    csgv_serve_http_from_vm(&vm);
+                    if (g_r3_http_served) {
+                        g_r3_stopping = 1;
+                        Sleep(50);
+                        ExitProcess(0);
+                    }
+                    int _tk = vm_block_begin(&vm);
+                    Sleep(50);
+                    vm_block_end(&vm, _tk);
+                }
+            } else {
+                fprintf(stderr, "[r3-stage] startup pipeline=native-connector transport=nio-endpoint connector=native legacy=0 routes=%d\n",
+                        g_r3_route_count);
+                fflush(stderr);
+                /* native 模式下主线程持续让出 VM 锁，等待后台 Tomcat/NIO 线程处理请求；
+                   进程由外部探针或 g_r3_stopping 结束，不能在空闲超时后释放共享堆。 */
+                while (!g_r3_stopping) {
+                    int _tk = vm_block_begin(&vm);
+                    Sleep(100);
+                    vm_block_end(&vm, _tk);
+                }
+            }
+        }
+    }
+    int _remain_threads = csgv_stop_java_threads(&vm);
+    if (_remain_threads > 0) {
+        /* 仍有后台线程阻塞在原生等待中：此时释放共享堆会让它们随后访问
+           已释放对象，强行 TerminateThread 又可能破坏 C 堆锁。直接让进程
+           带着当前退出码结束，由 OS 回收全部线程与内存。 */
+        if (getenv("CSG_DEBUG_EXIT"))
+            fprintf(stderr, "[exit] %d background thread(s) still alive, skip heap release, rc=%d\n", _remain_threads, rc);
+        fflush(stdout);
+        fflush(stderr);
+#if defined(__CYGWIN__)
+        /* Cygwin 下 Windows API ExitProcess 不会把退出码正确回传给父进程，统一用 _exit。 */
+        _exit(rc >= 0 ? rc : 1);
+#else
+        ExitProcess((UINT)(rc >= 0 ? rc : 1));
+#endif
+    }
+#endif
+    heap_release(&vm);
+    cl_free(loader);
+    return rc;
+}
+
+static int csg_vm_run_class(csg_vm_t *self, const char *classpath,
+                            const char *entry) {
+    if (!self) return -1;
+    self->last_status = vm_run_once(classpath, entry, self->trace);
+    return self->last_status;
+}
+
+static int csg_vm_run(csg_vm_t *self, const char *entry) {
+    if (!self) return -1;
+    return self->run_class(self, self->classpath, entry);
+}
+
+static int csg_vm_set_classpath(csg_vm_t *self, const char *classpath) {
+    char *copied;
+    if (!self) return -1;
+    copied = vm_dup_str(classpath);
+    if (classpath && !copied) return -1;
+    free(self->classpath);
+    self->classpath = copied;
+    return 0;
+}
+
+static void csg_vm_set_trace(csg_vm_t *self, int trace) {
+    if (self) self->trace = trace ? 1 : 0;
+}
+
+csg_vm_t *csg_vm_create(const char *classpath, int trace) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    /* 把系统定时器粒度从默认 ~15.6ms 降到 1ms：调度让步/Sleep 与 NIO
+       等待在 Windows 上不再被量化到十几毫秒（JVM 自身也会做同样的事）。 */
+    {
+        extern unsigned int __stdcall timeBeginPeriod(unsigned int);
+        timeBeginPeriod(1);
+    }
+#endif
+    csg_vm_t *vm = calloc(1, sizeof(*vm));
+    if (!vm) return NULL;
+
+    vm->trace = trace ? 1 : 0;
+    vm->last_status = 0;
+    vm->run_class = csg_vm_run_class;
+    vm->run = csg_vm_run;
+    vm->set_classpath = csg_vm_set_classpath;
+    vm->set_trace = csg_vm_set_trace;
+    vm->destroy = csg_vm_destroy;
+
+    if (csg_vm_set_classpath(vm, classpath) != 0) {
+        free(vm);
+        return NULL;
+    }
+    return vm;
+}
+
+void csg_vm_destroy(csg_vm_t *vm) {
+    if (!vm) return;
+    free(vm->classpath);
+    vm->classpath = NULL;
+    free(vm);
+}
+
+int vm_run_class(const char *classpath, const char *entry, int trace) {
+    csg_vm_t *vm = csg_vm_create(classpath, trace);
+    int rc;
+    if (!vm) return vm_run_once(classpath, entry, trace);
+    rc = vm->run_class(vm, classpath, entry);
+    vm->destroy(vm);
+    return rc;
+}
+
+
+
+

@@ -66,6 +66,14 @@ typedef struct LoadedClass {
     int classloader_handle;
     /* 直接接口的已解析类缓存，长度为 cf.interfaces_count；NULL 表示尚未成功解析。 */
     struct LoadedClass **iface_cache;
+    /* 反射元数据缓存（Method/Annotation/Method[] 等句柄），由 vm_reflect 惰性分配，loader 释放 */
+    void *refl_cache;
+    /* 实例字段槽基偏移与默认值模板缓存，消除每次 new 沿继承链重复解析 */
+    int inst_base_ready;
+    int inst_base;
+    int inst_slot_ready;
+    int inst_slot_count;
+    ClValue *inst_slot_proto;
 } LoadedClass;
 
 typedef struct ClassLoader ClassLoader;

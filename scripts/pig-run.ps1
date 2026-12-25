@@ -1,0 +1,91 @@
+param(
+    [int]$RunId = 123,
+    [switch]$LegacyNio,
+    [switch]$Prof,
+    [switch]$DebugTrace,
+    [switch]$StopExisting = $true
+)
+
+$ErrorActionPreference = 'Continue'
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+if ($StopExisting) {
+    Get-Process csgv -ErrorAction SilentlyContinue | ForEach-Object {
+        Write-Host "Stopping existing csgv PID=$($_.Id)"
+        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$csdbListen = Get-NetTCPConnection -State Listen -LocalPort 18271 -ErrorAction SilentlyContinue
+if (-not $csdbListen) {
+    throw "csdbm is not listening on 127.0.0.1:18271. Start csdbm before running pig."
+}
+
+Get-ChildItem Env: | Where-Object { $_.Name -like 'CSG_*' } | ForEach-Object {
+    Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue
+}
+
+$env:CSG_JDK17 = 'C:\Program Files\Amazon Corretto\jdk17.0.20_10'
+$env:JAVA_HOME = 'C:\Program Files\Amazon Corretto\jdk17.0.20_10'
+$env:CSG_R3_LEGACY = if ($LegacyNio) { '1' } else { '0' }
+if ($Prof) {
+    $env:CSG_PROF = '1'
+    $env:CSG_WATCHDOG = '1'
+}
+if ($DebugTrace) {
+    $env:CSG_FATAL_FRAMES = '100'
+    $env:CSG_EXC = '1'
+    $env:CSG_EXEC_FAIL = '1'
+    $env:CSG_WATCHDOG = '1'
+    $env:CSG_DEBUG_REFRESH = '1'
+    $env:CSG_DEBUG_CTX = '1'
+    $env:CSG_DEBUG_EXIT = '1'
+    $env:CSG_DEBUG_TOMCAT_EXC = '1'
+}
+
+$W = Join-Path $root 'build\pig-csgc'
+$J = Join-Path $root 'java\pig'
+$cp = @(
+    "$W\patch-classes\jcl",
+    "$W\runtime-resources"
+)
+
+$modules = @(
+    'pig-common-core','pig-common-sentinel','pig-common-feign','pig-common-excel',
+    'pig-upms-api','pig-common-log','pig-common-security','pig-common-data','pig-auth',
+    'pig-common-swagger','pig-common-oss','pig-common-xss','pig-upms-biz',
+    'pig-common-datasource','pig-codegen','pig-quartz','pig-boot'
+)
+foreach ($m in $modules) { $cp += "$W\mods\$m" }
+
+$resources = @(
+    'pig-common\pig-common-core','pig-common\pig-common-sentinel',
+    'pig-common\pig-common-feign','pig-common\pig-common-excel',
+    'pig-upms\pig-upms-api','pig-common\pig-common-log',
+    'pig-common\pig-common-security','pig-common\pig-common-data',
+    'pig-auth',
+    'pig-common\pig-common-swagger','pig-common\pig-common-oss',
+    'pig-common\pig-common-xss','pig-upms\pig-upms-biz',
+    'pig-common\pig-common-datasource','pig-visual\pig-codegen',
+    'pig-visual\pig-quartz'
+)
+foreach ($r in $resources) { $cp += "$J\$r\src\main\resources" }
+$cp += "$W\thirdparty\*"
+$cpText = $cp -join ';'
+
+$tmpDir = Join-Path $root 'build\tmp'
+New-Item -ItemType Directory -Force $tmpDir | Out-Null
+$outFile = Join-Path $tmpDir "pig-run$RunId.out"
+$errFile = Join-Path $tmpDir "pig-run$RunId.err"
+$pidFile = Join-Path $tmpDir "pig-run$RunId.pid"
+Remove-Item -LiteralPath $outFile, $errFile, $pidFile -Force -ErrorAction SilentlyContinue
+
+$p = Start-Process -FilePath (Join-Path $root 'build\csgv.exe') `
+    -ArgumentList "-cp `"$cpText`" com.pig4cloud.pig.PigBootApplication" `
+    -WorkingDirectory $root `
+    -RedirectStandardOutput $outFile `
+    -RedirectStandardError $errFile `
+    -PassThru -WindowStyle Hidden
+$p.Id | Out-File -LiteralPath $pidFile -Encoding ascii
+Write-Output "PIG_PID=$($p.Id) RUN=$RunId OUT=$outFile ERR=$errFile"

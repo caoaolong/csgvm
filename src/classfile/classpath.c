@@ -9,6 +9,9 @@
 #include <windows.h>
 #define CP_PATH_SEP '\\'
 #else
+#if defined(__CYGWIN__)
+#include <windows.h>
+#endif
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -28,8 +31,10 @@ typedef struct {
 typedef struct {
     char *path;
     int is_archive;
-    int is_boot;             /* 检测到 BOOT-INF/ 布局的 Spring Boot 可执行 jar */
+    int is_boot;             /* 检测到 BOOT-INF/ 布局的 Spring Boot 可执行 jar；-1=延迟待定 */
     int loaded;
+    int dir_listed;          /* 目录 root 已递归建立文件索引（仅非 archive） */
+    int dir_ok;              /* 目录 root 成功遍历完毕（即使 entry_count==0 也可确定不存在） */
     long zip_base;          /* 顶层 ZIP 中央目录推导出的本地头基准；-1=未知 */
     CpZipEntry *entries;     /* 类索引（name 不含 .class） */
     int entry_count;
@@ -46,9 +51,19 @@ typedef struct {
 } CpRoot;
 
 typedef struct {
+    const char *name;        /* 指向 roots[root_idx].entries[entry_idx].name */
+    int root_idx;
+    int entry_idx;
+} CpClassIdxSlot;
+
+typedef struct {
     char *classpath;
     CpRoot *roots;
     int root_count;
+    CpClassIdxSlot *class_hash;
+    int class_hash_cap;
+    int class_hash_built;
+    int has_unindexed_root;
 } CpCache;
 
 #define CP_CACHE_SLOTS 4
@@ -76,6 +91,32 @@ static uint32_t le32(const uint8_t *p) {
 }
 
 static uint8_t *cp_read_all(const char *path, size_t *out_len) {
+    if (!path) return NULL;
+#if defined(_WIN32) || defined(__CYGWIN__)
+    if (((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+        path[1] == ':') {
+        HANDLE hf = CreateFileA(path, GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        if (hf == INVALID_HANDLE_VALUE) return NULL;
+        LARGE_INTEGER fsz;
+        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 0 || fsz.QuadPart > 0x7fffffffLL) {
+            CloseHandle(hf);
+            return NULL;
+        }
+        size_t n = (size_t)fsz.QuadPart;
+        uint8_t *p = malloc(n + 1);
+        if (!p) { CloseHandle(hf); return NULL; }
+        DWORD got = 0;
+        BOOL ok = (n == 0) ? TRUE : ReadFile(hf, p, (DWORD)n, &got, NULL);
+        CloseHandle(hf);
+        if (!ok || (size_t)got != n) { free(p); return NULL; }
+        p[n] = 0;
+        if (out_len) *out_len = n;
+        return p;
+    }
+#endif
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
@@ -205,6 +246,7 @@ static int cp_is_boot_archive_path(const char *path) {
 }
 
 static void cp_root_add_archive(CpCache *c, const char *path) {
+    (void)cp_is_boot_archive_path;
     CpRoot *tmp = realloc(c->roots, (size_t)(c->root_count + 1) * sizeof(*tmp));
     if (!tmp) return;
     c->roots = tmp;
@@ -213,7 +255,7 @@ static void cp_root_add_archive(CpCache *c, const char *path) {
     r->path = cp_strdup(path);
     r->is_archive = 1;
     r->zip_base = -1;
-    r->is_boot = cp_is_boot_archive_path(path);
+    r->is_boot = -1;
 }
 
 static int is_cp_sep(const char *entry, const char *p) {
@@ -321,6 +363,7 @@ static void cp_cache_free_one(CpCache *c) {
         }
         free(c->roots);
     }
+    free(c->class_hash);
     free(c->classpath);
     memset(c, 0, sizeof(*c));
 }
@@ -436,7 +479,7 @@ static int cmp_resource_entry(const void *a, const void *b) {
 static void cp_add_class_entry(CpRoot *r, const char *name, size_t nlen,
                                uint32_t local_off, uint32_t comp, uint32_t uncomp,
                                uint16_t method, uint32_t nested_base) {
-    if (!r->is_archive || nlen == 0) return;
+    if (nlen == 0) return;
     if (r->entry_count >= r->entry_cap) {
         int nc = r->entry_cap ? r->entry_cap * 2 : 256;
         CpZipEntry *tmp = realloc(r->entries, (size_t)nc * sizeof(*tmp));
@@ -461,7 +504,7 @@ static void cp_add_class_entry(CpRoot *r, const char *name, size_t nlen,
 static void cp_add_resource_entry(CpRoot *r, const char *name, size_t nlen,
                                   uint32_t local_off, uint32_t comp, uint32_t uncomp,
                                   uint16_t method, uint32_t nested_base) {
-    if (!r->is_archive || nlen == 0) return;
+    if (nlen == 0) return;
     if (r->resource_count >= r->resource_cap) {
         int nc = r->resource_cap ? r->resource_cap * 2 : 256;
         CpZipEntry *tmp = realloc(r->resources, (size_t)nc * sizeof(*tmp));
@@ -538,8 +581,10 @@ static const uint8_t *cp_root_map(CpRoot *r, size_t *out_size);
 /* 读取归档中央目录并建立类索引。普通 jar/jmod 只索引 top-level class；
    Spring Boot fat jar 额外索引 BOOT-INF/classes 与 BOOT-INF/lib/*.jar 嵌套条目。 */
 static int cp_load_archive(CpRoot *r) {
-    if (r->loaded) return 0;
-    r->loaded = 1;
+    if (r->loaded == 1) return 0;
+    if (r->loaded == 2) return -1;
+    r->loaded = 2;
+    if (r->is_boot < 0) r->is_boot = 0;
     double _pt0 = PROF_T0();
     size_t len = 0;
     uint8_t *owned_data = NULL;
@@ -572,6 +617,7 @@ static int cp_load_archive(CpRoot *r) {
     size_t base = cd_actual >= (size_t)cd_off ? cd_actual - (size_t)cd_off : 0;
     r->zip_base = (long)base;
     size_t p = cd_actual;
+    int saw_boot = 0;
     for (uint32_t i = 0; i < total; i++) {
         if (p + 46u > len || le32(data + p) != 0x02014b50u) break;
         uint16_t flags = le16(data + p + 8);
@@ -585,6 +631,7 @@ static int cp_load_archive(CpRoot *r) {
         if (p + 46u + fnlen > len) break;
         const char *nm = (const char *)(data + p + 46);
         size_t nlen = fnlen;
+        if (nlen >= 9 && memcmp(nm, "BOOT-INF/", 9) == 0) saw_boot = 1;
         if ((flags & 1u) == 0 && (method == 0 || method == 8) &&
             nlen > 17 && memcmp(nm, "BOOT-INF/classes/", 17) == 0) {
             const char *rel = nm + 17;
@@ -617,9 +664,17 @@ static int cp_load_archive(CpRoot *r) {
             if (cp_ends_with(cls, clen, ".class")) {
                 cp_add_class_entry(r, cls, clen - 6, local_off, comp, uncomp, method, 0);
             }
+            /* 普通 jar 的资源（spring.factories、services、XML、属性等）也建立索引，
+               否则每次 getResource 都会重新读取并线性扫描整个中央目录。
+               目录条目以 '/' 结尾，不是可读取资源，跳过。 */
+            if (nlen > 0 && nm[nlen - 1] != '/') {
+                cp_add_resource_entry(r, nm, nlen, local_off, comp, uncomp, method, 0);
+            }
         }
         p += 46u + fnlen + exlen + cmtlen;
     }
+    r->is_boot = saw_boot;
+    r->loaded = 1;
     if (r->entry_count > 1) {
         qsort(r->entries, (size_t)r->entry_count, sizeof(CpZipEntry), cmp_zip_entry);
     }
@@ -638,6 +693,12 @@ static int cp_load_archive(CpRoot *r) {
     return 0;
 }
 
+static int cp_root_is_boot(CpRoot *r) {
+    if (!r || !r->is_archive) return 0;
+    if (r->is_boot < 0) (void)cp_load_archive(r);
+    return r->is_boot > 0;
+}
+
 static const CpZipEntry *cp_find_entry(const CpRoot *r, const char *binary) {
     int lo = 0, hi = r->entry_count - 1;
     while (lo <= hi) {
@@ -650,36 +711,55 @@ static const CpZipEntry *cp_find_entry(const CpRoot *r, const char *binary) {
     return NULL;
 }
 
-/* ---------- raw DEFLATE 解压（RFC 1951，puff 风格） ---------- */
+/* ---------- raw DEFLATE 解压（RFC 1951，puff 风格 + 9-bit 快表） ---------- */
 typedef struct {
     const uint8_t *in;
     size_t len;
     size_t pos;
-    uint32_t bitbuf;
+    uint64_t bitbuf;
     int bitcnt;
     int err;
 } InflateBits;
 
+#define INF_FAST_BITS 9
+#define INF_FAST_MASK ((1u << INF_FAST_BITS) - 1u)
+
 typedef struct {
     short count[16];
     short symbol[288];
+    uint16_t fast[1 << INF_FAST_BITS]; /* (len << 9) | (sym + 1)，0 表示走慢路径 */
 } InflateHuff;
 
-static int inf_bits(InflateBits *b, int need, uint32_t *out) {
-    uint32_t v = b->bitbuf;
-    while (b->bitcnt < need) {
-        if (b->pos >= b->len) { b->err = 1; return -1; }
-        v |= (uint32_t)b->in[b->pos++] << b->bitcnt;
+static inline void inf_refill(InflateBits *b) {
+    if (b->bitcnt <= 32 && b->pos + 4 <= b->len) {
+        b->bitbuf |= (uint64_t)le32(b->in + b->pos) << b->bitcnt;
+        b->pos += 4;
+        b->bitcnt += 32;
+        return;
+    }
+    while (b->bitcnt <= 48 && b->pos < b->len) {
+        b->bitbuf |= (uint64_t)b->in[b->pos++] << b->bitcnt;
         b->bitcnt += 8;
     }
-    b->bitbuf = need >= 32 ? 0 : (v >> need);
+}
+
+static inline int inf_bits(InflateBits *b, int need, uint32_t *out) {
+    if (need == 0) { *out = 0; return 0; }
+    if (b->bitcnt < need) {
+        inf_refill(b);
+        if (b->bitcnt < need) { b->err = 1; return -1; }
+    }
+    uint64_t v = b->bitbuf;
+    b->bitbuf = v >> need;
     b->bitcnt -= need;
-    *out = need == 0 ? 0 : (v & ((need == 32) ? 0xFFFFFFFFu : ((1u << need) - 1u)));
+    *out = (uint32_t)(v & ((need == 32) ? 0xFFFFFFFFULL : ((1ULL << need) - 1ULL)));
     return 0;
 }
 
 static int inf_huff_build(InflateHuff *h, const short *lengths, int n) {
     short offs[16];
+    int next_code[16];
+    memset(h->fast, 0, sizeof(h->fast));
     for (int len = 0; len <= 15; len++) h->count[len] = 0;
     for (int sym = 0; sym < n; sym++) h->count[lengths[sym]]++;
     if (h->count[0] == n) return 0;
@@ -689,15 +769,53 @@ static int inf_huff_build(InflateHuff *h, const short *lengths, int n) {
         left -= h->count[len];
         if (left < 0) return -1;
     }
+    int code = 0;
+    next_code[0] = 0;
+    next_code[1] = 0;
+    for (int len = 2; len <= 15; len++) {
+        code = (code + h->count[len - 1]) << 1;
+        next_code[len] = code;
+    }
     offs[1] = 0;
     for (int len = 1; len < 15; len++) offs[len + 1] = (short)(offs[len] + h->count[len]);
     for (int sym = 0; sym < n; sym++) {
-        if (lengths[sym] != 0) h->symbol[offs[lengths[sym]]++] = (short)sym;
+        int len = lengths[sym];
+        if (len != 0) {
+            h->symbol[offs[len]++] = (short)sym;
+            int c = next_code[len]++;
+            if (len <= INF_FAST_BITS) {
+                unsigned rev = 0;
+                for (int b = 0; b < len; b++) rev = (rev << 1) | ((unsigned)(c >> b) & 1u);
+                uint16_t entry = (uint16_t)((len << 9) | (sym + 1));
+                unsigned step = 1u << len;
+                for (unsigned k = rev; k < (1u << INF_FAST_BITS); k += step) {
+                    h->fast[k] = entry;
+                }
+            }
+        }
     }
     return left;
 }
 
-static int inf_decode(InflateBits *b, const InflateHuff *h) {
+static inline int inf_decode(InflateBits *b, const InflateHuff *h) {
+    if (b->bitcnt < 15) inf_refill(b);
+    if (b->bitcnt >= INF_FAST_BITS) {
+        uint16_t fe = h->fast[b->bitbuf & INF_FAST_MASK];
+        if (fe != 0) {
+            int nb = fe >> 9;
+            b->bitbuf >>= nb;
+            b->bitcnt -= nb;
+            return (int)(fe & 0x1FFu) - 1;
+        }
+    } else if (b->bitcnt > 0) {
+        uint16_t fe = h->fast[b->bitbuf & ((1u << b->bitcnt) - 1u)];
+        if (fe != 0 && (fe >> 9) <= b->bitcnt) {
+            int nb = fe >> 9;
+            b->bitbuf >>= nb;
+            b->bitcnt -= nb;
+            return (int)(fe & 0x1FFu) - 1;
+        }
+    }
     int code = 0, first = 0, index = 0;
     for (int len = 1; len <= 15; len++) {
         uint32_t bit;
@@ -715,6 +833,9 @@ static int inf_decode(InflateBits *b, const InflateHuff *h) {
 }
 
 static int inf_stored(InflateBits *b, uint8_t *out, size_t cap, size_t *out_pos) {
+    /* 退回整字节预读的输入位置 */
+    size_t back_bytes = (size_t)(b->bitcnt / 8);
+    if (back_bytes <= b->pos) b->pos -= back_bytes;
     b->bitbuf = 0;
     b->bitcnt = 0;
     if (b->pos + 4 > b->len) return -1;
@@ -771,9 +892,17 @@ static int inf_codes(InflateBits *b, const InflateHuff *lencode,
             size_t dist = (size_t)(kDistBase[dsym] + (int)dextra);
             if (dist == 0 || dist > *out_pos) return -1;
             if (*out_pos + len > cap) return -1;
-            for (size_t i = 0; i < len; i++) {
-                out[*out_pos] = out[*out_pos - dist];
-                (*out_pos)++;
+            if (dist == 1) {
+                memset(out + *out_pos, out[*out_pos - 1], len);
+                *out_pos += len;
+            } else if (dist >= len) {
+                memcpy(out + *out_pos, out + *out_pos - dist, len);
+                *out_pos += len;
+            } else {
+                for (size_t i = 0; i < len; i++) {
+                    out[*out_pos] = out[*out_pos - dist];
+                    (*out_pos)++;
+                }
             }
         }
     }
@@ -1111,6 +1240,202 @@ static int cp_extract_entry_impl(const char *archive_path, const CpZipEntry *e,
 
 static int cp_has_class_impl(const char *classpath, const char *binary_name);
 
+/* ===== 展开目录 root 的一次性文件索引 =====
+   pig 运行 classpath 含数十个编译/资源目录；类与资源查询若逐个 fopen 探测，
+   单次未命中在 Windows/Cygwin 上可能接近毫秒级，累计构成启动主要开销。
+   首次访问目录时递归列出全部常规文件，之后用二分索引判定存在性，命中再读字节。 */
+static void cp_dir_record_file(CpRoot *r, const char *child, size_t prefix_len) {
+    const char *rel = child + prefix_len;
+    while (*rel == '/' || *rel == '\\') rel++;
+    size_t rlen = strlen(rel);
+    if (rlen == 0 || rlen >= 1536) return;
+    char norm[1536];
+    for (size_t i = 0; i <= rlen; i++) {
+        char ch = rel[i];
+        norm[i] = (ch == '\\') ? '/' : ch;
+    }
+    cp_add_resource_entry(r, norm, rlen, 0, 0, 0, 0, 0);
+    if (rlen > 6 && cp_ends_with(norm, rlen, ".class")) {
+        cp_add_class_entry(r, norm, rlen - 6, 0, 0, 0, 0, 0);
+    }
+}
+
+#if defined(_WIN32) || defined(__CYGWIN__)
+static int cp_dir_walk_win32(CpRoot *r, const char *abs_dir, size_t prefix_len) {
+    char pat[1536];
+    int pn = snprintf(pat, sizeof(pat), "%s\\*", abs_dir);
+    if (pn <= 0 || (size_t)pn >= sizeof(pat)) return -1;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileExA(pat, FindExInfoBasic, &fd,
+                                FindExSearchNameMatch, NULL,
+                                FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) {
+        h = FindFirstFileA(pat, &fd);
+        if (h == INVALID_HANDLE_VALUE) return -1;
+    }
+    do {
+        const char *fn = fd.cFileName;
+        if (fn[0] == '.' && (fn[1] == 0 || (fn[1] == '.' && fn[2] == 0))) continue;
+        char child[1536];
+        int n = snprintf(child, sizeof(child), "%s\\%s", abs_dir, fn);
+        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            (void)cp_dir_walk_win32(r, child, prefix_len);
+        } else {
+            cp_dir_record_file(r, child, prefix_len);
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return 0;
+}
+#endif
+
+static int cp_dir_walk(CpRoot *r, const char *abs_dir, size_t prefix_len) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    if (abs_dir[0] != '/') {
+        if (cp_dir_walk_win32(r, abs_dir, prefix_len) == 0) return 0;
+    }
+#endif
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    /* 原生 Win32 没有 <dirent.h>，目录扫描已完全由 FindFirstFileEx 路径承担 */
+    return -1;
+#else
+    DIR *d = opendir(abs_dir);
+    if (!d) return -1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *fn = de->d_name;
+        if (fn[0] == '.' && (fn[1] == 0 || (fn[1] == '.' && fn[2] == 0))) continue;
+        char child[1536];
+        int n = snprintf(child, sizeof(child), "%s%c%s", abs_dir, CP_PATH_SEP, fn);
+        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+        struct stat st;
+        if (stat(child, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            (void)cp_dir_walk(r, child, prefix_len);
+        } else if (S_ISREG(st.st_mode)) {
+            cp_dir_record_file(r, child, prefix_len);
+        }
+    }
+    closedir(d);
+    return 0;
+#endif
+}
+
+static void cp_dir_ensure_index(CpRoot *r) {
+    if (!r || r->is_archive || r->dir_listed) return;
+    r->dir_listed = 1; /* 目录不可读也不反复扫描；成员判定回退到文件 IO */
+    double _t0 = 0.0;
+    static int s_init = 0, s_on = 0;
+    if (!s_init) {
+        s_init = 1;
+        const char *e = getenv("CSG_CP_SLOW");
+        s_on = (e && e[0] && strcmp(e, "0") != 0);
+    }
+    if (s_on) _t0 = prof_now_ms();
+    if (cp_dir_walk(r, r->path, strlen(r->path)) == 0) r->dir_ok = 1;
+    if (r->entry_count > 1)
+        qsort(r->entries, (size_t)r->entry_count, sizeof(CpZipEntry), cmp_zip_entry);
+    if (r->resource_count > 1)
+        qsort(r->resources, (size_t)r->resource_count, sizeof(CpZipEntry), cmp_resource_entry);
+    if (s_on) {
+        double _dt = prof_now_ms() - _t0;
+        if (_dt > 50.0)
+            fprintf(stderr, "[cpslow] dir-index %.1fms files=%d classes=%d %s\n",
+                    _dt, r->resource_count, r->entry_count, r->path);
+    }
+}
+
+/* 1=索引确认存在；0=索引确认不存在；-1=无法判定（未建索引/空目录），调用方回退文件 IO */
+static int cp_dir_class_known(CpRoot *r, const char *binary) {
+    if (!r || r->is_archive || !binary) return -1;
+    cp_dir_ensure_index(r);
+    if (!r->dir_ok && r->entry_count == 0) return -1;
+    if (r->entry_count == 0) return 0;
+    return cp_find_entry(r, binary) != NULL ? 1 : 0;
+}
+
+static int cp_dir_resource_known(CpRoot *r, const char *res) {
+    if (!r || r->is_archive || !res) return -1;
+    cp_dir_ensure_index(r);
+    if (!r->dir_ok && r->resource_count == 0) return -1;
+    if (r->resource_count == 0) return 0;
+    int lo = 0, hi = r->resource_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (strcmp(r->resources[mid].name, res) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return (lo < r->resource_count && strcmp(r->resources[lo].name, res) == 0) ? 1 : 0;
+}
+
+static uint32_t cp_str_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) {
+        h ^= (uint8_t)*s++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void cp_ensure_class_index(CpCache *c) {
+    if (!c || c->class_hash_built) return;
+    c->class_hash_built = 1;
+    c->has_unindexed_root = 0;
+    size_t total = 0;
+    for (int i = 0; i < c->root_count; i++) {
+        CpRoot *r = &c->roots[i];
+        if (!r->is_archive) {
+            cp_dir_ensure_index(r);
+            if (!r->dir_ok) c->has_unindexed_root = 1;
+        } else {
+            if (cp_load_archive(r) != 0) c->has_unindexed_root = 1;
+        }
+        total += (size_t)r->entry_count;
+    }
+    int cap = 256;
+    while ((size_t)cap < total * 2u + 64u) cap *= 2;
+    CpClassIdxSlot *tab = calloc((size_t)cap, sizeof(CpClassIdxSlot));
+    if (!tab) {
+        c->has_unindexed_root = 1;
+        return;
+    }
+    uint32_t mask = (uint32_t)(cap - 1);
+    for (int ri = 0; ri < c->root_count; ri++) {
+        CpRoot *r = &c->roots[ri];
+        for (int ei = 0; ei < r->entry_count; ei++) {
+            const char *nm = r->entries[ei].name;
+            if (!nm) continue;
+            uint32_t pos = cp_str_hash(nm) & mask;
+            int dup = 0;
+            while (tab[pos].name) {
+                if (strcmp(tab[pos].name, nm) == 0) { dup = 1; break; }
+                pos = (pos + 1u) & mask;
+            }
+            if (!dup) {
+                tab[pos].name = nm;
+                tab[pos].root_idx = ri;
+                tab[pos].entry_idx = ei;
+            }
+        }
+    }
+    c->class_hash = tab;
+    c->class_hash_cap = cap;
+}
+
+static const CpClassIdxSlot *cp_global_find_class(const CpCache *c, const char *binary) {
+    if (!c || !c->class_hash || c->class_hash_cap <= 0 || !binary) return NULL;
+    uint32_t mask = (uint32_t)(c->class_hash_cap - 1);
+    uint32_t pos = cp_str_hash(binary) & mask;
+    for (;;) {
+        const CpClassIdxSlot *s = &c->class_hash[pos];
+        if (!s->name) return NULL;
+        if (strcmp(s->name, binary) == 0) return s;
+        pos = (pos + 1u) & mask;
+    }
+}
+
+
 int cp_has_class(const char *classpath, const char *binary_name) {
     if (!binary_name || !binary_name[0]) return 0;
     double _pt0 = PROF_T0();
@@ -1125,9 +1450,16 @@ int cp_has_class(const char *classpath, const char *binary_name) {
 
 static int cp_has_class_impl(const char *classpath, const char *binary_name) {
     cp_prepare(classpath);
+    cp_ensure_class_index(g_cp);
+    const CpClassIdxSlot *hit = cp_global_find_class(g_cp, binary_name);
+    if (hit) return 1;
+    if (!g_cp->has_unindexed_root) return 0;
     for (int i = 0; i < g_cp->root_count; i++) {
         CpRoot *r = &g_cp->roots[i];
         if (!r->is_archive) {
+            int known = cp_dir_class_known(r, binary_name);
+            if (known == 1) return 1;
+            if (known == 0) continue;
             char path[1024];
             int n = snprintf(path, sizeof(path), "%s%c%s.class", r->path,
                              CP_PATH_SEP, binary_name);
@@ -1259,12 +1591,13 @@ static int cp_read_resource_impl(const char *classpath, const char *name,
     for (int i = 0; i < g_cp->root_count; i++) {
         CpRoot *r = &g_cp->roots[i];
         if (!r->is_archive) {
+            if (cp_dir_resource_known(r, nm) == 0) continue;
             char path[1536];
             int n = snprintf(path, sizeof(path), "%s%c%s", r->path, CP_PATH_SEP, nm);
             if (n <= 0 || (size_t)n >= sizeof(path)) continue;
             size_t len = 0; uint8_t *data = cp_read_all(path, &len);
             if (data) { *out = data; if (out_len) *out_len = len; return 0; }
-        } else if (r->is_boot) {
+        } else if (cp_root_is_boot(r)) {
             /* 先尝试外层精确条目（如 META-INF/MANIFEST.MF），避免无谓索引全部嵌套 jar。 */
             CpZipEntry e;
             if (cp_archive_lookup(r->path, nm, &e) == 0 &&
@@ -1274,6 +1607,15 @@ static int cp_read_resource_impl(const char *classpath, const char *name,
                 if (re && cp_extract_root(r, re, out, out_len) == 0) return 0;
             }
         } else {
+            /* 普通归档：优先用启动期建立的资源二分索引；索引完整且未命中时
+               直接判定不存在，避免对每个 jar 重读整个中央目录。 */
+            int indexed = (cp_load_archive(r) == 0);
+            const CpZipEntry *re = indexed ? cp_find_resource_first(r, nm) : NULL;
+            if (re) {
+                if (cp_extract_root(r, re, out, out_len) == 0) return 0;
+            } else if (indexed) {
+                continue;
+            }
             CpZipEntry e;
             if (cp_archive_lookup(r->path, nm, &e) == 0 &&
                 cp_extract_entry(r->path, &e, out, out_len) == 0) return 0;
@@ -1328,6 +1670,7 @@ static int cp_read_resources_impl(const char *classpath, const char *name,
     for (int i = 0; i < g_cp->root_count; i++) {
         CpRoot *r = &g_cp->roots[i];
         if (!r->is_archive) {
+            if (cp_dir_resource_known(r, nm) == 0) continue;
             char path[1536];
             int n = snprintf(path, sizeof(path), "%s%c%s", r->path, CP_PATH_SEP, nm);
             if (n <= 0 || (size_t)n >= sizeof(path)) continue;
@@ -1335,8 +1678,24 @@ static int cp_read_resources_impl(const char *classpath, const char *name,
             if (data && cp_append_resource_result(outs, lens, &count, &cap, data, len) != 0) {
                 free(data); break;
             }
-        } else if (r->is_boot) {
+        } else if (cp_root_is_boot(r)) {
             if (cp_load_archive(r) != 0) continue;
+            int lo = 0, hi = r->resource_count;
+            while (lo < hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (strcmp(r->resources[mid].name, nm) < 0) lo = mid + 1;
+                else hi = mid;
+            }
+            for (int k = lo; k < r->resource_count &&
+                              strcmp(r->resources[k].name, nm) == 0; k++) {
+                uint8_t *buf = NULL; size_t blen = 0;
+                if (cp_extract_root(r, &r->resources[k], &buf, &blen) != 0) continue;
+                if (cp_append_resource_result(outs, lens, &count, &cap, buf, blen) != 0) {
+                    free(buf);
+                    continue;
+                }
+            }
+        } else if (cp_load_archive(r) == 0) {
             int lo = 0, hi = r->resource_count;
             while (lo < hi) {
                 int mid = lo + (hi - lo) / 2;
@@ -1382,19 +1741,25 @@ int cp_find_resource_roots(const char *classpath, const char *name,
         CpRoot *r = &g_cp->roots[i];
         int exists = 0;
         if (!r->is_archive) {
-            char path[1536];
-            int n = snprintf(path, sizeof(path), "%s%c%s", r->path, CP_PATH_SEP, nm);
-            if (n > 0 && (size_t)n < sizeof(path)) {
-                FILE *f = fopen(path, "rb");
-                if (f) { exists = 1; fclose(f); }
+            int known = cp_dir_resource_known(r, nm);
+            if (known == 1) exists = 1;
+            else if (known < 0) {
+                char path[1536];
+                int n = snprintf(path, sizeof(path), "%s%c%s", r->path, CP_PATH_SEP, nm);
+                if (n > 0 && (size_t)n < sizeof(path)) {
+                    FILE *f = fopen(path, "rb");
+                    if (f) { exists = 1; fclose(f); }
+                }
             }
-        } else if (r->is_boot) {
+        } else if (cp_root_is_boot(r)) {
             if (cp_load_archive(r) == 0) {
                 CpZipEntry e;
                 if (cp_archive_lookup(r->path, nm, &e) == 0 ||
                     cp_find_resource_first(r, nm) != NULL)
                     exists = 1;
             }
+        } else if (cp_load_archive(r) == 0) {
+            if (cp_find_resource_first(r, nm) != NULL) exists = 1;
         } else {
             CpZipEntry e;
             if (cp_archive_lookup(r->path, nm, &e) == 0) exists = 1;
@@ -1424,6 +1789,7 @@ int cp_read_resource_by_root(const char *classpath, int root_index, const char *
     if (root_index < 0 || root_index >= g_cp->root_count) return -1;
     CpRoot *r = &g_cp->roots[root_index];
     if (!r->is_archive) {
+        if (cp_dir_resource_known(r, nm) == 0) return -1;
         char path[1536];
         int n = snprintf(path, sizeof(path), "%s%c%s", r->path, CP_PATH_SEP, nm);
         if (n <= 0 || (size_t)n >= sizeof(path)) return -1;
@@ -1434,7 +1800,7 @@ int cp_read_resource_by_root(const char *classpath, int root_index, const char *
         if (out_len) *out_len = len;
         return 0;
     }
-    if (r->is_boot) {
+    if (cp_root_is_boot(r)) {
         CpZipEntry e;
         if (cp_archive_lookup(r->path, nm, &e) == 0 &&
             cp_extract_entry(r->path, &e, out, out_len) == 0) return 0;
@@ -1443,6 +1809,11 @@ int cp_read_resource_by_root(const char *classpath, int root_index, const char *
             if (re && cp_extract_root(r, re, out, out_len) == 0) return 0;
         }
         return -1;
+    }
+    if (cp_load_archive(r) == 0) {
+        const CpZipEntry *re = cp_find_resource_first(r, nm);
+        if (re && cp_extract_root(r, re, out, out_len) == 0) return 0;
+        if (re == NULL) return -1; /* 索引完整：该归档确实无此条目 */
     }
     CpZipEntry e;
     if (cp_archive_lookup(r->path, nm, &e) == 0 &&
@@ -1474,81 +1845,31 @@ static int cp_list_archive_resources_impl(const char *classpath, const char *pre
     for (int i = 0; i < g_cp->root_count; i++) {
         CpRoot *r = &g_cp->roots[i];
         if (!r->is_archive) continue;
-        if (r->is_boot) {
-            if (cp_load_archive(r) != 0) continue;
-            int lo = 0, hi = r->resource_count;
-            if (plen > 0) {
-                while (lo < hi) {
-                    int mid = lo + (hi - lo) / 2;
-                    if (strcmp(r->resources[mid].name, prefix) < 0) lo = mid + 1;
-                    else hi = mid;
-                }
-            }
-            for (int k = lo; k < r->resource_count; k++) {
-                const char *nm = r->resources[k].name;
-                if (plen > 0 && strncmp(nm, prefix, plen) != 0) {
-                    if (strcmp(nm, prefix) >= 0 && strncmp(nm, prefix, plen) != 0) break;
-                    continue;
-                }
-                size_t nlen = strlen(nm);
-                if (slen > 0 && (nlen < slen || memcmp(nm + nlen - slen, suffix, slen) != 0))
-                    continue;
-                char *copy = malloc(nlen + 1);
-                if (!copy) continue;
-                memcpy(copy, nm, nlen + 1);
-                char **tmp = realloc(*out, (size_t)(*out_count + 1) * sizeof(char *));
-                if (tmp) { *out = tmp; (*out)[*out_count] = copy; (*out_count)++; }
-                else free(copy);
-            }
-            continue;
-        }
-        FILE *f = fopen(r->path, "rb");
-        if (!f) continue;
-        if (fseek(f, 0, SEEK_END) != 0) { fclose(f); continue; }
-        long fsz = ftell(f);
-        if (fsz < 22) { fclose(f); continue; }
-        size_t tailn = (size_t)fsz < 65557u ? (size_t)fsz : 65557u;
-        uint8_t *tail = cp_read_file_region(f, fsz - (long)tailn, tailn);
-        if (!tail) { fclose(f); continue; }
-        size_t eocd = (size_t)-1;
-        for (size_t k = tailn - 21u; k > 0; k--) {
-            size_t pos = k - 1;
-            if (le32(tail + pos) == 0x06054b50u) {
-                uint16_t comment = le16(tail + pos + 20);
-                if (pos + 22u + comment == tailn) { eocd = pos; break; }
+        if (cp_load_archive(r) != 0) continue;
+        int lo = 0, hi = r->resource_count;
+        if (plen > 0) {
+            while (lo < hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (strcmp(r->resources[mid].name, prefix) < 0) lo = mid + 1;
+                else hi = mid;
             }
         }
-        if (eocd == (size_t)-1) { free(tail); fclose(f); continue; }
-        uint32_t cd_size = le32(tail + eocd + 12);
-        size_t eocd_abs = (size_t)(fsz - (long)tailn) + eocd;
-        if ((size_t)cd_size > eocd_abs) { free(tail); fclose(f); continue; }
-        size_t cd_actual = eocd_abs - (size_t)cd_size;
-        free(tail);
-        uint8_t *cd = cp_read_file_region(f, (long)cd_actual, cd_size);
-        fclose(f);
-        if (!cd) continue;
-        size_t p = 0;
-        while (p + 46u <= cd_size && le32(cd + p) == 0x02014b50u) {
-            uint16_t flags = le16(cd + p + 8);
-            uint16_t fnlen = le16(cd + p + 28);
-            uint16_t exlen = le16(cd + p + 30);
-            uint16_t cmtlen = le16(cd + p + 32);
-            if (p + 46u + fnlen > cd_size) break;
-            if ((flags & 1u) == 0 && fnlen >= plen + slen &&
-                (plen == 0 || memcmp(cd + p + 46, prefix, plen) == 0) &&
-                (slen == 0 || memcmp(cd + p + 46 + fnlen - slen, suffix, slen) == 0) &&
-                cd[p + 46 + fnlen - 1] != '/') {
-                char *nm = malloc(fnlen + 1);
-                if (nm) {
-                    memcpy(nm, cd + p + 46, fnlen); nm[fnlen] = 0;
-                    char **tmp = realloc(*out, (size_t)(*out_count + 1) * sizeof(char *));
-                    if (tmp) { *out = tmp; (*out)[*out_count] = nm; (*out_count)++; }
-                    else free(nm);
-                }
+        for (int k = lo; k < r->resource_count; k++) {
+            const char *nm = r->resources[k].name;
+            if (plen > 0 && strncmp(nm, prefix, plen) != 0) {
+                if (strcmp(nm, prefix) >= 0 && strncmp(nm, prefix, plen) != 0) break;
+                continue;
             }
-            p += 46u + fnlen + exlen + cmtlen;
+            size_t nlen = strlen(nm);
+            if (slen > 0 && (nlen < slen || memcmp(nm + nlen - slen, suffix, slen) != 0))
+                continue;
+            char *copy = malloc(nlen + 1);
+            if (!copy) continue;
+            memcpy(copy, nm, nlen + 1);
+            char **tmp = realloc(*out, (size_t)(*out_count + 1) * sizeof(char *));
+            if (tmp) { *out = tmp; (*out)[*out_count] = copy; (*out_count)++; }
+            else free(copy);
         }
-        free(cd);
     }
     return 0;
 }
@@ -1560,7 +1881,7 @@ int cp_list_boot_app_classes(const char *classpath, char ***out, int *out_count)
     cp_prepare(classpath);
     for (int i = 0; i < g_cp->root_count; i++) {
         CpRoot *r = &g_cp->roots[i];
-        if (!r->is_archive || !r->is_boot) continue;
+        if (!r->is_archive || !cp_root_is_boot(r)) continue;
         if (cp_load_archive(r) != 0) continue;
         for (int k = 0; k < r->resource_count; k++) {
             CpZipEntry *re = &r->resources[k];
@@ -1584,10 +1905,69 @@ int cp_read_class(const char *classpath, const char *binary_name,
                   uint8_t **out, size_t *out_len) {
     if (!binary_name || !binary_name[0] || !out) return -1;
     double _pt0 = PROF_T0();
+    static int s_slow_init = 0;
+    static int s_slow_on = 0;
+    if (!s_slow_init) {
+        s_slow_init = 1;
+        const char *e = getenv("CSG_CP_SLOW");
+        s_slow_on = (e && e[0] && strcmp(e, "0") != 0);
+    }
     cp_prepare(classpath);
+    cp_ensure_class_index(g_cp);
+    const CpClassIdxSlot *ghit = cp_global_find_class(g_cp, binary_name);
+    if (ghit) {
+        CpRoot *r = &g_cp->roots[ghit->root_idx];
+        if (!r->is_archive) {
+            char path[1024];
+            int n = snprintf(path, sizeof(path), "%s%c%s.class", r->path,
+                             CP_PATH_SEP, binary_name);
+            if (n > 0 && (size_t)n < sizeof(path)) {
+                size_t len = 0;
+                uint8_t *data = cp_read_all(path, &len);
+                if (data) {
+                    *out = data;
+                    if (out_len) *out_len = len;
+                    if (_pt0 > 0.0) {
+                        static int s_hit = -2;
+                        if (s_hit == -2) s_hit = prof_slot("cp_read_class[hit]");
+                        prof_add(s_hit, prof_now_ms() - _pt0, 1);
+                    }
+                    return 0;
+                }
+            }
+        } else {
+            const CpZipEntry *e = &r->entries[ghit->entry_idx];
+            if (cp_extract_root(r, e, out, out_len) == 0) {
+                if (_pt0 > 0.0) {
+                    static int s_hit = -2;
+                    if (s_hit == -2) s_hit = prof_slot("cp_read_class[hit]");
+                    prof_add(s_hit, prof_now_ms() - _pt0, 1);
+                }
+                return 0;
+            }
+        }
+    } else if (!g_cp->has_unindexed_root) {
+        if (_pt0 > 0.0) {
+            double _el = prof_now_ms() - _pt0;
+            static int s_miss = -2;
+            if (s_miss == -2) s_miss = prof_slot("cp_read_class[miss]");
+            prof_add(s_miss, _el, 1);
+        }
+        return -1;
+    }
     for (int i = 0; i < g_cp->root_count; i++) {
         CpRoot *r = &g_cp->roots[i];
+        double _r0 = s_slow_on ? prof_now_ms() : 0.0;
         if (!r->is_archive) {
+            if (cp_dir_class_known(r, binary_name) == 0) {
+                if (s_slow_on) {
+                    double _dt = prof_now_ms() - _r0;
+                    if (_dt > 50.0)
+                        fprintf(stderr, "[cpslow] dir-known %.1fms root=%d %s class=%s\n",
+                                _dt, i, r->path, binary_name);
+                }
+                continue;
+            }
             char path[1024];
             int n = snprintf(path, sizeof(path), "%s%c%s.class", r->path,
                              CP_PATH_SEP, binary_name);
@@ -1598,6 +1978,12 @@ int cp_read_class(const char *classpath, const char *binary_name,
                 *out = data;
                 if (out_len) *out_len = len;
                 return 0;
+            }
+            if (s_slow_on) {
+                double _dt = prof_now_ms() - _r0;
+                if (_dt > 50.0)
+                    fprintf(stderr, "[cpslow] dir-io %.1fms root=%d %s class=%s\n",
+                            _dt, i, r->path, binary_name);
             }
         } else {
             if (cp_load_archive(r) != 0) continue;
@@ -1610,12 +1996,22 @@ int cp_read_class(const char *classpath, const char *binary_name,
                 }
                 return 0;
             }
+            if (s_slow_on) {
+                double _dt = prof_now_ms() - _r0;
+                if (_dt > 50.0)
+                    fprintf(stderr, "[cpslow] jar-scan %.1fms root=%d %s class=%s\n",
+                            _dt, i, r->path, binary_name);
+            }
         }
     }
     if (_pt0 > 0.0) {
+        double _el = prof_now_ms() - _pt0;
         static int s_miss = -2;
         if (s_miss == -2) s_miss = prof_slot("cp_read_class[miss]");
-        prof_add(s_miss, prof_now_ms() - _pt0, 1);
+        prof_add(s_miss, _el, 1);
+        if (s_slow_on && _el > 200.0)
+            fprintf(stderr, "[cpslow] MISS total %.1fms roots=%d class=%s\n",
+                    _el, g_cp->root_count, binary_name);
     }
     return -1;
 }
