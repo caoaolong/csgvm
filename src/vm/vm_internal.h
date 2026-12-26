@@ -14,6 +14,11 @@
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#if defined(__GNUC__) || defined(__clang__)
+#define CSG_FORCE_INLINE __attribute__((always_inline)) inline
+#else
+#define CSG_FORCE_INLINE inline
+#endif
 #include <dirent.h>
 #include <sys/stat.h>
 #if defined(_WIN32) || defined(__CYGWIN__)
@@ -362,6 +367,9 @@ typedef struct {
     /* 按 (locals 级, stack 级) 分桶的 LIFO 空闲表：取/放都是 O(1)，不再线性扫描 */
     FrameSlotBlock frame_bins[FRAME_SLOT_CLASSES][FRAME_SLOT_CLASSES][FRAME_SLOT_CLASS_DEPTH];
     uint8_t frame_bin_n[FRAME_SLOT_CLASSES][FRAME_SLOT_CLASSES];
+    /* 持 VM 锁的当前 Java 线程状态。热路径直接从这里读异常序号/CSIT 深度，
+       避免每次 invoke 都调用 TlsGetValue。 */
+    struct CsgvThreadState *active_ts;
 } Vm;
 
 /* ===== 常量池级解析缓存（CP resolve cache）=====
@@ -378,28 +386,31 @@ typedef struct {
 } CpFieldRes;
 
 typedef struct {
+    /* 热字段集中在前 48 字节：每次 invoke* 快速路径都会读取 state/kind/argc/fast_tag 和内联缓存 */
     uint8_t state;      /* 0=未解析 1=可走快速路径 2=每次都走原慢路径（含特判/失败） */
     uint8_t kind;       /* 0=invokevirtual 1=invokespecial 2=invokestatic 3=invokeinterface */
     uint8_t is_static;  /* 目标方法是否为 static */
     uint8_t pad0;
+    uint8_t pic_next;
+    uint8_t fast_tag; /* 0=无, 1=String virt, 2=String* static, 3=Unsafe, 4=Base64, 5=VarHandle, 6=FieldUpdater, 7=VM 内建虚方法, 8=VM 内建静态方法（7/8 的子操作见 pad0） */
+    uint8_t pad1;
+    uint8_t pad2;
     int32_t argc;
-    const char *name;
-    const char *desc;
-    const char *owner;
-    LoadedClass *lc;    /* 常量池点名的类（cl_load(owner)） */
-    LoadedClass *decl;  /* 静态/特殊绑定的目标声明类 */
-    const MethodInfo *m;
     /* 单态内联缓存（invokevirtual / invokeinterface）：接收者实际类 → 选中实现 */
     LoadedClass *ic_recv;
     LoadedClass *ic_decl;
     const MethodInfo *ic_m;
+    LoadedClass *lc;    /* 常量池点名的类（cl_load(owner)） */
+    LoadedClass *decl;  /* 静态/特殊绑定的目标声明类 */
+    const MethodInfo *m;
+    const char *name;
+    const char *desc;
+    const char *owner;
     /* 多态扩展项：ic_* 为首项，其余接收者类按轮转写入（Spring 中常见 2~8 态调用点） */
 #define CP_PIC_EXTRA 7
     LoadedClass *pic_recv[CP_PIC_EXTRA];
     LoadedClass *pic_decl[CP_PIC_EXTRA];
     const MethodInfo *pic_m[CP_PIC_EXTRA];
-    uint8_t pic_next;
-    uint8_t fast_tag; /* 0=无, 1=String virt, 2=String* static, 3=Unsafe, 4=Base64, 5=VarHandle, 6=FieldUpdater, 7=VM 内建虚方法, 8=VM 内建静态方法（7/8 的子操作见 pad0） */
 } CpMethodRes;
 
 /* 在调用点内联缓存中按接收者实际类查找已选中的实现（命中扩展项时前移至首项）。 */
@@ -488,6 +499,7 @@ typedef struct CsgvThreadState {
        从而跳过返回值压栈，紧接着 areturn 因栈空失败。 */
     unsigned long exc_dispatch_seq;
     int last_exc_handler_idx;
+    int csit_depth;            /* 当前线程原生 CSIT 嵌套深度（原 emutls，改为状态字段） */
     uint32_t saved_cur_at;
     /* LockSupport.park/unpark：许可位 + 自动复位事件（持 VM 锁时惰性创建） */
     volatile LONG park_permit;
@@ -497,17 +509,18 @@ typedef struct CsgvThreadState {
 #else
 typedef struct CsgvThreadState { int unused; } CsgvThreadState;
 #endif
-static inline Obj *heap_at(Vm *vm, int handle) {
+static CSG_FORCE_INLINE Obj *heap_at(Vm *vm, int handle) {
     if (!vm || handle < 0) return NULL;
     int block = handle / HEAP_BLOCK_SIZE;
     if (block < 0 || block >= vm->heap_block_count) return NULL;
     return &vm->heap_blocks[block][handle % HEAP_BLOCK_SIZE];
 }
 
-static inline Obj *heap_get(Vm *vm, int handle) {
-    if (handle < 0 || handle >= vm->heap_count) return NULL;
-    Obj *o = heap_at(vm, handle);
-    if (!o) return NULL;
+static CSG_FORCE_INLINE Obj *heap_get(Vm *vm, int handle) {
+    if (!vm || handle < 0 || handle >= vm->heap_count) return NULL;
+    int block = handle / HEAP_BLOCK_SIZE;
+    if (block >= vm->heap_block_count) return NULL;
+    Obj *o = &vm->heap_blocks[block][handle % HEAP_BLOCK_SIZE];
     return o->kind == OBJ_FREE ? NULL : o;
 }
 
@@ -692,6 +705,33 @@ int ensure_prepared(Vm *vm, LoadedClass *lc);
 LoadedClass *ensure_super(Vm *vm, LoadedClass *lc);
 unsigned long exc_dispatch_seq_get(void);
 int exc_last_handler_idx_get(void);
+#if defined(_WIN32) || defined(__CYGWIN__)
+static CSG_FORCE_INLINE unsigned long vm_exc_dispatch_seq(Vm *vm) {
+    CsgvThreadState *ts = vm ? vm->active_ts : NULL;
+    return (ts && ts->vm) ? ts->exc_dispatch_seq : exc_dispatch_seq_get();
+}
+static CSG_FORCE_INLINE int vm_last_exc_handler_idx(Vm *vm) {
+    CsgvThreadState *ts = vm ? vm->active_ts : NULL;
+    return (ts && ts->vm) ? ts->last_exc_handler_idx : exc_last_handler_idx_get();
+}
+static CSG_FORCE_INLINE int *vm_csit_depth_ptr(Vm *vm) {
+    static int fallback_depth = 0;
+    CsgvThreadState *ts = vm ? vm->active_ts : NULL;
+    return ts ? &ts->csit_depth : &fallback_depth;
+}
+#else
+static CSG_FORCE_INLINE unsigned long vm_exc_dispatch_seq(Vm *vm) {
+    (void)vm; return exc_dispatch_seq_get();
+}
+static CSG_FORCE_INLINE int vm_last_exc_handler_idx(Vm *vm) {
+    (void)vm; return exc_last_handler_idx_get();
+}
+static CSG_FORCE_INLINE int *vm_csit_depth_ptr(Vm *vm) {
+    (void)vm;
+    static int fallback_depth = 0;
+    return &fallback_depth;
+}
+#endif
 int exec_fail_dbg(Vm *vm, int line);
 int exec_loop(Vm *vm, int min_frames);
 int execute(Vm *vm);

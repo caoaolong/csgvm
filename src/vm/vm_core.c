@@ -736,7 +736,12 @@ static size_t frame_slot_bytes(int locals_cap, int stack_cap) {
 }
 
 /* 容量分级：需求向上取级（取块），已有容量向下取级（放块），保证取出的块容量 >= 需求 */
-static inline int frame_slot_class_up(int n) {
+#if defined(__GNUC__) || defined(__clang__)
+#define CSG_HOT_INLINE __attribute__((always_inline)) inline
+#else
+#define CSG_HOT_INLINE inline
+#endif
+static CSG_HOT_INLINE int frame_slot_class_up(int n) {
     if (n <= 8) return 0;
     if (n <= 16) return 1;
     if (n <= 32) return 2;
@@ -745,7 +750,7 @@ static inline int frame_slot_class_up(int n) {
     return -1;
 }
 
-static inline int frame_slot_class_down(int n) {
+static CSG_HOT_INLINE int frame_slot_class_down(int n) {
     if (n >= 128) return 4;
     if (n >= 64) return 3;
     if (n >= 32) return 2;
@@ -764,17 +769,21 @@ static inline int frame_slot_round(int n) {
     return n;
 }
 
-static int frame_cache_take(Vm *vm, int locals_need, int stack_need,
-                            FrameSlotBlock *out) {
-    if (!vm || !out) return 0;
+static CSG_HOT_INLINE int frame_cache_take(Vm *vm, int locals_need, int stack_need,
+                            Frame *nf) {
+    if (!vm || !nf) return 0;
     {
         int cl = frame_slot_class_up(locals_need), cs = frame_slot_class_up(stack_need);
         if (cl >= 0 && cs >= 0) {
             uint8_t n = vm->frame_bin_n[cl][cs];
             if (n > 0) {
-                *out = vm->frame_bins[cl][cs][n - 1];
+                FrameSlotBlock *b = &vm->frame_bins[cl][cs][n - 1];
+                nf->locals = b->locals;
+                nf->stack = b->stack;
+                nf->locals_cap = b->locals_cap;
+                nf->stack_cap = b->stack_cap;
                 vm->frame_bin_n[cl][cs] = (uint8_t)(n - 1);
-                vm->frame_cache_bytes -= out->bytes;
+                vm->frame_cache_bytes -= b->bytes;
                 return 1;
             }
         }
@@ -785,9 +794,12 @@ static int frame_cache_take(Vm *vm, int locals_need, int stack_need,
     const FrameSlotBlock *tb = &vm->frame_cache[top_idx];
     if (tb->locals_cap >= locals_need && tb->stack_cap >= stack_need &&
         tb->locals_cap <= locals_need + 16 && tb->stack_cap <= stack_need + 16) {
-        *out = *tb;
+        nf->locals = tb->locals;
+        nf->stack = tb->stack;
+        nf->locals_cap = tb->locals_cap;
+        nf->stack_cap = tb->stack_cap;
         vm->frame_cache_n = top_idx;
-        vm->frame_cache_bytes -= out->bytes;
+        vm->frame_cache_bytes -= tb->bytes;
         return 1;
     }
     int best = -1;
@@ -805,15 +817,20 @@ static int frame_cache_take(Vm *vm, int locals_need, int stack_need,
         }
     }
     if (best < 0) return 0;
-    *out = vm->frame_cache[best];
+    FrameSlotBlock *pb = &vm->frame_cache[best];
+    nf->locals = pb->locals;
+    nf->stack = pb->stack;
+    nf->locals_cap = pb->locals_cap;
+    nf->stack_cap = pb->stack_cap;
+    size_t bytes = pb->bytes;
     int last = vm->frame_cache_n - 1;
-    if (best != last) vm->frame_cache[best] = vm->frame_cache[last];
+    if (best != last) *pb = vm->frame_cache[last];
     vm->frame_cache_n--;
-    vm->frame_cache_bytes -= out->bytes;
+    vm->frame_cache_bytes -= bytes;
     return 1;
 }
 
-static void frame_cache_store(Vm *vm, Frame *f) {
+static CSG_HOT_INLINE void frame_cache_store(Vm *vm, Frame *f) {
     if (!f) return;
     size_t bytes = frame_slot_bytes(f->locals_cap, f->stack_cap);
     if (vm && f->locals && f->stack &&
@@ -875,17 +892,15 @@ static void frame_cache_free(Vm *vm) {
 int frame_begin_call(Vm *vm, Frame *nf, const MethodInfo *callee,
                             LoadedClass *decl, Frame *caller, int argc,
                             int has_this, uint32_t caller_at) {
-    memset(nf, 0, sizeof(*nf));
+    nf->locals = NULL;
+    nf->stack = NULL;
+    nf->locals_cap = 0;
+    nf->stack_cap = 0;
     int locals_need = (int)callee->max_locals;
     int stack_need = (int)callee->max_stack;
-    FrameSlotBlock reused;
-    int got_cache = frame_cache_take(vm, locals_need, stack_need, &reused);
+    int got_cache = frame_cache_take(vm, locals_need, stack_need, nf);
     int need = argc + (has_this ? 1 : 0);
     if (got_cache) {
-        nf->locals = reused.locals;
-        nf->stack = reused.stack;
-        nf->locals_cap = reused.locals_cap;
-        nf->stack_cap = reused.stack_cap;
         /* 操作数栈由 sp=0 后逐条压入覆盖，不需要清旧内容；locals 仅清零 need 之后的非入参槽，
            避免未完整实现 definite-assignment 校验时读到上一次调用的残留。 */
         if (locals_need > need)
@@ -907,13 +922,10 @@ int frame_begin_call(Vm *vm, Frame *nf, const MethodInfo *callee,
         frame_release(nf);
         return -1;
     }
-    if (has_this) {
-        for (int i = argc - 1; i >= 0; i--)
-            nf->locals[i + 1] = caller->stack[--caller->sp];
-        nf->locals[0] = caller->stack[--caller->sp];
-    } else {
-        for (int i = argc - 1; i >= 0; i--)
-            nf->locals[i] = caller->stack[--caller->sp];
+    if (need > 0) {
+        memcpy(nf->locals, caller->stack + (caller->sp - need),
+               (size_t)need * sizeof(Value));
+        caller->sp -= need;
     }
     nf->sp = 0;
     nf->method = callee;
@@ -925,11 +937,12 @@ int frame_begin_call(Vm *vm, Frame *nf, const MethodInfo *callee,
     nf->caller_at = caller_at;
     nf->sync_handle = -1;
     nf->sync_class = NULL;
+    nf->is_clinit = 0;
     return 0;
 }
 
 void frame_pop(Vm *vm, Frame *f) {
-    frame_leave_sync(vm, f);
+    if (f->sync_class || f->sync_handle >= 0) frame_leave_sync(vm, f);
     frame_cache_store(vm, f);
     vm->frame_count--;
 }

@@ -158,8 +158,8 @@ static void csit_stats_write_line(const char *tag) {
 static void csit_stats_maybe_start_reporter(void) {}
 #endif
 
-/* 每线程 C 硬件栈上的 CSIT 直调嵌套深度，避免深层 Java 递归耗尽原生栈 */
-static _Thread_local int tls_csit_depth = 0;
+/* 每线程 C 硬件栈上的 CSIT 直调嵌套深度，避免深层 Java 递归耗尽原生栈。
+   深度保存在持锁线程的 CsgvThreadState，热路径不再触发 emutls 调用。 */
 #define CSIT_MAX_NATIVE_DEPTH 12
 
 int csit_enabled(void) {
@@ -278,7 +278,7 @@ void csit_dump_stats_if_enabled(void) {
 /* 当前线程是否处于需要协作式抢占的后台 Java 线程 */
 static inline int csit_cur_preempt_on(Vm *vm) {
 #if defined(_WIN32) || defined(__CYGWIN__)
-    CsgvThreadState *ts = csgv_tls_get();
+    CsgvThreadState *ts = vm ? vm->active_ts : NULL;
     return (ts && ts->vm == vm && !ts->is_main) ? 1 : 0;
 #else
     (void)vm;
@@ -290,7 +290,8 @@ static inline int csit_cur_preempt_on(Vm *vm) {
  * 直接在当前 C 栈内驱动子帧原生执行，子方法正常 return 后调用者无需退帧即可原地继续。 */
 static int csit_drive_pushed_frame(Vm *vm, int caller_fc, uint32_t expect_pc,
                                    unsigned long seq0, int cl0) {
-    if (tls_csit_depth >= CSIT_MAX_NATIVE_DEPTH) return CSIT_RET_CONT;
+    int *depth = vm_csit_depth_ptr(vm);
+    if (*depth >= CSIT_MAX_NATIVE_DEPTH) return CSIT_RET_CONT;
     int preempt = csit_cur_preempt_on(vm);
     if (preempt && vm->stopping) return CSIT_RET_CONT;
 
@@ -302,47 +303,68 @@ static int csit_drive_pushed_frame(Vm *vm, int caller_fc, uint32_t expect_pc,
             csit_compile_method(vm, top->owner, tm);
         }
     }
-    if (tm->csit_state != 1) return CSIT_RET_CONT;
+    if (tm->csit_state != 1 || !tm->csit_meta) return CSIT_RET_CONT;
+    const CsitMethod *csm = (const CsitMethod *)tm->csit_meta;
+    Frame *cur = top;
+    const MethodInfo *cm = tm;
 
-    tls_csit_depth++;
-    while (vm->frame_count > caller_fc) {
+    (*depth)++;
+    for (;;) {
         if (preempt && vm->stopping) {
-            tls_csit_depth--;
+            (*depth)--;
             return CSIT_RET_CONT;
         }
-        Frame *cur = &vm->frames[vm->frame_count - 1];
-        const MethodInfo *cm = cur->method;
-        if (!cm || cm->csit_state != 1 || !cm->csit_meta) {
-            tls_csit_depth--;
-            return CSIT_RET_CONT;
+        uint32_t cur_pc = cur->pc;
+        const void *resume_rip = NULL;
+        if (cur_pc != 0) {
+            if (cur_pc >= csm->bc_len) {
+                (*depth)--;
+                csit_stat_deopt();
+                return CSIT_RET_CONT;
+            }
+            uint32_t off = csm->entry_off[cur_pc];
+            if (off == 0) {
+                (*depth)--;
+                csit_stat_deopt();
+                return CSIT_RET_CONT;
+            }
+            resume_rip = (const void *)(csm->code_base + off);
         }
         csit_stat_enter();
-        int r = csit_try_enter(vm, cur, preempt);
+        int r = csm->fn(vm, cur, resume_rip, preempt);
         if (r == CSIT_RET_ERR) {
-            tls_csit_depth--;
+            (*depth)--;
             return CSIT_RET_ERR;
         }
         if (r == CSIT_RET_DEOPT) {
             /* 子帧遇到单条需解释指令：交还外层 exec_loop 解释一步后再重入 */
             csit_stat_deopt();
-            tls_csit_depth--;
+            (*depth)--;
             return CSIT_RET_CONT;
         }
         if (r == CSIT_RET_DONE) {
-            tls_csit_depth--;
+            (*depth)--;
             return CSIT_RET_DONE;
         }
+        if (vm->frame_count <= caller_fc) break;
         /* 若子帧在向后跳转回边因后台抢占预算用尽返回 CONT（仍在同一子帧），交还外层让步 */
-        if (preempt && vm->frame_count > caller_fc && &vm->frames[vm->frame_count - 1] == cur) {
-            tls_csit_depth--;
+        if (preempt && &vm->frames[vm->frame_count - 1] == cur) {
+            (*depth)--;
             return CSIT_RET_CONT;
         }
+        cur = &vm->frames[vm->frame_count - 1];
+        cm = cur->method;
+        if (!cm || cm->csit_state != 1 || !cm->csit_meta) {
+            (*depth)--;
+            return CSIT_RET_CONT;
+        }
+        csm = (const CsitMethod *)cm->csit_meta;
     }
-    tls_csit_depth--;
+    (*depth)--;
 
     if (vm->frame_count != caller_fc || vm->pending_clinit_exc != cl0)
         return CSIT_RET_CONT;
-    if (exc_dispatch_seq_get() != seq0 && exc_last_handler_idx_get() < caller_fc)
+    if (vm_exc_dispatch_seq(vm) != seq0 && vm_last_exc_handler_idx(vm) < caller_fc)
         return CSIT_RET_CONT;
     if (vm->frames[caller_fc - 1].pc != expect_pc)
         return CSIT_RET_CONT;
@@ -353,8 +375,8 @@ static int csit_drive_pushed_frame(Vm *vm, int caller_fc, uint32_t expect_pc,
 static inline int csit_finish_sync_call(Vm *vm, Frame *f, int fc0, uint32_t next_pc,
                                         unsigned long seq0, int cl0, int rc) {
     if (rc != 0) return CSIT_RET_ERR;
-    if (vm->frame_count != fc0 || exc_dispatch_seq_get() != seq0 || vm->pending_clinit_exc != cl0) {
-        if (vm->frame_count == fc0 + 1 && exc_dispatch_seq_get() == seq0 &&
+    if (vm->frame_count != fc0 || vm_exc_dispatch_seq(vm) != seq0 || vm->pending_clinit_exc != cl0) {
+        if (vm->frame_count == fc0 + 1 && vm_exc_dispatch_seq(vm) == seq0 &&
             vm->pending_clinit_exc == cl0 && f->pc == next_pc) {
             return csit_drive_pushed_frame(vm, fc0, next_pc, seq0, cl0);
         }
@@ -368,7 +390,7 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 3u;
     int fc0 = vm->frame_count;
-    unsigned long seq0 = exc_dispatch_seq_get();
+    unsigned long seq0 = vm_exc_dispatch_seq(vm);
     int cl0 = vm->pending_clinit_exc;
 
     vm->cur_at = at;
@@ -377,12 +399,12 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
     if (mres) {
         if (mres->fast_tag != 0 && f->sp >= mres->argc + 1) {
             if (mres->fast_tag == 1) {
-                unsigned long es = exc_dispatch_seq_get();
+                unsigned long es = vm_exc_dispatch_seq(vm);
                 int sbi = string_virtual_builtin(vm, f, mres->owner, mres->name,
                                                  mres->desc, mres->argc, at);
                 if (sbi < 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
                 if (sbi > 0) {
-                    if (exc_dispatch_seq_get() != es)
+                    if (vm_exc_dispatch_seq(vm) != es)
                         return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, 0);
                     f->pc = next_pc;
                     return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, 0);
@@ -455,18 +477,19 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
                         exec_fail_dbg(vm, __LINE__);
                         return CSIT_RET_ERR;
                     }
-                    Frame nf;
+                    Frame *nf = &vm->frames[vm->frame_count];
                     f->pc = next_pc;
-                    if (frame_begin_call(vm, &nf, tm, td, f, ac, 1, at) != 0) {
+                    if (frame_begin_call(vm, nf, tm, td, f, ac, 1, at) != 0) {
                         exec_fail_dbg(vm, __LINE__);
                         return CSIT_RET_ERR;
                     }
-                    if (frame_enter_sync(vm, &nf) != 0) {
-                        frame_release(&nf);
+                    if ((tm->access_flags & ACC_SYNCHRONIZED) &&
+                        frame_enter_sync(vm, nf) != 0) {
+                        frame_release(nf);
                         exec_fail_dbg(vm, __LINE__);
                         return CSIT_RET_ERR;
                     }
-                    vm->frames[vm->frame_count++] = nf;
+                    vm->frame_count++;
                     return csit_drive_pushed_frame(vm, fc0, next_pc, seq0, cl0);
                 }
             }
@@ -481,7 +504,7 @@ int CSIT_MS_ABI csit_rt_invokespecial(Vm *vm, Frame *f, CpMethodRes *mres, uint6
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 3u;
     int fc0 = vm->frame_count;
-    unsigned long seq0 = exc_dispatch_seq_get();
+    unsigned long seq0 = vm_exc_dispatch_seq(vm);
     int cl0 = vm->pending_clinit_exc;
 
     vm->cur_at = at;
@@ -518,18 +541,19 @@ int CSIT_MS_ABI csit_rt_invokespecial(Vm *vm, Frame *f, CpMethodRes *mres, uint6
                     exec_fail_dbg(vm, __LINE__);
                     return CSIT_RET_ERR;
                 }
-                Frame nf;
+                Frame *nf = &vm->frames[vm->frame_count];
                 f->pc = next_pc;
-                if (frame_begin_call(vm, &nf, tm, mres->decl, f, ac, 1, at) != 0) {
+                if (frame_begin_call(vm, nf, tm, mres->decl, f, ac, 1, at) != 0) {
                     exec_fail_dbg(vm, __LINE__);
                     return CSIT_RET_ERR;
                 }
-                if (frame_enter_sync(vm, &nf) != 0) {
-                    frame_release(&nf);
+                if ((tm->access_flags & ACC_SYNCHRONIZED) &&
+                    frame_enter_sync(vm, nf) != 0) {
+                    frame_release(nf);
                     exec_fail_dbg(vm, __LINE__);
                     return CSIT_RET_ERR;
                 }
-                vm->frames[vm->frame_count++] = nf;
+                vm->frame_count++;
                 return csit_drive_pushed_frame(vm, fc0, next_pc, seq0, cl0);
             }
         }
@@ -543,7 +567,7 @@ int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 3u;
     int fc0 = vm->frame_count;
-    unsigned long seq0 = exc_dispatch_seq_get();
+    unsigned long seq0 = vm_exc_dispatch_seq(vm);
     int cl0 = vm->pending_clinit_exc;
 
     vm->cur_at = at;
@@ -573,18 +597,19 @@ int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64
                     exec_fail_dbg(vm, __LINE__);
                     return CSIT_RET_ERR;
                 }
-                Frame nf;
+                Frame *nf = &vm->frames[vm->frame_count];
                 f->pc = next_pc;
-                if (frame_begin_call(vm, &nf, tm, mres->decl, f, ac, 0, at) != 0) {
+                if (frame_begin_call(vm, nf, tm, mres->decl, f, ac, 0, at) != 0) {
                     exec_fail_dbg(vm, __LINE__);
                     return CSIT_RET_ERR;
                 }
-                if (frame_enter_sync(vm, &nf) != 0) {
-                    frame_release(&nf);
+                if ((tm->access_flags & ACC_SYNCHRONIZED) &&
+                    frame_enter_sync(vm, nf) != 0) {
+                    frame_release(nf);
                     exec_fail_dbg(vm, __LINE__);
                     return CSIT_RET_ERR;
                 }
-                vm->frames[vm->frame_count++] = nf;
+                vm->frame_count++;
                 return csit_drive_pushed_frame(vm, fc0, next_pc, seq0, cl0);
             }
         } else if (mres->fast_tag == 8 && f->sp >= mres->argc) {
@@ -596,12 +621,12 @@ int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64
             return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, 0);
         } else if (mres->fast_tag == 2 && mres->lc &&
                    mres->lc->init_state == CL_INIT_DONE && f->sp >= mres->argc) {
-            unsigned long es = exc_dispatch_seq_get();
+            unsigned long es = vm_exc_dispatch_seq(vm);
             int sbi = string_static_builtin(vm, f, mres->owner, mres->name,
                                             mres->desc, mres->argc);
             if (sbi < 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
             if (sbi > 0) {
-                if (exc_dispatch_seq_get() == es) f->pc = next_pc;
+                if (vm_exc_dispatch_seq(vm) == es) f->pc = next_pc;
                 return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, 0);
             }
         }
@@ -615,7 +640,7 @@ int CSIT_MS_ABI csit_rt_invokeinterface(Vm *vm, Frame *f, CpMethodRes *mres, uin
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 5u;
     int fc0 = vm->frame_count;
-    unsigned long seq0 = exc_dispatch_seq_get();
+    unsigned long seq0 = vm_exc_dispatch_seq(vm);
     int cl0 = vm->pending_clinit_exc;
 
     vm->cur_at = at;
@@ -646,18 +671,19 @@ int CSIT_MS_ABI csit_rt_invokeinterface(Vm *vm, Frame *f, CpMethodRes *mres, uin
                         exec_fail_dbg(vm, __LINE__);
                         return CSIT_RET_ERR;
                     }
-                    Frame nf;
+                    Frame *nf = &vm->frames[vm->frame_count];
                     f->pc = next_pc;
-                    if (frame_begin_call(vm, &nf, tm, td, f, ac, 1, at) != 0) {
+                    if (frame_begin_call(vm, nf, tm, td, f, ac, 1, at) != 0) {
                         exec_fail_dbg(vm, __LINE__);
                         return CSIT_RET_ERR;
                     }
-                    if (frame_enter_sync(vm, &nf) != 0) {
-                        frame_release(&nf);
+                    if ((tm->access_flags & ACC_SYNCHRONIZED) &&
+                        frame_enter_sync(vm, nf) != 0) {
+                        frame_release(nf);
                         exec_fail_dbg(vm, __LINE__);
                         return CSIT_RET_ERR;
                     }
-                    vm->frames[vm->frame_count++] = nf;
+                    vm->frame_count++;
                     return csit_drive_pushed_frame(vm, fc0, next_pc, seq0, cl0);
                 }
             }
@@ -672,7 +698,7 @@ int CSIT_MS_ABI csit_rt_invokedynamic(Vm *vm, Frame *f, uint64_t at_idx) {
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 5u;
     int fc0 = vm->frame_count;
-    unsigned long seq0 = exc_dispatch_seq_get();
+    unsigned long seq0 = vm_exc_dispatch_seq(vm);
     int cl0 = vm->pending_clinit_exc;
 
     vm->cur_at = at;

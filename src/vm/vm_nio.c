@@ -117,14 +117,16 @@ static void vm_sched_init_cs(void) {
     }
 }
 static void vm_lock_acquire(Vm *vm) {
-    (void)vm;
     vm_sched_init_cs();
     InterlockedIncrement(&g_vm_waiters);
     EnterCriticalSection(&g_vm_cs);
     InterlockedDecrement(&g_vm_waiters);
     g_vm_lock_gen++;
     CsgvThreadState *ts = csgv_tls_get();
-    if (ts) ts->holds_lock = 1;
+    if (ts) {
+        ts->holds_lock = 1;
+        vm->active_ts = ts;
+    }
 }
 static void vm_lock_release(Vm *vm) {
     (void)vm;
