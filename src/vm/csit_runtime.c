@@ -4,6 +4,16 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <time.h>
+#endif
+
+#if defined(_WIN32) || defined(__CYGWIN__)
+#define CSIT_XCHG_LONG(p, v) InterlockedExchange((volatile LONG *)(p), (LONG)(v))
+#else
+static inline long csit_xchg_long(volatile long *p, long v) {
+    return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST);
+}
+#define CSIT_XCHG_LONG(p, v) csit_xchg_long((p), (v))
 #endif
 
 /* ===== 可执行代码缓存（按 4MB 分块扩容，上限 64MB） ===== */
@@ -19,6 +29,25 @@ typedef struct {
 static CsitExecChunk g_chunks[CSIT_MAX_CHUNKS];
 static volatile int g_chunk_count = 0;
 
+double csit_now_ms(void) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    static LARGE_INTEGER freq;
+    static int init = 0;
+    if (__builtin_expect(init == 0, 0)) {
+        if (!QueryPerformanceFrequency(&freq)) { init = -1; return 0.0; }
+        init = 1;
+    }
+    if (init < 0) return 0.0;
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+#endif
+}
+
 /* 运行期统计 */
 static unsigned long g_stat_compiled = 0;
 static unsigned long g_stat_skipped  = 0;
@@ -26,7 +55,108 @@ static unsigned long g_stat_bc_bytes = 0;
 static unsigned long g_stat_nt_bytes = 0;
 static unsigned long g_stat_enters   = 0;
 static unsigned long g_stat_deopts   = 0;
-static int g_stats_dumped = 0;
+static unsigned long g_stat_compile_attempts = 0;
+static double g_stat_compile_ms = 0.0;
+static double g_stat_compile_max_ms = 0.0;
+static double g_stat_start_ms = 0.0;
+static volatile long g_stats_dumped = 0;
+
+static int csit_stats_env_on(void) {
+    const char *e = getenv("CSG_CSIT_STATS");
+    return (e && e[0] && strcmp(e, "0") != 0) ? 1 : 0;
+}
+
+#if defined(_WIN32) || defined(__CYGWIN__)
+static volatile LONG g_stats_io_lock = 0;
+static volatile LONG g_stats_reporter_stop = 0;
+
+static void csit_stats_write_line(const char *tag) {
+    if (!csit_stats_env_on()) return;
+    double now = csit_now_ms();
+    double wall = (g_stat_start_ms > 0.0 && now >= g_stat_start_ms) ? (now - g_stat_start_ms) : 0.0;
+    double avg = g_stat_compile_attempts
+                     ? (g_stat_compile_ms / (double)g_stat_compile_attempts)
+                     : 0.0;
+    char line[768];
+    int n = snprintf(line, sizeof(line),
+                     "[csit] compiled=%lu skipped=%lu bc_kb=%.1f native_kb=%.1f "
+                     "enters=%lu deopts=%lu attempts=%lu compile_ms=%.2f "
+                     "avg_compile_ms=%.3f max_compile_ms=%.2f wall_ms=%.1f tag=%s\n",
+                     g_stat_compiled, g_stat_skipped,
+                     (double)g_stat_bc_bytes / 1024.0,
+                     (double)g_stat_nt_bytes / 1024.0,
+                     g_stat_enters, g_stat_deopts,
+                     g_stat_compile_attempts, g_stat_compile_ms, avg,
+                     g_stat_compile_max_ms, wall, tag ? tag : "");
+    if (n <= 0) return;
+    if (n >= (int)sizeof(line)) n = (int)sizeof(line) - 1;
+    while (InterlockedExchange(&g_stats_io_lock, 1) != 0) Sleep(0);
+    const char *out = getenv("CSG_CSIT_STATS_OUT");
+    if (out && out[0]) {
+        FILE *fp = fopen(out, "a");
+        if (fp) {
+            fwrite(line, 1, (size_t)n, fp);
+            fflush(fp);
+            fclose(fp);
+        }
+    } else {
+        fwrite(line, 1, (size_t)n, stderr);
+        fflush(stderr);
+    }
+    InterlockedExchange(&g_stats_io_lock, 0);
+}
+
+static DWORD WINAPI csit_stats_reporter_thread(LPVOID arg) {
+    int ms = (int)(intptr_t)arg;
+    if (ms < 200) ms = 200;
+    for (;;) {
+        int rem = ms;
+        while (rem > 0) {
+            int sl = rem > 100 ? 100 : rem;
+            Sleep((DWORD)sl);
+            rem -= sl;
+            if (g_stats_reporter_stop) return 0;
+        }
+        csit_stats_write_line("periodic");
+    }
+}
+
+static void csit_stats_maybe_start_reporter(void) {
+    static int started = 0;
+    if (started || !csit_stats_env_on()) return;
+    const char *m = getenv("CSG_CSIT_STATS_MS");
+    if (!m || !m[0]) return;
+    int ms = atoi(m);
+    if (ms <= 0) return;
+    started = 1;
+    InterlockedExchange(&g_stats_reporter_stop, 0);
+    HANDLE th = CreateThread(NULL, 0, csit_stats_reporter_thread,
+                             (LPVOID)(intptr_t)ms, 0, NULL);
+    if (th) CloseHandle(th);
+}
+#else
+static void csit_stats_write_line(const char *tag) {
+    if (!csit_stats_env_on()) return;
+    double now = csit_now_ms();
+    double wall = (g_stat_start_ms > 0.0 && now >= g_stat_start_ms) ? (now - g_stat_start_ms) : 0.0;
+    double avg = g_stat_compile_attempts
+                     ? (g_stat_compile_ms / (double)g_stat_compile_attempts)
+                     : 0.0;
+    FILE *fp = stderr;
+    fprintf(fp,
+            "[csit] compiled=%lu skipped=%lu bc_kb=%.1f native_kb=%.1f "
+            "enters=%lu deopts=%lu attempts=%lu compile_ms=%.2f "
+            "avg_compile_ms=%.3f max_compile_ms=%.2f wall_ms=%.1f tag=%s\n",
+            g_stat_compiled, g_stat_skipped,
+            (double)g_stat_bc_bytes / 1024.0,
+            (double)g_stat_nt_bytes / 1024.0,
+            g_stat_enters, g_stat_deopts,
+            g_stat_compile_attempts, g_stat_compile_ms, avg,
+            g_stat_compile_max_ms, wall, tag ? tag : "");
+    fflush(fp);
+}
+static void csit_stats_maybe_start_reporter(void) {}
+#endif
 
 /* 每线程 C 硬件栈上的 CSIT 直调嵌套深度，避免深层 Java 递归耗尽原生栈 */
 static _Thread_local int tls_csit_depth = 0;
@@ -109,7 +239,12 @@ void csit_reset_run(void) {
     g_stat_nt_bytes = 0;
     g_stat_enters   = 0;
     g_stat_deopts   = 0;
-    g_stats_dumped  = 0;
+    g_stat_compile_attempts = 0;
+    g_stat_compile_ms = 0.0;
+    g_stat_compile_max_ms = 0.0;
+    g_stat_start_ms = csit_now_ms();
+    CSIT_XCHG_LONG(&g_stats_dumped, 0);
+    csit_stats_maybe_start_reporter();
 }
 
 void csit_stat_compiled(uint32_t bc_bytes, uint32_t native_bytes) {
@@ -119,21 +254,25 @@ void csit_stat_compiled(uint32_t bc_bytes, uint32_t native_bytes) {
 }
 
 void csit_stat_skipped(void) { g_stat_skipped++; }
+
+void csit_stat_compile_attempt(double ms) {
+    g_stat_compile_attempts++;
+    if (ms > 0.0) {
+        g_stat_compile_ms += ms;
+        if (ms > g_stat_compile_max_ms) g_stat_compile_max_ms = ms;
+    }
+}
+
 void csit_stat_enter(void)   { g_stat_enters++; }
 void csit_stat_deopt(void)   { g_stat_deopts++; }
 
 void csit_dump_stats_if_enabled(void) {
-    if (g_stats_dumped) return;
-    const char *e = getenv("CSG_CSIT_STATS");
-    if (!e || !e[0] || strcmp(e, "0") == 0) return;
-    g_stats_dumped = 1;
-    fprintf(stderr,
-            "[csit] compiled=%lu skipped=%lu bc_kb=%.1f native_kb=%.1f enters=%lu deopts=%lu\n",
-            g_stat_compiled, g_stat_skipped,
-            (double)g_stat_bc_bytes / 1024.0,
-            (double)g_stat_nt_bytes / 1024.0,
-            g_stat_enters, g_stat_deopts);
-    fflush(stderr);
+    if (!csit_stats_env_on()) return;
+    if (CSIT_XCHG_LONG(&g_stats_dumped, 1) != 0) return;
+#if defined(_WIN32) || defined(__CYGWIN__)
+    InterlockedExchange(&g_stats_reporter_stop, 1);
+#endif
+    csit_stats_write_line("exit");
 }
 
 /* 当前线程是否处于需要协作式抢占的后台 Java 线程 */

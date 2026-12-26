@@ -18,7 +18,8 @@ int exec_loop(Vm *vm, int min_frames) {
     static int s_prof_pc_only = 0;
     if (__builtin_expect(s_dbg_ts < 0, 0)) {
         /* 原生 PC 采样不需要逐条字节码的钩子；关掉钩子才能测到快速内循环的真实开销 */
-        s_prof_pc_only = getenv("CSG_PROF_PC") ? 1 : 0;
+        const char *pce = getenv("CSG_PROF_PC");
+        s_prof_pc_only = (pce && pce[0] && strcmp(pce, "0") != 0) ? 1 : 0;
         s_dbg_ts = getenv("CSG_DBG_TS") ? 1 : 0;
         s_trace_tom = getenv("CSG_TRACE_TOM") ? 1 : 0;
         g_sample = getenv("CSG_SAMPLE") ? 1 : 0;

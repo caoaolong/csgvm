@@ -3,6 +3,9 @@
     [switch]$LegacyNio,
     [switch]$Prof,
     [switch]$ProfPc,
+    [switch]$CsitStats,
+    [int]$CsitStatsMs = 5000,
+    [int]$PcSnapMs = 10000,
     [switch]$DebugTrace,
     [switch]$StopExisting = $true
 )
@@ -35,8 +38,15 @@ if ($Prof) {
     $env:CSG_WATCHDOG = '1'
 }
 if ($ProfPc) {
-    $env:CSG_PROF = '1'
+    # PC-only 采样：新 profiler 不要求 CSG_PROF=1；设置后也会自动关闭计数钩子。
     $env:CSG_PROF_PC = '1'
+    $env:CSG_PROF_PC_OUT = "build\tmp\pcprof_pig_$RunId.txt"
+    $env:CSG_PROF_PC_SNAP_MS = "$PcSnapMs"
+}
+if ($CsitStats) {
+    $env:CSG_CSIT_STATS = '1'
+    $env:CSG_CSIT_STATS_MS = "$CsitStatsMs"
+    $env:CSG_CSIT_STATS_OUT = "build\tmp\csit-run$RunId.log"
 }
 if ($DebugTrace) {
     $env:CSG_FATAL_FRAMES = '100'

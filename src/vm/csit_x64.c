@@ -897,7 +897,7 @@ static uint32_t bc_insn_len(const uint8_t *code, uint32_t len, uint32_t pc) {
     }
 }
 
-int csit_compile_method(Vm *vm, LoadedClass *owner, MethodInfo *m) {
+static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
     (void)vm;
     if (!owner || !m) return -1;
     if (m->csit_state != 0) return (m->csit_state == 1) ? 0 : -1;
@@ -2329,5 +2329,15 @@ int csit_compile_method(Vm *vm, LoadedClass *owner, MethodInfo *m) {
     m->csit_state = 1;
     csit_stat_compiled(bc_len, native_len);
     return 0;
+}
+
+/* 计时包装：只在首次真正尝试编译（csit_state == 0）时统计，重复进入不重复计。 */
+int csit_compile_method(Vm *vm, LoadedClass *owner, MethodInfo *m) {
+    if (!owner || !m || m->csit_state != 0)
+        return csit_compile_method_impl(vm, owner, m);
+    double t0 = csit_now_ms();
+    int r = csit_compile_method_impl(vm, owner, m);
+    csit_stat_compile_attempt(csit_now_ms() - t0);
+    return r;
 }
 #endif

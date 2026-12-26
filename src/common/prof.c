@@ -12,6 +12,11 @@
 #include <windows.h>
 #endif
 
+static int prof_env_on(const char *name) {
+    const char *v = getenv(name);
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
 /* ---------------- 时间 ---------------- */
 
 static double prof_qpc_ms(void) {
@@ -28,6 +33,9 @@ static double prof_qpc_ms(void) {
 
 static double g_prof_start_ms = 0.0;
 static double g_prof_last_dump_ms = 0.0;
+static int g_prof_active = 0;
+static int g_prof_counter_on = 0;
+static int g_prof_pc_on = 0;
 
 /* ---------------- 自旋锁（VM 多线程） ---------------- */
 
@@ -104,11 +112,18 @@ static unsigned prof_hash(const char *s) {
 
 /* ---------------- 原生 PC 采样（CSG_PROF_PC=1） ----------------
    后台 Win32 线程每 ~1ms 挂起首个调用 prof_enabled 的线程（解释主线程），读取 RIP
-   记入直方图；快照写入 build/tmp/pcprof.txt（模块内偏移 + 样本数），离线用 addr2line 解析。
-   采样线程不调用任何 CRT/Cygwin 函数，只读写静态表。 */
+   记入直方图；独立快照线程定期把直方图写入 CSG_PROF_PC_OUT（默认 build/tmp/pcprof.txt）。
+   采样线程不调用任何 CRT/Cygwin 函数，只读写静态表。
+   为防止剖析器自身污染：PC-only 模式下关闭全部 prof_add/prof_lock 计数钩子，
+   且只有主模块可执行节（IMAGE_SCN_MEM_EXECUTE）内的地址才计入 caller/incl。 */
 #if defined(_WIN32) || defined(__CYGWIN__)
 #define PROF_PC_BUCKETS 262144
 #define PROF_PC_DEPTH_MAX 48
+#define PROF_PC_RANGES_MAX 32
+typedef struct {
+    unsigned long long lo;
+    unsigned long long hi;
+} ProfPcRange;
 typedef struct {
     unsigned long long pc;
     long samples;
@@ -116,7 +131,7 @@ typedef struct {
 static ProfPc g_pc[PROF_PC_BUCKETS];       /* 叶子 PC */
 static ProfPc g_pc_exe[PROF_PC_BUCKETS];   /* 叶子在 DLL 时，回溯到的首个 exe 内调用点 */
 static ProfPc g_pc_incl[PROF_PC_BUCKETS];  /* 包含式：每个样本栈上的 exe 内返回地址（同样本去重） */
-static ProfPc g_pc_scan[3][PROF_PC_BUCKETS]; /* 叶子在 DLL 时，原始栈扫描到的前 3 个 exe 内地址 */
+static ProfPc g_pc_scan[3][PROF_PC_BUCKETS]; /* 可选原始栈扫描到的前 3 个 exe 可执行地址 */
 static unsigned long long g_pc_stack_hi = 0;
 #define PROF_PC_RAW 400
 static unsigned long long g_pc_raw[PROF_PC_RAW][PROF_PC_DEPTH_MAX];
@@ -124,9 +139,22 @@ static int g_pc_raw_depth[PROF_PC_RAW];
 static int g_pc_raw_n = 0;
 static volatile long g_pc_total = 0;
 static volatile LONG g_pc_stop = 0;
+static volatile LONG g_pc_pause_req = 0;
+static volatile LONG g_pc_paused = 0;
+static volatile LONG g_pc_write_lock = 0;
 static HANDLE g_pc_target = NULL;
 static unsigned long long g_pc_base = 0;
 static unsigned long long g_pc_end = 0;
+static ProfPcRange g_pc_ranges[PROF_PC_RANGES_MAX];
+static int g_pc_range_count = 0;
+static int g_pc_scan_stack = 0;
+static int g_pc_snap_ms = 0;
+
+static int prof_pc_in_exe(unsigned long long pc) {
+    for (int i = 0; i < g_pc_range_count; i++)
+        if (pc >= g_pc_ranges[i].lo && pc < g_pc_ranges[i].hi) return 1;
+    return 0;
+}
 
 static void prof_pc_hit(ProfPc *tab, unsigned long long pc) {
     unsigned h = (unsigned)((pc >> 2) * 2654435761u) & (PROF_PC_BUCKETS - 1);
@@ -147,6 +175,12 @@ static DWORD WINAPI prof_pc_thread(LPVOID arg) {
         Sleep(1);
         /* 退出阶段目标线程会持有加载器锁，此时挂起再展开栈会与 RtlLookupFunctionEntry 互锁 */
         if (g_pc_stop) return 0;
+        if (g_pc_pause_req) {
+            InterlockedExchange(&g_pc_paused, 1);
+            while (g_pc_pause_req && !g_pc_stop) Sleep(1);
+            InterlockedExchange(&g_pc_paused, 0);
+            continue;
+        }
         if (SuspendThread(g_pc_target) == (DWORD)-1) continue;
         memset(&ctx, 0, sizeof(ctx));
         ctx.ContextFlags = CONTEXT_FULL;
@@ -172,21 +206,21 @@ static DWORD WINAPI prof_pc_thread(LPVOID arg) {
                     RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, ctx.Rip, fe, &ctx, &hd, &est, NULL);
                 }
             }
-            int leaf_exe0 = depth > 0 && stk[0] >= g_pc_base && stk[0] < g_pc_end;
-            if (!leaf_exe0 && rsp0 && g_pc_stack_hi > rsp0) {
+            int leaf_exe0 = depth > 0 && prof_pc_in_exe(stk[0]);
+            if (g_pc_scan_stack && !leaf_exe0 && rsp0 && g_pc_stack_hi > rsp0) {
                 unsigned long long hi = g_pc_stack_hi;
-                if (hi - rsp0 > 256 * 1024) hi = rsp0 + 256 * 1024;
+                if (hi - rsp0 > 64 * 1024) hi = rsp0 + 64 * 1024;
                 int ns = 0;
                 for (unsigned long long p = rsp0 & ~7ULL; p + 8 <= hi && ns < 3; p += 8) {
                     unsigned long long v = *(volatile unsigned long long *)(size_t)p;
-                    if (v >= g_pc_base && v < g_pc_end) scan[ns++] = v;
+                    if (prof_pc_in_exe(v)) scan[ns++] = v;
                 }
             }
         }
         ResumeThread(g_pc_target);
         if (!ok || depth == 0) continue;
         prof_pc_hit(g_pc, stk[0]);
-        int leaf_in_exe = stk[0] >= g_pc_base && stk[0] < g_pc_end;
+        int leaf_in_exe = prof_pc_in_exe(stk[0]);
         for (int i = 0; i < 3; i++) if (scan[i]) prof_pc_hit(g_pc_scan[i], scan[i]);
         if (!leaf_in_exe && (g_pc_total % 97) == 0 && g_pc_raw_n < PROF_PC_RAW) {
             memcpy(g_pc_raw[g_pc_raw_n], stk, (size_t)depth * sizeof(stk[0]));
@@ -196,7 +230,7 @@ static DWORD WINAPI prof_pc_thread(LPVOID arg) {
         int exe_seen = 0;
         for (int i = 0; i < depth; i++) {
             unsigned long long pc = stk[i];
-            if (pc < g_pc_base || pc >= g_pc_end) continue;
+            if (!prof_pc_in_exe(pc)) continue;
             if (!leaf_in_exe && !exe_seen) prof_pc_hit(g_pc_exe, pc);
             exe_seen = 1;
             int dup = 0;
@@ -209,8 +243,7 @@ static DWORD WINAPI prof_pc_thread(LPVOID arg) {
 }
 
 static void prof_pc_start(void) {
-    const char *env = getenv("CSG_PROF_PC");
-    if (!env || !env[0] || strcmp(env, "0") == 0) return;
+    if (!g_prof_pc_on) return;
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
                          &g_pc_target, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0))
         return;
@@ -219,7 +252,27 @@ static void prof_pc_start(void) {
         const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)(size_t)g_pc_base;
         const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const char *)dos + dos->e_lfanew);
         g_pc_end = g_pc_base + nt->OptionalHeader.SizeOfImage;
+        const IMAGE_SECTION_HEADER *sec =
+            (const IMAGE_SECTION_HEADER *)((const char *)nt + sizeof(IMAGE_NT_HEADERS));
+        for (unsigned i = 0; i < nt->FileHeader.NumberOfSections &&
+                              g_pc_range_count < PROF_PC_RANGES_MAX; i++) {
+            if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+            unsigned long long lo = g_pc_base + sec[i].VirtualAddress;
+            unsigned long long sz = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+            if (sz == 0) continue;
+            g_pc_ranges[g_pc_range_count].lo = lo;
+            g_pc_ranges[g_pc_range_count].hi = lo + sz;
+            g_pc_range_count++;
+        }
     }
+    if (g_pc_range_count == 0) {
+        g_pc_ranges[0].lo = g_pc_base;
+        g_pc_ranges[0].hi = g_pc_end;
+        g_pc_range_count = 1;
+    }
+    g_pc_scan_stack = prof_env_on("CSG_PROF_PC_SCAN");
+    const char *sm = getenv("CSG_PROF_PC_SNAP_MS");
+    g_pc_snap_ms = (sm && sm[0]) ? atoi(sm) : 10000;
     g_pc_stack_hi = (unsigned long long)(size_t)((NT_TIB *)NtCurrentTeb())->StackBase;
     HANDLE th = CreateThread(NULL, 0, prof_pc_thread, NULL, 0, NULL);
     if (th) {
@@ -246,45 +299,112 @@ static void prof_pc_write_tab(FILE *fp, const char *tag, const ProfPc *tab, int 
         fprintf(fp, "%s 0x%llx %ld\n", tag, snap[i].pc, snap[i].samples);
 }
 
-static void prof_pc_write(void) {
-    static int s_written = 0;
-    if (!g_pc_target || g_pc_total == 0 || s_written) return;
-    s_written = 1;
-    const char *out = getenv("CSG_PROF_PC_OUT");
-    FILE *fp = fopen(out && out[0] ? out : "build/tmp/pcprof.txt", "w");
-    if (!fp) return;
-    fprintf(fp, "# base=0x%llx end=0x%llx total=%ld\n", g_pc_base, g_pc_end, (long)g_pc_total);
-    prof_pc_write_tab(fp, "leaf", g_pc, 4000);
-    prof_pc_write_tab(fp, "caller", g_pc_exe, 4000);
-    prof_pc_write_tab(fp, "incl", g_pc_incl, 8000);
-    prof_pc_write_tab(fp, "scan1", g_pc_scan[0], 2000);
-    prof_pc_write_tab(fp, "scan2", g_pc_scan[1], 2000);
-    prof_pc_write_tab(fp, "scan3", g_pc_scan[2], 2000);
-    for (int i = 0; i < g_pc_raw_n; i++) {
-        fprintf(fp, "#raw");
-        for (int j = 0; j < g_pc_raw_depth[i]; j++) fprintf(fp, " 0x%llx", g_pc_raw[i][j]);
-        fprintf(fp, "\n");
+static void prof_pc_write_snapshot(const char *tag) {
+    if (!g_pc_target || g_pc_total == 0) return;
+    if (InterlockedExchange(&g_pc_write_lock, 1) != 0) return;
+    int was_running = !g_pc_stop;
+    if (was_running) {
+        InterlockedExchange(&g_pc_pause_req, 1);
+        for (int i = 0; i < 5000 && !g_pc_paused && !g_pc_stop; i++) Sleep(1);
     }
-    fclose(fp);
+    const char *out = getenv("CSG_PROF_PC_OUT");
+    if (!out || !out[0]) out = "build/tmp/pcprof.txt";
+    char tmp[600];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", out);
+    FILE *fp = fopen(tmp, "w");
+    if (fp) {
+        fprintf(fp, "# base=0x%llx end=0x%llx total=%ld snap_ms=%.1f tag=%s\n",
+                g_pc_base, g_pc_end, (long)g_pc_total,
+                prof_qpc_ms() - g_prof_start_ms, tag ? tag : "");
+        prof_pc_write_tab(fp, "leaf", g_pc, 4000);
+        prof_pc_write_tab(fp, "caller", g_pc_exe, 4000);
+        prof_pc_write_tab(fp, "incl", g_pc_incl, 8000);
+        prof_pc_write_tab(fp, "scan1", g_pc_scan[0], 2000);
+        prof_pc_write_tab(fp, "scan2", g_pc_scan[1], 2000);
+        prof_pc_write_tab(fp, "scan3", g_pc_scan[2], 2000);
+        for (int i = 0; i < g_pc_raw_n; i++) {
+            fprintf(fp, "#raw");
+            for (int j = 0; j < g_pc_raw_depth[i]; j++) fprintf(fp, " 0x%llx", g_pc_raw[i][j]);
+            fprintf(fp, "\n");
+        }
+        fclose(fp);
+        MoveFileExA(tmp, out, MOVEFILE_REPLACE_EXISTING);
+    }
+    if (was_running) InterlockedExchange(&g_pc_pause_req, 0);
+    InterlockedExchange(&g_pc_write_lock, 0);
+}
+
+static DWORD WINAPI prof_pc_snap_thread(LPVOID arg) {
+    (void)arg;
+    int ms = g_pc_snap_ms;
+    if (ms <= 0) return 0;
+    for (;;) {
+        int rem = ms;
+        while (rem > 0) {
+            int sl = rem > 100 ? 100 : rem;
+            Sleep((DWORD)sl);
+            rem -= sl;
+            if (g_pc_stop) return 0;
+        }
+        prof_pc_write_snapshot("periodic");
+    }
+}
+
+static void prof_pc_start_snapshot_thread(void) {
+    if (g_pc_snap_ms <= 0) return;
+    HANDLE th = CreateThread(NULL, 0, prof_pc_snap_thread, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+}
+
+static void prof_pc_stop_and_write(void) {
+    InterlockedExchange(&g_pc_stop, 1);
+    Sleep(20);
+    prof_pc_write_snapshot("exit");
 }
 #else
 static void prof_pc_start(void) {}
-static void prof_pc_write(void) {}
+static void prof_pc_start_snapshot_thread(void) {}
+static void prof_pc_write_snapshot(const char *tag) { (void)tag; }
+static void prof_pc_stop_and_write(void) {}
 #endif
 
-int prof_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
-        const char *env = getenv("CSG_PROF");
-        cached = (env && env[0] && strcmp(env, "0") != 0) ? 1 : 0;
-        if (cached) {
-            g_prof_start_ms = prof_qpc_ms();
-            g_prof_last_dump_ms = g_prof_start_ms;
-            atexit(prof_dump);
-            prof_pc_start();
-        }
+static void prof_atexit_fn(void);
+static void prof_print_locked(int top_methods);
+
+static void prof_init_once(void) {
+    static int inited = 0;
+    if (inited) return;
+    inited = 1;
+    int pc = prof_env_on("CSG_PROF_PC");
+    int cnt = prof_env_on("CSG_PROF");
+    if (!pc && !cnt) return;
+    g_prof_active = 1;
+    g_prof_pc_on = pc;
+    /* PC-only 模式默认关闭计数器钩子，避免 prof_lock/Sleep(0) 污染 PC 样本；
+       如确实两者都要，可显式设置 CSG_PROF_COUNTERS=1。 */
+    g_prof_counter_on = cnt && (!pc || prof_env_on("CSG_PROF_COUNTERS"));
+    g_prof_start_ms = prof_qpc_ms();
+    g_prof_last_dump_ms = g_prof_start_ms;
+    atexit(prof_atexit_fn);
+    if (pc) {
+        prof_pc_start();
+        prof_pc_start_snapshot_thread();
     }
-    return cached;
+}
+
+int prof_enabled(void) {
+    prof_init_once();
+    return g_prof_counter_on;
+}
+
+static void prof_atexit_fn(void) {
+    if (!g_prof_active) return;
+    if (g_prof_pc_on) prof_pc_stop_and_write();
+    if (g_prof_counter_on) {
+        prof_lock();
+        prof_print_locked(25);
+        prof_unlock();
+    }
 }
 
 double prof_now_ms(void) {
@@ -317,6 +437,7 @@ int prof_slot(const char *name) {
 }
 
 void prof_add(int slot, double ms, long count) {
+    if (!g_prof_counter_on) return;
     if (slot < 0 || slot >= g_slot_count) return;
     prof_lock();
     g_slots[slot].ms += ms;
@@ -450,8 +571,6 @@ static void prof_print_locked(int top_methods) {
         }
     }
     fflush(stderr);
-    /* PC 采样表只在采样停止后落盘：周期快照全量重写会把文件 IO 计入主线程样本 */
-    if (g_pc_stop) prof_pc_write();
 }
 
 void prof_mark(const char *tag) {
@@ -467,11 +586,10 @@ void prof_mark(const char *tag) {
 }
 
 void prof_dump(void) {
-    if (!prof_enabled()) return;
-#if defined(_WIN32) || defined(__CYGWIN__)
-    InterlockedExchange(&g_pc_stop, 1);
-    Sleep(5);
-#endif
+    if (!g_prof_active) return;
+    /* PC 采样由独立快照线程写盘，这里只做一次带暂停的一致性快照，不再停止采样器。 */
+    if (g_prof_pc_on) prof_pc_write_snapshot("dump");
+    if (!g_prof_counter_on) return;
     prof_lock();
     prof_print_locked(25);
     prof_unlock();

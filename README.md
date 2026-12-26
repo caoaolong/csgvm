@@ -83,6 +83,8 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 **CSIT 基线 JIT（Windows x86_64 / MS x64 ABI）**：csgv 在解释器循环头部统计方法热度，达到阈值（默认 64，可用 `CSG_CSIT_THRESHOLD` 调整）后把字节码直接编译为原生机器码并挂到 `MethodInfo.csit_meta`，后续进入该方法时优先执行原生代码。已覆盖数组/栈操作、整数/`long`/浮点算术与类型转换、比较与分支/`tableswitch`/`lookupswitch`、字段与静态字段、`invokevirtual`/`invokespecial`/`invokestatic`/`invokeinterface`/`invokedynamic`、对象/数组创建、`checkcast`/`instanceof`、类初始化检查与常用 `String` 内建；遇未覆盖指令、未解析常量池项或异常/同步等复杂路径时通过 deopt 桩回到解释器并保持 `pc/sp` 一致。原生代码由 `VirtualAlloc` 4MB 分块管理，支持原生嵌套驱动子帧；`CSG_CSIT=0` 关闭 JIT，`CSG_PROF=1`/`--trace` 自动禁用，`CSG_CSIT_STATS=1` 输出 `[csit]` 编译/进入/回退统计。`tests/csit.ps1` 以解释器为参照做差分与热循环基准回归。
 
+**启动测量与剖析（阶段 0）**：`scripts/measure-pig-startup.ps1 -Kind java|csgv [-RunId n] [-CsitOff] [-CsitStats] [-ProfPc] [-ResultFile ...]` 统一测量 pig4cloud 启动并输出 JSON（`wallMs`/`totalMs`、Spring 启动里程碑、端口监听、CSIT 统计等）。CSIT 统计在原有字段后新增 `attempts`/`compile_ms`/`avg_compile_ms`/`max_compile_ms`/`wall_ms`；设置 `CSG_CSIT_STATS_MS` 后由后台线程周期写入 `CSG_CSIT_STATS_OUT`（正常结束仍写一条 `tag=exit`）。`CSG_PROF_PC=1` 为 PC-only 原生采样：自动关闭逐 op 计数钩子与 `prof_lock`，仅将主模块可执行 section 内的地址计入 caller/incl，由独立线程按 `CSG_PROF_PC_SNAP_MS`（默认 10000，0 关闭周期快照）生成临时文件并原子替换 `CSG_PROF_PC_OUT`，不再停止采样器；若确实需要 PC 与计数同时开启，显式设置 `CSG_PROF_COUNTERS=1`。`scripts/pig-run.ps1` 同步支持 `-CsitStats`、`-PcSnapMs`。
+
 ### 分层
 
 ```mermaid

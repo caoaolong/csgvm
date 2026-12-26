@@ -55,8 +55,10 @@ void csit_reset_run(void);
 void csit_dump_stats_if_enabled(void);
 
 /* 统计计数累加钩子 */
+double csit_now_ms(void);
 void csit_stat_compiled(uint32_t bc_bytes, uint32_t native_bytes);
 void csit_stat_skipped(void);
+void csit_stat_compile_attempt(double ms);
 void csit_stat_enter(void);
 void csit_stat_deopt(void);
 
