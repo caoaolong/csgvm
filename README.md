@@ -85,6 +85,8 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 **启动测量与剖析（阶段 0）**：`scripts/measure-pig-startup.ps1 -Kind java|csgv [-RunId n] [-CsitOff] [-CsitStats] [-ProfPc] [-ResultFile ...]` 统一测量 pig4cloud 启动并输出 JSON（`wallMs`/`totalMs`、Spring 启动里程碑、端口监听、CSIT 统计等）。CSIT 统计在原有字段后新增 `attempts`/`compile_ms`/`avg_compile_ms`/`max_compile_ms`/`wall_ms`；设置 `CSG_CSIT_STATS_MS` 后由后台线程周期写入 `CSG_CSIT_STATS_OUT`（正常结束仍写一条 `tag=exit`）。`CSG_PROF_PC=1` 为 PC-only 原生采样：自动关闭逐 op 计数钩子与 `prof_lock`，仅将主模块可执行 section 内的地址计入 caller/incl，由独立线程按 `CSG_PROF_PC_SNAP_MS`（默认 10000，0 关闭周期快照）生成临时文件并原子替换 `CSG_PROF_PC_OUT`，不再停止采样器；若确实需要 PC 与计数同时开启，显式设置 `CSG_PROF_COUNTERS=1`。`scripts/pig-run.ps1` 同步支持 `-CsitStats`、`-PcSnapMs`。
 
+**类路径归档索引缓存（阶段 1）**：首次索引 jar/jmod 后，把归档中央目录索引（class/resource 条目、`zip_base`、`is_boot`）以 v3 紧凑格式（相邻条目名称前缀压缩 + FNV-64 校验）写入 `CSG_CP_CACHE_DIR`（默认 `TEMP`/`TMP`/`TMPDIR`）。后续相同 classpath 启动只校验每个归档的 size/mtime/ctime/inode 并顺序读取缓存，不再逐个打开 327+71 个归档；缓存命中时归档在首次取类/资源时才 `mmap`（加锁避免 Java 线程并发重复映射）。任一归档变化、缓存损坏/截断都会自动回退全量索引并以临时文件原子替换缓存。`CSG_CP_CACHE=0` 关闭；`CSG_CP_SLOW=1` 在 stderr 输出 class-index 各阶段耗时（cache hit/miss、roots、write、hash）。
+
 ### 分层
 
 ```mermaid

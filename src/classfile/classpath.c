@@ -14,6 +14,7 @@
 #endif
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #define CP_PATH_SEP '/'
@@ -1015,7 +1016,7 @@ static int cp_decode_entry_payload(const CpZipEntry *e, const uint8_t *src,
     return 0;
 }
 
-static const uint8_t *cp_root_map(CpRoot *r, size_t *out_size) {
+static const uint8_t *cp_root_map_locked(CpRoot *r, size_t *out_size) {
     if (out_size) *out_size = 0;
     if (!r || !r->is_archive) return NULL;
     if (r->map_base) {
@@ -1076,6 +1077,45 @@ static const uint8_t *cp_root_map(CpRoot *r, size_t *out_size) {
 
     if (out_size) *out_size = r->map_size;
     return r->map_base;
+}
+
+#if defined(_WIN32) && !defined(__CYGWIN__)
+static INIT_ONCE g_cp_map_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_cp_map_cs;
+static BOOL CALLBACK cp_map_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_cp_map_cs);
+    return TRUE;
+}
+static void cp_map_lock(void) {
+    InitOnceExecuteOnce(&g_cp_map_once, cp_map_init_cb, NULL, NULL);
+    EnterCriticalSection(&g_cp_map_cs);
+}
+static void cp_map_unlock(void) { LeaveCriticalSection(&g_cp_map_cs); }
+#else
+static pthread_mutex_t g_cp_map_mu = PTHREAD_MUTEX_INITIALIZER;
+static void cp_map_lock(void) { pthread_mutex_lock(&g_cp_map_mu); }
+static void cp_map_unlock(void) { pthread_mutex_unlock(&g_cp_map_mu); }
+#endif
+
+/* 缓存命中时归档在首次取类/资源时才 mmap；Java 线程可能并发触发，需串行化映射。 */
+static const uint8_t *cp_root_map(CpRoot *r, size_t *out_size) {
+    if (out_size) *out_size = 0;
+    if (!r || !r->is_archive) return NULL;
+    if (r->map_base) {
+        if (out_size) *out_size = r->map_size;
+        return r->map_base;
+    }
+    cp_map_lock();
+    const uint8_t *res;
+    if (r->map_base) {
+        res = r->map_base;
+        if (out_size) *out_size = r->map_size;
+    } else {
+        res = cp_root_map_locked(r, out_size);
+    }
+    cp_map_unlock();
+    return res;
 }
 
 static int cp_extract_from_memory(const uint8_t *file, size_t file_size,
@@ -1378,10 +1418,439 @@ static uint32_t cp_str_hash(const char *s) {
     return h;
 }
 
+/* ---------- 归档索引持久化缓存（阶段 1：避免每次启动重新打开/解析 398 个 jar/jmod） ----------
+   普通 jar/jmod 的中央目录索引（类与资源条目、zip_base、is_boot）在首次构建后写入
+   TEMP 下的紧凑二进制缓存；下次相同 classpath 启动只做 stat 校验 + 一次顺序读，
+   不再逐个打开 398 个归档。classpath 字符串、归档顺序、文件大小/mtime 任一变化都会使缓存失效。
+   CSG_CP_CACHE=0 关闭；CSG_CP_CACHE_DIR 可指定缓存目录（默认 TEMP/TMP/TMPDIR）。 */
+#define CP_CACHE_MAGIC "CSGCPIX3"
+#define CP_CACHE_VERSION 3u
+#define CP_CACHE_FNV_INIT 14695981039346656037ULL
+#define CP_CACHE_FNV_PRIME 1099511628211ULL
+
+static unsigned long cp_getpid(void) {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    return (unsigned long)GetCurrentProcessId();
+#else
+    return (unsigned long)getpid();
+#endif
+}
+
+static int cp_cache_enabled(void) {
+    const char *e = getenv("CSG_CP_CACHE");
+    return !(e && e[0] && strcmp(e, "0") == 0);
+}
+
+static uint64_t cp_fnv64_init(void) { return CP_CACHE_FNV_INIT; }
+static void cp_fnv64_update(uint64_t *h, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < n; i++) {
+        *h ^= (uint64_t)p[i];
+        *h *= CP_CACHE_FNV_PRIME;
+    }
+}
+
+static int cp_cache_path(const char *classpath, char *out, size_t out_cap) {
+    if (!cp_cache_enabled()) return 0;
+    const char *dir = getenv("CSG_CP_CACHE_DIR");
+    if (!dir || !dir[0]) dir = getenv("TEMP");
+    if (!dir || !dir[0]) dir = getenv("TMP");
+    if (!dir || !dir[0]) dir = getenv("TMPDIR");
+    if (!dir || !dir[0]) dir = ".";
+    uint64_t h = cp_fnv64_init();
+    cp_fnv64_update(&h, classpath, strlen(classpath));
+    int n = snprintf(out, out_cap, "%s%ccsgv-cp-v3-%016llx.idx", dir, CP_PATH_SEP,
+                     (unsigned long long)h);
+    return n > 0 && (size_t)n < out_cap;
+}
+
+static int cp_file_sig(const char *path, int64_t *size, int64_t *mtime,
+                       int64_t *ctime, uint64_t *ino) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return -1;
+    *size = (int64_t)st.st_size;
+    *mtime = (int64_t)st.st_mtime;
+    *ctime = (int64_t)st.st_ctime;
+    *ino = (uint64_t)st.st_ino;
+    return 0;
+}
+
+typedef struct {
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+    uint64_t h;
+    int err;
+} CpCacheWriter;
+
+static void cp_cw_reserve(CpCacheWriter *w, size_t extra) {
+    if (w->err || extra == 0) return;
+    if (extra > SIZE_MAX - w->len) { w->err = 1; return; }
+    size_t need = w->len + extra;
+    if (need <= w->cap) return;
+    size_t ncap = w->cap ? w->cap : 65536u;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2u) { ncap = need; break; }
+        ncap *= 2u;
+    }
+    uint8_t *np = (uint8_t *)realloc(w->buf, ncap);
+    if (!np) { w->err = 1; return; }
+    w->buf = np;
+    w->cap = ncap;
+}
+
+static void cp_cw_raw(CpCacheWriter *w, const void *p, size_t n) {
+    if (w->err || n == 0) return;
+    cp_cw_reserve(w, n);
+    if (w->err) return;
+    memcpy(w->buf + w->len, p, n);
+    cp_fnv64_update(&w->h, p, n);
+    w->len += n;
+}
+static void cp_cw_u16(CpCacheWriter *w, uint16_t v) {
+    uint8_t b[2] = { (uint8_t)(v & 0xffu), (uint8_t)(v >> 8) };
+    cp_cw_raw(w, b, 2);
+}
+static void cp_cw_u32(CpCacheWriter *w, uint32_t v) {
+    uint8_t b[4];
+    for (int i = 0; i < 4; i++) b[i] = (uint8_t)(v >> (8 * i));
+    cp_cw_raw(w, b, 4);
+}
+static void cp_cw_u64(CpCacheWriter *w, uint64_t v) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)(v >> (8 * i));
+    cp_cw_raw(w, b, 8);
+}
+
+static void cp_cw_str(CpCacheWriter *w, const char *s) {
+    uint32_t n = s ? (uint32_t)strlen(s) : 0;
+    cp_cw_u32(w, n);
+    if (n) cp_cw_raw(w, s, n);
+}
+
+static void cp_cw_entries(CpCacheWriter *w, const CpZipEntry *arr, int count) {
+    cp_cw_u32(w, (uint32_t)count);
+    const char *prev = "";
+    size_t prev_len = 0;
+    for (int i = 0; i < count && !w->err; i++) {
+        cp_cw_u32(w, arr[i].local_off);
+        cp_cw_u32(w, arr[i].comp_size);
+        cp_cw_u32(w, arr[i].uncomp_size);
+        cp_cw_u32(w, arr[i].nested_base);
+        cp_cw_u16(w, arr[i].method);
+        const char *nm = arr[i].name ? arr[i].name : "";
+        size_t nlen = strlen(nm);
+        if (nlen > 65535u) { w->err = 1; break; }
+        size_t shared = 0;
+        while (shared < prev_len && shared < nlen && prev[shared] == nm[shared]) shared++;
+        size_t suffix = nlen - shared;
+        if (shared > 65535u) shared = 0; /* zip 名一般远小于 64KB；异常时退化为全量 */
+        if (suffix > 65535u) { shared = 0; suffix = nlen; }
+        cp_cw_u16(w, (uint16_t)shared);
+        cp_cw_u16(w, (uint16_t)suffix);
+        if (suffix) cp_cw_raw(w, nm + shared, suffix);
+        prev = nm;
+        prev_len = nlen;
+    }
+}
+
+typedef struct {
+    CpZipEntry *entries;
+    int entry_count;
+    CpZipEntry *resources;
+    int resource_count;
+} CpCacheRootData;
+
+static void cp_cache_root_data_free(CpCacheRootData *d) {
+    if (!d) return;
+    if (d->entries) {
+        for (int i = 0; i < d->entry_count; i++) free(d->entries[i].name);
+        free(d->entries);
+    }
+    if (d->resources) {
+        for (int i = 0; i < d->resource_count; i++) free(d->resources[i].name);
+        free(d->resources);
+    }
+    memset(d, 0, sizeof(*d));
+}
+
+static void cp_cache_write(CpCache *c, const char *classpath) {
+    if (!c || !c->roots || !classpath || !cp_cache_enabled()) return;
+    int archives = 0;
+    for (int i = 0; i < c->root_count; i++) {
+        if (!c->roots[i].is_archive) continue;
+        if (c->roots[i].loaded != 1) return; /* 有归档未成功索引时不缓存 */
+        archives++;
+    }
+    if (archives <= 0) return;
+    char path[1200];
+    if (!cp_cache_path(classpath, path, sizeof(path))) return;
+    char tmp[1300];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%lu", path, cp_getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return;
+    CpCacheWriter w = { NULL, 0, 0, cp_fnv64_init(), 0 };
+    cp_cw_raw(&w, CP_CACHE_MAGIC, 8);
+    cp_cw_u32(&w, CP_CACHE_VERSION);
+    cp_cw_str(&w, classpath);
+    cp_cw_u32(&w, (uint32_t)archives);
+    for (int i = 0; i < c->root_count && !w.err; i++) {
+        CpRoot *r = &c->roots[i];
+        if (!r->is_archive) continue;
+        int64_t sz = 0, mt = 0, ct = 0;
+        uint64_t ino = 0;
+        if (cp_file_sig(r->path, &sz, &mt, &ct, &ino) != 0) { w.err = 1; break; }
+        cp_cw_str(&w, r->path);
+        cp_cw_u32(&w, (uint32_t)(r->is_boot > 0 ? 1 : 0));
+        cp_cw_u64(&w, r->zip_base >= 0 ? (uint64_t)r->zip_base : 0);
+        cp_cw_u64(&w, (uint64_t)sz);
+        cp_cw_u64(&w, (uint64_t)mt);
+        cp_cw_u64(&w, (uint64_t)ct);
+        cp_cw_u64(&w, ino);
+        cp_cw_entries(&w, r->entries, r->entry_count);
+        cp_cw_entries(&w, r->resources, r->resource_count);
+    }
+    if (!w.err) {
+        uint8_t footer[8];
+        for (int i = 0; i < 8; i++) footer[i] = (uint8_t)(w.h >> (8 * i));
+        cp_cw_reserve(&w, 8);
+        if (!w.err) {
+            memcpy(w.buf + w.len, footer, 8);
+            w.len += 8;
+        }
+    }
+    if (!w.err) {
+        FILE *f = fopen(tmp, "wb");
+        if (!f) {
+            w.err = 1;
+        } else {
+            if (fwrite(w.buf, 1, w.len, f) != w.len) w.err = 1;
+            if (fclose(f) != 0) w.err = 1;
+        }
+    }
+    free(w.buf);
+    if (w.err) { remove(tmp); return; }
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) remove(tmp);
+#else
+    if (rename(tmp, path) != 0) remove(tmp);
+#endif
+}
+
+typedef struct {
+    const uint8_t *p;
+    size_t len;
+    size_t pos;
+    int err;
+} CpCacheReader;
+
+static const uint8_t *cp_cr_take(CpCacheReader *r, size_t n) {
+    if (r->err || n > r->len - r->pos) { r->err = 1; return NULL; }
+    const uint8_t *at = r->p + r->pos;
+    r->pos += n;
+    return at;
+}
+static uint16_t cp_cr_u16(CpCacheReader *r) {
+    const uint8_t *b = cp_cr_take(r, 2);
+    return b ? (uint16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8)) : 0;
+}
+static uint32_t cp_cr_u32(CpCacheReader *r) {
+    const uint8_t *b = cp_cr_take(r, 4);
+    return b ? ((uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+                ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24)) : 0;
+}
+static uint64_t cp_cr_u64(CpCacheReader *r) {
+    const uint8_t *b = cp_cr_take(r, 8);
+    if (!b) return 0;
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) v = (v << 8) | (uint64_t)b[i];
+    return v;
+}
+static char *cp_cr_str(CpCacheReader *r, uint32_t *out_len) {
+    uint32_t n = cp_cr_u32(r);
+    if (out_len) *out_len = n;
+    if (r->err || n > (1u << 20)) { r->err = 1; return NULL; }
+    const uint8_t *b = cp_cr_take(r, (size_t)n);
+    if (!b) return NULL;
+    char *s = malloc((size_t)n + 1);
+    if (!s) { r->err = 1; return NULL; }
+    if (n) memcpy(s, b, (size_t)n);
+    s[n] = 0;
+    return s;
+}
+
+static int cp_cr_entries(CpCacheReader *r, CpZipEntry **out_arr, int *out_count) {
+    *out_arr = NULL;
+    *out_count = 0;
+    uint32_t n = cp_cr_u32(r);
+    if (r->err || n > 4000000u) { r->err = 1; return -1; }
+    if (n == 0) return 0;
+    CpZipEntry *arr = calloc((size_t)n, sizeof(*arr));
+    if (!arr) { r->err = 1; return -1; }
+    char *prev = NULL;
+    size_t prev_len = 0, prev_cap = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        arr[i].local_off = cp_cr_u32(r);
+        arr[i].comp_size = cp_cr_u32(r);
+        arr[i].uncomp_size = cp_cr_u32(r);
+        arr[i].nested_base = cp_cr_u32(r);
+        arr[i].method = cp_cr_u16(r);
+        uint32_t shared = cp_cr_u16(r);
+        uint32_t suffix = cp_cr_u16(r);
+        if (r->err || shared > prev_len) { r->err = 1; break; }
+        const uint8_t *sb = cp_cr_take(r, (size_t)suffix);
+        if (!sb) break;
+        size_t nlen = (size_t)shared + (size_t)suffix;
+        if (nlen + 1u > prev_cap) {
+            size_t ncap = nlen + 1u + 64u;
+            char *np = (char *)realloc(prev, ncap);
+            if (!np) { r->err = 1; break; }
+            prev = np;
+            prev_cap = ncap;
+        }
+        if (suffix) memcpy(prev + shared, sb, (size_t)suffix);
+        prev[nlen] = 0;
+        prev_len = nlen;
+        char *nm = malloc(nlen + 1u);
+        if (!nm) { r->err = 1; break; }
+        memcpy(nm, prev, nlen + 1u);
+        arr[i].name = nm;
+    }
+    free(prev);
+    if (r->err) {
+        for (uint32_t k = 0; k < n; k++) free(arr[k].name);
+        free(arr);
+        return -1;
+    }
+    *out_arr = arr;
+    *out_count = (int)n;
+    return 0;
+}
+
+static int cp_cache_load(CpCache *c, const char *classpath) {
+    if (!c || !c->roots || !classpath || !cp_cache_enabled()) return 0;
+    char path[1200];
+    if (!cp_cache_path(classpath, path, sizeof(path))) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long fsz = ftell(f);
+    if (fsz < 8 + 4 + 4 + 4 + 8 || fsz > 256L * 1024L * 1024L) { fclose(f); return 0; }
+    rewind(f);
+    uint8_t *buf = malloc((size_t)fsz);
+    if (!buf) { fclose(f); return 0; }
+    size_t got = fread(buf, 1, (size_t)fsz, f);
+    fclose(f);
+    if (got != (size_t)fsz) { free(buf); return 0; }
+    size_t payload_len = (size_t)fsz - 8u;
+    uint64_t want = 0;
+    for (int i = 7; i >= 0; i--) want = (want << 8) | (uint64_t)buf[payload_len + (size_t)i];
+    uint64_t h = cp_fnv64_init();
+    cp_fnv64_update(&h, buf, payload_len);
+    if (h != want) { free(buf); return 0; }
+
+    CpCacheReader r = { buf, payload_len, 0, 0 };
+    const uint8_t *magic = cp_cr_take(&r, 8);
+    if (!magic || memcmp(magic, CP_CACHE_MAGIC, 8) != 0) { free(buf); return 0; }
+    uint32_t ver = cp_cr_u32(&r);
+    if (ver != CP_CACHE_VERSION) { free(buf); return 0; }
+    uint32_t cp_len = 0;
+    char *cp_saved = cp_cr_str(&r, &cp_len);
+    if (r.err || !cp_saved || strcmp(cp_saved, classpath) != 0) {
+        free(cp_saved);
+        free(buf);
+        return 0;
+    }
+    free(cp_saved);
+    uint32_t archives = cp_cr_u32(&r);
+
+    int cur_archives = 0;
+    for (int i = 0; i < c->root_count; i++)
+        if (c->roots[i].is_archive) cur_archives++;
+    if (archives != (uint32_t)cur_archives || archives == 0) { free(buf); return 0; }
+
+    int *root_idx = (int *)malloc((size_t)archives * sizeof(int));
+    CpCacheRootData *data = (CpCacheRootData *)calloc((size_t)archives, sizeof(*data));
+    uint32_t *boots = (uint32_t *)calloc((size_t)archives, sizeof(uint32_t));
+    uint64_t *zbs = (uint64_t *)calloc((size_t)archives, sizeof(uint64_t));
+    if (!root_idx || !data || !boots || !zbs) {
+        free(root_idx); free(data); free(boots); free(zbs); free(buf);
+        return 0;
+    }
+    int ai = 0;
+    for (int i = 0; i < c->root_count; i++)
+        if (c->roots[i].is_archive) root_idx[ai++] = i;
+
+    int ok = 1;
+    for (uint32_t i = 0; i < archives && ok; i++) {
+        CpRoot *root = &c->roots[root_idx[i]];
+        uint32_t plen = 0;
+        char *p_saved = cp_cr_str(&r, &plen);
+        if (r.err || !p_saved || strcmp(p_saved, root->path) != 0) {
+            free(p_saved);
+            ok = 0;
+            break;
+        }
+        free(p_saved);
+        boots[i] = cp_cr_u32(&r);
+        zbs[i] = cp_cr_u64(&r);
+        uint64_t sz_saved = cp_cr_u64(&r);
+        uint64_t mt_saved = cp_cr_u64(&r);
+        uint64_t ct_saved = cp_cr_u64(&r);
+        uint64_t ino_saved = cp_cr_u64(&r);
+        int64_t sz_now = 0, mt_now = 0, ct_now = 0;
+        uint64_t ino_now = 0;
+        if (r.err || boots[i] > 1 ||
+            cp_file_sig(root->path, &sz_now, &mt_now, &ct_now, &ino_now) != 0 ||
+            (uint64_t)sz_now != sz_saved || (uint64_t)mt_now != mt_saved ||
+            (uint64_t)ct_now != ct_saved || ino_now != ino_saved) {
+            ok = 0;
+            break;
+        }
+        if (cp_cr_entries(&r, &data[i].entries, &data[i].entry_count) != 0 ||
+            cp_cr_entries(&r, &data[i].resources, &data[i].resource_count) != 0) {
+            ok = 0;
+            break;
+        }
+    }
+    if (!ok || r.err || r.pos != r.len) {
+        ok = 0;
+    } else {
+        for (uint32_t i = 0; i < archives; i++) {
+            CpRoot *root = &c->roots[root_idx[i]];
+            root->is_boot = (int)boots[i];
+            root->zip_base = (long)zbs[i];
+            root->entries = data[i].entries;
+            root->entry_count = data[i].entry_count;
+            root->entry_cap = data[i].entry_count;
+            root->resources = data[i].resources;
+            root->resource_count = data[i].resource_count;
+            root->resource_cap = data[i].resource_count;
+            root->loaded = 1;
+            memset(&data[i], 0, sizeof(data[i]));
+        }
+    }
+    if (!ok) {
+        for (uint32_t i = 0; i < archives; i++) cp_cache_root_data_free(&data[i]);
+    }
+    free(root_idx);
+    free(data);
+    free(boots);
+    free(zbs);
+    free(buf);
+    return ok;
+}
+
 static void cp_ensure_class_index(CpCache *c) {
     if (!c || c->class_hash_built) return;
     c->class_hash_built = 1;
     c->has_unindexed_root = 0;
+    const char *slow_env = getenv("CSG_CP_SLOW");
+    int slow = (slow_env && slow_env[0] && strcmp(slow_env, "0") != 0);
+    double _t_start = slow ? prof_now_ms() : 0.0;
+    double _t_cache0 = slow ? prof_now_ms() : 0.0;
+    int cache_loaded = cp_cache_load(c, c->classpath);
+    double _t_cache1 = slow ? prof_now_ms() : 0.0;
+    int all_archives_loaded = 1;
     size_t total = 0;
     for (int i = 0; i < c->root_count; i++) {
         CpRoot *r = &c->roots[i];
@@ -1389,10 +1858,19 @@ static void cp_ensure_class_index(CpCache *c) {
             cp_dir_ensure_index(r);
             if (!r->dir_ok) c->has_unindexed_root = 1;
         } else {
-            if (cp_load_archive(r) != 0) c->has_unindexed_root = 1;
+            if (r->loaded != 1 && cp_load_archive(r) != 0)
+                c->has_unindexed_root = 1;
+            if (r->loaded != 1) {
+                c->has_unindexed_root = 1;
+                all_archives_loaded = 0;
+            }
         }
         total += (size_t)r->entry_count;
     }
+    double _t_roots = slow ? prof_now_ms() : 0.0;
+    if (!cache_loaded && all_archives_loaded && c->root_count > 0)
+        cp_cache_write(c, c->classpath);
+    double _t_write = slow ? prof_now_ms() : 0.0;
     int cap = 256;
     while ((size_t)cap < total * 2u + 64u) cap *= 2;
     CpClassIdxSlot *tab = calloc((size_t)cap, sizeof(CpClassIdxSlot));
@@ -1421,6 +1899,14 @@ static void cp_ensure_class_index(CpCache *c) {
     }
     c->class_hash = tab;
     c->class_hash_cap = cap;
+    if (slow) {
+        double _t_end = prof_now_ms();
+        fprintf(stderr,
+                "[cpslow] class-index total=%.1fms cache_%s=%.1fms roots=%.1fms write=%.1fms hash=%.1fms roots=%d entries=%zu cap=%d\n",
+                _t_end - _t_start, cache_loaded ? "hit" : "miss",
+                _t_cache1 - _t_cache0, _t_roots - _t_cache1,
+                _t_write - _t_roots, _t_end - _t_write, c->root_count, total, cap);
+    }
 }
 
 static const CpClassIdxSlot *cp_global_find_class(const CpCache *c, const char *binary) {
