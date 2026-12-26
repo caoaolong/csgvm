@@ -91,6 +91,8 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 **VM / CSIT 运行时热路径（阶段 3）**：`Vm.active_ts` 缓存当前持锁线程的 `CsgvThreadState`，CSIT 热路径读取异常派发序列号、最近处理器下标与原生调用嵌套深度（`csit_depth`）不再走 Cygwin emutls/TLS 调用；`csit_drive_pushed_frame` 内联入口解析（`entry_off` 检查与 `off==0` 回退计数），子帧 `pc==0` 的常规入口直接跳过入口表查找，首次进入不再重复校验方法元数据。`frame_begin_call` 改为显式初始化字段并用 `memcpy` 一次性搬运参数；`frame_cache_take` 直接填充目标 `Frame*`，调用点复用 `vm->frames[frame_count]` 原地建帧并在 `ACC_SYNCHRONIZED` 时才调用 `frame_enter_sync`；`frame_pop` 仅在存在同步锁时离开同步并内联槽块归还。`CpMethodRes` 将 `state/kind/argc/fast_tag` 与单态内联缓存集中到前 48 字节，减少每次 `invoke*` 的缓存行触碰；`heap_get`/`heap_at` 与异常序列辅助函数强制内联。阶段 3 基线 PC 采样 run 301 为 112.3s，优化后 run 403/404 为 86.9s/86.0s（约 -23%，含环境噪声）；`tests/csit.ps1`、`tests/smoke.ps1`、`tests/test.ps1`、`tests/p1-parse.ps1` 全部通过。
 
+**常量池/调用分派缓存（阶段 4）**：`CpMethodRes` 原先按常量池下标数组分配时每项约 256B（内嵌 7 项多态 PIC），缓存密度低；现将多态扩展移至懒分配的 `CpMethodPic`，热结构体缩至约 96B，单态调用不再触碰多态块，类释放时统一遍历释放扩展块。`LoadedClass` 新增 `is_inet_class` 预计算标记，CSIT 运行时、解释器与虚方法慢路径不再在每次热调用中 `strncmp("java/net/Inet")`。零帧微方法（空方法、常量返回、单字段 getter/setter）的字节码形态首次分析后缓存在 `MethodInfo.trivial_kind/trivial_slot`，后续调用直接按分类命中；`csit_drive_pushed_frame` 强制内联进各 `invoke*` 辅助入口。String 虚方法内建在调用点首次解析时按 `(owner,name,desc)` 归类为数字子操作 `CpMethodRes.sv_tag`，`string_virtual_builtin` 按编号直接分支，不再对 owner/name/desc 重复多轮 `strcmp`。阶段 3 结束提交 run 403/404 为 86.9s/86.0s，阶段 4 优化后 run 606/607 为 79.7s/79.2s（约 -8%）；`tests/csit.ps1`、`tests/smoke.ps1`、`tests/test.ps1`、`tests/p1-parse.ps1` 全部通过。
+
 ### 分层
 
 ```mermaid

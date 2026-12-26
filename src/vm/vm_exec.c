@@ -1681,7 +1681,8 @@ int exec_loop(Vm *vm, int min_frames) {
                         if (_mres->fast_tag == 1) {
                             unsigned long _es = exc_dispatch_seq_get();
                             int _sbi = string_virtual_builtin(vm, f, _mres->owner, _mres->name,
-                                                              _mres->desc, _mres->argc, at);
+                                                              _mres->desc, _mres->argc, at,
+                                                              _mres->sv_tag);
                             if (_sbi < 0) return exec_fail_dbg(vm, __LINE__);
                             if (_sbi > 0) {
                                 /* 内建可能以抛异常作为处理结果：异常分派已把 pc 改为 handler */
@@ -1729,7 +1730,7 @@ int exec_loop(Vm *vm, int min_frames) {
                         Obj *_ri = (_rv.kind == VAL_REF) ? heap_get(vm, _rv.data) : NULL;
                         if (_ri && _ri->kind == OBJ_INSTANCE && !_ri->is_fake && _ri->inst_class &&
                             cp_pic_lookup(_mres, _ri->inst_class, &_td, &_tm) &&
-                            !(_ri->inst_class->name && strncmp(_ri->inst_class->name, "java/net/Inet", 13) == 0)) {
+                            !_ri->inst_class->is_inet_class) {
                             if (_tm->access_flags & ACC_NATIVE) {
                                 f->pc += 2;
                                 if (native_invoke(vm, f, _td, _tm, _ac, 1, at) != 0) return exec_fail_dbg(vm, __LINE__);
@@ -1816,7 +1817,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 }
                 if (_mres) {
                     if (_mres->state == 1 && _mres->kind == 2 && _mres->is_static &&
-                        !(_mres->decl && _mres->decl->name && strncmp(_mres->decl->name, "java/net/Inet", 13) == 0) &&
+                        !(_mres->decl && _mres->decl->is_inet_class) &&
                         _mres->m && _mres->lc && _mres->decl &&
                         _mres->lc->init_state == CL_INIT_DONE &&
                         _mres->decl->init_state == CL_INIT_DONE &&

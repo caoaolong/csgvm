@@ -408,6 +408,7 @@ LoadedClass *cl_define_synthetic(ClassLoader *cl, ClassFile *cf, const char *nam
         return NULL;
     }
     lc->is_string_class = (strcmp(lc->name, "java/lang/String") == 0);
+    lc->is_inet_class = (strncmp(lc->name, "java/net/Inet", 13) == 0);
     lc->cf = *cf;
     cf->cp = NULL;
     cf->cp_count = 0;
@@ -872,6 +873,15 @@ ClassLoader *cl_create(const char *classpath) {
     return cl_create_with_bootstrap(classpath, NULL);
 }
 
+void cp_method_res_dispose(void *raw, int cap) {
+    CpMethodRes *arr = (CpMethodRes *)raw;
+    if (!arr) return;
+    for (int i = 0; i < cap; i++) {
+        if (arr[i].pic) free(arr[i].pic);
+    }
+    free(arr);
+}
+
 void cl_free(ClassLoader *cl) {
     if (!cl) return;
     ClassLoader *parent = cl->parent;
@@ -884,7 +894,7 @@ void cl_free(ClassLoader *cl) {
         free(lc->statics);
         free(lc->call_sites); /* 调用点数据都指向常量池，只需释放数组 */
         free(lc->cp_field_res);
-        free(lc->cp_method_res);
+        cp_method_res_dispose(lc->cp_method_res, lc->cp_res_cap);
         free(lc->cp_class_res);
         free(lc->iface_cache);
         free(lc->refl_cache);
@@ -1104,6 +1114,7 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
         return NULL;
     }
     lc->is_string_class = (strcmp(lc->name, "java/lang/String") == 0);
+    lc->is_inet_class = (strncmp(lc->name, "java/net/Inet", 13) == 0);
     if (_pt0 > 0.0) {
         static int s_slot = -2;
         if (s_slot == -2) s_slot = prof_slot("define_class(cf_read parse)");

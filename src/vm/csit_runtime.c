@@ -288,7 +288,7 @@ static inline int csit_cur_preempt_on(Vm *vm) {
 
 /* 当快路径压入子帧后，若嵌套层数安全且子方法具备（或刚达到阈值可编译）CSIT 代码，
  * 直接在当前 C 栈内驱动子帧原生执行，子方法正常 return 后调用者无需退帧即可原地继续。 */
-static int csit_drive_pushed_frame(Vm *vm, int caller_fc, uint32_t expect_pc,
+static CSG_FORCE_INLINE int csit_drive_pushed_frame(Vm *vm, int caller_fc, uint32_t expect_pc,
                                    unsigned long seq0, int cl0) {
     int *depth = vm_csit_depth_ptr(vm);
     if (*depth >= CSIT_MAX_NATIVE_DEPTH) return CSIT_RET_CONT;
@@ -401,7 +401,7 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
             if (mres->fast_tag == 1) {
                 unsigned long es = vm_exc_dispatch_seq(vm);
                 int sbi = string_virtual_builtin(vm, f, mres->owner, mres->name,
-                                                 mres->desc, mres->argc, at);
+                                                 mres->desc, mres->argc, at, mres->sv_tag);
                 if (sbi < 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
                 if (sbi > 0) {
                     if (vm_exc_dispatch_seq(vm) != es)
@@ -461,7 +461,7 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
             Obj *ri = (rv.kind == VAL_REF) ? heap_get(vm, rv.data) : NULL;
             if (ri && ri->kind == OBJ_INSTANCE && !ri->is_fake && ri->inst_class &&
                 cp_pic_lookup(mres, ri->inst_class, &td, &tm) &&
-                !(ri->inst_class->name && strncmp(ri->inst_class->name, "java/net/Inet", 13) == 0)) {
+                !ri->inst_class->is_inet_class) {
                 if (tm->access_flags & ACC_NATIVE) {
                     f->pc = next_pc;
                     int nr = native_invoke(vm, f, td, tm, ac, 1, at);
@@ -575,7 +575,7 @@ int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64
 
     if (mres) {
         if (mres->state == 1 && mres->kind == 2 && mres->is_static &&
-            !(mres->decl && mres->decl->name && strncmp(mres->decl->name, "java/net/Inet", 13) == 0) &&
+            !(mres->decl && mres->decl->is_inet_class) &&
             mres->m && mres->lc && mres->decl &&
             mres->lc->init_state == CL_INIT_DONE &&
             mres->decl->init_state == CL_INIT_DONE &&

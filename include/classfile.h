@@ -57,6 +57,10 @@ typedef struct {
     /* CSIT 即时编译元数据：csit_meta 为单块 malloc，由 cf_free 直接释放 */
     uint32_t csit_hits;
     int8_t csit_state;        /* 0=未编译, 1=已编译, -1=不编译 */
+    /* 零帧微方法分类缓存：0=未判定 -1=非平凡 1=return void 2=return null
+       3..9=iconst_-1..5+ireturn 10=实例字段 getter 11=实例字段 setter（slot 见 trivial_slot） */
+    int8_t trivial_kind;
+    int32_t trivial_slot;
     void *csit_meta;
 } MethodInfo;
 

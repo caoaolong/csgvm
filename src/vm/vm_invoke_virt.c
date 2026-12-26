@@ -367,7 +367,7 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
                 if (lc->class_obj_h1 > 0) {
                     ch = lc->class_obj_h1 - 1;
                 } else {
-                    if (strncmp(lc->name, "java/net/Inet", 13) == 0 || string_is_object(ro)) return 0;
+                    if (lc->is_inet_class || string_is_object(ro)) return 0;
                     ch = intern_class_obj(vm, lc->name);
                     if (ch < 0) return 0;
                     lc->class_obj_h1 = ch + 1;
@@ -393,7 +393,7 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
                 LoadedClass *lc = ro->inst_class;
                 if (!lc || !lc->name) return 0;
                 if (lc->hash_impl == 0) {
-                    if (strncmp(lc->name, "java/net/Inet", 13) == 0 || string_is_object(ro)) return 0;
+                    if (lc->is_inet_class || string_is_object(ro)) return 0;
                     const MethodInfo *om = NULL;
                     LoadedClass *od = find_concrete_method(vm, lc, "hashCode", "()I", &om);
                     if (!od || !od->name) return 0;
@@ -884,7 +884,8 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                 }
                 {
                     int _sbi = string_virtual_builtin(vm, f, owner, name, desc,
-                                                       argc, at);
+                                                       argc, at,
+                                                       _mres ? _mres->sv_tag : 0);
                     if (_sbi < 0) return exec_fail_dbg(vm, __LINE__);
                     if (_sbi > 0) {
                         if (_mres) {
@@ -893,6 +894,7 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                             _mres->desc = desc;
                             _mres->owner = owner;
                             _mres->fast_tag = 1;
+                            _mres->sv_tag = string_virtual_classify(owner, name, desc);
                             if (_mres->state == 0 && strcmp(owner, "java/lang/String") == 0)
                                 _mres->state = 2;
                         }

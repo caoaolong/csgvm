@@ -1183,18 +1183,77 @@ static int32_t string_hash_cached(Vm *vm, Obj *so, Obj *arr, int coder) {
     return rh;
 }
 
+/* String 虚方法内建子操作编号 + owner 分类；惰性分类一次后存入 CpMethodRes.sv_tag，
+   热路径按编号直接分支，不再每次对 owner/name/desc 做多轮 strcmp。 */
+enum {
+    SVO_NONE = 0, SVO_LENGTH = 1, SVO_ISEMPTY = 2, SVO_CODER = 3, SVO_ISLATIN1 = 4,
+    SVO_HASHCODE = 5, SVO_CHARAT = 6, SVO_TOUPPER = 7, SVO_TOLOWER = 8,
+    SVO_EQUALS = 9, SVO_ENDSWITH = 10, SVO_INDEXOFS = 11, SVO_STARTSWITH = 12,
+    SVO_INDEXOFI = 13
+};
+#define SV_OWNER_STRING     1
+#define SV_OWNER_OBJECT     2
+#define SV_OWNER_CHARSEQ    3
+#define SV_OWNER_COMPARABLE 4
+
+uint16_t string_virtual_classify(const char *owner, const char *name, const char *desc) {
+    if (!owner || !name || !desc) return 0;
+    int ot = 0;
+    if (strcmp(owner, "java/lang/String") == 0) ot = SV_OWNER_STRING;
+    else if (strcmp(owner, "java/lang/Object") == 0) ot = SV_OWNER_OBJECT;
+    else if (strcmp(owner, "java/lang/CharSequence") == 0) ot = SV_OWNER_CHARSEQ;
+    else if (strcmp(owner, "java/lang/Comparable") == 0) ot = SV_OWNER_COMPARABLE;
+    if (!ot) return 0;
+    int op = SVO_NONE;
+    if (strcmp(name, "equals") == 0 && strcmp(desc, "(Ljava/lang/Object;)Z") == 0) {
+        op = SVO_EQUALS;
+    } else if (ot == SV_OWNER_STRING) {
+        if (strcmp(name, "length") == 0 && strcmp(desc, "()I") == 0) op = SVO_LENGTH;
+        else if (strcmp(name, "isEmpty") == 0 && strcmp(desc, "()Z") == 0) op = SVO_ISEMPTY;
+        else if (strcmp(name, "coder") == 0) op = SVO_CODER;
+        else if (strcmp(name, "isLatin1") == 0) op = SVO_ISLATIN1;
+        else if (strcmp(name, "hashCode") == 0 && strcmp(desc, "()I") == 0) op = SVO_HASHCODE;
+        else if (strcmp(name, "charAt") == 0 && strcmp(desc, "(I)C") == 0) op = SVO_CHARAT;
+        else if (strcmp(name, "toUpperCase") == 0 &&
+                 (strcmp(desc, "()Ljava/lang/String;") == 0 ||
+                  strcmp(desc, "(Ljava/util/Locale;)Ljava/lang/String;") == 0)) op = SVO_TOUPPER;
+        else if (strcmp(name, "toLowerCase") == 0 &&
+                 (strcmp(desc, "()Ljava/lang/String;") == 0 ||
+                  strcmp(desc, "(Ljava/util/Locale;)Ljava/lang/String;") == 0)) op = SVO_TOLOWER;
+        else if (strcmp(name, "endsWith") == 0 && strcmp(desc, "(Ljava/lang/String;)Z") == 0) op = SVO_ENDSWITH;
+        else if (strcmp(name, "startsWith") == 0 &&
+                 (strcmp(desc, "(Ljava/lang/String;)Z") == 0 ||
+                  strcmp(desc, "(Ljava/lang/String;I)Z") == 0)) op = SVO_STARTSWITH;
+        else if (strcmp(name, "indexOf") == 0) {
+            if (strcmp(desc, "(Ljava/lang/String;)I") == 0 ||
+                strcmp(desc, "(Ljava/lang/String;I)I") == 0) op = SVO_INDEXOFS;
+            else if (strcmp(desc, "(I)I") == 0 || strcmp(desc, "(II)I") == 0) op = SVO_INDEXOFI;
+        }
+    }
+    return (uint16_t)((ot << 8) | op);
+}
+
 int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
                                   const char *name, const char *desc,
-                                  int argc, uint32_t call_pc) {
-    int owner_is_str = (strcmp(owner, "java/lang/String") == 0);
-    if (!owner_is_str &&
-        strcmp(owner, "java/lang/Object") != 0 &&
-        strcmp(owner, "java/lang/CharSequence") != 0 &&
-        strcmp(owner, "java/lang/Comparable") != 0) {
-        return 0;
+                                  int argc, uint32_t call_pc, uint16_t sv_tag) {
+    uint8_t svop = (uint8_t)(sv_tag & 0xFF);
+    int owner_is_str;
+    if (sv_tag) {
+        owner_is_str = ((sv_tag >> 8) == SV_OWNER_STRING);
+    } else {
+        owner_is_str = (strcmp(owner, "java/lang/String") == 0);
+        if (!owner_is_str &&
+            strcmp(owner, "java/lang/Object") != 0 &&
+            strcmp(owner, "java/lang/CharSequence") != 0 &&
+            strcmp(owner, "java/lang/Comparable") != 0) {
+            return 0;
+        }
     }
+#define SV_NAME_IS(code, lit) (svop ? (svop == (code)) : (strcmp(name, lit) == 0))
+/* 保持 strcmp 风格：相等返回 0 */
+#define SV_DESC_IS(code, lit) (svop ? ((svop == (code)) ? 0 : 1) : strcmp(desc, lit))
 
-    if (argc == 0 && strcmp(name, "length") == 0 && strcmp(desc, "()I") == 0) {
+    if (argc == 0 && SV_NAME_IS(SVO_LENGTH, "length") && SV_DESC_IS(SVO_LENGTH, "()I") == 0) {
         Value recv = f->stack[f->sp - 1];
         if (recv.kind == VAL_NULL) return owner_is_str ? (throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
         if (recv.kind != VAL_REF) return 0;
@@ -1216,7 +1275,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         return 1;
     }
 
-    if (argc == 0 && strcmp(name, "isEmpty") == 0 && strcmp(desc, "()Z") == 0) {
+    if (argc == 0 && SV_NAME_IS(SVO_ISEMPTY, "isEmpty") && SV_DESC_IS(SVO_ISEMPTY, "()Z") == 0) {
         Value recv = f->stack[f->sp - 1];
         if (recv.kind == VAL_NULL) return owner_is_str ? (throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
         if (recv.kind != VAL_REF) return 0;
@@ -1234,7 +1293,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
     }
 
     if (owner_is_str && argc == 0 &&
-        (strcmp(name, "coder") == 0 || strcmp(name, "isLatin1") == 0)) {
+        (SV_NAME_IS(SVO_CODER, "coder") || SV_NAME_IS(SVO_ISLATIN1, "isLatin1"))) {
         Value recv = f->stack[f->sp - 1];
         if (recv.kind == VAL_NULL) return throw_null_pointer(vm, call_pc) == 0 ? 1 : -1;
         if (recv.kind != VAL_REF) return 0;
@@ -1247,7 +1306,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         return 0;
     }
 
-    if (argc == 0 && strcmp(name, "hashCode") == 0 && strcmp(desc, "()I") == 0) {
+    if (argc == 0 && SV_NAME_IS(SVO_HASHCODE, "hashCode") && SV_DESC_IS(SVO_HASHCODE, "()I") == 0) {
         Value recv = f->stack[f->sp - 1];
         if (recv.kind == VAL_NULL) return owner_is_str ? (throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
         if (recv.kind != VAL_REF) return 0;
@@ -1269,7 +1328,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         return 1;
     }
 
-    if (argc == 1 && strcmp(name, "charAt") == 0 && strcmp(desc, "(I)C") == 0) {
+    if (argc == 1 && SV_NAME_IS(SVO_CHARAT, "charAt") && SV_DESC_IS(SVO_CHARAT, "(I)C") == 0) {
         Value idxv = f->stack[f->sp - 1];
         Value recv = f->stack[f->sp - 2];
         if (recv.kind == VAL_NULL) return owner_is_str ? (throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
@@ -1300,12 +1359,17 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         return 1;
     }
 
-    if (!owner_is_str && strcmp(name, "equals") != 0) return 0;
+    if (!owner_is_str && (svop ? (svop != SVO_EQUALS) : (strcmp(name, "equals") != 0))) return 0;
 
-    if ((strcmp(name, "toUpperCase") == 0 || strcmp(name, "toLowerCase") == 0) &&
-        ((argc == 0 && strcmp(desc, "()Ljava/lang/String;") == 0) ||
-         (argc == 1 && strcmp(desc, "(Ljava/util/Locale;)Ljava/lang/String;") == 0))) {
-        int to_upper = (name[2] == 'U');
+    {
+        int is_case = svop ? (svop == SVO_TOUPPER || svop == SVO_TOLOWER)
+                           : (strcmp(name, "toUpperCase") == 0 || strcmp(name, "toLowerCase") == 0);
+        int case_desc_ok = svop
+            ? ((argc == 0) || (argc == 1))
+            : ((argc == 0 && strcmp(desc, "()Ljava/lang/String;") == 0) ||
+               (argc == 1 && strcmp(desc, "(Ljava/util/Locale;)Ljava/lang/String;") == 0));
+        if (is_case && case_desc_ok) {
+        int to_upper = svop ? (svop == SVO_TOUPPER) : (name[2] == 'U');
         Value recv = f->stack[f->sp - 1 - argc];
         if (recv.kind == VAL_NULL) return throw_null_pointer(vm, call_pc) == 0 ? 1 : -1;
         if (argc == 1 && !locale_is_standard_ascii(vm, f->stack[f->sp - 1])) return 0;
@@ -1340,10 +1404,11 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         f->sp -= argc + 1;
         f->stack[f->sp++] = v_ref(nh);
         return 1;
+        }
     }
 
-    if (strcmp(name, "equals") == 0 && argc == 1 &&
-        strcmp(desc, "(Ljava/lang/Object;)Z") == 0) {
+    if (SV_NAME_IS(SVO_EQUALS, "equals") && argc == 1 &&
+        SV_DESC_IS(SVO_EQUALS, "(Ljava/lang/Object;)Z") == 0) {
         Value arg = f->stack[f->sp - 1];
         Value recv = f->stack[f->sp - 2];
         if (recv.kind == VAL_NULL) {
@@ -1383,8 +1448,8 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         return 1;
     }
 
-    if (strcmp(name, "endsWith") == 0 && argc == 1 &&
-        strcmp(desc, "(Ljava/lang/String;)Z") == 0) {
+    if (SV_NAME_IS(SVO_ENDSWITH, "endsWith") && argc == 1 &&
+        SV_DESC_IS(SVO_ENDSWITH, "(Ljava/lang/String;)Z") == 0) {
         Value suf = f->stack[f->sp - 1];
         Value recv = f->stack[f->sp - 2];
         if (recv.kind == VAL_NULL || suf.kind == VAL_NULL) {
@@ -1410,9 +1475,9 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         return 0;
     }
 
-    if (strcmp(name, "indexOf") == 0 &&
-        (strcmp(desc, "(Ljava/lang/String;)I") == 0 ||
-         strcmp(desc, "(Ljava/lang/String;I)I") == 0)) {
+    if (SV_NAME_IS(SVO_INDEXOFS, "indexOf") &&
+        (SV_DESC_IS(SVO_INDEXOFS, "(Ljava/lang/String;)I") == 0 ||
+         SV_DESC_IS(SVO_INDEXOFS, "(Ljava/lang/String;I)I") == 0)) {
         int has_from = (argc == 2);
         Value strv = f->stack[f->sp - 1 - (has_from ? 1 : 0)];
         Value recv = f->stack[f->sp - 1 - argc];
@@ -1453,9 +1518,9 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         return 0;
     }
 
-    if (strcmp(name, "startsWith") == 0 &&
-        (strcmp(desc, "(Ljava/lang/String;)Z") == 0 ||
-         strcmp(desc, "(Ljava/lang/String;I)Z") == 0)) {
+    if (SV_NAME_IS(SVO_STARTSWITH, "startsWith") &&
+        (SV_DESC_IS(SVO_STARTSWITH, "(Ljava/lang/String;)Z") == 0 ||
+         SV_DESC_IS(SVO_STARTSWITH, "(Ljava/lang/String;I)Z") == 0)) {
         int has_off = argc == 2;
         if ((!has_off && argc != 1) || (has_off && argc != 2)) return 0;
 
@@ -1528,8 +1593,8 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         return 1;
     }
 
-    if (strcmp(name, "indexOf") == 0 &&
-        (strcmp(desc, "(I)I") == 0 || strcmp(desc, "(II)I") == 0)) {
+    if (SV_NAME_IS(SVO_INDEXOFI, "indexOf") &&
+        (SV_DESC_IS(SVO_INDEXOFI, "(I)I") == 0 || SV_DESC_IS(SVO_INDEXOFI, "(II)I") == 0)) {
         int from_arg = argc == 2;
         if ((!from_arg && argc != 1) || (from_arg && argc != 2)) return 0;
 
@@ -1584,6 +1649,8 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
 
     return 0;
 }
+#undef SV_NAME_IS
+#undef SV_DESC_IS
 
 /* String 包内静态压缩/替换方法的窄形态快速实现。
    只处理启动期最常见的 Latin1 路径；遇到 UTF-16 膨胀、越界或无法确认的

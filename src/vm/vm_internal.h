@@ -375,53 +375,20 @@ typedef struct {
 /* ===== 常量池级解析缓存（CP resolve cache）=====
    同一个常量池项在一次运行里永远解析到同一个类/字段/方法（类只增不减，
    字段槽位在类链接后固定），因此把解析结果按 cp 下标缓存在 LoadedClass 上。
-   失败/特判路径不写缓存，仍走原解释路径（语义完全不变）。 */
-typedef struct {
-    uint8_t state;      /* 0=未解析 1=已解析 */
-    uint8_t is_static;
-    uint8_t kind;       /* 描述符首字符 */
-    uint8_t pad0;
-    int32_t slot;       /* 实例：已含父类基址的绝对槽位；静态：static_slot_index */
-    LoadedClass *decl;
-} CpFieldRes;
-
-typedef struct {
-    /* 热字段集中在前 48 字节：每次 invoke* 快速路径都会读取 state/kind/argc/fast_tag 和内联缓存 */
-    uint8_t state;      /* 0=未解析 1=可走快速路径 2=每次都走原慢路径（含特判/失败） */
-    uint8_t kind;       /* 0=invokevirtual 1=invokespecial 2=invokestatic 3=invokeinterface */
-    uint8_t is_static;  /* 目标方法是否为 static */
-    uint8_t pad0;
-    uint8_t pic_next;
-    uint8_t fast_tag; /* 0=无, 1=String virt, 2=String* static, 3=Unsafe, 4=Base64, 5=VarHandle, 6=FieldUpdater, 7=VM 内建虚方法, 8=VM 内建静态方法（7/8 的子操作见 pad0） */
-    uint8_t pad1;
-    uint8_t pad2;
-    int32_t argc;
-    /* 单态内联缓存（invokevirtual / invokeinterface）：接收者实际类 → 选中实现 */
-    LoadedClass *ic_recv;
-    LoadedClass *ic_decl;
-    const MethodInfo *ic_m;
-    LoadedClass *lc;    /* 常量池点名的类（cl_load(owner)） */
-    LoadedClass *decl;  /* 静态/特殊绑定的目标声明类 */
-    const MethodInfo *m;
-    const char *name;
-    const char *desc;
-    const char *owner;
-    /* 多态扩展项：ic_* 为首项，其余接收者类按轮转写入（Spring 中常见 2~8 态调用点） */
-#define CP_PIC_EXTRA 7
-    LoadedClass *pic_recv[CP_PIC_EXTRA];
-    LoadedClass *pic_decl[CP_PIC_EXTRA];
-    const MethodInfo *pic_m[CP_PIC_EXTRA];
-} CpMethodRes;
+   失败/特判路径不写缓存，仍走原解释路径（语义完全不变）。
+   结构体定义位于 loader.h（loader 释放时需遍历懒分配的多态 PIC）。 */
 
 /* 在调用点内联缓存中按接收者实际类查找已选中的实现（命中扩展项时前移至首项）。 */
 static inline int cp_pic_lookup(CpMethodRes *r, const LoadedClass *recv,
                                 LoadedClass **decl, const MethodInfo **m) {
     if (r->ic_recv == recv && r->ic_m) { *decl = r->ic_decl; *m = r->ic_m; return 1; }
+    CpMethodPic *p = r->pic;
+    if (!p) return 0;
     for (int i = 0; i < CP_PIC_EXTRA; i++) {
-        if (r->pic_recv[i] == recv && r->pic_m[i]) {
-            LoadedClass *hr = r->pic_recv[i], *hd = r->pic_decl[i];
-            const MethodInfo *hm = r->pic_m[i];
-            r->pic_recv[i] = r->ic_recv; r->pic_decl[i] = r->ic_decl; r->pic_m[i] = r->ic_m;
+        if (p->recv[i] == recv && p->m[i]) {
+            LoadedClass *hr = p->recv[i], *hd = p->decl[i];
+            const MethodInfo *hm = p->m[i];
+            p->recv[i] = r->ic_recv; p->decl[i] = r->ic_decl; p->m[i] = r->ic_m;
             r->ic_recv = hr; r->ic_decl = hd; r->ic_m = hm;
             *decl = hd; *m = hm;
             return 1;
@@ -437,27 +404,21 @@ static inline void cp_pic_record(CpMethodRes *r, LoadedClass *recv,
         r->ic_recv = recv; r->ic_decl = decl; r->ic_m = m;
         return;
     }
+    CpMethodPic *p = r->pic;
+    if (!p) {
+        p = (CpMethodPic *)calloc(1, sizeof(*p));
+        if (!p) return;
+        r->pic = p;
+    }
     for (int i = 0; i < CP_PIC_EXTRA; i++) {
-        if (r->pic_recv[i] == recv || !r->pic_recv[i]) {
-            r->pic_recv[i] = recv; r->pic_decl[i] = decl; r->pic_m[i] = m;
+        if (p->recv[i] == recv || !p->recv[i]) {
+            p->recv[i] = recv; p->decl[i] = decl; p->m[i] = m;
             return;
         }
     }
-    int k = r->pic_next++ % CP_PIC_EXTRA;
-    r->pic_recv[k] = recv; r->pic_decl[k] = decl; r->pic_m[k] = m;
+    int k = p->next++ % CP_PIC_EXTRA;
+    p->recv[k] = recv; p->decl[k] = decl; p->m[k] = m;
 }
-
-typedef struct {
-    LoadedClass *lc;       /* 类符号解析结果（数组/失败不缓存） */
-    int32_t ldc_handle;    /* ldc String/Class/MethodType 的常驻堆对象 */
-    uint8_t ldc_ready;
-    uint8_t pad0[3];
-    /* checkcast/instanceof 单态结果 IC：目标类固定为 lc，只缓存一个实际类。 */
-    LoadedClass *sub_recv;
-    uint8_t sub_ready;
-    uint8_t sub_result;
-    uint8_t sub_pad[6];
-} CpClassRes;
 
 int cp_res_ensure(LoadedClass *lc, uint32_t need);
 static inline CpFieldRes *cp_field_slot(LoadedClass *lc, uint16_t idx) {
@@ -878,7 +839,8 @@ int static_slot_index(const ClassFile *cf, int field_index);
 int string_alloc(Vm *vm, const char *text, size_t len);
 int string_static_builtin(Vm *vm, Frame *f, const char *owner, const char *name, const char *desc, int argc);
 const char *string_text_slow(Vm *vm, Obj *o);
-int string_virtual_builtin(Vm *vm, Frame *f, const char *owner, const char *name, const char *desc, int argc, uint32_t call_pc);
+uint16_t string_virtual_classify(const char *owner, const char *name, const char *desc);
+int string_virtual_builtin(Vm *vm, Frame *f, const char *owner, const char *name, const char *desc, int argc, uint32_t call_pc, uint16_t sv_tag);
 int system_static_invoke(Vm *vm, Frame *f, const char *name, const char *desc, int argc, uint32_t at);
 int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc);
 int throw_null_pointer(Vm *vm, uint32_t at);
@@ -975,61 +937,90 @@ static inline uint32_t vm_u4(const uint8_t *p) {
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-/* 零栈帧微方法内联：空方法、单指令常量返回、单字段 Getter/Setter */
-static inline int vm_try_trivial_call(Frame *f, const MethodInfo *tm,
+/* 零栈帧微方法内联：空方法、单指令常量返回、单字段 Getter/Setter。
+   字节码形态在第一次调用时分类并缓存在 MethodInfo.trivial_kind/trivial_slot，
+   之后每次调用只做一次分支即可命中，不再重复解析字节码与常量池字段。 */
+static CSG_FORCE_INLINE int vm_try_trivial_call(Frame *f, const MethodInfo *tm,
                                       LoadedClass *td, Obj *recv_inst,
                                       int argc, int has_this) {
-    if ((tm->access_flags & (ACC_SYNCHRONIZED | ACC_NATIVE | ACC_ABSTRACT)) || !tm->code)
-        return 0;
-    const uint8_t *c = tm->code;
-    uint32_t clen = tm->code_len;
     int pop_slots = argc + (has_this ? 1 : 0);
-    if (clen == 1 && c[0] == 0xb1) {
-        f->sp -= pop_slots;
-        return 1;
+    int8_t tk = tm->trivial_kind;
+    if (__builtin_expect(tk == 0, 0)) {
+        MethodInfo *mt = (MethodInfo *)tm;
+        if ((tm->access_flags & (ACC_SYNCHRONIZED | ACC_NATIVE | ACC_ABSTRACT)) || !tm->code) {
+            mt->trivial_kind = -1;
+            return 0;
+        }
+        const uint8_t *c = tm->code;
+        uint32_t clen = tm->code_len;
+        if (clen == 1 && c[0] == 0xb1) {
+            tk = 1;
+        } else if (clen == 2 && c[0] == 0x01 && c[1] == 0xb0) {
+            tk = 2;
+        } else if (clen == 2 && c[0] >= 0x02 && c[0] <= 0x08 && c[1] == 0xac) {
+            tk = (int8_t)(3 + (c[0] - 0x02));
+        } else if (clen == 5 && c[0] == 0x2a && c[1] == 0xb4 &&
+                   c[4] >= 0xac && c[4] <= 0xb0 && td) {
+            uint16_t fidx = vm_u2(c + 2);
+            if (td->cp_res_cap > (int)fidx && td->cp_field_res) {
+                const CpFieldRes *fr = &((const CpFieldRes *)td->cp_field_res)[fidx];
+                if (fr->state == 1 && !fr->is_static && fr->slot >= 0) {
+                    mt->trivial_slot = fr->slot;
+                    tk = 10;
+                }
+            }
+            if (tk == 0) return 0; /* 字段解析尚未就绪：暂不缓存分类，下次重试 */
+        } else if (clen == 6 && c[0] == 0x2a &&
+                   (c[1] == 0x1b || c[1] == 0x23 || c[1] == 0x2b) &&
+                   c[2] == 0xb5 && c[5] == 0xb1 && td) {
+            uint16_t fidx = vm_u2(c + 3);
+            if (td->cp_res_cap > (int)fidx && td->cp_field_res) {
+                const CpFieldRes *fr = &((const CpFieldRes *)td->cp_field_res)[fidx];
+                if (fr->state == 1 && !fr->is_static && fr->kind != 'J' && fr->kind != 'D' &&
+                    fr->slot >= 0) {
+                    mt->trivial_slot = fr->slot;
+                    tk = 11;
+                }
+            }
+            if (tk == 0) return 0;
+        } else {
+            tk = -1;
+        }
+        mt->trivial_kind = tk;
+        if (tk < 0) return 0;
     }
-    if (clen == 2) {
-        uint8_t op0 = c[0], op1 = c[1];
-        if (op0 == 0x01 && op1 == 0xb0) {
+    if (tk >= 1 && tk <= 9) {
+        if (tk == 1) { /* return void */
+            f->sp -= pop_slots;
+            return 1;
+        }
+        if (tk == 2) {
             f->sp -= pop_slots;
             if (f->sp >= f->stack_cap) return -1;
             f->stack[f->sp++] = v_null();
             return 1;
         }
-        if (op0 >= 0x02 && op0 <= 0x08 && op1 == 0xac) {
-            f->sp -= pop_slots;
-            if (f->sp >= f->stack_cap) return -1;
-            f->stack[f->sp++] = v_int((int32_t)op0 - 3);
-            return 1;
-        }
+        f->sp -= pop_slots;
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_int((int32_t)tk - 4);
+        return 1;
     }
-    if (clen == 5 && has_this && argc == 0 && recv_inst &&
-        c[0] == 0x2a && c[1] == 0xb4 && c[4] >= 0xac && c[4] <= 0xb0 && td) {
-        uint16_t fidx = vm_u2(c + 2);
-        if (td->cp_res_cap > (int)fidx && td->cp_field_res) {
-            const CpFieldRes *fr = &((const CpFieldRes *)td->cp_field_res)[fidx];
-            if (fr->state == 1 && !fr->is_static && fr->slot >= 0 &&
-                fr->slot < recv_inst->slot_count && recv_inst->slots) {
-                f->sp -= 1;
-                if (push_clvalue(f, &recv_inst->slots[fr->slot]) != 0) return -1;
-                return 1;
-            }
-        }
+    if (tk == 10) {
+        if (!has_this || argc != 0 || !recv_inst) return 0;
+        int slot = tm->trivial_slot;
+        if (slot < 0 || slot >= recv_inst->slot_count || !recv_inst->slots) return 0;
+        f->sp -= 1;
+        if (push_clvalue(f, &recv_inst->slots[slot]) != 0) return -1;
+        return 1;
     }
-    if (clen == 6 && has_this && argc == 1 && recv_inst &&
-        c[0] == 0x2a && (c[1] == 0x1b || c[1] == 0x23 || c[1] == 0x2b) &&
-        c[2] == 0xb5 && c[5] == 0xb1 && td) {
-        uint16_t fidx = vm_u2(c + 3);
-        if (td->cp_res_cap > (int)fidx && td->cp_field_res) {
-            const CpFieldRes *fr = &((const CpFieldRes *)td->cp_field_res)[fidx];
-            if (fr->state == 1 && !fr->is_static && fr->kind != 'J' && fr->kind != 'D' &&
-                fr->slot >= 0 && fr->slot < recv_inst->slot_count && recv_inst->slots) {
-                Value val = f->stack[f->sp - 1];
-                value_to_slot(&recv_inst->slots[fr->slot], &val);
-                f->sp -= 2;
-                return 1;
-            }
-        }
+    if (tk == 11) {
+        if (!has_this || argc != 1 || !recv_inst) return 0;
+        int slot = tm->trivial_slot;
+        if (slot < 0 || slot >= recv_inst->slot_count || !recv_inst->slots) return 0;
+        Value val = f->stack[f->sp - 1];
+        value_to_slot(&recv_inst->slots[slot], &val);
+        f->sp -= 2;
+        return 1;
     }
     return 0;
 }

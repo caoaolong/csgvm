@@ -80,7 +80,66 @@ typedef struct LoadedClass {
     int hash_impl;
     /* java/lang/String 标记：字符串热路径用一次字节比较代替反复 strcmp 类名 */
     uint8_t is_string_class;
+    /* java/net/Inet* 标记：内联缓存热路径不再每次 strncmp 类名 */
+    uint8_t is_inet_class;
 } LoadedClass;
+
+/* ===== 常量池级解析缓存结构（由 vm 惰性分配/填充，loader 负责释放） ===== */
+typedef struct {
+    uint8_t state;      /* 0=未解析 1=已解析 */
+    uint8_t is_static;
+    uint8_t kind;       /* 描述符首字符 */
+    uint8_t pad0;
+    int32_t slot;       /* 实例：已含父类基址的绝对槽位；静态：static_slot_index */
+    LoadedClass *decl;
+} CpFieldRes;
+
+/* 多态扩展项：热调用点单态缓存走 ic_*，只有多态调用点才按需分配该扩展块 */
+#define CP_PIC_EXTRA 7
+typedef struct {
+    LoadedClass *recv[CP_PIC_EXTRA];
+    LoadedClass *decl[CP_PIC_EXTRA];
+    const MethodInfo *m[CP_PIC_EXTRA];
+    uint8_t next;
+} CpMethodPic;
+
+typedef struct CpMethodRes {
+    /* 热字段集中在前 64 字节：每次 invoke* 快速路径都会读取 state/kind/argc/fast_tag 和内联缓存。
+       原来的 7 项多态 PIC 内嵌使结构体约 256B，按常量池下标数组分配后缓存密度很低；
+       现将多态扩展移至懒分配的 CpMethodPic，热结构体仅约 96B。 */
+    uint8_t state;      /* 0=未解析 1=可走快速路径 2=每次都走原慢路径（含特判/失败） */
+    uint8_t kind;       /* 0=invokevirtual 1=invokespecial 2=invokestatic 3=invokeinterface */
+    uint8_t is_static;  /* 目标方法是否为 static */
+    uint8_t pad0;
+    uint8_t fast_tag; /* 0=无, 1=String virt, 2=String* static, 3=Unsafe, 4=Base64, 5=VarHandle, 6=FieldUpdater, 7=VM 内建虚方法, 8=VM 内建静态方法（7/8 的子操作见 pad0） */
+    uint8_t pad1;
+    uint16_t sv_tag; /* 低 8 位=String 虚方法子操作，高 8 位=owner 分类；0=未分类走兼容 strcmp */
+    int32_t argc;
+    int32_t pad4;
+    /* 单态内联缓存（invokevirtual / invokeinterface）：接收者实际类 → 选中实现 */
+    LoadedClass *ic_recv;
+    LoadedClass *ic_decl;
+    const MethodInfo *ic_m;
+    LoadedClass *lc;    /* 常量池点名的类（cl_load(owner)） */
+    LoadedClass *decl;  /* 静态/特殊绑定的目标声明类 */
+    const MethodInfo *m;
+    const char *name;
+    const char *desc;
+    const char *owner;
+    CpMethodPic *pic;   /* 懒分配的多态扩展项；单态命中不触碰 */
+} CpMethodRes;
+
+typedef struct {
+    LoadedClass *lc;       /* 类符号解析结果（数组/失败不缓存） */
+    int32_t ldc_handle;    /* ldc String/Class/MethodType 的常驻堆对象 */
+    uint8_t ldc_ready;
+    uint8_t pad0[3];
+    /* checkcast/instanceof 单态结果 IC：目标类固定为 lc，只缓存一个实际类。 */
+    LoadedClass *sub_recv;
+    uint8_t sub_ready;
+    uint8_t sub_result;
+    uint8_t sub_pad[6];
+} CpClassRes;
 
 typedef struct ClassLoader ClassLoader;
 
@@ -136,5 +195,8 @@ typedef struct ClManifest {
 
 int cl_manifest_read(const char *jar_path, ClManifest *out);
 void cl_manifest_free(ClManifest *m);
+
+/* 释放 cp_method_res 数组及其中懒分配的多态 PIC 扩展块 */
+void cp_method_res_dispose(void *raw, int cap);
 
 #endif
