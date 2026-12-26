@@ -54,13 +54,20 @@ int csit_pc_in_cache(unsigned long long rip);
 void csit_reset_run(void);
 void csit_dump_stats_if_enabled(void);
 
-/* 统计计数累加钩子 */
+/* 统计计数累加钩子（热路径上每帧都会经过，内联后仅在开启统计时写全局计数器） */
 double csit_now_ms(void);
 void csit_stat_compiled(uint32_t bc_bytes, uint32_t native_bytes);
 void csit_stat_skipped(void);
 void csit_stat_compile_attempt(double ms);
-void csit_stat_enter(void);
-void csit_stat_deopt(void);
+extern int g_csit_stats_on;
+extern unsigned long g_csit_stat_enters;
+extern unsigned long g_csit_stat_deopts;
+static inline void csit_stat_enter(void) {
+    if (__builtin_expect(g_csit_stats_on != 0, 0)) g_csit_stat_enters++;
+}
+static inline void csit_stat_deopt(void) {
+    if (__builtin_expect(g_csit_stats_on != 0, 0)) g_csit_stat_deopts++;
+}
 
 /* 将目标方法编译为 x86_64 原生机器码并挂载到 m->csit_meta；成功返回 0，跳过/失败返回 -1 */
 int csit_compile_method(Vm *vm, LoadedClass *owner, MethodInfo *m);

@@ -51,7 +51,7 @@ int intern_tab_lookup_h(Vm *vm, int *tab, int cap, int cls_mode,
         Obj *o = heap_get(vm, h);
         if (o && ((cls_mode && o->kind == OBJ_CLASS) ||
                   (!cls_mode && string_is_object(o))) &&
-            o->text && strcmp(o->text, text) == 0)
+            o->text && (o->text == text || csg_streq(o->text, text)))
             return h;
         pos = (pos + 1) & mask;
     }
@@ -99,7 +99,7 @@ int intern_tab_insert_h(Vm *vm, int **tab, int *cap, int *count,
     while ((*tab)[pos] >= 0) {
         int h = (*tab)[pos];
         Obj *o = heap_get(vm, h);
-        if (o && o->text && strcmp(o->text, text) == 0 &&
+        if (o && o->text && (o->text == text || csg_streq(o->text, text)) &&
             ((cls_mode && o->kind == OBJ_CLASS) ||
              (!cls_mode && string_is_object(o)))) {
             return h;
@@ -453,10 +453,20 @@ int string_alloc(Vm *vm, const char *text, size_t len) {
     so->inst_class = lc;
     if (init_instance_slots(vm, so, lc) != 0) return -1;
 
-    /* 纯 ASCII 字符串（99%+ 场景）：跳过 UTF-8 解码与宽字符扫描，单遍直写 Latin1 byte[] */
+    /* 纯 ASCII 字符串（99%+ 场景）：字级扫描后单遍直写 Latin1 byte[] */
     int all_ascii = 1;
-    for (size_t i = 0; i < len; i++) {
-        if ((uint8_t)text[i] >= 0x80u) { all_ascii = 0; break; }
+    {
+        size_t si = 0;
+        while (si + 8 <= len) {
+            uint64_t w;
+            memcpy(&w, text + si, 8);
+            if (w & 0x8080808080808080ULL) { all_ascii = 0; break; }
+            si += 8;
+        }
+        if (all_ascii) {
+            for (; si < len; si++)
+                if ((uint8_t)text[si] >= 0x80u) { all_ascii = 0; break; }
+        }
     }
     if (all_ascii && string_ensure_layout(vm, lc) == 0 && g_str_compact &&
         g_str_value_si >= 0 && g_str_value_si < so->slot_count) {
@@ -468,7 +478,17 @@ int string_alloc(Vm *vm, const char *text, size_t len) {
         ao->ints = (int32_t *)vm_arena_alloc(vm, (len > 0 ? len : 1u) * sizeof(int32_t));
         ao->text_owned |= OBJ_FLAG_DATA_ARENA;
         if (!ao->ints) return -1;
-        for (size_t i = 0; i < len; i++) ao->ints[i] = (int32_t)(uint8_t)text[i];
+        {
+            int32_t *dst = ao->ints;
+            size_t si = 0;
+            for (; si + 4 <= len; si += 4) {
+                dst[si] = (int32_t)(uint8_t)text[si];
+                dst[si + 1] = (int32_t)(uint8_t)text[si + 1];
+                dst[si + 2] = (int32_t)(uint8_t)text[si + 2];
+                dst[si + 3] = (int32_t)(uint8_t)text[si + 3];
+            }
+            for (; si < len; si++) dst[si] = (int32_t)(uint8_t)text[si];
+        }
         so->slots[g_str_value_si].kind = VAL_REF;
         so->slots[g_str_value_si].data = ah;
         if (g_str_coder_si >= 0 && g_str_coder_si < so->slot_count) {
@@ -1145,7 +1165,9 @@ static int locale_is_standard_ascii(Vm *vm, Value loc) {
     Value lv = v_ref(blo->slots[s_lang_si].data);
     const char *lang = value_as_string(vm, &lv);
     if (!lang || !lang[0]) return 1;
-    if (strcmp(lang, "tr") == 0 || strcmp(lang, "az") == 0 || strcmp(lang, "lt") == 0) return 0;
+    if (lang[0] == 't' && lang[1] == 'r' && lang[2] == 0) return 0;
+    if (lang[0] == 'a' && lang[1] == 'z' && lang[2] == 0) return 0;
+    if (lang[0] == 'l' && lang[1] == 't' && lang[2] == 0) return 0;
     return 1;
 }
 
@@ -1216,67 +1238,58 @@ enum {
     SVO_EQUALS = 9, SVO_ENDSWITH = 10, SVO_INDEXOFS = 11, SVO_STARTSWITH = 12,
     SVO_INDEXOFI = 13
 };
-#define SV_OWNER_STRING     1
-#define SV_OWNER_OBJECT     2
-#define SV_OWNER_CHARSEQ    3
-#define SV_OWNER_COMPARABLE 4
+/* sv_tag 哨兵 SV_TAG_DEAD（定义于 vm_internal.h）：owner 不属于 String 内建族 */
 
 uint16_t string_virtual_classify(const char *owner, const char *name, const char *desc) {
-    if (!owner || !name || !desc) return 0;
+    if (!owner || !name || !desc) return SV_TAG_DEAD;
     int ot = 0;
     if (strcmp(owner, "java/lang/String") == 0) ot = SV_OWNER_STRING;
     else if (strcmp(owner, "java/lang/Object") == 0) ot = SV_OWNER_OBJECT;
     else if (strcmp(owner, "java/lang/CharSequence") == 0) ot = SV_OWNER_CHARSEQ;
     else if (strcmp(owner, "java/lang/Comparable") == 0) ot = SV_OWNER_COMPARABLE;
-    if (!ot) return 0;
+    if (!ot) return SV_TAG_DEAD;
     int op = SVO_NONE;
-    if (strcmp(name, "equals") == 0 && strcmp(desc, "(Ljava/lang/Object;)Z") == 0) {
-        op = SVO_EQUALS;
-    } else if (ot == SV_OWNER_STRING) {
-        if (strcmp(name, "length") == 0 && strcmp(desc, "()I") == 0) op = SVO_LENGTH;
-        else if (strcmp(name, "isEmpty") == 0 && strcmp(desc, "()Z") == 0) op = SVO_ISEMPTY;
-        else if (strcmp(name, "coder") == 0) op = SVO_CODER;
-        else if (strcmp(name, "isLatin1") == 0) op = SVO_ISLATIN1;
-        else if (strcmp(name, "hashCode") == 0 && strcmp(desc, "()I") == 0) op = SVO_HASHCODE;
-        else if (strcmp(name, "charAt") == 0 && strcmp(desc, "(I)C") == 0) op = SVO_CHARAT;
-        else if (strcmp(name, "toUpperCase") == 0 &&
-                 (strcmp(desc, "()Ljava/lang/String;") == 0 ||
-                  strcmp(desc, "(Ljava/util/Locale;)Ljava/lang/String;") == 0)) op = SVO_TOUPPER;
-        else if (strcmp(name, "toLowerCase") == 0 &&
-                 (strcmp(desc, "()Ljava/lang/String;") == 0 ||
-                  strcmp(desc, "(Ljava/util/Locale;)Ljava/lang/String;") == 0)) op = SVO_TOLOWER;
-        else if (strcmp(name, "endsWith") == 0 && strcmp(desc, "(Ljava/lang/String;)Z") == 0) op = SVO_ENDSWITH;
-        else if (strcmp(name, "startsWith") == 0 &&
-                 (strcmp(desc, "(Ljava/lang/String;)Z") == 0 ||
-                  strcmp(desc, "(Ljava/lang/String;I)Z") == 0)) op = SVO_STARTSWITH;
-        else if (strcmp(name, "indexOf") == 0) {
-            if (strcmp(desc, "(Ljava/lang/String;)I") == 0 ||
-                strcmp(desc, "(Ljava/lang/String;I)I") == 0) op = SVO_INDEXOFS;
-            else if (strcmp(desc, "(I)I") == 0 || strcmp(desc, "(II)I") == 0) op = SVO_INDEXOFI;
-        }
-    }
+    /* 与下方 string_virtual_builtin 的每个分支条件一一对应（按 name/desc 归类一次） */
+    if (strcmp(name, "length") == 0 && strcmp(desc, "()I") == 0) op = SVO_LENGTH;
+    else if (strcmp(name, "isEmpty") == 0 && strcmp(desc, "()Z") == 0) op = SVO_ISEMPTY;
+    else if (ot == SV_OWNER_STRING && strcmp(name, "coder") == 0) op = SVO_CODER;
+    else if (ot == SV_OWNER_STRING && strcmp(name, "isLatin1") == 0) op = SVO_ISLATIN1;
+    else if (strcmp(name, "hashCode") == 0 && strcmp(desc, "()I") == 0) op = SVO_HASHCODE;
+    else if (strcmp(name, "charAt") == 0 && strcmp(desc, "(I)C") == 0) op = SVO_CHARAT;
+    else if (ot == SV_OWNER_STRING && strcmp(name, "toUpperCase") == 0 &&
+             (strcmp(desc, "()Ljava/lang/String;") == 0 ||
+              strcmp(desc, "(Ljava/util/Locale;)Ljava/lang/String;") == 0)) op = SVO_TOUPPER;
+    else if (ot == SV_OWNER_STRING && strcmp(name, "toLowerCase") == 0 &&
+             (strcmp(desc, "()Ljava/lang/String;") == 0 ||
+              strcmp(desc, "(Ljava/util/Locale;)Ljava/lang/String;") == 0)) op = SVO_TOLOWER;
+    else if (strcmp(name, "equals") == 0 && strcmp(desc, "(Ljava/lang/Object;)Z") == 0) op = SVO_EQUALS;
+    else if (ot == SV_OWNER_STRING && strcmp(name, "endsWith") == 0 &&
+             strcmp(desc, "(Ljava/lang/String;)Z") == 0) op = SVO_ENDSWITH;
+    else if (ot == SV_OWNER_STRING && strcmp(name, "indexOf") == 0 &&
+             (strcmp(desc, "(Ljava/lang/String;)I") == 0 ||
+              strcmp(desc, "(Ljava/lang/String;I)I") == 0)) op = SVO_INDEXOFS;
+    else if (ot == SV_OWNER_STRING && strcmp(name, "startsWith") == 0 &&
+             (strcmp(desc, "(Ljava/lang/String;)Z") == 0 ||
+              strcmp(desc, "(Ljava/lang/String;I)Z") == 0)) op = SVO_STARTSWITH;
+    else if (ot == SV_OWNER_STRING && strcmp(name, "indexOf") == 0 &&
+             (strcmp(desc, "(I)I") == 0 || strcmp(desc, "(II)I") == 0)) op = SVO_INDEXOFI;
     return (uint16_t)((ot << 8) | op);
 }
 
 int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
                                   const char *name, const char *desc,
                                   int argc, uint32_t call_pc, uint16_t sv_tag) {
-    uint8_t svop = (uint8_t)(sv_tag & 0xFF);
-    int owner_is_str;
-    if (sv_tag) {
-        owner_is_str = ((sv_tag >> 8) == SV_OWNER_STRING);
-    } else {
-        owner_is_str = (strcmp(owner, "java/lang/String") == 0);
-        if (!owner_is_str &&
-            strcmp(owner, "java/lang/Object") != 0 &&
-            strcmp(owner, "java/lang/CharSequence") != 0 &&
-            strcmp(owner, "java/lang/Comparable") != 0) {
-            return 0;
-        }
+    if (sv_tag == SV_TAG_DEAD) return 0;
+    if (sv_tag == 0) {
+        /* 无调用点缓存（解释器/无 mres 场景）：现场分类一次，仍是零 strcmp 分支 */
+        sv_tag = string_virtual_classify(owner, name, desc);
+        if (sv_tag == SV_TAG_DEAD) return 0;
     }
-#define SV_NAME_IS(code, lit) (svop ? (svop == (code)) : (strcmp(name, lit) == 0))
+    uint8_t svop = (uint8_t)(sv_tag & 0xFF);
+    int owner_is_str = ((sv_tag >> 8) == SV_OWNER_STRING);
+#define SV_NAME_IS(code, lit) ((void)sizeof(lit), svop == (code))
 /* 保持 strcmp 风格：相等返回 0 */
-#define SV_DESC_IS(code, lit) (svop ? ((svop == (code)) ? 0 : 1) : strcmp(desc, lit))
+#define SV_DESC_IS(code, lit) ((void)sizeof(lit), (svop == (code)) ? 0 : 1)
 
     if (argc == 0 && SV_NAME_IS(SVO_LENGTH, "length") && SV_DESC_IS(SVO_LENGTH, "()I") == 0) {
         Value recv = f->stack[f->sp - 1];
@@ -1384,17 +1397,13 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         return 1;
     }
 
-    if (!owner_is_str && (svop ? (svop != SVO_EQUALS) : (strcmp(name, "equals") != 0))) return 0;
+    if (!owner_is_str && svop != SVO_EQUALS) return 0;
 
     {
-        int is_case = svop ? (svop == SVO_TOUPPER || svop == SVO_TOLOWER)
-                           : (strcmp(name, "toUpperCase") == 0 || strcmp(name, "toLowerCase") == 0);
-        int case_desc_ok = svop
-            ? ((argc == 0) || (argc == 1))
-            : ((argc == 0 && strcmp(desc, "()Ljava/lang/String;") == 0) ||
-               (argc == 1 && strcmp(desc, "(Ljava/util/Locale;)Ljava/lang/String;") == 0));
+        int is_case = (svop == SVO_TOUPPER || svop == SVO_TOLOWER);
+        int case_desc_ok = (argc == 0) || (argc == 1);
         if (is_case && case_desc_ok) {
-        int to_upper = svop ? (svop == SVO_TOUPPER) : (name[2] == 'U');
+        int to_upper = (svop == SVO_TOUPPER);
         Value recv = f->stack[f->sp - 1 - argc];
         if (recv.kind == VAL_NULL) return throw_null_pointer(vm, call_pc) == 0 ? 1 : -1;
         if (argc == 1 && !locale_is_standard_ascii(vm, f->stack[f->sp - 1])) return 0;
@@ -1677,29 +1686,119 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
 #undef SV_NAME_IS
 #undef SV_DESC_IS
 
+/* 静态字符串/CHM 内建子操作编号：调用点首次进入时按 (owner,name,desc,argc)
+   归类一次并缓存到 CpMethodRes.sv_tag，之后直接 switch 分支，不再逐次 strcmp。 */
+enum {
+    SSB_NONE = 0,
+    SSB_UTF16_COMPRESS = 1,
+    SSB_LAT1_REPLACE = 2,
+    SSB_LAT1_CANENCODE,
+    SSB_LAT1_HASHCODE,
+    SSB_LAT1_EQUALS,
+    SSB_LAT1_CHARAT,
+    SSB_LAT1_INFLATE_C,
+    SSB_LAT1_INFLATE_B,
+    SSB_LAT1_TOUPPER,
+    SSB_LAT1_TOLOWER,
+    SSB_LAT1_INDEXOF_BII,
+    SSB_LAT1_INDEXOF_BIBII,
+    SSB_LAT1_INDEXOF_BB,
+    SSB_LAT1_LASTINDEXOF_BII,
+    SSB_LAT1_LASTINDEXOF_BIBII,
+    SSB_LAT1_COMPARETO,
+    SSB_LAT1_FIRST = SSB_LAT1_REPLACE,
+    SSB_LAT1_LAST = SSB_LAT1_COMPARETO,
+    SSB_CODING_HASNEG,
+    SSB_CHM_SPREAD,
+    SSB_CHM_TABAT,
+    SSB_CHM_CASTABAT,
+    SSB_CHM_SETTABAT,
+    SSB_CHM_FIRST = SSB_CHM_SPREAD,
+    SSB_CHM_LAST = SSB_CHM_SETTABAT
+};
+
+static uint16_t string_static_classify(const char *owner, const char *name,
+                                       const char *desc, int argc) {
+    if (!owner || !name || !desc) return 0;
+    if (strcmp(owner, "java/lang/StringLatin1") == 0) {
+        if (argc == 3 && strcmp(name, "replace") == 0 &&
+            strcmp(desc, "([BCC)Ljava/lang/String;") == 0) return SSB_LAT1_REPLACE;
+        if (argc == 1 && strcmp(name, "canEncode") == 0 &&
+            strcmp(desc, "(I)Z") == 0) return SSB_LAT1_CANENCODE;
+        if (argc == 1 && strcmp(name, "hashCode") == 0 &&
+            strcmp(desc, "([B)I") == 0) return SSB_LAT1_HASHCODE;
+        if (argc == 2 && strcmp(name, "equals") == 0 &&
+            strcmp(desc, "([B[B)Z") == 0) return SSB_LAT1_EQUALS;
+        if (argc == 2 && strcmp(name, "charAt") == 0 &&
+            strcmp(desc, "([BI)C") == 0) return SSB_LAT1_CHARAT;
+        if (argc == 5 && strcmp(name, "inflate") == 0 &&
+            strcmp(desc, "([BI[CII)V") == 0) return SSB_LAT1_INFLATE_C;
+        if (argc == 5 && strcmp(name, "inflate") == 0 &&
+            strcmp(desc, "([BI[BII)V") == 0) return SSB_LAT1_INFLATE_B;
+        if (argc == 3 && strcmp(desc, "(Ljava/lang/String;[BLjava/util/Locale;)Ljava/lang/String;") == 0) {
+            if (strcmp(name, "toUpperCase") == 0) return SSB_LAT1_TOUPPER;
+            if (strcmp(name, "toLowerCase") == 0) return SSB_LAT1_TOLOWER;
+        }
+        if (strcmp(name, "indexOf") == 0) {
+            if (argc == 3 && strcmp(desc, "([BII)I") == 0) return SSB_LAT1_INDEXOF_BII;
+            if (argc == 5 && strcmp(desc, "([BI[BII)I") == 0) return SSB_LAT1_INDEXOF_BIBII;
+            if (argc == 2 && strcmp(desc, "([B[B)I") == 0) return SSB_LAT1_INDEXOF_BB;
+        }
+        if (strcmp(name, "lastIndexOf") == 0) {
+            if (argc == 3 && strcmp(desc, "([BII)I") == 0) return SSB_LAT1_LASTINDEXOF_BII;
+            if (argc == 5 && strcmp(desc, "([BI[BII)I") == 0) return SSB_LAT1_LASTINDEXOF_BIBII;
+        }
+        if (strcmp(name, "compareTo") == 0 &&
+            ((argc == 2 && strcmp(desc, "([B[B)I") == 0) ||
+             (argc == 4 && strcmp(desc, "([B[BII)I") == 0))) return SSB_LAT1_COMPARETO;
+        return 0;
+    }
+    if (strcmp(owner, "java/lang/StringUTF16") == 0) {
+        if (argc == 3 && strcmp(name, "compress") == 0 &&
+            strcmp(desc, "([CII)[B") == 0) return SSB_UTF16_COMPRESS;
+        return 0;
+    }
+    if (strcmp(owner, "java/lang/StringCoding") == 0) {
+        if (argc == 3 && strcmp(name, "hasNegatives") == 0 &&
+            strcmp(desc, "([BII)Z") == 0) return SSB_CODING_HASNEG;
+        return 0;
+    }
+    if (strcmp(owner, "java/util/concurrent/ConcurrentHashMap") == 0) {
+        if (argc == 1 && strcmp(name, "spread") == 0 &&
+            strcmp(desc, "(I)I") == 0) return SSB_CHM_SPREAD;
+        if (argc == 2 && strcmp(name, "tabAt") == 0 &&
+            strcmp(desc, "([Ljava/util/concurrent/ConcurrentHashMap$Node;I)Ljava/util/concurrent/ConcurrentHashMap$Node;") == 0)
+            return SSB_CHM_TABAT;
+        if (argc == 4 && strcmp(name, "casTabAt") == 0 &&
+            strcmp(desc, "([Ljava/util/concurrent/ConcurrentHashMap$Node;ILjava/util/concurrent/ConcurrentHashMap$Node;Ljava/util/concurrent/ConcurrentHashMap$Node;)Z") == 0)
+            return SSB_CHM_CASTABAT;
+        if (argc == 3 && strcmp(name, "setTabAt") == 0 &&
+            strcmp(desc, "([Ljava/util/concurrent/ConcurrentHashMap$Node;ILjava/util/concurrent/ConcurrentHashMap$Node;)V") == 0)
+            return SSB_CHM_SETTABAT;
+        return 0;
+    }
+    return 0;
+}
+
 /* String 包内静态压缩/替换方法的窄形态快速实现。
    只处理启动期最常见的 Latin1 路径；遇到 UTF-16 膨胀、越界或无法确认的
    数组表示时返回 0，由 JDK 原方法完成异常和完整编码语义。 */
 int string_static_builtin(Vm *vm, Frame *f, const char *owner,
                                  const char *name, const char *desc,
-                                 int argc) {
-    int owner_is_latin1 = 0, owner_is_utf16 = 0;
-    int owner_is_coding = 0, owner_is_chm = 0;
-    if (owner[0] == 'j') {
-        if (strncmp(owner, "java/lang/String", 16) == 0) {
-            if (owner[16] == 'L')
-                owner_is_latin1 = (strcmp(owner, "java/lang/StringLatin1") == 0);
-            else if (owner[16] == 'U')
-                owner_is_utf16 = (strcmp(owner, "java/lang/StringUTF16") == 0);
-            else if (owner[16] == 'C')
-                owner_is_coding = (strcmp(owner, "java/lang/StringCoding") == 0);
-        } else if (strcmp(owner, "java/util/concurrent/ConcurrentHashMap") == 0) {
-            owner_is_chm = 1;
-        }
+                                 int argc, uint16_t *tagp) {
+    uint16_t tag = tagp ? *tagp : 0;
+    if (tag == SV_TAG_DEAD) return 0;
+    if (tag == 0) {
+        tag = string_static_classify(owner, name, desc, argc);
+        if (tag == 0) tag = SV_TAG_DEAD;
+        if (tagp) *tagp = tag;
+        if (tag == SV_TAG_DEAD) return 0;
     }
-    if (owner_is_utf16 &&
-        strcmp(name, "compress") == 0 && argc == 3 &&
-        strcmp(desc, "([CII)[B") == 0) {
+    int owner_is_latin1 = (tag >= SSB_LAT1_FIRST && tag <= SSB_LAT1_LAST);
+    int owner_is_chm = (tag >= SSB_CHM_FIRST && tag <= SSB_CHM_LAST);
+    (void)owner_is_latin1;
+    (void)owner_is_chm;
+    if (tag == SSB_UTF16_COMPRESS) {
         Value lenv = f->stack[f->sp - 1];
         Value offv = f->stack[f->sp - 2];
         Value arrv = f->stack[f->sp - 3];
@@ -1732,9 +1831,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
         return 1;
     }
 
-    if (owner_is_latin1 &&
-        strcmp(name, "replace") == 0 && argc == 3 &&
-        strcmp(desc, "([BCC)Ljava/lang/String;") == 0) {
+    if (tag == SSB_LAT1_REPLACE) {
         Value newv = f->stack[f->sp - 1];
         Value oldv = f->stack[f->sp - 2];
         Value arrv = f->stack[f->sp - 3];
@@ -1772,13 +1869,13 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
     }
 
     if (owner_is_latin1) {
-        if (argc == 1 && strcmp(name, "canEncode") == 0 && strcmp(desc, "(I)Z") == 0) {
+        if (tag == SSB_LAT1_CANENCODE) {
             int32_t cp = 0;
             if (value_as_int(&f->stack[f->sp - 1], &cp) != 0) return 0;
             f->stack[f->sp - 1] = v_int((((uint32_t)cp >> 8) == 0) ? 1 : 0);
             return 1;
         }
-        if (argc == 1 && strcmp(name, "hashCode") == 0 && strcmp(desc, "([B)I") == 0) {
+        if (tag == SSB_LAT1_HASHCODE) {
             Value av = f->stack[f->sp - 1];
             if (av.kind != VAL_REF) return 0;
             Obj *arr = heap_get(vm, av.data);
@@ -1790,7 +1887,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
             f->stack[f->sp - 1] = v_int((int32_t)h);
             return 1;
         }
-        if (argc == 2 && strcmp(name, "equals") == 0 && strcmp(desc, "([B[B)Z") == 0) {
+        if (tag == SSB_LAT1_EQUALS) {
             Value bv = f->stack[f->sp - 1];
             Value av = f->stack[f->sp - 2];
             if (av.kind != VAL_REF || bv.kind != VAL_REF) return 0;
@@ -1813,7 +1910,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
             f->stack[f->sp++] = v_int(eq);
             return 1;
         }
-        if (argc == 2 && strcmp(name, "charAt") == 0 && strcmp(desc, "([BI)C") == 0) {
+        if (tag == SSB_LAT1_CHARAT) {
             Value iv = f->stack[f->sp - 1];
             Value av = f->stack[f->sp - 2];
             int32_t idx = 0;
@@ -1824,7 +1921,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
             f->stack[f->sp++] = v_int(arr->ints[idx] & 0xFF);
             return 1;
         }
-        if (argc == 5 && strcmp(name, "inflate") == 0 && strcmp(desc, "([BI[CII)V") == 0) {
+        if (tag == SSB_LAT1_INFLATE_C) {
             int32_t len = 0, doff = 0, soff = 0;
             if (value_as_int(&f->stack[f->sp - 1], &len) != 0 ||
                 value_as_int(&f->stack[f->sp - 2], &doff) != 0 ||
@@ -1841,7 +1938,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
             f->sp -= 5;
             return 1;
         }
-        if (argc == 5 && strcmp(name, "inflate") == 0 && strcmp(desc, "([BI[BII)V") == 0) {
+        if (tag == SSB_LAT1_INFLATE_B) {
             int32_t len = 0, doff = 0, soff = 0;
             if (value_as_int(&f->stack[f->sp - 1], &len) != 0 ||
                 value_as_int(&f->stack[f->sp - 2], &doff) != 0 ||
@@ -1862,9 +1959,8 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
             f->sp -= 5;
             return 1;
         }
-        if (argc == 3 && (strcmp(name, "toUpperCase") == 0 || strcmp(name, "toLowerCase") == 0) &&
-            strcmp(desc, "(Ljava/lang/String;[BLjava/util/Locale;)Ljava/lang/String;") == 0) {
-            int to_upper = (name[2] == 'U');
+        if (tag == SSB_LAT1_TOUPPER || tag == SSB_LAT1_TOLOWER) {
+            int to_upper = (tag == SSB_LAT1_TOUPPER);
             Value loc = f->stack[f->sp - 1];
             Value av = f->stack[f->sp - 2];
             Value strv = f->stack[f->sp - 3];
@@ -1901,8 +1997,8 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
             f->stack[f->sp++] = v_ref(nh);
             return 1;
         }
-        if (strcmp(name, "indexOf") == 0) {
-            if (argc == 3 && strcmp(desc, "([BII)I") == 0) {
+        if (tag >= SSB_LAT1_INDEXOF_BII && tag <= SSB_LAT1_INDEXOF_BB) {
+            if (tag == SSB_LAT1_INDEXOF_BII) {
                 int32_t from = 0, ch = 0;
                 if (value_as_int(&f->stack[f->sp - 1], &from) != 0 ||
                     value_as_int(&f->stack[f->sp - 2], &ch) != 0) return 0;
@@ -1923,7 +2019,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
                 f->stack[f->sp++] = v_int(res);
                 return 1;
             }
-            if (argc == 5 && strcmp(desc, "([BI[BII)I") == 0) {
+            if (tag == SSB_LAT1_INDEXOF_BIBII) {
                 int32_t from = 0, scnt = 0, vcnt = 0;
                 if (value_as_int(&f->stack[f->sp - 1], &from) != 0 ||
                     value_as_int(&f->stack[f->sp - 2], &scnt) != 0 ||
@@ -1953,7 +2049,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
                 f->stack[f->sp++] = v_int(res);
                 return 1;
             }
-            if (argc == 2 && strcmp(desc, "([B[B)I") == 0) {
+            if (tag == SSB_LAT1_INDEXOF_BB) {
                 Value sv = f->stack[f->sp - 1];
                 Value vv = f->stack[f->sp - 2];
                 if (vv.kind != VAL_REF || sv.kind != VAL_REF) return 0;
@@ -1980,8 +2076,8 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
                 return 1;
             }
         }
-        if (strcmp(name, "lastIndexOf") == 0) {
-            if (argc == 3 && strcmp(desc, "([BII)I") == 0) {
+        if (tag >= SSB_LAT1_LASTINDEXOF_BII && tag <= SSB_LAT1_LASTINDEXOF_BIBII) {
+            if (tag == SSB_LAT1_LASTINDEXOF_BII) {
                 int32_t from = 0, ch = 0;
                 if (value_as_int(&f->stack[f->sp - 1], &from) != 0 ||
                     value_as_int(&f->stack[f->sp - 2], &ch) != 0) return 0;
@@ -2001,7 +2097,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
                 f->stack[f->sp++] = v_int(res);
                 return 1;
             }
-            if (argc == 5 && strcmp(desc, "([BI[BII)I") == 0) {
+            if (tag == SSB_LAT1_LASTINDEXOF_BIBII) {
                 int32_t from = 0, scnt = 0, vcnt = 0;
                 if (value_as_int(&f->stack[f->sp - 1], &from) != 0 ||
                     value_as_int(&f->stack[f->sp - 2], &scnt) != 0 ||
@@ -2034,9 +2130,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
                 return 1;
             }
         }
-        if (strcmp(name, "compareTo") == 0 &&
-            ((argc == 2 && strcmp(desc, "([B[B)I") == 0) ||
-             (argc == 4 && strcmp(desc, "([B[BII)I") == 0))) {
+        if (tag == SSB_LAT1_COMPARETO) {
             int32_t len1 = 0, len2 = 0;
             Value av, bv;
             if (argc == 4) {
@@ -2067,8 +2161,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
         }
     }
 
-    if (owner_is_coding &&
-        argc == 3 && strcmp(name, "hasNegatives") == 0 && strcmp(desc, "([BII)Z") == 0) {
+    if (tag == SSB_CODING_HASNEG) {
         int32_t len = 0, off = 0;
         if (value_as_int(&f->stack[f->sp - 1], &len) != 0 ||
             value_as_int(&f->stack[f->sp - 2], &off) != 0) return 0;
@@ -2088,15 +2181,14 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
     }
 
     if (owner_is_chm) {
-        if (argc == 1 && strcmp(name, "spread") == 0 && strcmp(desc, "(I)I") == 0) {
+        if (tag == SSB_CHM_SPREAD) {
             int32_t h = 0;
             if (value_as_int(&f->stack[f->sp - 1], &h) != 0) return 0;
             uint32_t u = (uint32_t)h;
             f->stack[f->sp - 1] = v_int((int32_t)((u ^ (u >> 16)) & 0x7fffffffU));
             return 1;
         }
-        if (argc == 2 && strcmp(name, "tabAt") == 0 &&
-            strcmp(desc, "([Ljava/util/concurrent/ConcurrentHashMap$Node;I)Ljava/util/concurrent/ConcurrentHashMap$Node;") == 0) {
+        if (tag == SSB_CHM_TABAT) {
             int32_t idx = 0;
             if (value_as_int(&f->stack[f->sp - 1], &idx) != 0) return 0;
             Value tv = f->stack[f->sp - 2];
@@ -2108,8 +2200,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
             f->stack[f->sp++] = (h0 >= 0) ? v_ref(h0) : v_null();
             return 1;
         }
-        if (argc == 4 && strcmp(name, "casTabAt") == 0 &&
-            strcmp(desc, "([Ljava/util/concurrent/ConcurrentHashMap$Node;ILjava/util/concurrent/ConcurrentHashMap$Node;Ljava/util/concurrent/ConcurrentHashMap$Node;)Z") == 0) {
+        if (tag == SSB_CHM_CASTABAT) {
             int32_t idx = 0;
             if (value_as_int(&f->stack[f->sp - 3], &idx) != 0) return 0;
             Value tv = f->stack[f->sp - 4];
@@ -2126,8 +2217,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
             f->stack[f->sp++] = v_int(ok ? 1 : 0);
             return 1;
         }
-        if (argc == 3 && strcmp(name, "setTabAt") == 0 &&
-            strcmp(desc, "([Ljava/util/concurrent/ConcurrentHashMap$Node;ILjava/util/concurrent/ConcurrentHashMap$Node;)V") == 0) {
+        if (tag == SSB_CHM_SETTABAT) {
             int32_t idx = 0;
             if (value_as_int(&f->stack[f->sp - 2], &idx) != 0) return 0;
             Value tv = f->stack[f->sp - 3];

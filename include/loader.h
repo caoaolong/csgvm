@@ -2,6 +2,73 @@
 #define LOADER_H
 
 #include "classfile.h"
+#include <string.h>
+
+/* VM 轻量对象/热点类型判定用的良已知类型编号：
+   每个类型名只在加载/调用点首次出现时查表一次，后续同/跨类型检查用整数比较与位掩码。 */
+enum {
+    WK_NONE = 0,
+    WK_JAVA_LANG_OBJECT,
+    WK_JAVA_LANG_CLASS,
+    WK_JAVA_LANG_STRING,
+    WK_JAVA_LANG_COMPARABLE,
+    WK_JAVA_LANG_ITERABLE,
+    WK_JAVA_LANG_CLONEABLE,
+    WK_JAVA_LANG_AUTOCLOSEABLE,
+    WK_JAVA_IO_SERIALIZABLE,
+    WK_JAVA_IO_CLOSEABLE,
+    WK_JAVA_UTIL_MAP,
+    WK_JAVA_UTIL_SET,
+    WK_JAVA_UTIL_COLLECTION,
+    WK_JAVA_UTIL_ITERATOR,
+    WK_JAVA_UTIL_PROPERTIES,
+    WK_JAVA_UTIL_HASHTABLE,
+    WK_JAVA_UTIL_DICTIONARY,
+    WK_JAVA_UTIL_SERVICELOADER,
+    WK_JAVA_LANG_ANNOTATION_ANNOTATION,
+    WK_JAVA_LANG_REFLECT_TYPE,
+    WK_JAVA_LANG_REFLECT_PARAMETERIZEDTYPE,
+    WK_JAVA_LANG_REFLECT_GENERICARRAYTYPE,
+    WK_JAVA_LANG_REFLECT_WILDCARDTYPE,
+    WK_JAVA_LANG_REFLECT_TYPEVARIABLE,
+    WK_JAVA_LANG_REFLECT_ANNOTATEDELEMENT,
+    WK_JAVA_LANG_REFLECT_ANNOTATEDTYPE,
+    WK_JAVA_LANG_REFLECT_GENERICDECLARATION,
+    WK_JAVA_LANG_REFLECT_MEMBER,
+    WK_JAVA_LANG_REFLECT_METHOD,
+    WK_JAVA_LANG_REFLECT_EXECUTABLE,
+    WK_JAVA_LANG_REFLECT_ACCESSIBLEOBJECT,
+    WK_JAVA_LANG_REFLECT_CONSTRUCTOR,
+    WK_JAVA_LANG_REFLECT_FIELD,
+    WK_JAVA_LANG_REFLECT_PARAMETER,
+    WK_JAVA_LANG_INVOKE_METHODTYPE,
+    WK_JAVA_LANG_INVOKE_METHODHANDLE,
+    WK_JAVA_LANG_INVOKE_METHODHANDLES_LOOKUP,
+    WK_JAVA_LANG_INVOKE_VARHANDLE,
+    WK_JAVA_NIO_FILE_PATH,
+    WK_JAVA_NIO_FILE_WATCHABLE,
+    WK_JAVA_NIO_FILE_DIRECTORYSTREAM,
+    WK_SUN_NIO_FS_WINDOWSPATH,
+    WK_COUNT
+};
+uint16_t csg_well_known_id(const char *name);
+
+/* 原始类型二进制名（int/boolean/...）快速判定：首字符分派，
+   避免热点上对普通类名做整串 9 次 strcmp。 */
+static inline int csg_prim_class_name(const char *s) {
+    if (!s || !s[0]) return 0;
+    switch (s[0]) {
+        case 'b': return strcmp(s, "byte") == 0 || strcmp(s, "boolean") == 0;
+        case 'c': return strcmp(s, "char") == 0;
+        case 'd': return strcmp(s, "double") == 0;
+        case 'f': return strcmp(s, "float") == 0;
+        case 'i': return strcmp(s, "int") == 0;
+        case 'l': return strcmp(s, "long") == 0;
+        case 's': return strcmp(s, "short") == 0;
+        case 'v': return strcmp(s, "void") == 0;
+        default: return 0;
+    }
+}
 
 /* 静态/实例字段槽：类别 2（long/double）占连续两槽，第二槽 kind=TOP */
 typedef struct {
@@ -78,11 +145,28 @@ typedef struct LoadedClass {
     int class_obj_h1;
     /* hashCode()I 的实现归属：0=未判定 1=继承自 Object（身份哈希） 2=被覆写 */
     int hash_impl;
+    /* equals(Object)Z 的实现归属：0=未判定 1=继承自 Object（身份相等） 2=被覆写 */
+    int equals_impl;
     /* java/lang/String 标记：字符串热路径用一次字节比较代替反复 strcmp 类名 */
     uint8_t is_string_class;
     /* java/net/Inet* 标记：内联缓存热路径不再每次 strncmp 类名 */
     uint8_t is_inet_class;
+    /* java/lang/Object 标记：类型检查热路径不再对每个非 Object 父类做 strcmp */
+    uint8_t is_object_class;
+    uint8_t pad_after_flags;
+    /* 良已知类型编号（WK_*），类型检查热点用整数/位掩码代替 strcmp 类名 */
+    uint16_t wk;
 } LoadedClass;
+
+/* 短字符串逐字节内联比较：避免热点上为短类名/方法名走 PLT 进 DLL 的 strcmp。 */
+static inline int csg_streq(const char *a, const char *b) {
+    while (*a == *b) {
+        if (!*a) return 1;
+        a++;
+        b++;
+    }
+    return 0;
+}
 
 /* ===== 常量池级解析缓存结构（由 vm 惰性分配/填充，loader 负责释放） ===== */
 typedef struct {
@@ -139,6 +223,10 @@ typedef struct {
     uint8_t sub_ready;
     uint8_t sub_result;
     uint8_t sub_pad[6];
+    /* 调用点首次解析后缓存：良已知类型编号 + cl_load 失败标记（避免伪类型每次重试 cl_load） */
+    uint16_t wk;
+    uint8_t wk_ready;
+    uint8_t lc_miss;
 } CpClassRes;
 
 typedef struct ClassLoader ClassLoader;

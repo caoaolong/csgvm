@@ -53,8 +53,9 @@ static unsigned long g_stat_compiled = 0;
 static unsigned long g_stat_skipped  = 0;
 static unsigned long g_stat_bc_bytes = 0;
 static unsigned long g_stat_nt_bytes = 0;
-static unsigned long g_stat_enters   = 0;
-static unsigned long g_stat_deopts   = 0;
+int g_csit_stats_on = 0;
+unsigned long g_csit_stat_enters = 0;
+unsigned long g_csit_stat_deopts = 0;
 static unsigned long g_stat_compile_attempts = 0;
 static double g_stat_compile_ms = 0.0;
 static double g_stat_compile_max_ms = 0.0;
@@ -85,7 +86,7 @@ static void csit_stats_write_line(const char *tag) {
                      g_stat_compiled, g_stat_skipped,
                      (double)g_stat_bc_bytes / 1024.0,
                      (double)g_stat_nt_bytes / 1024.0,
-                     g_stat_enters, g_stat_deopts,
+                     g_csit_stat_enters, g_csit_stat_deopts,
                      g_stat_compile_attempts, g_stat_compile_ms, avg,
                      g_stat_compile_max_ms, wall, tag ? tag : "");
     if (n <= 0) return;
@@ -150,7 +151,7 @@ static void csit_stats_write_line(const char *tag) {
             g_stat_compiled, g_stat_skipped,
             (double)g_stat_bc_bytes / 1024.0,
             (double)g_stat_nt_bytes / 1024.0,
-            g_stat_enters, g_stat_deopts,
+            g_csit_stat_enters, g_csit_stat_deopts,
             g_stat_compile_attempts, g_stat_compile_ms, avg,
             g_stat_compile_max_ms, wall, tag ? tag : "");
     fflush(fp);
@@ -237,8 +238,9 @@ void csit_reset_run(void) {
     g_stat_skipped  = 0;
     g_stat_bc_bytes = 0;
     g_stat_nt_bytes = 0;
-    g_stat_enters   = 0;
-    g_stat_deopts   = 0;
+    g_csit_stats_on = csit_stats_env_on();
+    g_csit_stat_enters   = 0;
+    g_csit_stat_deopts   = 0;
     g_stat_compile_attempts = 0;
     g_stat_compile_ms = 0.0;
     g_stat_compile_max_ms = 0.0;
@@ -263,8 +265,6 @@ void csit_stat_compile_attempt(double ms) {
     }
 }
 
-void csit_stat_enter(void)   { g_stat_enters++; }
-void csit_stat_deopt(void)   { g_stat_deopts++; }
 
 void csit_dump_stats_if_enabled(void) {
     if (!csit_stats_env_on()) return;
@@ -666,7 +666,7 @@ int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64
             cl0 = vm->pending_clinit_exc;
             unsigned long es = seq0;
             int sbi = string_static_builtin(vm, f, mres->owner, mres->name,
-                                            mres->desc, mres->argc);
+                                            mres->desc, mres->argc, &mres->sv_tag);
             if (sbi < 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
             if (sbi > 0) {
                 if (vm_exc_dispatch_seq(vm) == es) f->pc = next_pc;
@@ -777,35 +777,35 @@ int CSIT_MS_ABI csit_rt_invokedynamic(Vm *vm, Frame *f, uint64_t at_idx) {
 }
 
 int CSIT_MS_ABI csit_rt_return_void(Vm *vm, Frame *f) {
-    if (vm->frame_count == 1) {
-        frame_leave_sync(vm, f);
-        return CSIT_RET_DONE;
+    if (__builtin_expect(vm->frame_count > 1, 1)) {
+        frame_pop(vm, f);
+        return CSIT_RET_CONT;
     }
-    frame_pop(vm, f);
-    return CSIT_RET_CONT;
+    frame_leave_sync(vm, f);
+    return CSIT_RET_DONE;
 }
 
 int CSIT_MS_ABI csit_rt_return_val(Vm *vm, Frame *f, uint32_t op) {
-    if (f->sp < 1) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
+    if (__builtin_expect(f->sp < 1, 0)) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
     Value value = f->stack[--f->sp];
-    if (vm->frame_count == 1) {
-        frame_leave_sync(vm, f);
-        if (op == 0xb0u) printf("Result: <reference>\n");
-        else if (value.kind == VAL_INT) printf("Result: %d\n", value.data);
-        else if (value.kind == VAL_FLOAT) {
-            printf("Result: ");
-            print_float(value.fdata);
-        } else printf("Result: <reference>\n");
-        return CSIT_RET_DONE;
+    if (__builtin_expect(vm->frame_count > 1, 1)) {
+        frame_pop(vm, f);
+        Frame *caller = &vm->frames[vm->frame_count - 1];
+        if (__builtin_expect(caller->sp >= caller->stack_cap, 0)) {
+            exec_fail_dbg(vm, __LINE__);
+            return CSIT_RET_ERR;
+        }
+        caller->stack[caller->sp++] = value;
+        return CSIT_RET_CONT;
     }
-    frame_pop(vm, f);
-    Frame *caller = &vm->frames[vm->frame_count - 1];
-    if (caller->sp >= caller->stack_cap) {
-        exec_fail_dbg(vm, __LINE__);
-        return CSIT_RET_ERR;
-    }
-    caller->stack[caller->sp++] = value;
-    return CSIT_RET_CONT;
+    frame_leave_sync(vm, f);
+    if (op == 0xb0u) printf("Result: <reference>\n");
+    else if (value.kind == VAL_INT) printf("Result: %d\n", value.data);
+    else if (value.kind == VAL_FLOAT) {
+        printf("Result: ");
+        print_float(value.fdata);
+    } else printf("Result: <reference>\n");
+    return CSIT_RET_DONE;
 }
 
 int CSIT_MS_ABI csit_rt_return_long(Vm *vm, Frame *f) {
@@ -966,9 +966,10 @@ int CSIT_MS_ABI csit_rt_checkcast(Vm *vm, Frame *f, CpClassRes *cr, uint64_t at_
         csit_stat_deopt();
         return CSIT_RET_DEOPT;
     }
-    if (!tcl && target[0] != '[') {
+    if (!tcl && target[0] != '[' && !(cr && cr->lc_miss)) {
         tcl = cl_load(vm->loader, target);
-        if (tcl && cr) cr->lc = tcl;
+        if (tcl) { if (cr) cr->lc = tcl; }
+        else if (cr) cr->lc_miss = 1;
     }
     if (value_instanceof_ic(vm, top, target, tcl, cr)) {
         f->pc = at + 3u;
@@ -996,9 +997,10 @@ int CSIT_MS_ABI csit_rt_instanceof(Vm *vm, Frame *f, CpClassRes *cr, uint64_t at
         return CSIT_RET_DEOPT;
     }
     Value val = f->stack[--f->sp];
-    if (val.kind != VAL_NULL && !tcl && target[0] != '[') {
+    if (val.kind != VAL_NULL && !tcl && target[0] != '[' && !(cr && cr->lc_miss)) {
         tcl = cl_load(vm->loader, target);
-        if (tcl && cr) cr->lc = tcl;
+        if (tcl) { if (cr) cr->lc = tcl; }
+        else if (cr) cr->lc_miss = 1;
     }
     int yes = value_instanceof_ic(vm, &val, target, tcl, cr);
     f->stack[f->sp++] = v_int(yes ? 1 : 0);

@@ -331,7 +331,7 @@ int static_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr, uint32_t at) {
         f->stack[f->sp++] = v_ref(th);
         return 0;
     }
-    return system_static_invoke(vm, f, mr->name, mr->desc, mr->argc, at);
+    return system_static_invoke(vm, f, mr->name, mr->desc, mr->argc, at, &mr->pad1);
 }
 
 int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uint32_t at) {
@@ -344,6 +344,12 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                     fprintf(stderr, "csgv: bad invokestatic constant\n");
                     return exec_fail_dbg(vm, __LINE__);
                 }
+                /* 已确认走通用静态链接的 state=2 站点：跳过整条 owner/name 特判链
+                   （sv_tag=0xFFFE 为记忆哨兵，lc/decl/m 存缓存结果）。 */
+                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 2 &&
+                    _mres->fast_tag == 0 && _mres->lc && _mres->decl && _mres->m &&
+                    _mres->sv_tag == 0xFFFE)
+                    goto static_generic_resolve;
                 if (_mres && _mres->fast_tag == 0 && _mres->state == 0) {
                     uint8_t _sfb = static_builtin_classify(owner, name, desc);
                     if (_sfb != SFB_NONE) {
@@ -360,7 +366,7 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                 if (owner[0] == 'j' && strcmp(owner, "java/lang/System") == 0 &&
                     strcmp(name, "getProperties") != 0 && strcmp(name, "getenv") != 0 &&
                     strcmp(name, "currentThread") != 0) {
-                    int _sr = system_static_invoke(vm, f, name, desc, desc_arg_slots(desc), at);
+                    int _sr = system_static_invoke(vm, f, name, desc, desc_arg_slots(desc), at, _mres ? &_mres->pad1 : NULL);
                     if (_sr != 0) return exec_fail_dbg(vm, __LINE__);
                     break;
                 }
@@ -593,7 +599,7 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                         if (_sir != 0) return exec_fail_dbg(vm, __LINE__);
                         int _sargc = desc_arg_slots(desc);
                         int _sbi = string_static_builtin(vm, f, owner, name,
-                                                         desc, _sargc);
+                                                         desc, _sargc, _mres ? &_mres->sv_tag : NULL);
                         if (_sbi < 0) return exec_fail_dbg(vm, __LINE__);
                         if (_sbi > 0) {
                             if (_mres) {
@@ -1365,7 +1371,7 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                     }
                 }
                 if (strcmp(owner, "java/lang/System") == 0) {
-                    int _sr = system_static_invoke(vm, f, name, desc, desc_arg_slots(desc), at);
+                    int _sr = system_static_invoke(vm, f, name, desc, desc_arg_slots(desc), at, _mres ? &_mres->pad1 : NULL);
                     if (_sr != 0) return exec_fail_dbg(vm, __LINE__);
                     break;
                 }
@@ -1440,17 +1446,29 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                     f->stack[f->sp++] = v_ref(uh);
                     break;
                 }
-                LoadedClass *lc = cl_load(vm->loader, owner);
-                if (!lc) return exec_fail_dbg(vm, __LINE__);
-                ENSURE_INIT_OR_BREAK(vm, lc);
+static_generic_resolve:
+                LoadedClass *lc;
                 const MethodInfo *callee = NULL;
-                LoadedClass *decl = method_owner_cached(vm, lc, name, desc, &callee);
-                if (!decl || !callee) {
-                    fprintf(stderr, "csgv: unknown static method %s.%s\n",
-                            owner, name);
-                    return exec_fail_dbg(vm, __LINE__);
+                LoadedClass *decl = NULL;
+                int _static_cached = (_mres && _mres->state == 2 && _mres->kind == 2 &&
+                    _mres->fast_tag == 0 && _mres->lc && _mres->decl && _mres->m &&
+                    _mres->sv_tag == 0xFFFE);
+                if (_static_cached) {
+                    lc = _mres->lc;
+                    decl = _mres->decl;
+                    callee = _mres->m;
+                } else {
+                    lc = cl_load(vm->loader, owner);
+                    if (!lc) return exec_fail_dbg(vm, __LINE__);
+                    ENSURE_INIT_OR_BREAK(vm, lc);
+                    decl = method_owner_cached(vm, lc, name, desc, &callee);
+                    if (!decl || !callee) {
+                        fprintf(stderr, "csgv: unknown static method %s.%s\n",
+                                owner, name);
+                        return exec_fail_dbg(vm, __LINE__);
+                    }
+                    ENSURE_INIT_OR_BREAK(vm, decl);
                 }
-                ENSURE_INIT_OR_BREAK(vm, decl);
                 int argc = desc_arg_slots(desc);
                 if (_mres && _mres->state == 0) {
                     if (!static_special_call(owner, name) && (callee->access_flags & ACC_STATIC)) {
@@ -1465,8 +1483,16 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                         _mres->m = callee;
                         _mres->state = 1;
                     } else {
+                        _mres->kind = 2;
                         _mres->state = 2;
                     }
+                }
+                if (_mres && _mres->state == 2 && _mres->kind == 2 &&
+                    _mres->fast_tag == 0 && !_static_cached) {
+                    _mres->lc = lc;
+                    _mres->decl = decl;
+                    _mres->m = callee;
+                    _mres->sv_tag = 0xFFFE;
                 }
                 /* 静态 native（S2 没有使用，但路径先走通，错误信息才准确） */
                 if (callee->access_flags & ACC_NATIVE) {
@@ -1514,6 +1540,19 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                     return exec_fail_dbg(vm, __LINE__);
                 }
                 if (f->sp < argc + 1) return exec_fail_dbg(vm, __LINE__);
+                /* 已确认走通用链接解析的 state=2 接口调用点：同一非 fake 接收者类下
+                   跳过整条 owner/name 特判链（pad1=6 记忆哨兵，ic_recv 作接收者类守卫）。 */
+                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 3 &&
+                    _mres->fast_tag == 0 && _mres->pad1 == 6 &&
+                    argc >= 0 && f->sp > argc) {
+                    Value _irecv0 = f->stack[f->sp - 1 - argc];
+                    if (_irecv0.kind == VAL_REF) {
+                        Obj *_igo = heap_get(vm, _irecv0.data);
+                        if (_igo && _igo->kind == OBJ_INSTANCE && !_igo->is_fake &&
+                            _igo->inst_class && _igo->inst_class == _mres->ic_recv)
+                            goto iface_generic_resolve;
+                    }
+                }
                 if (strcmp(owner, "java/lang/System$Logger") == 0) {
                     f->sp -= argc + 1;
                     char rt = desc_ret_type(desc);
@@ -3003,6 +3042,7 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                     }
                 }
                 /* 1) 链接期解析：从点名的接口出发（含父接口）。 */
+iface_generic_resolve:
                 int _iface_link_cached =
                     (_mres && _mres->state == 2 && _mres->kind == 3 &&
                      _mres->lc && _mres->decl && _mres->m);
@@ -3197,6 +3237,12 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                     } else if (_mres->state == 1 && !inst->is_fake) {
                         cp_pic_record(_mres, inst->inst_class, decl, callee);
                     }
+                }
+                if (_mres && _mres->state == 2 && _mres->kind == 3 &&
+                    _mres->fast_tag == 0 && _mres->pad1 == 0 && !inst->is_fake &&
+                    inst->inst_class) {
+                    _mres->pad1 = 6;
+                    _mres->ic_recv = inst->inst_class;
                 }
                 /* 类的 native 实现经接口引用调用（I i = new C(); i.m()）：
                    接口方法本身不能是 native（JLS 9.4），但实现类的方法可以是，

@@ -173,21 +173,15 @@ typedef struct {
     int sync_handle;           /* ACC_SYNCHRONIZED 实例锁句柄；-1=无 */
     LoadedClass *sync_class;   /* ACC_SYNCHRONIZED 静态锁；NULL=无 */
     int is_clinit;
+    int pooled;                /* 槽位来自按调用深度复用的 frame_depth，pop 时不得 free */
 } Frame;
 
-#define FRAME_SLOT_CACHE_N 32
-#define FRAME_SLOT_CACHE_BYTES (32u * 1024u * 1024u)
-/* locals / stack 容量各分 8,16,32,64,128 五级；超过 128 的槽不进缓存 */
-#define FRAME_SLOT_CLASSES 5
-#define FRAME_SLOT_CLASS_DEPTH 64
-
-typedef struct {
+typedef struct FrameDepthSlots {
     Value *locals;
     Value *stack;
     int locals_cap;
     int stack_cap;
-    size_t bytes;
-} FrameSlotBlock;
+} FrameDepthSlots;
 
 static inline int push_long(Frame *f, int64_t x) {
     if (f->sp + 2 > f->stack_cap) return -1;
@@ -401,18 +395,120 @@ typedef struct {
     int pending_clinit_exc;
     Value pending_exc;
 
-    /* 正常返回帧的 locals/stack 容量缓存。调用深度呈 LIFO，兄弟调用经常复用
-       同一组 max_locals/max_stack；缓存可避免每次 invoke 都 calloc/free。 */
-    FrameSlotBlock frame_cache[FRAME_SLOT_CACHE_N];
-    int frame_cache_n;
-    size_t frame_cache_bytes;
-    /* 按 (locals 级, stack 级) 分桶的 LIFO 空闲表：取/放都是 O(1)，不再线性扫描 */
-    FrameSlotBlock frame_bins[FRAME_SLOT_CLASSES][FRAME_SLOT_CLASSES][FRAME_SLOT_CLASS_DEPTH];
-    uint8_t frame_bin_n[FRAME_SLOT_CLASSES][FRAME_SLOT_CLASSES];
+    /* 按调用深度复用的帧槽位缓冲：同一深度同一时刻只有一个活跃帧，
+       建帧直接复用该深度上次的 locals/stack（容量只增不减），退帧无需归还。
+       多线程共享同一 vm->frames（切换时保存/恢复），故槽位缓冲必须按线程隔离：
+       frame_depth 指向当前持锁线程 ts->frame_depth；调度启动前使用一次性 fallback。 */
+    FrameDepthSlots *frame_depth;
+    FrameDepthSlots *frame_depth_fallback;
     /* 持 VM 锁的当前 Java 线程状态。热路径直接从这里读异常序号/CSIT 深度，
        避免每次 invoke 都调用 TlsGetValue。 */
     struct CsgvThreadState *active_ts;
 } Vm;
+
+/* ===== 栈帧槽位缓存与建帧/退帧热路径（内联进 CSIT 调用辅助函数） ===== */
+int frame_alloc_slots(Frame *f, const MethodInfo *m);
+void frame_release(Frame *f);
+void frame_leave_sync(Vm *vm, Frame *f);
+int frame_enter_sync(Vm *vm, Frame *nf);
+
+static CSG_FORCE_INLINE int frame_slot_need_round(int n) {
+    if (n <= 8) return 8;
+    if (n <= 16) return 16;
+    if (n <= 32) return 32;
+    if (n <= 64) return 64;
+    if (n <= 128) return 128;
+    return n;
+}
+
+static CSG_FORCE_INLINE void frame_pop(Vm *vm, Frame *f) {
+    if (__builtin_expect(f->sync_class != NULL || f->sync_handle >= 0, 0))
+        frame_leave_sync(vm, f);
+    vm->frame_count--;
+}
+
+/* 从调用者栈弹参并建帧。has_this=1 时 locals[0]=this、参数从 1 起。
+   locals/stack 取自当前调用深度 vm->frame_count 的复用缓冲，pop 时无需归还。 */
+static CSG_FORCE_INLINE int frame_begin_call(Vm *vm, Frame *nf, const MethodInfo *callee,
+                            LoadedClass *decl, Frame *caller, int argc,
+                            int has_this, uint32_t caller_at) {
+    const int locals_need = (int)callee->max_locals;
+    const int stack_need = (int)callee->max_stack;
+    const int need = argc + (has_this ? 1 : 0);
+    int depth = vm->frame_count;
+    if (__builtin_expect(depth <= 0 || depth >= FRAME_CAP, 0)) {
+        nf->locals = NULL; nf->stack = NULL; nf->locals_cap = 0; nf->stack_cap = 0; nf->pooled = 0;
+        return -1;
+    }
+    FrameDepthSlots *fds = vm->frame_depth;
+    if (__builtin_expect(!fds, 0)) {
+        if (!vm->frame_depth_fallback) {
+            vm->frame_depth_fallback = (FrameDepthSlots *)calloc(FRAME_CAP, sizeof(FrameDepthSlots));
+            if (!vm->frame_depth_fallback) {
+                nf->locals = NULL; nf->stack = NULL; nf->locals_cap = 0; nf->stack_cap = 0; nf->pooled = 0;
+                return -1;
+            }
+        }
+        vm->frame_depth = vm->frame_depth_fallback;
+        fds = vm->frame_depth;
+    }
+    FrameDepthSlots *ds = &fds[depth];
+    if (__builtin_expect(ds->locals_cap < locals_need, 0)) {
+        int cap = frame_slot_need_round(locals_need);
+        Value *nb = (Value *)realloc(ds->locals, (size_t)cap * sizeof(Value));
+        if (!nb) {
+            fprintf(stderr, "csgv: out of memory allocating frame locals\n");
+            nf->locals = NULL; nf->stack = NULL; nf->locals_cap = 0; nf->stack_cap = 0; nf->pooled = 0;
+            return -1;
+        }
+        ds->locals = nb;
+        ds->locals_cap = cap;
+    }
+    if (__builtin_expect(ds->stack_cap < stack_need, 0)) {
+        int cap = frame_slot_need_round(stack_need);
+        Value *nb = (Value *)realloc(ds->stack, (size_t)cap * sizeof(Value));
+        if (!nb) {
+            fprintf(stderr, "csgv: out of memory allocating frame stack\n");
+            nf->locals = NULL; nf->stack = NULL; nf->locals_cap = 0; nf->stack_cap = 0; nf->pooled = 0;
+            return -1;
+        }
+        ds->stack = nb;
+        ds->stack_cap = cap;
+    }
+    nf->locals = ds->locals;
+    nf->locals_cap = ds->locals_cap;
+    nf->stack = ds->stack;
+    nf->stack_cap = ds->stack_cap;
+    nf->pooled = 1;
+    if (__builtin_expect(need > nf->locals_cap, 0)) {
+        fprintf(stderr, "csgv: max_locals=%d too small for %d arg slots\n",
+                nf->locals_cap, need);
+        nf->locals = NULL; nf->stack = NULL; nf->locals_cap = 0; nf->stack_cap = 0; nf->pooled = 0;
+        return -1;
+    }
+    if (__builtin_expect(!caller || caller->sp < need, 0)) {
+        nf->locals = NULL; nf->stack = NULL; nf->locals_cap = 0; nf->stack_cap = 0; nf->pooled = 0;
+        return -1;
+    }
+    if (locals_need > need)
+        value_zero_n(nf->locals + need, locals_need - need);
+    if (need > 0) {
+        value_copy_n(nf->locals, caller->stack + (caller->sp - need), need);
+        caller->sp -= need;
+    }
+    nf->sp = 0;
+    nf->method = callee;
+    nf->clazz = &decl->cf;
+    nf->owner = decl;
+    nf->code = callee->code;
+    nf->code_len = callee->code_len;
+    nf->pc = 0;
+    nf->caller_at = caller_at;
+    nf->sync_handle = -1;
+    nf->sync_class = NULL;
+    nf->is_clinit = 0;
+    return 0;
+}
 
 /* ===== 常量池级解析缓存（CP resolve cache）=====
    同一个常量池项在一次运行里永远解析到同一个类/字段/方法（类只增不减，
@@ -508,6 +604,7 @@ typedef struct CsgvThreadState {
     volatile LONG park_permit;
     HANDLE park_event;
     Frame frames[CSGV_THREAD_SNAP_CAP];
+    FrameDepthSlots frame_depth[FRAME_CAP];
 } CsgvThreadState;
 #else
 typedef struct CsgvThreadState { int unused; } CsgvThreadState;
@@ -882,11 +979,16 @@ void start_r3_http_server_once(void);
 int static_ref_field_value(Vm *vm, const char *cls, const char *fld);
 int static_slot_index(const ClassFile *cf, int field_index);
 int string_alloc(Vm *vm, const char *text, size_t len);
-int string_static_builtin(Vm *vm, Frame *f, const char *owner, const char *name, const char *desc, int argc);
+int string_static_builtin(Vm *vm, Frame *f, const char *owner, const char *name, const char *desc, int argc, uint16_t *tagp);
 const char *string_text_slow(Vm *vm, Obj *o);
+#define SV_TAG_DEAD 0xFFFFu
+#define SV_OWNER_STRING 1
+#define SV_OWNER_OBJECT 2
+#define SV_OWNER_CHARSEQ 3
+#define SV_OWNER_COMPARABLE 4
 uint16_t string_virtual_classify(const char *owner, const char *name, const char *desc);
 int string_virtual_builtin(Vm *vm, Frame *f, const char *owner, const char *name, const char *desc, int argc, uint32_t call_pc, uint16_t sv_tag);
-int system_static_invoke(Vm *vm, Frame *f, const char *name, const char *desc, int argc, uint32_t at);
+int system_static_invoke(Vm *vm, Frame *f, const char *name, const char *desc, int argc, uint32_t at, uint8_t *tagp);
 int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc);
 int throw_null_pointer(Vm *vm, uint32_t at);
 int try_bind_string_convert(Vm *vm, Value val, Value rt, Value *out_val);
@@ -1004,6 +1106,22 @@ static CSG_FORCE_INLINE int vm_try_trivial_call(Frame *f, const MethodInfo *tm,
             tk = 2;
         } else if (clen == 2 && c[0] >= 0x02 && c[0] <= 0x08 && c[1] == 0xac) {
             tk = (int8_t)(3 + (c[0] - 0x02));
+        } else if (clen == 2 &&
+                   ((c[0] >= 0x1a && c[0] <= 0x1d && c[1] == 0xac) ||
+                    (c[0] >= 0x2a && c[0] <= 0x2d && c[1] == 0xb0))) {
+            mt->trivial_slot = (int)(c[0] <= 0x1d ? c[0] - 0x1a : c[0] - 0x2a);
+            tk = 12;
+        } else if (clen == 4 && c[0] >= 0x1a && c[0] <= 0x1d &&
+                   c[1] >= 0x1a && c[1] <= 0x1d && c[3] == 0xac &&
+                   (c[2] == 0x60 || c[2] == 0x64 || c[2] == 0x68 ||
+                    (c[2] >= 0x78 && c[2] <= 0x82 && (c[2] & 1u) == 0))) {
+            mt->trivial_slot = (int32_t)((c[0] - 0x1a) | ((c[1] - 0x1a) << 2) | ((int32_t)c[2] << 4));
+            tk = 13;
+        } else if ((clen == 3 && c[0] == 0x10 && c[2] == 0xac) ||
+                   (clen == 4 && c[0] == 0x11 && c[3] == 0xac)) {
+            mt->trivial_slot = (clen == 3) ? (int32_t)(int8_t)c[1]
+                                           : (int32_t)(int16_t)(((uint16_t)c[1] << 8) | c[2]);
+            tk = 14;
         } else if (clen == 5 && c[0] == 0x2a && c[1] == 0xb4 &&
                    c[4] >= 0xac && c[4] <= 0xb0 && td) {
             uint16_t fidx = vm_u2(c + 2);
@@ -1065,6 +1183,48 @@ static CSG_FORCE_INLINE int vm_try_trivial_call(Frame *f, const MethodInfo *tm,
         Value val = f->stack[f->sp - 1];
         value_to_slot(&recv_inst->slots[slot], &val);
         f->sp -= 2;
+        return 1;
+    }
+    if (tk == 12) {
+        /* 局部槽 0..3 对应形参区：this 在实例调用时占槽 0，其后为实参 */
+        int slot = tm->trivial_slot;
+        if (slot < 0 || slot >= pop_slots || f->sp < pop_slots) return 0;
+        Value v = f->stack[f->sp - pop_slots + slot];
+        f->sp -= pop_slots;
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v;
+        return 1;
+    }
+    if (tk == 13) {
+        uint32_t p = (uint32_t)tm->trivial_slot;
+        int sa = (int)(p & 3u), sb = (int)((p >> 2) & 3u);
+        uint8_t op = (uint8_t)(p >> 4);
+        if (sa >= pop_slots || sb >= pop_slots || f->sp < pop_slots) return 0;
+        Value va = f->stack[f->sp - pop_slots + sa];
+        Value vb = f->stack[f->sp - pop_slots + sb];
+        if (va.kind != VAL_INT || vb.kind != VAL_INT) return 0;
+        int32_t a = va.data, b = vb.data, r;
+        switch (op) {
+            case 0x60: r = (int32_t)((uint32_t)a + (uint32_t)b); break;
+            case 0x64: r = (int32_t)((uint32_t)a - (uint32_t)b); break;
+            case 0x68: r = (int32_t)((uint32_t)a * (uint32_t)b); break;
+            case 0x78: r = (int32_t)((uint32_t)a << (b & 31)); break;
+            case 0x7a: r = a >> (b & 31); break;
+            case 0x7c: r = (int32_t)((uint32_t)a >> (b & 31)); break;
+            case 0x7e: r = a & b; break;
+            case 0x80: r = a | b; break;
+            case 0x82: r = a ^ b; break;
+            default: return 0;
+        }
+        f->sp -= pop_slots;
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_int(r);
+        return 1;
+    }
+    if (tk == 14) {
+        f->sp -= pop_slots;
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_int(tm->trivial_slot);
         return 1;
     }
     return 0;

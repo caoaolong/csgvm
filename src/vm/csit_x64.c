@@ -43,6 +43,7 @@ _Static_assert(HEAP_BLOCK_SIZE == 65536, "HEAP_BLOCK_SIZE must be 65536 for >>16
 #define OFF_OBJ_REFS        ((int32_t)offsetof(Obj, refs))
 #define OFF_OBJ_INST_CLASS  ((int32_t)offsetof(Obj, inst_class))
 #define OFF_OBJ_SLOT_COUNT  ((int32_t)offsetof(Obj, slot_count))
+#define OFF_OBJ_MONITOR_CNT ((int32_t)offsetof(Obj, monitor_count))
 #define OFF_OBJ_SLOTS       ((int32_t)offsetof(Obj, slots))
 
 #define OFF_LC_INIT_STATE   ((int32_t)offsetof(LoadedClass, init_state))
@@ -898,7 +899,6 @@ static uint32_t bc_insn_len(const uint8_t *code, uint32_t len, uint32_t pc) {
 }
 
 static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
-    (void)vm;
     if (!owner || !m) return -1;
     if (m->csit_state != 0) return (m->csit_state == 1) ? 0 : -1;
     if ((m->access_flags & (ACC_NATIVE | ACC_ABSTRACT)) || !m->code ||
@@ -1939,6 +1939,33 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
             /* ===== 字段访问（内联快路径，条件不满足时回退解释器） ===== */
             case 0xb2: { /* getstatic */
                 uint16_t idx = vm_u2(code + pc + 1u);
+                /* 包装类型 TYPE 字段（Integer.TYPE/Void.TYPE 等）由解释器按类名合成 Class
+                   对象，从不写回 CpFieldRes；编译期同样合成，避免每条执行都回退解释器。 */
+                {
+                    const char *fn = ref_name(cf, idx);
+                    if (fn && strcmp(fn, "TYPE") == 0) {
+                        const char *on = cf_ref_class_name(cf, idx);
+                        const char *bin = NULL;
+                        if (on && on[0] == 'j' && on[1] == 'a') {
+                            if (strcmp(on, "java/lang/Integer") == 0) bin = "int";
+                            else if (strcmp(on, "java/lang/Long") == 0) bin = "long";
+                            else if (strcmp(on, "java/lang/Float") == 0) bin = "float";
+                            else if (strcmp(on, "java/lang/Double") == 0) bin = "double";
+                            else if (strcmp(on, "java/lang/Boolean") == 0) bin = "boolean";
+                            else if (strcmp(on, "java/lang/Byte") == 0) bin = "byte";
+                            else if (strcmp(on, "java/lang/Character") == 0) bin = "char";
+                            else if (strcmp(on, "java/lang/Short") == 0) bin = "short";
+                            else if (strcmp(on, "java/lang/Void") == 0) bin = "void";
+                        }
+                        if (bin) {
+                            int h = intern_class_obj(vm, bin);
+                            if (h >= 0) {
+                                emit_push_const1(&b, VAL_REF, h, pc);
+                                break;
+                            }
+                        }
+                    }
+                }
                 CpFieldRes *fr = cp_field_slot(owner, idx);
                 if (!fr) { emit_deopt_at(&b, pc); break; }
                 emit_check_push2(&b, pc);
@@ -2245,7 +2272,30 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                 break;
             }
 
-            default: /* athrow/monitorenter/exit/wide/multianewarray/未实现指令：解释器单步 */
+            /* ===== 同步（单线程可重入计数，与 monitor_enter_ref/exit_ref 语义一致） ===== */
+            case 0xc2: case 0xc3: { /* monitorenter / monitorexit */
+                emit_check_pop(&b, 1, pc);
+                emit_stack_slot_addr(&b, R_R8, -1);
+                /* 非 VAL_REF（含 VAL_NULL）交给解释器抛 NPE / 报错 */
+                emit_expect_kind(&b, R_R8, 0, VAL_REF, pc);
+                emit_load32(&b, R_RDX, R_R8, 8);
+                emit_inline_heap_get(&b, pc); /* rax = Obj* */
+                if (op == 0xc2u) {
+                    emit_load32(&b, R_RCX, R_RAX, OFF_OBJ_MONITOR_CNT);
+                    emit_add_imm(&b, 0, R_RCX, 1);
+                    emit_store32(&b, R_RAX, OFF_OBJ_MONITOR_CNT, R_RCX);
+                } else {
+                    emit_load32(&b, R_RCX, R_RAX, OFF_OBJ_MONITOR_CNT);
+                    emit_cmp_r_imm(&b, 0, R_RCX, 1);
+                    emit_jcc_deopt(&b, CC_L, pc); /* count <= 0：解释器报错 */
+                    emit_sub_imm(&b, 0, R_RCX, 1);
+                    emit_store32(&b, R_RAX, OFF_OBJ_MONITOR_CNT, R_RCX);
+                }
+                emit_sub_imm(&b, 0, R_R15, 1);
+                break;
+            }
+
+            default: /* athrow/wide/multianewarray/未实现指令：解释器单步 */
                 emit_deopt_at(&b, pc);
                 break;
         }

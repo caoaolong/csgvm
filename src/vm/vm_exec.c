@@ -1852,7 +1852,7 @@ int exec_loop(Vm *vm, int min_frames) {
                                _mres->lc->init_state == CL_INIT_DONE && f->sp >= _mres->argc) {
                         unsigned long _es = exc_dispatch_seq_get();
                         int _sbi = string_static_builtin(vm, f, _mres->owner, _mres->name,
-                                                         _mres->desc, _mres->argc);
+                                                         _mres->desc, _mres->argc, &_mres->sv_tag);
                         if (_sbi < 0) return exec_fail_dbg(vm, __LINE__);
                         if (_sbi > 0) {
                             if (exc_dispatch_seq_get() == _es) f->pc += 2;
@@ -2492,9 +2492,10 @@ int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: bad checkcast constant\n");
                     return exec_fail_dbg(vm, __LINE__);
                 }
-                if (!_tcl && target[0] != '[') {
+                if (!_tcl && target[0] != '[' && !(_tcr && _tcr->lc_miss)) {
                     _tcl = cl_load(vm->loader, target);
-                    if (_tcl && _tcr) _tcr->lc = _tcl;
+                    if (_tcl) { if (_tcr) _tcr->lc = _tcl; }
+                    else if (_tcr) _tcr->lc_miss = 1;
                 }
                 if (!value_instanceof_ic(vm, top, target, _tcl, _tcr)) {
                     if (getenv("CSG_DEBUG_CAST")) {
@@ -2545,9 +2546,10 @@ int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: bad instanceof constant\n");
                     return exec_fail_dbg(vm, __LINE__);
                 }
-                if (val.kind != VAL_NULL && !_tcl && target[0] != '[') {
+                if (val.kind != VAL_NULL && !_tcl && target[0] != '[' && !(_tcr && _tcr->lc_miss)) {
                     _tcl = cl_load(vm->loader, target);
-                    if (_tcl && _tcr) _tcr->lc = _tcl;
+                    if (_tcl) { if (_tcr) _tcr->lc = _tcl; }
+                    else if (_tcr) _tcr->lc_miss = 1;
                 }
                 int yes = value_instanceof_ic(vm, &val, target, _tcl, _tcr);
                 f->stack[f->sp++] = v_int(yes ? 1 : 0);

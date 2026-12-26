@@ -99,6 +99,69 @@ static void cl_hash_insert(ClassLoader *cl, LoadedClass *lc) {
 }
 
 /* 哈希查找；表缺失/未命中时由调用方回退线性扫描（并惰性补建）。 */
+uint16_t csg_well_known_id(const char *name) {
+    if (!name || !name[0]) return WK_NONE;
+    static const struct { const char *name; uint16_t id; } tab[] = {
+        { "java/lang/Object", WK_JAVA_LANG_OBJECT },
+        { "java/lang/Class", WK_JAVA_LANG_CLASS },
+        { "java/lang/String", WK_JAVA_LANG_STRING },
+        { "java/lang/Comparable", WK_JAVA_LANG_COMPARABLE },
+        { "java/lang/Iterable", WK_JAVA_LANG_ITERABLE },
+        { "java/lang/Cloneable", WK_JAVA_LANG_CLONEABLE },
+        { "java/lang/AutoCloseable", WK_JAVA_LANG_AUTOCLOSEABLE },
+        { "java/io/Serializable", WK_JAVA_IO_SERIALIZABLE },
+        { "java/io/Closeable", WK_JAVA_IO_CLOSEABLE },
+        { "java/util/Map", WK_JAVA_UTIL_MAP },
+        { "java/util/Set", WK_JAVA_UTIL_SET },
+        { "java/util/Collection", WK_JAVA_UTIL_COLLECTION },
+        { "java/util/Iterator", WK_JAVA_UTIL_ITERATOR },
+        { "java/util/Properties", WK_JAVA_UTIL_PROPERTIES },
+        { "java/util/Hashtable", WK_JAVA_UTIL_HASHTABLE },
+        { "java/util/Dictionary", WK_JAVA_UTIL_DICTIONARY },
+        { "java/util/ServiceLoader", WK_JAVA_UTIL_SERVICELOADER },
+        { "java/lang/annotation/Annotation", WK_JAVA_LANG_ANNOTATION_ANNOTATION },
+        { "java/lang/reflect/Type", WK_JAVA_LANG_REFLECT_TYPE },
+        { "java/lang/reflect/ParameterizedType", WK_JAVA_LANG_REFLECT_PARAMETERIZEDTYPE },
+        { "java/lang/reflect/GenericArrayType", WK_JAVA_LANG_REFLECT_GENERICARRAYTYPE },
+        { "java/lang/reflect/WildcardType", WK_JAVA_LANG_REFLECT_WILDCARDTYPE },
+        { "java/lang/reflect/TypeVariable", WK_JAVA_LANG_REFLECT_TYPEVARIABLE },
+        { "java/lang/reflect/AnnotatedElement", WK_JAVA_LANG_REFLECT_ANNOTATEDELEMENT },
+        { "java/lang/reflect/AnnotatedType", WK_JAVA_LANG_REFLECT_ANNOTATEDTYPE },
+        { "java/lang/reflect/GenericDeclaration", WK_JAVA_LANG_REFLECT_GENERICDECLARATION },
+        { "java/lang/reflect/Member", WK_JAVA_LANG_REFLECT_MEMBER },
+        { "java/lang/reflect/Method", WK_JAVA_LANG_REFLECT_METHOD },
+        { "java/lang/reflect/Executable", WK_JAVA_LANG_REFLECT_EXECUTABLE },
+        { "java/lang/reflect/AccessibleObject", WK_JAVA_LANG_REFLECT_ACCESSIBLEOBJECT },
+        { "java/lang/reflect/Constructor", WK_JAVA_LANG_REFLECT_CONSTRUCTOR },
+        { "java/lang/reflect/Field", WK_JAVA_LANG_REFLECT_FIELD },
+        { "java/lang/reflect/Parameter", WK_JAVA_LANG_REFLECT_PARAMETER },
+        { "java/lang/invoke/MethodType", WK_JAVA_LANG_INVOKE_METHODTYPE },
+        { "java/lang/invoke/MethodHandle", WK_JAVA_LANG_INVOKE_METHODHANDLE },
+        { "java/lang/invoke/MethodHandles$Lookup", WK_JAVA_LANG_INVOKE_METHODHANDLES_LOOKUP },
+        { "java/lang/invoke/VarHandle", WK_JAVA_LANG_INVOKE_VARHANDLE },
+        { "java/nio/file/Path", WK_JAVA_NIO_FILE_PATH },
+        { "java/nio/file/Watchable", WK_JAVA_NIO_FILE_WATCHABLE },
+        { "java/nio/file/DirectoryStream", WK_JAVA_NIO_FILE_DIRECTORYSTREAM },
+        { "sun/nio/fs/WindowsPath", WK_SUN_NIO_FS_WINDOWSPATH },
+    };
+    /* 按首字符粗筛后再比长度与内容，一次查表约 40 项仅发生一次/调用点 */
+    switch (name[0]) {
+        case 'j': break;
+        case 's':
+            if (strcmp(name, "sun/nio/fs/WindowsPath") == 0) return WK_SUN_NIO_FS_WINDOWSPATH;
+            return WK_NONE;
+        default: return WK_NONE;
+    }
+    size_t n = strlen(name);
+    if (n < 6) return WK_NONE;
+    for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
+        if (tab[i].name[5] == name[5] && strlen(tab[i].name) == n &&
+            memcmp(tab[i].name, name, n + 1) == 0)
+            return tab[i].id;
+    }
+    return WK_NONE;
+}
+
 static LoadedClass *cl_hash_get(const ClassLoader *cl, const char *name) {
     if (!cl->name_hash || cl->name_hash_cap == 0) return NULL;
     unsigned mask = (unsigned)(cl->name_hash_cap - 1);
@@ -106,7 +169,7 @@ static LoadedClass *cl_hash_get(const ClassLoader *cl, const char *name) {
     for (int probe = 0; probe < cl->name_hash_cap; probe++) {
         const ClNameEntry *e = &cl->name_hash[pos];
         if (!e->key) return NULL;
-        if (strcmp(e->key, name) == 0) return e->lc;
+        if (e->key == name || csg_streq(e->key, name)) return e->lc;
         pos = (pos + 1) & mask;
     }
     return NULL;
@@ -409,6 +472,8 @@ LoadedClass *cl_define_synthetic(ClassLoader *cl, ClassFile *cf, const char *nam
     }
     lc->is_string_class = (strcmp(lc->name, "java/lang/String") == 0);
     lc->is_inet_class = (strncmp(lc->name, "java/net/Inet", 13) == 0);
+    lc->is_object_class = (lc->name[0] == 'j' && strcmp(lc->name, "java/lang/Object") == 0);
+    lc->wk = csg_well_known_id(lc->name);
     lc->cf = *cf;
     cf->cp = NULL;
     cf->cp_count = 0;
@@ -1115,6 +1180,8 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
     }
     lc->is_string_class = (strcmp(lc->name, "java/lang/String") == 0);
     lc->is_inet_class = (strncmp(lc->name, "java/net/Inet", 13) == 0);
+    lc->is_object_class = (lc->name[0] == 'j' && strcmp(lc->name, "java/lang/Object") == 0);
+    lc->wk = csg_well_known_id(lc->name);
     if (_pt0 > 0.0) {
         static int s_slot = -2;
         if (s_slot == -2) s_slot = prof_slot("define_class(cf_read parse)");
@@ -1213,14 +1280,7 @@ LoadedClass *cl_load_file(ClassLoader *cl, const char *path) {
 static int cl_is_primitive_or_array_descriptor(const char *name) {
     if (!name || !name[0]) return 0;
     if (name[0] == '[') return 1;
-    static const char *const primitives[] = {
-        "boolean", "byte", "char", "short", "int",
-        "long", "float", "double", "void", NULL
-    };
-    for (int i = 0; primitives[i]; i++) {
-        if (strcmp(name, primitives[i]) == 0) return 1;
-    }
-    return 0;
+    return csg_prim_class_name(name);
 }
 
 LoadedClass *cl_load(ClassLoader *cl, const char *binary_name) {

@@ -169,9 +169,7 @@ int param_desc_at(const char *desc, int idx, char *out, size_t cap);
 
 static int gtype_class_text_to_typename(const char *t, char *buf, size_t cap) {
     if (!t) { snprintf(buf, cap, "?"); return 0; }
-    if (strcmp(t, "int") == 0 || strcmp(t, "long") == 0 || strcmp(t, "boolean") == 0 ||
-        strcmp(t, "byte") == 0 || strcmp(t, "char") == 0 || strcmp(t, "short") == 0 ||
-        strcmp(t, "float") == 0 || strcmp(t, "double") == 0 || strcmp(t, "void") == 0) {
+    if (csg_prim_class_name(t)) {
         snprintf(buf, cap, "%s", t); return 0;
     }
     if (t[0] == '[') {
@@ -1698,9 +1696,12 @@ int param_type_name_matches(const char *desc_type, const char *cls_text);
 static int method_match_at(Vm *vm, LoadedClass *c, uint16_t i, const char *mname,
                            int want_n, Obj *pva, int pub) {
     const char *mn = cf_utf8(&c->cf, c->cf.methods[i].name_index);
-    if (!mn || strcmp(mn, "<init>") == 0 || strcmp(mn, "<clinit>") == 0) return 0;
+    if (!mn || !mname) return 0;
+    /* 绝大多数方法名不是 <init>/<clinit>：先按首字符/内联比较匹配目标名，
+       不匹配立即返回，避免每个方法两次 strcmp 的 DLL 调用开销。 */
+    if (mn[0] != mname[0] || !csg_streq(mn + 1, mname + 1)) return 0;
+    if (mn[0] == '<' && (csg_streq(mn, "<init>") || csg_streq(mn, "<clinit>"))) return 0;
     if (pub && !(c->cf.methods[i].access_flags & ACC_PUBLIC)) return 0;
-    if (!mname || strcmp(mn, mname) != 0) return 0;
     const char *cd = cf_utf8(&c->cf, c->cf.methods[i].desc_index);
     if (want_n >= 0) {
         if (count_desc_params(cd) != want_n) return 0;
@@ -2685,8 +2686,9 @@ LoadedClass *find_concrete_method(Vm *vm, LoadedClass *lc, const char *name, con
         for (uint16_t i = 0; i < c->cf.methods_count; i++) {
             const MethodInfo *m = &c->cf.methods[i];
             const char *mn = cf_utf8(&c->cf, m->name_index);
+            if (!mn || mn[0] != name[0] || !csg_streq(mn + 1, name + 1)) continue;
             const char *md = cf_utf8(&c->cf, m->desc_index);
-            if (mn && md && strcmp(mn, name) == 0 && strcmp(md, desc) == 0 && m->code) {
+            if (md && csg_streq(md, desc) && m->code) {
                 *out = m; return c;
             }
         }

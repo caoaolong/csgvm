@@ -57,14 +57,18 @@ char *csg_getenv_cached(const char *name) {
     __sync_lock_release(&g_env_cache_lock);
     return res;
 }
+extern CsgvThreadState *g_threads;
 void frame_release(Frame *f) {
     if (!f) return;
-    free(f->locals);
-    free(f->stack);
+    if (!f->pooled) {
+        free(f->locals);
+        free(f->stack);
+    }
     f->locals = NULL;
     f->stack = NULL;
     f->locals_cap = 0;
     f->stack_cap = 0;
+    f->pooled = 0;
 }
 
 /* 按 Code 属性的 max_stack / max_locals 建槽；失败时 nf 已清空指针 */
@@ -72,6 +76,7 @@ static inline int frame_slot_round(int n);
 
 int frame_alloc_slots(Frame *f, const MethodInfo *m) {
     if (!f || !m) return -1;
+    f->pooled = 0;
     /* 按帧槽缓存的容量级取整，归还后可被同级任意方法复用 */
     int sc = frame_slot_round((int)m->max_stack);
     int lc = frame_slot_round((int)m->max_locals);
@@ -209,18 +214,22 @@ int heap_alloc(Vm *vm, ObjKind kind) {
             fprintf(stderr, "csgv: out of memory allocating heap block\n");
             return -1;
         }
-        /* 新块整块顺序预置 native -1 哨兵：避免每次 heap_alloc 再写对象第二条缓存行 */
-        for (int bi = 0; bi < HEAP_BLOCK_SIZE; bi++) {
-            uint64_t *nf = (uint64_t *)&entries[bi].native_fd;
-            nf[0] = ~(uint64_t)0;
-            nf[1] = ~(uint64_t)0;
-        }
+        /* 不再整块预置 native -1：字符串/普通实例/数组占分配绝大多数且从不读这些哨兵，
+           整块循环会为每个 65536 槽块额外触碰每个对象的一条缓存行并提前触发页错误。
+           仅对实际使用原生/反射字段的少量对象种类在下面初始化；OBJ_INSTANCE 的轻量占位
+           由 alloc_fake_instance 单独置哨兵。 */
         vm->heap_blocks[block] = entries;
         vm->heap_block_count = block + 1;
     }
     Obj *o = heap_at(vm, handle);
     /* heap_blocks 由 calloc 整块清零且 heap_count 单调递增，无需逐对象重复 memset */
     o->kind = (uint8_t)kind;
+    if (kind != OBJ_INSTANCE && kind != OBJ_STRING &&
+        !obj_is_prim_array((uint8_t)kind) && !obj_is_ref_array((uint8_t)kind)) {
+        o->native_fd = -1;
+        o->native_aux = -1;
+        o->native_handle = -1;
+    }
     vm->heap_count++;
     return handle;
 }
@@ -746,30 +755,6 @@ void frame_leave_sync(Vm *vm, Frame *f) {
     }
 }
 
-/* 从调用者栈弹参并建帧。has_this=1 时 locals[0]=this、参数从 1 起。 */
-static size_t frame_slot_bytes(int locals_cap, int stack_cap) {
-    return (size_t)(locals_cap > 0 ? locals_cap : 0) * sizeof(Value) +
-           (size_t)(stack_cap > 0 ? stack_cap : 0) * sizeof(Value);
-}
-
-/* 容量分级：需求向上取级（取块），已有容量向下取级（放块），保证取出的块容量 >= 需求 */
-#if defined(__GNUC__) || defined(__clang__)
-#define CSG_HOT_INLINE __attribute__((always_inline)) inline
-#else
-#define CSG_HOT_INLINE inline
-#endif
-static CSG_HOT_INLINE int frame_slot_class_up(int n) {
-    if (n <= 8) return 0;
-    if (n > 128) return -1;
-    return 1 + (n > 16) + (n > 32) + (n > 64);
-}
-
-static CSG_HOT_INLINE int frame_slot_class_down(int n) {
-    if (n < 8) return -1;
-    if (n >= 128) return 4;
-    return (n >= 16) + (n >= 32) + (n >= 64);
-}
-
 static inline int frame_slot_round(int n) {
     if (n <= 0) return n;
     if (n <= 8) return 8;
@@ -780,173 +765,26 @@ static inline int frame_slot_round(int n) {
     return n;
 }
 
-static CSG_HOT_INLINE int frame_cache_take(Vm *vm, int locals_need, int stack_need,
-                            Frame *nf) {
-    if (!vm || !nf) return 0;
-    {
-        int cl = frame_slot_class_up(locals_need), cs = frame_slot_class_up(stack_need);
-        if (cl >= 0 && cs >= 0) {
-            uint8_t n = vm->frame_bin_n[cl][cs];
-            if (n > 0) {
-                FrameSlotBlock *b = &vm->frame_bins[cl][cs][n - 1];
-                nf->locals = b->locals;
-                nf->stack = b->stack;
-                nf->locals_cap = b->locals_cap;
-                nf->stack_cap = b->stack_cap;
-                vm->frame_bin_n[cl][cs] = (uint8_t)(n - 1);
-                vm->frame_cache_bytes -= b->bytes;
-                return 1;
-            }
-        }
+static void frame_depth_slots_free(FrameDepthSlots *fd) {
+    if (!fd) return;
+    for (int d = 0; d < FRAME_CAP; d++) {
+        free(fd[d].locals);
+        free(fd[d].stack);
+        fd[d].locals = NULL;
+        fd[d].stack = NULL;
+        fd[d].locals_cap = 0;
+        fd[d].stack_cap = 0;
     }
-    if (vm->frame_cache_n <= 0) return 0;
-    /* LIFO 栈顶快路径：刚退出的热槽大概率容量合适且仍在 L1 Cache 中 */
-    int top_idx = vm->frame_cache_n - 1;
-    const FrameSlotBlock *tb = &vm->frame_cache[top_idx];
-    if (tb->locals_cap >= locals_need && tb->stack_cap >= stack_need &&
-        tb->locals_cap <= locals_need + 16 && tb->stack_cap <= stack_need + 16) {
-        nf->locals = tb->locals;
-        nf->stack = tb->stack;
-        nf->locals_cap = tb->locals_cap;
-        nf->stack_cap = tb->stack_cap;
-        vm->frame_cache_n = top_idx;
-        vm->frame_cache_bytes -= tb->bytes;
-        return 1;
-    }
-    int best = -1;
-    size_t best_waste = ~(size_t)0;
-    for (int i = 0; i < vm->frame_cache_n; i++) {
-        const FrameSlotBlock *b = &vm->frame_cache[i];
-        if (b->locals_cap < locals_need || b->stack_cap < stack_need) continue;
-        size_t waste =
-            (size_t)(b->locals_cap - locals_need) * sizeof(Value) +
-            (size_t)(b->stack_cap - stack_need) * sizeof(Value);
-        if (waste < best_waste) {
-            best_waste = waste;
-            best = i;
-            if (waste == 0) break;
-        }
-    }
-    if (best < 0) return 0;
-    FrameSlotBlock *pb = &vm->frame_cache[best];
-    nf->locals = pb->locals;
-    nf->stack = pb->stack;
-    nf->locals_cap = pb->locals_cap;
-    nf->stack_cap = pb->stack_cap;
-    size_t bytes = pb->bytes;
-    int last = vm->frame_cache_n - 1;
-    if (best != last) *pb = vm->frame_cache[last];
-    vm->frame_cache_n--;
-    vm->frame_cache_bytes -= bytes;
-    return 1;
-}
-
-static CSG_HOT_INLINE void frame_cache_store(Vm *vm, Frame *f) {
-    if (!f) return;
-    size_t bytes = frame_slot_bytes(f->locals_cap, f->stack_cap);
-    if (vm && f->locals && f->stack &&
-        vm->frame_cache_bytes + bytes <= FRAME_SLOT_CACHE_BYTES) {
-        int cl = frame_slot_class_down(f->locals_cap), cs = frame_slot_class_down(f->stack_cap);
-        if (cl >= 0 && cs >= 0 && vm->frame_bin_n[cl][cs] < FRAME_SLOT_CLASS_DEPTH) {
-            FrameSlotBlock *b = &vm->frame_bins[cl][cs][vm->frame_bin_n[cl][cs]++];
-            b->locals = f->locals;
-            b->stack = f->stack;
-            b->locals_cap = f->locals_cap;
-            b->stack_cap = f->stack_cap;
-            b->bytes = bytes;
-            vm->frame_cache_bytes += bytes;
-            return;
-        }
-    }
-    if (vm && (f->locals || f->stack) &&
-        vm->frame_cache_n < FRAME_SLOT_CACHE_N &&
-        vm->frame_cache_bytes + bytes <= FRAME_SLOT_CACHE_BYTES) {
-        FrameSlotBlock *b = &vm->frame_cache[vm->frame_cache_n++];
-        b->locals = f->locals;
-        b->stack = f->stack;
-        b->locals_cap = f->locals_cap;
-        b->stack_cap = f->stack_cap;
-        b->bytes = bytes;
-        vm->frame_cache_bytes += bytes;
-        return;
-    }
-    frame_release(f);
 }
 
 static void frame_cache_free(Vm *vm) {
     if (!vm) return;
-    for (int i = 0; i < vm->frame_cache_n; i++) {
-        free(vm->frame_cache[i].locals);
-        free(vm->frame_cache[i].stack);
-    }
-    vm->frame_cache_n = 0;
-    for (int cl = 0; cl < FRAME_SLOT_CLASSES; cl++) {
-        for (int cs = 0; cs < FRAME_SLOT_CLASSES; cs++) {
-            for (int i = 0; i < vm->frame_bin_n[cl][cs]; i++) {
-                free(vm->frame_bins[cl][cs][i].locals);
-                free(vm->frame_bins[cl][cs][i].stack);
-            }
-            vm->frame_bin_n[cl][cs] = 0;
-        }
-    }
-    vm->frame_cache_bytes = 0;
-}
-
-int frame_begin_call(Vm *vm, Frame *nf, const MethodInfo *callee,
-                            LoadedClass *decl, Frame *caller, int argc,
-                            int has_this, uint32_t caller_at) {
-    nf->locals = NULL;
-    nf->stack = NULL;
-    nf->locals_cap = 0;
-    nf->stack_cap = 0;
-    int locals_need = (int)callee->max_locals;
-    int stack_need = (int)callee->max_stack;
-    int got_cache = frame_cache_take(vm, locals_need, stack_need, nf);
-    int need = argc + (has_this ? 1 : 0);
-    if (got_cache) {
-        /* 操作数栈由 sp=0 后逐条压入覆盖，不需要清旧内容；locals 仅清零 need 之后的非入参槽，
-           避免未完整实现 definite-assignment 校验时读到上一次调用的残留。 */
-        if (locals_need > need)
-            value_zero_n(nf->locals + need, locals_need - need);
-    } else if (frame_alloc_slots(nf, callee) != 0) {
-        return -1;
-    }
-    if (need > nf->locals_cap) {
-        fprintf(stderr, "csgv: max_locals=%d too small for %d arg slots\n",
-                nf->locals_cap, need);
-        frame_release(nf);
-        return -1;
-    }
-    if (!caller || caller->sp < need) {
-        if (getenv("CSG_DEBUG_IS"))
-            fprintf(stderr, "[fbc-fail] caller=%s sp=%d need=%d argc=%d\n",
-                    (caller && caller->owner && caller->owner->name) ? caller->owner->name : "?",
-                    caller ? caller->sp : -1, need, argc);
-        frame_release(nf);
-        return -1;
-    }
-    if (need > 0) {
-        value_copy_n(nf->locals, caller->stack + (caller->sp - need), need);
-        caller->sp -= need;
-    }
-    nf->sp = 0;
-    nf->method = callee;
-    nf->clazz = &decl->cf;
-    nf->owner = decl;
-    nf->code = callee->code;
-    nf->code_len = callee->code_len;
-    nf->pc = 0;
-    nf->caller_at = caller_at;
-    nf->sync_handle = -1;
-    nf->sync_class = NULL;
-    nf->is_clinit = 0;
-    return 0;
-}
-
-void frame_pop(Vm *vm, Frame *f) {
-    if (f->sync_class || f->sync_handle >= 0) frame_leave_sync(vm, f);
-    frame_cache_store(vm, f);
-    vm->frame_count--;
+    frame_depth_slots_free(vm->frame_depth_fallback);
+    free(vm->frame_depth_fallback);
+    vm->frame_depth_fallback = NULL;
+    vm->frame_depth = NULL;
+    for (CsgvThreadState *ts = g_threads; ts; ts = ts->next)
+        frame_depth_slots_free(ts->frame_depth);
 }
 
 int binary_int(Vm *vm, Frame *f, uint8_t op, uint32_t at) {
@@ -1527,7 +1365,7 @@ int iface_implements(Vm *vm, LoadedClass *lc, LoadedClass *sup, int depth) {
 /* sub 是否是 sup 的同类、子类，或实现了 sup 这个接口。
    cl_load 按类名缓存，所以指针比较是可靠的。 */
 int class_is_subtype(Vm *vm, LoadedClass *sub, LoadedClass *sup) {
-    if (sub && sup && sup->name && strcmp(sup->name, "java/lang/Object") == 0)
+    if (sub && sup && sup->is_object_class)
         return 1;
     int guard = 0;
     for (LoadedClass *c = sub; c && guard++ < 64; c = ensure_super(vm, c)) {
@@ -1620,17 +1458,23 @@ static int array_binary_is_subtype(Vm *vm, const char *sub, const char *sup) {
 }
 
 /* instanceof / checkcast：Object/String 特判；引用数组按组件子类型（协变）。
-   target_lc 为调用点常量池缓存的类符号，可为 NULL。 */
+   target_lc 为调用点常量池缓存的类符号，可为 NULL；wk 为调用点缓存的良已知类型编号
+   （0=非良已知），lc_tried 表示调用方已尝试 cl_load 且失败（避免重复 miss 查找）。 */
+#define WKB(k) (1ULL << (k))
 static int value_instanceof_cached(Vm *vm, const Value *val, const char *target,
-                                   LoadedClass *target_lc) {
+                                   LoadedClass *target_lc, uint16_t wk, int lc_tried) {
     if (!target || val->kind == VAL_NULL) return 0;
     if (val->kind != VAL_REF) return 0;
     Obj *o = heap_get(vm, val->data);
     if (!o) return 0;
     if (o->kind == OBJ_INSTANCE && o->inst_class) {
         if (target[0] == '[') return 0;
-        if (strcmp(target, "java/lang/Object") == 0) return 1;
-        LoadedClass *lc = target_lc ? target_lc : cl_load(vm->loader, target);
+        if (wk == WK_JAVA_LANG_OBJECT) return 1;
+        LoadedClass *lc = target_lc;
+        if (!lc) {
+            if (lc_tried) return 0;
+            lc = cl_load(vm->loader, target);
+        }
         if (!lc) return 0;
         return class_is_subtype(vm, o->inst_class, lc);
     }
@@ -1638,155 +1482,144 @@ static int value_instanceof_cached(Vm *vm, const Value *val, const char *target,
         if (target[0] == '[') return 0;
         return proxy_implements(vm, o, target, target_lc);
     }
-    if (o->kind == OBJ_GTYPE) {
-        if (target[0] == '[') return 0;
-        if (strcmp(target, "java/lang/Object") == 0 || strcmp(target, "java/lang/reflect/Type") == 0 ||
-            strcmp(target, "java/io/Serializable") == 0)
-            return 1;
-        if (o->native_aux == GT_PARAM)
-            return strcmp(target, "java/lang/reflect/ParameterizedType") == 0;
-        if (o->native_aux == GT_ARRAY)
-            return strcmp(target, "java/lang/reflect/GenericArrayType") == 0;
-        if (o->native_aux == GT_WILDCARD)
-            return strcmp(target, "java/lang/reflect/WildcardType") == 0;
-        if (o->native_aux == GT_VAR)
-            return strcmp(target, "java/lang/reflect/TypeVariable") == 0 ||
-                   strcmp(target, "java/lang/reflect/AnnotatedElement") == 0;
+    if (wk == 0) {
+        /* 非良已知名字（含数组描述符、业务类）：轻量对象各分支仅对固定名字集合返回真 */
+        if (o->kind == OBJ_ANNOTATION)
+            return o->elem_cls && strcmp(target, o->elem_cls) == 0;
+        if (o->kind == OBJ_CLASS || o->kind == OBJ_METHOD_TYPE ||
+            o->kind == OBJ_METHOD_HANDLE || o->kind == OBJ_LOOKUP ||
+            o->kind == OBJ_VAR_HANDLE || o->kind == OBJ_EMPTY_ITERABLE ||
+            o->kind == OBJ_EMPTY_ITERATOR) {
+            if (target[0] == '[') return 0;
+            if (o->inst_class) {
+                LoadedClass *t = target_lc ? target_lc : cl_load(vm->loader, target);
+                return t ? class_is_subtype(vm, o->inst_class, t) : 0;
+            }
+            return 0;
+        }
+        if (obj_is_prim_array(o->kind) || obj_is_ref_array(o->kind)) {
+            if (target[0] != '[') return 0;
+            char buf[256];
+            const char *mine = obj_array_binary_name(o, buf, sizeof(buf));
+            if (!mine) return 0;
+            return array_binary_is_subtype(vm, mine, target);
+        }
         return 0;
     }
-    if (o->kind == OBJ_STRING) {
-        if (target[0] == '[') return 0;
-        return strcmp(target, "java/lang/Object") == 0 ||
-               strcmp(target, "java/lang/String") == 0;
-    }
-    if (o->kind == OBJ_SYS_PROPS) {
-        if (target[0] == '[') return 0;
-        return strcmp(target, "java/lang/Object") == 0 ||
-               strcmp(target, "java/util/Properties") == 0 ||
-               strcmp(target, "java/util/Hashtable") == 0 ||
-               strcmp(target, "java/util/Map") == 0 ||
-               strcmp(target, "java/util/Dictionary") == 0 ||
-               strcmp(target, "java/lang/Cloneable") == 0 ||
-               strcmp(target, "java/io/Serializable") == 0;
-    }
-    if (o->kind == OBJ_ENV_MAP) {
-        if (target[0] == '[') return 0;
-        return strcmp(target, "java/lang/Object") == 0 ||
-               strcmp(target, "java/util/Map") == 0 ||
-               strcmp(target, "java/io/Serializable") == 0;
-    }
-    if (o->kind == OBJ_ANNOTATION) {
-        if (target[0] == '[') return 0;
-        if (strcmp(target, "java/lang/Object") == 0 ||
-            strcmp(target, "java/lang/annotation/Annotation") == 0) return 1;
-        return o->elem_cls && strcmp(target, o->elem_cls) == 0;
-    }
-    if (o->kind == OBJ_METHOD) {
-        if (target[0] == '[') return 0;
-        return strcmp(target, "java/lang/Object") == 0 ||
-               strcmp(target, "java/lang/reflect/Method") == 0 ||
-               strcmp(target, "java/lang/reflect/Executable") == 0 ||
-               strcmp(target, "java/lang/reflect/AccessibleObject") == 0 ||
-               strcmp(target, "java/lang/reflect/Member") == 0 ||
-               strcmp(target, "java/lang/reflect/AnnotatedElement") == 0 ||
-               strcmp(target, "java/lang/reflect/GenericDeclaration") == 0;
-    }
-    if (o->kind == OBJ_CONSTRUCTOR) {
-        if (target[0] == '[') return 0;
-        return strcmp(target, "java/lang/Object") == 0 ||
-               strcmp(target, "java/lang/reflect/Constructor") == 0 ||
-               strcmp(target, "java/lang/reflect/Executable") == 0 ||
-               strcmp(target, "java/lang/reflect/AccessibleObject") == 0 ||
-               strcmp(target, "java/lang/reflect/Member") == 0 ||
-               strcmp(target, "java/lang/reflect/AnnotatedElement") == 0 ||
-               strcmp(target, "java/lang/reflect/GenericDeclaration") == 0;
-    }
-    if (o->kind == OBJ_FIELD) {
-        if (target[0] == '[') return 0;
-        return strcmp(target, "java/lang/Object") == 0 ||
-               strcmp(target, "java/lang/reflect/Field") == 0 ||
-               strcmp(target, "java/lang/reflect/AccessibleObject") == 0 ||
-               strcmp(target, "java/lang/reflect/Member") == 0 ||
-               strcmp(target, "java/lang/reflect/AnnotatedElement") == 0;
-    }
-    if (o->kind == OBJ_PARAMETER) {
-        if (target[0] == '[') return 0;
-        return strcmp(target, "java/lang/Object") == 0 ||
-               strcmp(target, "java/lang/reflect/Parameter") == 0 ||
-               strcmp(target, "java/lang/reflect/AnnotatedElement") == 0;
-    }
-    if (o->kind == OBJ_ANNOTATED_TYPE) {
-        if (target[0] == '[') return 0;
-        return strcmp(target, "java/lang/Object") == 0 ||
-               strcmp(target, "java/lang/reflect/AnnotatedType") == 0 ||
-               strcmp(target, "java/lang/reflect/AnnotatedElement") == 0;
-    }
-    if (o->kind == OBJ_PATH) {
-        if (target[0] == '[') return 0;
-        return strcmp(target, "java/lang/Object") == 0 ||
-               strcmp(target, "java/nio/file/Path") == 0 ||
-               strcmp(target, "java/lang/Comparable") == 0 ||
-               strcmp(target, "java/lang/Iterable") == 0 ||
-               strcmp(target, "java/nio/file/Watchable") == 0 ||
-               strcmp(target, "sun/nio/fs/WindowsPath") == 0;
-    }
-    if (o->kind == OBJ_DIR_STREAM) {
-        if (target[0] == '[') return 0;
-        return strcmp(target, "java/lang/Object") == 0 ||
-               strcmp(target, "java/nio/file/DirectoryStream") == 0 ||
-               strcmp(target, "java/lang/Iterable") == 0 ||
-               strcmp(target, "java/util/Iterator") == 0 ||
-               strcmp(target, "java/io/Closeable") == 0 ||
-               strcmp(target, "java/lang/AutoCloseable") == 0;
-    }
-    if (o->kind == OBJ_EMPTY_SET) {
-        if (target[0] == '[') return 0;
-        return strcmp(target, "java/lang/Object") == 0 ||
-               strcmp(target, "java/util/Set") == 0 ||
-               strcmp(target, "java/util/Collection") == 0 ||
-               strcmp(target, "java/lang/Iterable") == 0;
-    }
-    if (o->kind == OBJ_SERVICE_LOADER) {
-        if (target[0] == '[') return 0;
-        return strcmp(target, "java/lang/Object") == 0 ||
-               strcmp(target, "java/util/ServiceLoader") == 0 ||
-               strcmp(target, "java/lang/Iterable") == 0 ||
-               strcmp(target, "java/util/Iterator") == 0;
-    }
-    if (o->kind == OBJ_CLASS || o->kind == OBJ_METHOD_TYPE ||
-        o->kind == OBJ_METHOD_HANDLE || o->kind == OBJ_LOOKUP ||
-        o->kind == OBJ_VAR_HANDLE || o->kind == OBJ_EMPTY_ITERABLE ||
-        o->kind == OBJ_EMPTY_ITERATOR) {
-        if (target[0] == '[') return 0;
-        if (strcmp(target, "java/lang/Object") == 0) return 1;
-        const char *mine = o->kind == OBJ_CLASS ? "java/lang/Class"
-                          : (o->kind == OBJ_METHOD_TYPE ? "java/lang/invoke/MethodType"
-                          : o->kind == OBJ_METHOD_HANDLE ? "java/lang/invoke/MethodHandle"
-                          : o->kind == OBJ_LOOKUP ? "java/lang/invoke/MethodHandles$Lookup"
-                          : o->kind == OBJ_VAR_HANDLE ? "java/lang/invoke/VarHandle"
-                          : o->kind == OBJ_EMPTY_ITERABLE ? "java/util/ServiceLoader"
-                                                          : "java/util/Iterator");
-        if (strcmp(target, mine) == 0) return 1;
-        LoadedClass *actual = o->inst_class ? o->inst_class : cl_load(vm->loader, mine);
-        LoadedClass *t = target_lc ? target_lc : cl_load(vm->loader, target);
-        if (!actual || !t) return 0;
-        return class_is_subtype(vm, actual, t);
+    switch (o->kind) {
+        case OBJ_GTYPE: {
+            if (wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_LANG_REFLECT_TYPE ||
+                wk == WK_JAVA_IO_SERIALIZABLE) return 1;
+            if (o->native_aux == GT_PARAM) return wk == WK_JAVA_LANG_REFLECT_PARAMETERIZEDTYPE;
+            if (o->native_aux == GT_ARRAY) return wk == WK_JAVA_LANG_REFLECT_GENERICARRAYTYPE;
+            if (o->native_aux == GT_WILDCARD) return wk == WK_JAVA_LANG_REFLECT_WILDCARDTYPE;
+            if (o->native_aux == GT_VAR)
+                return wk == WK_JAVA_LANG_REFLECT_TYPEVARIABLE ||
+                       wk == WK_JAVA_LANG_REFLECT_ANNOTATEDELEMENT;
+            return 0;
+        }
+        case OBJ_STRING:
+            return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_LANG_STRING;
+        case OBJ_SYS_PROPS:
+            return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_UTIL_PROPERTIES ||
+                   wk == WK_JAVA_UTIL_HASHTABLE || wk == WK_JAVA_UTIL_MAP ||
+                   wk == WK_JAVA_UTIL_DICTIONARY || wk == WK_JAVA_LANG_CLONEABLE ||
+                   wk == WK_JAVA_IO_SERIALIZABLE;
+        case OBJ_ENV_MAP:
+            return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_UTIL_MAP ||
+                   wk == WK_JAVA_IO_SERIALIZABLE;
+        case OBJ_ANNOTATION:
+            if (wk == WK_JAVA_LANG_OBJECT ||
+                wk == WK_JAVA_LANG_ANNOTATION_ANNOTATION) return 1;
+            return o->elem_cls && strcmp(target, o->elem_cls) == 0;
+        case OBJ_METHOD:
+            return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_LANG_REFLECT_METHOD ||
+                   wk == WK_JAVA_LANG_REFLECT_EXECUTABLE || wk == WK_JAVA_LANG_REFLECT_ACCESSIBLEOBJECT ||
+                   wk == WK_JAVA_LANG_REFLECT_MEMBER || wk == WK_JAVA_LANG_REFLECT_ANNOTATEDELEMENT ||
+                   wk == WK_JAVA_LANG_REFLECT_GENERICDECLARATION;
+        case OBJ_CONSTRUCTOR:
+            return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_LANG_REFLECT_CONSTRUCTOR ||
+                   wk == WK_JAVA_LANG_REFLECT_EXECUTABLE || wk == WK_JAVA_LANG_REFLECT_ACCESSIBLEOBJECT ||
+                   wk == WK_JAVA_LANG_REFLECT_MEMBER || wk == WK_JAVA_LANG_REFLECT_ANNOTATEDELEMENT ||
+                   wk == WK_JAVA_LANG_REFLECT_GENERICDECLARATION;
+        case OBJ_FIELD:
+            return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_LANG_REFLECT_FIELD ||
+                   wk == WK_JAVA_LANG_REFLECT_ACCESSIBLEOBJECT || wk == WK_JAVA_LANG_REFLECT_MEMBER ||
+                   wk == WK_JAVA_LANG_REFLECT_ANNOTATEDELEMENT;
+        case OBJ_PARAMETER:
+            return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_LANG_REFLECT_PARAMETER ||
+                   wk == WK_JAVA_LANG_REFLECT_ANNOTATEDELEMENT;
+        case OBJ_ANNOTATED_TYPE:
+            return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_LANG_REFLECT_ANNOTATEDTYPE ||
+                   wk == WK_JAVA_LANG_REFLECT_ANNOTATEDELEMENT;
+        case OBJ_PATH:
+            return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_NIO_FILE_PATH ||
+                   wk == WK_JAVA_LANG_COMPARABLE || wk == WK_JAVA_LANG_ITERABLE ||
+                   wk == WK_JAVA_NIO_FILE_WATCHABLE || wk == WK_SUN_NIO_FS_WINDOWSPATH;
+        case OBJ_DIR_STREAM:
+            return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_NIO_FILE_DIRECTORYSTREAM ||
+                   wk == WK_JAVA_LANG_ITERABLE || wk == WK_JAVA_UTIL_ITERATOR ||
+                   wk == WK_JAVA_IO_CLOSEABLE || wk == WK_JAVA_LANG_AUTOCLOSEABLE;
+        case OBJ_EMPTY_SET:
+            return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_UTIL_SET ||
+                   wk == WK_JAVA_UTIL_COLLECTION || wk == WK_JAVA_LANG_ITERABLE;
+        case OBJ_SERVICE_LOADER:
+            return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_UTIL_SERVICELOADER ||
+                   wk == WK_JAVA_LANG_ITERABLE || wk == WK_JAVA_UTIL_ITERATOR;
+        case OBJ_CLASS:
+        case OBJ_METHOD_TYPE:
+        case OBJ_METHOD_HANDLE:
+        case OBJ_LOOKUP:
+        case OBJ_VAR_HANDLE:
+        case OBJ_EMPTY_ITERABLE:
+        case OBJ_EMPTY_ITERATOR: {
+            if (target[0] == '[') return 0;
+            if (wk == WK_JAVA_LANG_OBJECT) return 1;
+            uint16_t mine_wk = o->kind == OBJ_CLASS ? WK_JAVA_LANG_CLASS
+                              : (o->kind == OBJ_METHOD_TYPE ? WK_JAVA_LANG_INVOKE_METHODTYPE
+                              : o->kind == OBJ_METHOD_HANDLE ? WK_JAVA_LANG_INVOKE_METHODHANDLE
+                              : o->kind == OBJ_LOOKUP ? WK_JAVA_LANG_INVOKE_METHODHANDLES_LOOKUP
+                              : o->kind == OBJ_VAR_HANDLE ? WK_JAVA_LANG_INVOKE_VARHANDLE
+                              : o->kind == OBJ_EMPTY_ITERABLE ? WK_JAVA_UTIL_SERVICELOADER
+                                                              : WK_JAVA_UTIL_ITERATOR);
+            if (wk == mine_wk) return 1;
+            LoadedClass *actual = o->inst_class;
+            if (!actual) {
+                const char *mine = o->kind == OBJ_CLASS ? "java/lang/Class"
+                                  : (o->kind == OBJ_METHOD_TYPE ? "java/lang/invoke/MethodType"
+                                  : o->kind == OBJ_METHOD_HANDLE ? "java/lang/invoke/MethodHandle"
+                                  : o->kind == OBJ_LOOKUP ? "java/lang/invoke/MethodHandles$Lookup"
+                                  : o->kind == OBJ_VAR_HANDLE ? "java/lang/invoke/VarHandle"
+                                  : o->kind == OBJ_EMPTY_ITERABLE ? "java/util/ServiceLoader"
+                                                                  : "java/util/Iterator");
+                actual = cl_load(vm->loader, mine);
+            }
+            LoadedClass *t = target_lc;
+            if (!t) {
+                if (lc_tried) return 0;
+                t = cl_load(vm->loader, target);
+            }
+            if (!actual || !t) return 0;
+            return class_is_subtype(vm, actual, t);
+        }
+        default:
+            break;
     }
     if (obj_is_prim_array(o->kind) || obj_is_ref_array(o->kind)) {
-        if (strcmp(target, "java/lang/Object") == 0 ||
-            strcmp(target, "java/lang/Cloneable") == 0 ||
-            strcmp(target, "java/io/Serializable") == 0) return 1;
+        if (wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_LANG_CLONEABLE ||
+            wk == WK_JAVA_IO_SERIALIZABLE) return 1;
+        if (target[0] != '[') return 0;
         char buf[256];
         const char *mine = obj_array_binary_name(o, buf, sizeof(buf));
         if (!mine) return 0;
-        if (target[0] != '[') return 0;
         return array_binary_is_subtype(vm, mine, target);
     }
     return 0;
 }
 
 int value_instanceof(Vm *vm, const Value *val, const char *target) {
-    return value_instanceof_cached(vm, val, target, NULL);
+    uint16_t wk = (target && target[0] != '[') ? csg_well_known_id(target) : 0;
+    return value_instanceof_cached(vm, val, target, NULL, wk, 0);
 }
 
 /* checkcast/instanceof 调用点单态缓存。只缓存普通实例；数组、JDK 元对象和
@@ -1804,7 +1637,18 @@ int value_instanceof_ic(Vm *vm, const Value *val, const char *target,
         return cr->sub_result;
     }
 
-    int yes = value_instanceof_cached(vm, val, target, target_lc);
+    uint16_t wk = 0;
+    int lc_tried = 0;
+    if (target && target[0] != '[') {
+        if (cr) {
+            if (!cr->wk_ready) { cr->wk = csg_well_known_id(target); cr->wk_ready = 1; }
+            wk = cr->wk;
+            lc_tried = cr->lc_miss;
+        } else {
+            wk = csg_well_known_id(target);
+        }
+    }
+    int yes = value_instanceof_cached(vm, val, target, target_lc, wk, lc_tried);
     if (cr && recv && target_lc) {
         cr->sub_ready = 1;
         cr->sub_recv = recv;

@@ -126,6 +126,7 @@ static void vm_lock_acquire(Vm *vm) {
     if (ts) {
         ts->holds_lock = 1;
         vm->active_ts = ts;
+        vm->frame_depth = ts->frame_depth;
     }
 }
 static void vm_lock_release(Vm *vm) {

@@ -16,10 +16,7 @@ static inline LoadedClass *class_obj_lc(Vm *vm, Obj *co) {
     if (co->owner_lc) return co->owner_lc;
     const char *raw = co->text;
     if (raw[0] == '[' || !raw[0]) return NULL;
-    if (!strchr(raw, '/') && (strcmp(raw, "int") == 0 || strcmp(raw, "boolean") == 0 ||
-        strcmp(raw, "byte") == 0 || strcmp(raw, "char") == 0 || strcmp(raw, "short") == 0 ||
-        strcmp(raw, "long") == 0 || strcmp(raw, "float") == 0 || strcmp(raw, "double") == 0 ||
-        strcmp(raw, "void") == 0 || !raw[1])) return NULL;
+    if (!strchr(raw, '/') && (csg_prim_class_name(raw) || !raw[1])) return NULL;
     if (!vm->loader) return NULL;
     LoadedClass *lc = cl_load(vm->loader, raw);
     if (lc) co->owner_lc = lc;
@@ -227,8 +224,11 @@ static int class_assignable_from(Vm *vm, Obj *cro, Value arg) {
     if (arg.kind == VAL_REF) {
         Obj *ao2 = heap_get(vm, arg.data);
         if (ao2 && ao2->kind == OBJ_CLASS && ao2->text && cro->text) {
-            if (strcmp(ao2->text, cro->text) == 0 ||
-                strcmp(cro->text, "java/lang/Object") == 0) r = 1;
+            LoadedClass *cl_sup = class_obj_lc(vm, cro);
+            if (ao2->text == cro->text ||
+                (cl_sup ? cl_sup->wk == WK_JAVA_LANG_OBJECT
+                        : strcmp(cro->text, "java/lang/Object") == 0) ||
+                strcmp(ao2->text, cro->text) == 0) r = 1;
             else if (ao2->native_aux == 1 && ao2->refs) {
                 /* 合成代理类：只要实现（或继承自）任一接口即视为可赋值。 */
                 LoadedClass *sup = class_obj_lc(vm, cro);
@@ -472,9 +472,7 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
                 f->sp -= 1;
                 return vfb_push(f, v_int(raw[0] == '[' ? 1 : 0));
             case VFB_CLS_ISPRIMITIVE: {
-                int val = (strcmp(raw, "int") == 0 || strcmp(raw, "boolean") == 0 || strcmp(raw, "byte") == 0 ||
-                           strcmp(raw, "char") == 0 || strcmp(raw, "short") == 0 || strcmp(raw, "long") == 0 ||
-                           strcmp(raw, "float") == 0 || strcmp(raw, "double") == 0 || strcmp(raw, "void") == 0) ? 1 : 0;
+                int val = csg_prim_class_name(raw);
                 f->sp -= 1;
                 return vfb_push(f, v_int(val));
             }
@@ -581,6 +579,16 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                 int argc = desc_arg_slots(desc);
                 if (f->sp < argc + 1) return exec_fail_dbg(vm, __LINE__);
                 Value recv0 = f->stack[f->sp - 1 - argc];
+                /* 已确认由通用链接解析处理的 state=2 站点：同一（非 fake）接收者类下，
+                   上面的 owner/name/argc 特判链结果恒定，后续直接跳到链接解析。
+                   pad1=6 为记忆哨兵；接收者类存 ic_recv 作守卫（state=2 不参与单态 IC）。 */
+                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 0 &&
+                    _mres->fast_tag == 0 && _mres->pad1 == 6 && recv0.kind == VAL_REF) {
+                    Obj *_grecv = heap_get(vm, recv0.data);
+                    if (_grecv && _grecv->kind == OBJ_INSTANCE && !_grecv->is_fake &&
+                        _grecv->inst_class && _grecv->inst_class == _mres->ic_recv)
+                        goto virt_generic_resolve;
+                }
                 /* 高频 VM 轻量对象调用的早分派。下列 (owner, name, 接收者) 组合在本函数中
                    从这里到各自目标标签之间没有任何会命中的特判分支，直接跳过去与顺序执行等价，
                    省掉每次上千次 strcmp。新增前段特判时需同步核对这里的排除名单。 */
@@ -966,6 +974,10 @@ reflect_annot_dispatch:
                     }
                 }
                 {
+                    if (_mres && _mres->sv_tag == 0) {
+                        uint16_t _cvt = string_virtual_classify(owner, name, desc);
+                        _mres->sv_tag = _cvt ? _cvt : SV_TAG_DEAD;
+                    }
                     int _sbi = string_virtual_builtin(vm, f, owner, name, desc,
                                                        argc, at,
                                                        _mres ? _mres->sv_tag : 0);
@@ -977,8 +989,7 @@ reflect_annot_dispatch:
                             _mres->desc = desc;
                             _mres->owner = owner;
                             _mres->fast_tag = 1;
-                            _mres->sv_tag = string_virtual_classify(owner, name, desc);
-                            if (_mres->state == 0 && strcmp(owner, "java/lang/String") == 0)
+                            if (_mres->state == 0 && (_mres->sv_tag >> 8) == SV_OWNER_STRING)
                                 _mres->state = 2;
                         }
                         break;
@@ -1852,12 +1863,18 @@ object_method_dispatch: ;
                         !(recv_obj0 && (recv_obj0->kind == OBJ_PARAMETER ||
                                         recv_obj0->kind == OBJ_METHOD))) {
                         /* 若接收者实际类覆写了 hashCode（如 Spring SourceClass），必须走真实虚分派；
-                           只有未覆写（最终落到 Object.hashCode）的实例才用身份哈希兜底。 */
+                           只有未覆写（最终落到 Object.hashCode）的实例才用身份哈希兜底。
+                           覆写归属按类缓存，避免每次调用都沿父链扫方法表做 strcmp。 */
                         int _ov = 0;
                         if (recv_obj0 && recv_obj0->kind == OBJ_INSTANCE && recv_obj0->inst_class) {
-                            const MethodInfo *_om = NULL;
-                            LoadedClass *_od = find_concrete_method(vm, recv_obj0->inst_class, "hashCode", "()I", &_om);
-                            if (_od && _od->name && strcmp(_od->name, "java/lang/Object") != 0) _ov = 1;
+                            LoadedClass *_hlc = recv_obj0->inst_class;
+                            if (_hlc->hash_impl == 0) {
+                                const MethodInfo *_om = NULL;
+                                LoadedClass *_od = find_concrete_method(vm, _hlc, "hashCode", "()I", &_om);
+                                if (_od && _od->name)
+                                    _hlc->hash_impl = (strcmp(_od->name, "java/lang/Object") != 0) ? 2 : 1;
+                            }
+                            if (_hlc->hash_impl == 2) _ov = 1;
                         }
                         if (!_ov) {
                             f->sp--;
@@ -1871,9 +1888,14 @@ object_method_dispatch: ;
                                         recv_obj0->kind == OBJ_METHOD))) {
                         int _ov = 0;
                         if (recv_obj0 && recv_obj0->kind == OBJ_INSTANCE && recv_obj0->inst_class) {
-                            const MethodInfo *_om = NULL;
-                            LoadedClass *_od = find_concrete_method(vm, recv_obj0->inst_class, "equals", desc, &_om);
-                            if (_od && _od->name && strcmp(_od->name, "java/lang/Object") != 0) _ov = 1;
+                            LoadedClass *_elc = recv_obj0->inst_class;
+                            if (_elc->equals_impl == 0) {
+                                const MethodInfo *_om = NULL;
+                                LoadedClass *_od = find_concrete_method(vm, _elc, "equals", desc, &_om);
+                                if (_od && _od->name)
+                                    _elc->equals_impl = (strcmp(_od->name, "java/lang/Object") != 0) ? 2 : 1;
+                            }
+                            if (_elc->equals_impl == 2) _ov = 1;
                         }
                         if (!_ov) {
                             Value arg = f->stack[--f->sp];
@@ -4349,9 +4371,7 @@ class_only_dispatch:
                             const char *raw = cro->text ? cro->text : "";
                             int val = 0;
                             if (strcmp(name, "isArray") == 0) val = raw[0] == '[' ? 1 : 0;
-                            else val = (strcmp(raw, "int") == 0 || strcmp(raw, "boolean") == 0 || strcmp(raw, "byte") == 0 ||
-                                        strcmp(raw, "char") == 0 || strcmp(raw, "short") == 0 || strcmp(raw, "long") == 0 ||
-                                        strcmp(raw, "float") == 0 || strcmp(raw, "double") == 0 || strcmp(raw, "void") == 0) ? 1 : 0;
+                            else val = csg_prim_class_name(raw);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_int(val);
                             break;
@@ -4928,6 +4948,7 @@ class_only_dispatch:
                 /* 1) 链接期解析：常量池点名的类（含父链）里必须有这个方法。
                       state=2 的慢路径调用点仍可复用符号链接结果；接收者选择
                       （select_impl）不能跨接收者缓存，仍在下面执行。 */
+virt_generic_resolve:
                 int _virt_link_cached =
                     (_mres && _mres->state == 2 && _mres->kind == 0 &&
                      _mres->lc && _mres->decl && _mres->m);
@@ -5013,6 +5034,12 @@ class_only_dispatch:
                     } else if (_mres->state == 1 && !inst->is_fake) {
                         cp_pic_record(_mres, inst->inst_class, decl, callee);
                     }
+                }
+                if (_mres && _mres->state == 2 && _mres->kind == 0 &&
+                    _mres->fast_tag == 0 && _mres->pad1 == 0 && !inst->is_fake &&
+                    inst->inst_class) {
+                    _mres->pad1 = 6;
+                    _mres->ic_recv = inst->inst_class;
                 }
                 /* native 方法没有 Code：交给原生注册表（JVMS 2.6） */
                 if (callee->access_flags & ACC_NATIVE) {

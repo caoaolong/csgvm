@@ -1066,6 +1066,9 @@ int alloc_fake_instance(Vm *vm, const char *class_name) {
     Obj *o = &(*heap_at(vm, h));
     o->is_fake = 1;
     o->inst_class = lc;
+    o->native_fd = -1;
+    o->native_aux = -1;
+    o->native_handle = -1;
     if (init_instance_slots(vm, o, lc) != 0) return -1;
     return h;
 }
@@ -2106,10 +2109,63 @@ const char *vm_sysprop(const char *key) {
     return NULL;
 }
 
+/* java/lang/System 静态方法子操作编号：调用点首次按 name 归类一次缓存到
+   CpMethodRes.pad1，后续直接按编号分支，不再每次逐条 strcmp name。 */
+enum {
+    SYSOP_GETPROPERTY = 1, SYSOP_SETPROPERTY, SYSOP_CLEARPROPERTY, SYSOP_LINESEP,
+    SYSOP_GETENV, SYSOP_CURRENTTIMEMILLIS, SYSOP_NANOTIME, SYSOP_IDENTITYHASH,
+    SYSOP_ARRAYCOPY, SYSOP_EXIT, SYSOP_GC, SYSOP_GETLOGGER, SYSOP_FALLBACK
+};
+
+static uint8_t system_op_classify(const char *name) {
+    if (!name) return SYSOP_FALLBACK;
+    switch (name[0]) {
+        case 'g':
+            if (strcmp(name, "getProperty") == 0) return SYSOP_GETPROPERTY;
+            if (strcmp(name, "getenv") == 0) return SYSOP_GETENV;
+            if (strcmp(name, "gc") == 0) return SYSOP_GC;
+            if (strcmp(name, "getLogger") == 0) return SYSOP_GETLOGGER;
+            break;
+        case 's':
+            if (strcmp(name, "setProperty") == 0) return SYSOP_SETPROPERTY;
+            break;
+        case 'c':
+            if (strcmp(name, "clearProperty") == 0) return SYSOP_CLEARPROPERTY;
+            if (strcmp(name, "currentTimeMillis") == 0) return SYSOP_CURRENTTIMEMILLIS;
+            break;
+        case 'l':
+            if (strcmp(name, "lineSeparator") == 0) return SYSOP_LINESEP;
+            break;
+        case 'n':
+            if (strcmp(name, "nanoTime") == 0) return SYSOP_NANOTIME;
+            break;
+        case 'i':
+            if (strcmp(name, "identityHashCode") == 0) return SYSOP_IDENTITYHASH;
+            break;
+        case 'a':
+            if (strcmp(name, "arraycopy") == 0) return SYSOP_ARRAYCOPY;
+            break;
+        case 'e':
+            if (strcmp(name, "exit") == 0) return SYSOP_EXIT;
+            break;
+        case 'r':
+            if (strcmp(name, "runFinalization") == 0) return SYSOP_GC;
+            break;
+        default:
+            break;
+    }
+    return SYSOP_FALLBACK;
+}
+
 int system_static_invoke(Vm *vm, Frame *f, const char *name,
-                                const char *desc, int argc, uint32_t at) {
+                                const char *desc, int argc, uint32_t at, uint8_t *tagp) {
     (void)at;
-    if (strcmp(name, "getProperty") == 0) {
+    uint8_t tag = tagp ? *tagp : 0;
+    if (tag == 0) {
+        tag = system_op_classify(name);
+        if (tagp) *tagp = tag;
+    }
+    if (tag == SYSOP_GETPROPERTY) {
         Value args[4];
         int n = 0;
         if (pop_method_args(f, desc, args, &n) != 0 || n < 1) return -1;
@@ -2125,7 +2181,7 @@ int system_static_invoke(Vm *vm, Frame *f, const char *name,
         if (sh < 0) return -1;
         return push_typed_result(f, desc_ret_type(desc), v_ref(sh));
     }
-    if (strcmp(name, "setProperty") == 0) {
+    if (tag == SYSOP_SETPROPERTY) {
         Value args[4]; int n = 0;
         if (pop_method_args(f, desc, args, &n) != 0 || n < 2) return -1;
         const char *key = value_as_string(vm, &args[0]);
@@ -2137,7 +2193,7 @@ int system_static_invoke(Vm *vm, Frame *f, const char *name,
         if (oldsh < 0) return push_typed_result(f, desc_ret_type(desc), v_null());
         return push_typed_result(f, desc_ret_type(desc), v_ref(oldsh));
     }
-    if (strcmp(name, "clearProperty") == 0) {
+    if (tag == SYSOP_CLEARPROPERTY) {
         Value args[4]; int n = 0;
         if (pop_method_args(f, desc, args, &n) != 0 || n < 1) return -1;
         const char *key = value_as_string(vm, &args[0]);
@@ -2148,12 +2204,12 @@ int system_static_invoke(Vm *vm, Frame *f, const char *name,
         if (oldsh < 0) return push_typed_result(f, desc_ret_type(desc), v_null());
         return push_typed_result(f, desc_ret_type(desc), v_ref(oldsh));
     }
-    if (strcmp(name, "lineSeparator") == 0) {
+    if (tag == SYSOP_LINESEP) {
         int sh = string_alloc(vm, "\n", 1);
         if (sh < 0) return -1;
         return push_typed_result(f, desc_ret_type(desc), v_ref(sh));
     }
-    if (strcmp(name, "getenv") == 0) {
+    if (tag == SYSOP_GETENV) {
         Value args[4];
         int n = 0;
         if (pop_method_args(f, desc, args, &n) != 0) return -1;
@@ -2168,7 +2224,7 @@ int system_static_invoke(Vm *vm, Frame *f, const char *name,
         }
         return push_typed_result(f, desc_ret_type(desc), v_null());
     }
-    if (strcmp(name, "currentTimeMillis") == 0) {
+    if (tag == SYSOP_CURRENTTIMEMILLIS) {
 #if defined(_WIN32) || defined(__CYGWIN__)
         FILETIME ft;
         GetSystemTimeAsFileTime(&ft);
@@ -2180,7 +2236,7 @@ int system_static_invoke(Vm *vm, Frame *f, const char *name,
         return push_typed_result(f, 'J', v_long((int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL));
 #endif
     }
-    if (strcmp(name, "nanoTime") == 0) {
+    if (tag == SYSOP_NANOTIME) {
         /* 必须是真正的纳秒级单调时钟。此前用 time(NULL)*1e9 只有 1 秒精度：
            JDK 的 SeedGenerator$ThreadedSeedGenerator.run 靠 nanoTime 测量 250ms 自旋窗口，
            秒级精度会让该循环白转近 1 秒（上亿条字节码），把主线程和 Druid CreateConnectionThread 饿死。 */
@@ -2199,13 +2255,13 @@ int system_static_invoke(Vm *vm, Frame *f, const char *name,
         return push_typed_result(f, 'J', v_long((int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec));
 #endif
     }
-    if (strcmp(name, "identityHashCode") == 0) {
+    if (tag == SYSOP_IDENTITYHASH) {
         Value args[4]; int n = 0;
         if (pop_method_args(f, desc, args, &n) != 0) return -1;
         int32_t h = (n >= 1 && args[0].kind == VAL_REF) ? (int32_t)(args[0].data + 1) : 0;
         return push_typed_result(f, 'I', v_int(h));
     }
-    if (strcmp(name, "arraycopy") == 0) {
+    if (tag == SYSOP_ARRAYCOPY) {
         Value args[8]; int n = 0;
         if (pop_method_args(f, desc, args, &n) != 0 || n != 5) return -1;
         if (args[0].kind != VAL_REF || args[2].kind != VAL_REF) return -1;
@@ -2240,7 +2296,7 @@ int system_static_invoke(Vm *vm, Frame *f, const char *name,
         } else return -1;
         return 0;
     }
-    if (strcmp(name, "exit") == 0) {
+    if (tag == SYSOP_EXIT) {
         Value args[4]; int n = 0;
         pop_method_args(f, desc, args, &n);
         int exit_code = n >= 1 ? (int)args[0].data : 0;
@@ -2256,8 +2312,8 @@ int system_static_invoke(Vm *vm, Frame *f, const char *name,
         }
         exit(exit_code);
     }
-    if (strcmp(name, "gc") == 0 || strcmp(name, "runFinalization") == 0) return 0;
-    if (strcmp(name, "getLogger") == 0) {
+    if (tag == SYSOP_GC) return 0;
+    if (tag == SYSOP_GETLOGGER) {
         Value args[4]; int n = 0;
         if (pop_method_args(f, desc, args, &n) != 0) return -1;
         int lh = alloc_fake_instance(vm, "java/lang/System$Logger");
