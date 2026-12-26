@@ -209,18 +209,18 @@ int heap_alloc(Vm *vm, ObjKind kind) {
             fprintf(stderr, "csgv: out of memory allocating heap block\n");
             return -1;
         }
+        /* 新块整块顺序预置 native -1 哨兵：避免每次 heap_alloc 再写对象第二条缓存行 */
+        for (int bi = 0; bi < HEAP_BLOCK_SIZE; bi++) {
+            uint64_t *nf = (uint64_t *)&entries[bi].native_fd;
+            nf[0] = ~(uint64_t)0;
+            nf[1] = ~(uint64_t)0;
+        }
         vm->heap_blocks[block] = entries;
         vm->heap_block_count = block + 1;
     }
     Obj *o = heap_at(vm, handle);
     /* heap_blocks 由 calloc 整块清零且 heap_count 单调递增，无需逐对象重复 memset */
     o->kind = (uint8_t)kind;
-    /* native_fd/native_aux(4+4) 与 native_handle(8) 连续，两个 qword 置全 1 即 -1 sentinel */
-    {
-        uint64_t *nf = (uint64_t *)&o->native_fd;
-        nf[0] = ~(uint64_t)0;
-        nf[1] = ~(uint64_t)0;
-    }
     vm->heap_count++;
     return handle;
 }
@@ -291,8 +291,8 @@ Obj *array_of(Vm *vm, const Value *v, ObjKind want, const char *what) {
     return o;
 }
 
-static unsigned long g_exc_dispatch_seq = 0;
-static int g_last_exc_handler_idx = -1;
+unsigned long csg_exc_dispatch_seq_global = 0;
+int csg_last_exc_handler_idx_global = -1;
 
 /* 异常分派跟踪按线程隔离：Windows/Cygwin 下各 Java 线程共享同一 Vm，
    全局计数会被其它线程（Quartz/Druid 后台线程）改写，导致 invoke_method_sync
@@ -302,7 +302,7 @@ unsigned long exc_dispatch_seq_get(void) {
     CsgvThreadState *ts = csgv_tls_get();
     if (ts && ts->vm) return ts->exc_dispatch_seq;
 #endif
-    return g_exc_dispatch_seq;
+    return csg_exc_dispatch_seq_global;
 }
 
 int exc_last_handler_idx_get(void) {
@@ -310,7 +310,7 @@ int exc_last_handler_idx_get(void) {
     CsgvThreadState *ts = csgv_tls_get();
     if (ts && ts->vm) return ts->last_exc_handler_idx;
 #endif
-    return g_last_exc_handler_idx;
+    return csg_last_exc_handler_idx_global;
 }
 
 static void exc_dispatch_note(int handler_idx) {
@@ -322,8 +322,8 @@ static void exc_dispatch_note(int handler_idx) {
         return;
     }
 #endif
-    g_exc_dispatch_seq++;
-    g_last_exc_handler_idx = handler_idx;
+    csg_exc_dispatch_seq_global++;
+    csg_last_exc_handler_idx_global = handler_idx;
 }
 
 /* 参数占用的局部/栈槽数：J 占 2 */

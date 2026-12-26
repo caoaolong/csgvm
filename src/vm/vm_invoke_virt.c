@@ -33,6 +33,9 @@ static int virt_special_call(const char *o, const char *name, const char *desc) 
     if (name && strcmp(name, "start") == 0 && desc && strcmp(desc, "()V") == 0) return 1;
     switch (o[0]) {
         case 'j':
+            if (strcmp(o, "java/lang/Boolean") == 0) {
+                return name && strcmp(name, "booleanValue") == 0;
+            }
             if (strcmp(o, "java/lang/Object") == 0) {
                 return name && (strcmp(name, "wait") == 0 || strcmp(name, "notify") == 0 ||
                                 strcmp(name, "notifyAll") == 0 || strcmp(name, "clone") == 0);
@@ -150,33 +153,69 @@ static int virt_early_dispatch(Vm *vm, Frame *f, const char *owner, const char *
         if (ro->kind == OBJ_CLASS && strcmp(name, "equals") != 0 && !getenv("CSG_DEBUG_BEANS")) return 3;
         return 0;
     }
-    if (strcmp(o, "reflect/Method") == 0 || strcmp(o, "reflect/Executable") == 0) {
-        /* 正向名单：均不在前段 reflect_owner 注解/类型特判与 equals 特判之列 */
-        if (ro->kind == OBJ_METHOD && argc == 0 &&
-            (strcmp(name, "getName") == 0 || strcmp(name, "getDeclaringClass") == 0 ||
-             strcmp(name, "getModifiers") == 0 || strcmp(name, "isBridge") == 0 ||
-             strcmp(name, "isSynthetic") == 0 || strcmp(name, "isVarArgs") == 0 ||
-             strcmp(name, "isDefault") == 0 || strcmp(name, "getParameterCount") == 0 ||
-             strcmp(name, "getReturnType") == 0))
-            return 3;
-        return 0;
+    if (strncmp(o, "reflect/", 8) == 0) {
+        /* 反射对象虚调用：注解/类型族走 reflect_annot_dispatch，其余走 reflect_member_dispatch。
+           第一次进入慢路径后由 CpMethodRes.pad1 记住去向，后续不再做 owner/name 匹配。 */
+        if (ro->kind != OBJ_METHOD && ro->kind != OBJ_CONSTRUCTOR &&
+            ro->kind != OBJ_FIELD && ro->kind != OBJ_PARAMETER &&
+            ro->kind != OBJ_ANNOTATED_TYPE)
+            return 0;
+        const char *ro10 = o + 8;
+        if (strcmp(ro10, "Method") != 0 && strcmp(ro10, "Executable") != 0 &&
+            strcmp(ro10, "Constructor") != 0 && strcmp(ro10, "Field") != 0 &&
+            strcmp(ro10, "AccessibleObject") != 0 && strcmp(ro10, "AnnotatedElement") != 0 &&
+            strcmp(ro10, "Member") != 0 && strcmp(ro10, "Parameter") != 0 &&
+            strcmp(ro10, "AnnotatedType") != 0 && strcmp(ro10, "Type") != 0)
+            return 0;
+        if (strcmp(name, "getDeclaredAnnotations") == 0 || strcmp(name, "getAnnotations") == 0 ||
+            strcmp(name, "getAnnotation") == 0 || strcmp(name, "getDeclaredAnnotation") == 0 ||
+            strcmp(name, "isAnnotationPresent") == 0 ||
+            strcmp(name, "getAnnotatedReturnType") == 0 || strcmp(name, "getAnnotatedParameterTypes") == 0 ||
+            strcmp(name, "getParameterTypes") == 0 || strcmp(name, "getGenericParameterTypes") == 0 ||
+            strcmp(name, "getGenericReturnType") == 0 || strcmp(name, "getType") == 0 ||
+            strcmp(name, "getGenericType") == 0 || strcmp(name, "getAnnotatedType") == 0 ||
+            strcmp(name, "isEnumConstant") == 0 || strcmp(name, "getParameterAnnotations") == 0)
+            return 4;
+        return 3;
     }
     if (strcmp(o, "Object") == 0) {
-        if (argc != 0) return 0;
-        int is_get_class = strcmp(name, "getClass") == 0;
-        if (!is_get_class && strcmp(name, "hashCode") != 0 && strcmp(name, "toString") != 0) return 0;
+        int is_get_class = (argc == 0 && strcmp(name, "getClass") == 0);
+        int is_hash = (argc == 0 && strcmp(name, "hashCode") == 0);
+        int is_eq = (argc == 1 && strcmp(name, "equals") == 0);
+        int is_tostr = (argc == 0 && strcmp(name, "toString") == 0);
+        int is_clone = (argc == 0 && strcmp(name, "clone") == 0);
+        if (!is_get_class && !is_hash && !is_eq && !is_tostr && !is_clone) return 0;
+        if (is_get_class) {
+            /* 只放行 object_method_dispatch 明确能给出类型名的接收者；GTYPE/Proxy 等
+               在前段有独立处理分支，必须留给原路径。 */
+            if (ro->kind == OBJ_CLASS || ro->kind == OBJ_STRING ||
+                ro->kind == OBJ_METHOD || ro->kind == OBJ_CONSTRUCTOR ||
+                ro->kind == OBJ_FIELD || ro->kind == OBJ_PARAMETER ||
+                ro->kind == OBJ_ANNOTATED_TYPE || ro->kind == OBJ_ANNOTATION ||
+                obj_is_prim_array(ro->kind) || obj_is_ref_array(ro->kind))
+                return 2;
+            if (ro->kind == OBJ_INSTANCE) {
+                const char *cn0 = ro->inst_class ? ro->inst_class->name : NULL;
+                if (!cn0 || strncmp(cn0, "java/net/Inet", 13) == 0) return 0;
+                return 2;
+            }
+            return 0;
+        }
         if (ro->kind == OBJ_CLASS || ro->kind == OBJ_METHOD ||
-            ro->kind == OBJ_CONSTRUCTOR || ro->kind == OBJ_FIELD)
+            ro->kind == OBJ_CONSTRUCTOR || ro->kind == OBJ_FIELD ||
+            ro->kind == OBJ_PARAMETER || ro->kind == OBJ_ANNOTATED_TYPE ||
+            ro->kind == OBJ_ANNOTATION)
             return 2;
-        /* 实例只放行 getClass：排除前段 inet_invoke_try（Inet*）与 string_virtual_builtin（字符串） */
+        /* 实例走 object_method_dispatch，但排除前段 inet_invoke_try（Inet*）与
+           string_virtual_builtin（字符串的 equals/hashCode 在慢路径前段处理）。 */
         if (ro->kind == OBJ_INSTANCE) {
             const char *cn = ro->inst_class ? ro->inst_class->name : NULL;
-            if (!is_get_class || !cn || strncmp(cn, "java/net/Inet", 13) == 0 ||
-                string_is_object(ro))
+            if (!cn || strncmp(cn, "java/net/Inet", 13) == 0 || string_is_object(ro))
                 return 0;
             return 2;
         }
-        if (is_get_class && (obj_is_prim_array(ro->kind) || obj_is_ref_array(ro->kind))) return 2;
+        if (ro->kind == OBJ_STRING && is_tostr) return 2;
+        if (obj_is_prim_array(ro->kind) || obj_is_ref_array(ro->kind)) return 2;
         return 0;
     }
     return 0;
@@ -546,6 +585,44 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                    从这里到各自目标标签之间没有任何会命中的特判分支，直接跳过去与顺序执行等价，
                    省掉每次上千次 strcmp。新增前段特判时需同步核对这里的排除名单。 */
                 if (!vm->trace && owner[0] == 'j') {
+                    uint8_t _ct = (_mres && _mres->fast_tag == 0) ? _mres->pad1 : 0;
+                    if (_ct == 5 && recv0.kind == VAL_REF) {
+                        Obj *_go = heap_get(vm, recv0.data);
+                        if (_go && _go->kind == OBJ_GTYPE) {
+                            int _gr = gtype_invoke(vm, f, _go, owner, name, desc, argc);
+                            if (_gr < 0) return exec_fail_dbg(vm, __LINE__);
+                            if (_gr > 0) break;
+                        }
+                    }
+                    if (_ct >= 2 && _ct <= 4) {
+                        Obj *_co = (recv0.kind == VAL_REF) ? heap_get(vm, recv0.data) : NULL;
+                        if (_ct == 4 && _co &&
+                            (_co->kind == OBJ_METHOD || _co->kind == OBJ_CONSTRUCTOR ||
+                             _co->kind == OBJ_FIELD || _co->kind == OBJ_PARAMETER ||
+                             _co->kind == OBJ_ANNOTATED_TYPE)) {
+                            goto reflect_annot_dispatch;
+                        }
+                        if (_ct == 3 && _co &&
+                            (_co->kind == OBJ_METHOD || _co->kind == OBJ_CONSTRUCTOR ||
+                             _co->kind == OBJ_FIELD || _co->kind == OBJ_PARAMETER ||
+                             _co->kind == OBJ_ANNOTATED_TYPE)) {
+                            goto reflect_member_dispatch;
+                        }
+                        if (_ct == 2 && _co) {
+                            int _ok2 = 0;
+                            if (_co->kind == OBJ_INSTANCE) {
+                                _ok2 = !(_co->inst_class && _co->inst_class->name &&
+                                         strncmp(_co->inst_class->name, "java/net/Inet", 13) == 0);
+                            } else if (_co->kind == OBJ_CLASS || _co->kind == OBJ_STRING ||
+                                       _co->kind == OBJ_METHOD || _co->kind == OBJ_CONSTRUCTOR ||
+                                       _co->kind == OBJ_FIELD || _co->kind == OBJ_PARAMETER ||
+                                       _co->kind == OBJ_ANNOTATED_TYPE || _co->kind == OBJ_ANNOTATION ||
+                                       obj_is_prim_array(_co->kind) || obj_is_ref_array(_co->kind)) {
+                                _ok2 = 1;
+                            }
+                            if (_ok2) goto object_method_dispatch;
+                        }
+                    }
                     if (_mres && _mres->fast_tag == 0) {
                         uint8_t _vfb = virt_builtin_classify(owner, name, desc);
                         if (_vfb != VFB_NONE) {
@@ -561,8 +638,12 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                     int _vr = virt_early_dispatch(vm, f, owner, name, argc, recv0);
                     if (_vr < 0) return exec_fail_dbg(vm, __LINE__);
                     if (_vr == 1) break;
-                    if (_vr == 2) goto object_method_dispatch;
-                    if (_vr == 3) goto reflect_member_dispatch;
+                    if (_vr >= 2 && _vr <= 4) {
+                        if (_mres && _mres->fast_tag == 0) _mres->pad1 = (uint8_t)_vr;
+                        if (_vr == 2) goto object_method_dispatch;
+                        if (_vr == 3) goto reflect_member_dispatch;
+                        goto reflect_annot_dispatch;
+                    }
                 }
                 if (strcmp(owner, "jdk/internal/misc/Unsafe") == 0) {
                     if (_mres) {
@@ -678,10 +759,12 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                         if (gr < 0) return exec_fail_dbg(vm, __LINE__);
                         if (gr > 0) {
                             if (_mres && _mres->state == 1) _mres->state = 2;
+                            if (_mres && _mres->fast_tag == 0 && _mres->pad1 == 0) _mres->pad1 = 5;
                             break;
                         }
                     }
                 }
+reflect_annot_dispatch:
                 if (recv0.kind == VAL_REF) {
                     Obj *rao = heap_get(vm, recv0.data);
                     int reflect_owner = rao &&

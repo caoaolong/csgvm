@@ -707,14 +707,16 @@ int ensure_prepared(Vm *vm, LoadedClass *lc);
 LoadedClass *ensure_super(Vm *vm, LoadedClass *lc);
 unsigned long exc_dispatch_seq_get(void);
 int exc_last_handler_idx_get(void);
+extern unsigned long csg_exc_dispatch_seq_global;
+extern int csg_last_exc_handler_idx_global;
 #if defined(_WIN32) || defined(__CYGWIN__)
 static CSG_FORCE_INLINE unsigned long vm_exc_dispatch_seq(Vm *vm) {
     CsgvThreadState *ts = vm ? vm->active_ts : NULL;
-    return (ts && ts->vm) ? ts->exc_dispatch_seq : exc_dispatch_seq_get();
+    return (ts && ts->vm) ? ts->exc_dispatch_seq : csg_exc_dispatch_seq_global;
 }
 static CSG_FORCE_INLINE int vm_last_exc_handler_idx(Vm *vm) {
     CsgvThreadState *ts = vm ? vm->active_ts : NULL;
-    return (ts && ts->vm) ? ts->last_exc_handler_idx : exc_last_handler_idx_get();
+    return (ts && ts->vm) ? ts->last_exc_handler_idx : csg_last_exc_handler_idx_global;
 }
 static CSG_FORCE_INLINE int *vm_csit_depth_ptr(Vm *vm) {
     static int fallback_depth = 0;

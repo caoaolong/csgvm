@@ -410,6 +410,7 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
                     if (vm_exc_dispatch_seq(vm) != es)
                         return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, 0);
                     f->pc = next_pc;
+                    if (vm->frame_count == fc0 && vm->pending_clinit_exc == cl0) return CSIT_STAY;
                     return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, 0);
                 }
                 if (mres->pad0) {
