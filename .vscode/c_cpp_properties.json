@@ -2,13 +2,22 @@
   "version": 4,
   "configurations": [
     {
-      "name": "Win32",
-      "compileCommands": "${workspaceFolder}/compile_commands.json",
+      "name": "Cygwin GCC x64",
+      "compilerPath": "C:/cygwin64/bin/gcc.exe",
       "includePath": [
-        "${workspaceFolder}/include"
+        "${workspaceFolder}/include",
+        "${workspaceFolder}/third_party/cJSON",
+        "C:/cygwin64/lib/gcc/x86_64-pc-cygwin/14/include",
+        "C:/cygwin64/usr/include",
+        "C:/cygwin64/usr/include/w32api"
+      ],
+      "compileCommands": "${workspaceFolder}/compile_commands.json",
+      "defines": [
+        "__CYGWIN__",
+        "__x86_64__"
       ],
       "cStandard": "c11",
       "intelliSenseMode": "gcc-x64"
     }
   ]
-}
+}

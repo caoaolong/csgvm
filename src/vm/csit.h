@@ -12,6 +12,8 @@
  * - CSIT_RET_DONE  (2)：根栈帧（frame_count == 1）正常 return，整个 execute() 完成并返回 0。
  * - CSIT_RET_DEOPT (3)：当前字节码需回退解释器单步处理（未解析常量池、冷门指令或边界异常），
  *                       f->pc 与 f->sp 已精确写回，exec_loop 紧接着执行下方 switch(op)。
+ * - CSIT_RET_RET   (4)：当前帧已在机器码内联退帧（vm->frame_count 已减一，返回值已压入调用者栈），
+ *                       调用方若是机器码直呼点则原地继续执行，否则交回调度层继续下一轮循环。
  * - CSIT_RET_ERR  (-1)：不可恢复的虚拟机运行期错误。
  */
 enum {
@@ -19,7 +21,8 @@ enum {
     CSIT_STAY      = 0,
     CSIT_RET_CONT  = 1,
     CSIT_RET_DONE  = 2,
-    CSIT_RET_DEOPT = 3
+    CSIT_RET_DEOPT = 3,
+    CSIT_RET_RET   = 4
 };
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -59,6 +62,7 @@ double csit_now_ms(void);
 void csit_stat_compiled(uint32_t bc_bytes, uint32_t native_bytes);
 void csit_stat_skipped(void);
 void csit_stat_compile_attempt(double ms);
+unsigned long csit_stat_inline_sites(void);
 extern int g_csit_stats_on;
 extern unsigned long g_csit_stat_enters;
 extern unsigned long g_csit_stat_deopts;
@@ -112,6 +116,10 @@ int CSIT_MS_ABI csit_rt_anewarray(Vm *vm, Frame *f, uint64_t at_idx);
 int CSIT_MS_ABI csit_rt_checkcast(Vm *vm, Frame *f, CpClassRes *cr, uint64_t at_idx);
 int CSIT_MS_ABI csit_rt_instanceof(Vm *vm, Frame *f, CpClassRes *cr, uint64_t at_idx);
 int CSIT_MS_ABI csit_rt_aastore(Vm *vm, Frame *f, uint32_t at);
+
+/* 调试：内联 return 快路径命中时打印帧状态（CSG_CSIT_DBG=1 时生效） */
+void CSIT_MS_ABI csit_dbg_ret(Vm *vm, Frame *f, uint64_t tag);
+void CSIT_MS_ABI csit_dbg_slow(Vm *vm, uint64_t tag, uint64_t sp, CpMethodRes *mr);
 
 /* switch 辅助：弹出栈顶 int key，返回目标字节码对应的原生恢复地址；异常/越界返回 NULL（回退解释器） */
 const void *CSIT_MS_ABI csit_rt_tableswitch(Frame *f, const CsitMethod *cm, uint32_t at);

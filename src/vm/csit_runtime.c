@@ -16,9 +16,9 @@ static inline long csit_xchg_long(volatile long *p, long v) {
 #define CSIT_XCHG_LONG(p, v) csit_xchg_long((p), (v))
 #endif
 
-/* ===== 可执行代码缓存（按 4MB 分块扩容，上限 64MB） ===== */
+/* ===== 可执行代码缓存（按 4MB 分块扩容，上限 128MB） ===== */
 #define CSIT_CHUNK_SIZE (4u * 1024u * 1024u)
-#define CSIT_MAX_CHUNKS 16
+#define CSIT_MAX_CHUNKS 32
 
 typedef struct {
     uint8_t *base;
@@ -56,6 +56,11 @@ static unsigned long g_stat_nt_bytes = 0;
 int g_csit_stats_on = 0;
 unsigned long g_csit_stat_enters = 0;
 unsigned long g_csit_stat_deopts = 0;
+unsigned long g_csit_stat_stub_virt = 0;   /* 走 stub 的 invokevirtual 次数 */
+unsigned long g_csit_stat_stub_stat = 0;   /* 走 stub 的 invokestatic 次数 */
+unsigned long g_csit_stat_stub_iface = 0;  /* 走 stub 的 invokeinterface 次数 */
+unsigned long g_csit_stat_cret_void = 0;   /* 走 C 辅助函数的 return 次数 */
+unsigned long g_csit_stat_cret_val = 0;
 static unsigned long g_stat_compile_attempts = 0;
 static double g_stat_compile_ms = 0.0;
 static double g_stat_compile_max_ms = 0.0;
@@ -81,12 +86,13 @@ static void csit_stats_write_line(const char *tag) {
     char line[768];
     int n = snprintf(line, sizeof(line),
                      "[csit] compiled=%lu skipped=%lu bc_kb=%.1f native_kb=%.1f "
-                     "enters=%lu deopts=%lu attempts=%lu compile_ms=%.2f "
+                     "enters=%lu deopts=%lu sv=%lu ss=%lu si=%lu rv=%lu rr=%lu inl=%lu attempts=%lu compile_ms=%.2f "
                      "avg_compile_ms=%.3f max_compile_ms=%.2f wall_ms=%.1f tag=%s\n",
                      g_stat_compiled, g_stat_skipped,
                      (double)g_stat_bc_bytes / 1024.0,
                      (double)g_stat_nt_bytes / 1024.0,
-                     g_csit_stat_enters, g_csit_stat_deopts,
+                     g_csit_stat_enters, g_csit_stat_deopts, g_csit_stat_stub_virt, g_csit_stat_stub_stat, g_csit_stat_stub_iface, g_csit_stat_cret_void, g_csit_stat_cret_val,
+                     csit_stat_inline_sites(),
                      g_stat_compile_attempts, g_stat_compile_ms, avg,
                      g_stat_compile_max_ms, wall, tag ? tag : "");
     if (n <= 0) return;
@@ -146,12 +152,13 @@ static void csit_stats_write_line(const char *tag) {
     FILE *fp = stderr;
     fprintf(fp,
             "[csit] compiled=%lu skipped=%lu bc_kb=%.1f native_kb=%.1f "
-            "enters=%lu deopts=%lu attempts=%lu compile_ms=%.2f "
+            "enters=%lu deopts=%lu sv=%lu ss=%lu si=%lu rv=%lu rr=%lu inl=%lu attempts=%lu compile_ms=%.2f "
             "avg_compile_ms=%.3f max_compile_ms=%.2f wall_ms=%.1f tag=%s\n",
             g_stat_compiled, g_stat_skipped,
             (double)g_stat_bc_bytes / 1024.0,
             (double)g_stat_nt_bytes / 1024.0,
-            g_csit_stat_enters, g_csit_stat_deopts,
+            g_csit_stat_enters, g_csit_stat_deopts, g_csit_stat_stub_virt, g_csit_stat_stub_stat, g_csit_stat_stub_iface, g_csit_stat_cret_void, g_csit_stat_cret_val,
+            csit_stat_inline_sites(),
             g_stat_compile_attempts, g_stat_compile_ms, avg,
             g_stat_compile_max_ms, wall, tag ? tag : "");
     fflush(fp);
@@ -386,6 +393,7 @@ static inline int csit_finish_sync_call(Vm *vm, Frame *f, int fc0, uint32_t next
 }
 
 int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint64_t at_idx) {
+    g_csit_stat_stub_virt++;
     uint32_t at = (uint32_t)(at_idx >> 16);
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 3u;
@@ -594,6 +602,7 @@ int CSIT_MS_ABI csit_rt_invokespecial(Vm *vm, Frame *f, CpMethodRes *mres, uint6
 }
 
 int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64_t at_idx) {
+    g_csit_stat_stub_stat++;
     uint32_t at = (uint32_t)(at_idx >> 16);
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 3u;
@@ -682,6 +691,7 @@ int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64
 }
 
 int CSIT_MS_ABI csit_rt_invokeinterface(Vm *vm, Frame *f, CpMethodRes *mres, uint64_t at_idx) {
+    g_csit_stat_stub_iface++;
     uint32_t at = (uint32_t)(at_idx >> 16);
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 5u;
@@ -776,7 +786,40 @@ int CSIT_MS_ABI csit_rt_invokedynamic(Vm *vm, Frame *f, uint64_t at_idx) {
     return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, ir);
 }
 
+void CSIT_MS_ABI csit_dbg_slow(Vm *vm, uint64_t tag, uint64_t sp, CpMethodRes *mr) {
+    static unsigned long n = 0;
+    n++;
+    if (!getenv("CSG_CSIT_DBG2")) return;
+    if (!(n <= 4 || (n % 5000000ul) == 0)) return;
+    int fc = vm->frame_count;
+    int lcap = (vm->frame_depth && fc >= 0) ? vm->frame_depth[fc].locals_cap : -1;
+    int scap = (vm->frame_depth && fc >= 0) ? vm->frame_depth[fc].stack_cap : -1;
+    fprintf(stderr, "[dbg-slow tag=%llu fc=%d sp=%llu state=%d kind=%d tag=%d argc=%d | "
+                    "mdl=%d msl=%d mstate=%d mmeta=%p lcap=%d scap=%d]\n",
+            (unsigned long long)tag, fc, (unsigned long long)sp,
+            mr ? mr->state : -1, mr ? mr->kind : -1, mr ? mr->fast_tag : -1, mr ? mr->argc : -1,
+            mr && mr->m ? (int)mr->m->max_locals : -1,
+            mr && mr->m ? (int)mr->m->max_stack : -1,
+            mr && mr->m ? (int)mr->m->csit_state : -1,
+            mr && mr->m ? mr->m->csit_meta : NULL, lcap, scap);
+}
+
+void CSIT_MS_ABI csit_dbg_ret(Vm *vm, Frame *f, uint64_t tag) {
+    static int n = 0;
+    if (!getenv("CSG_CSIT_DBG") || n > 400) return;
+    n++;
+    const Frame *caller = (vm->frame_count > 1) ? &vm->frames[vm->frame_count - 2] : NULL;
+    const char *mn = (f->method && f->clazz) ? cf_utf8((const ClassFile *)f->clazz,
+                                                       f->method->name_index)
+                                             : "?";
+    fprintf(stderr, "[dbg-ret tag=%llu fc=%d callee=%s code_len=%u sp=%d | caller_pc=%u caller_sp=%d caller_len=%u]\n",
+            (unsigned long long)tag, vm->frame_count, mn ? mn : "?", f->code_len, f->sp,
+            caller ? caller->pc : 0u, caller ? caller->sp : 0,
+            caller ? caller->code_len : 0u);
+}
+
 int CSIT_MS_ABI csit_rt_return_void(Vm *vm, Frame *f) {
+    g_csit_stat_cret_void++;
     if (__builtin_expect(vm->frame_count > 1, 1)) {
         frame_pop(vm, f);
         return CSIT_RET_CONT;
@@ -786,6 +829,7 @@ int CSIT_MS_ABI csit_rt_return_void(Vm *vm, Frame *f) {
 }
 
 int CSIT_MS_ABI csit_rt_return_val(Vm *vm, Frame *f, uint32_t op) {
+    g_csit_stat_cret_val++;
     if (__builtin_expect(f->sp < 1, 0)) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
     Value value = f->stack[--f->sp];
     if (__builtin_expect(vm->frame_count > 1, 1)) {

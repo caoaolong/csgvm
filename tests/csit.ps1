@@ -144,7 +144,7 @@ if (-not (Test-Path -LiteralPath $SrcDir -PathType Container)) {
 if (Test-Path -LiteralPath $WorkDir) { Remove-Item -LiteralPath $WorkDir -Recurse -Force }
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 
-$cases = @('ArithOps', 'HotLoops', 'LambdaExceptions')
+$cases = @('ArithOps', 'HotLoops', 'LambdaExceptions', 'InlineT', 'VCallT', 'VCallT2', 'ICallT', 'BlockT')
 Write-Output "CSIT 即时编译回归`n"
 Write-Output '— 语义差分（JIT vs 解释器） —'
 

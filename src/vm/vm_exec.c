@@ -98,6 +98,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 if (cr_ == CSIT_RET_DONE) return 0;
                 if (cr_ == CSIT_RET_ERR) return exec_fail_dbg(vm, __LINE__);
                 if (cr_ == CSIT_RET_CONT) continue;
+                if (cr_ == CSIT_RET_RET) continue; /* 机器码内联退帧：栈顶已回到调用者 */
                 if (cr_ == CSIT_RET_DEOPT) csit_stat_deopt();
                 /* DEOPT：f->pc/f->sp 已精确写回，落到下方解释器执行当前指令 */
             } else if (cm_ && cm_->csit_state == 0) {
