@@ -389,9 +389,9 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
     uint32_t at = (uint32_t)(at_idx >> 16);
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 3u;
-    int fc0 = vm->frame_count;
-    unsigned long seq0 = vm_exc_dispatch_seq(vm);
-    int cl0 = vm->pending_clinit_exc;
+    int fc0;
+    unsigned long seq0;
+    int cl0;
 
     vm->cur_at = at;
     f->pc = at + 1u;
@@ -399,7 +399,10 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
     if (mres) {
         if (mres->fast_tag != 0 && f->sp >= mres->argc + 1) {
             if (mres->fast_tag == 1) {
-                unsigned long es = vm_exc_dispatch_seq(vm);
+                fc0 = vm->frame_count;
+                seq0 = vm_exc_dispatch_seq(vm);
+                cl0 = vm->pending_clinit_exc;
+                unsigned long es = seq0;
                 int sbi = string_virtual_builtin(vm, f, mres->owner, mres->name,
                                                  mres->desc, mres->argc, at, mres->sv_tag);
                 if (sbi < 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
@@ -420,6 +423,9 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
                 if (vfr > 0) { f->pc = next_pc; return CSIT_STAY; }
             } else if (mres->fast_tag == 3) {
                 f->pc = next_pc;
+                fc0 = vm->frame_count;
+                seq0 = vm_exc_dispatch_seq(vm);
+                cl0 = vm->pending_clinit_exc;
                 int ur = unsafe_invoke_fast(vm, f, mres, at);
                 if (ur != 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
                 return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, 0);
@@ -433,6 +439,9 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
                 Obj *vro = (vrv.kind == VAL_REF) ? heap_get(vm, vrv.data) : NULL;
                 if (vro && vro->kind == OBJ_VAR_HANDLE) {
                     f->pc = next_pc;
+                    fc0 = vm->frame_count;
+                    seq0 = vm_exc_dispatch_seq(vm);
+                    cl0 = vm->pending_clinit_exc;
                     if (var_handle_invoke(vm, f, mres->name, mres->desc, mres->argc) != 0) {
                         exec_fail_dbg(vm, __LINE__);
                         return CSIT_RET_ERR;
@@ -444,6 +453,9 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
                 Obj *fro = (frv.kind == VAL_REF) ? heap_get(vm, frv.data) : NULL;
                 if (fro && fro->kind == OBJ_VAR_HANDLE) {
                     f->pc = next_pc;
+                    fc0 = vm->frame_count;
+                    seq0 = vm_exc_dispatch_seq(vm);
+                    cl0 = vm->pending_clinit_exc;
                     if (field_updater_invoke(vm, f, mres->name, mres->desc, mres->argc) != 0) {
                         exec_fail_dbg(vm, __LINE__);
                         return CSIT_RET_ERR;
@@ -464,6 +476,9 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
                 !ri->inst_class->is_inet_class) {
                 if (tm->access_flags & ACC_NATIVE) {
                     f->pc = next_pc;
+                    fc0 = vm->frame_count;
+                    seq0 = vm_exc_dispatch_seq(vm);
+                    cl0 = vm->pending_clinit_exc;
                     int nr = native_invoke(vm, f, td, tm, ac, 1, at);
                     if (nr != 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
                     return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, 0);
@@ -489,12 +504,18 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
                         exec_fail_dbg(vm, __LINE__);
                         return CSIT_RET_ERR;
                     }
+                    fc0 = vm->frame_count;
+                    seq0 = vm_exc_dispatch_seq(vm);
+                    cl0 = vm->pending_clinit_exc;
                     vm->frame_count++;
                     return csit_drive_pushed_frame(vm, fc0, next_pc, seq0, cl0);
                 }
             }
         }
     }
+    fc0 = vm->frame_count;
+    seq0 = vm_exc_dispatch_seq(vm);
+    cl0 = vm->pending_clinit_exc;
     int sr = vm_invokevirtual_slow(vm, f, idx, mres, at);
     return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, sr);
 }
@@ -503,9 +524,9 @@ int CSIT_MS_ABI csit_rt_invokespecial(Vm *vm, Frame *f, CpMethodRes *mres, uint6
     uint32_t at = (uint32_t)(at_idx >> 16);
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 3u;
-    int fc0 = vm->frame_count;
-    unsigned long seq0 = vm_exc_dispatch_seq(vm);
-    int cl0 = vm->pending_clinit_exc;
+    int fc0;
+    unsigned long seq0;
+    int cl0;
 
     vm->cur_at = at;
     f->pc = at + 1u;
@@ -525,6 +546,9 @@ int CSIT_MS_ABI csit_rt_invokespecial(Vm *vm, Frame *f, CpMethodRes *mres, uint6
             const MethodInfo *tm = mres->m;
             if (tm->access_flags & ACC_NATIVE) {
                 f->pc = next_pc;
+                fc0 = vm->frame_count;
+                seq0 = vm_exc_dispatch_seq(vm);
+                cl0 = vm->pending_clinit_exc;
                 int nr = native_invoke(vm, f, mres->decl, tm, ac, 1, at);
                 if (nr != 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
                 return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, 0);
@@ -553,11 +577,17 @@ int CSIT_MS_ABI csit_rt_invokespecial(Vm *vm, Frame *f, CpMethodRes *mres, uint6
                     exec_fail_dbg(vm, __LINE__);
                     return CSIT_RET_ERR;
                 }
+                fc0 = vm->frame_count;
+                seq0 = vm_exc_dispatch_seq(vm);
+                cl0 = vm->pending_clinit_exc;
                 vm->frame_count++;
                 return csit_drive_pushed_frame(vm, fc0, next_pc, seq0, cl0);
             }
         }
     }
+    fc0 = vm->frame_count;
+    seq0 = vm_exc_dispatch_seq(vm);
+    cl0 = vm->pending_clinit_exc;
     int sr = vm_invokespecial_slow(vm, f, idx, mres, at);
     return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, sr);
 }
@@ -566,9 +596,9 @@ int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64
     uint32_t at = (uint32_t)(at_idx >> 16);
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 3u;
-    int fc0 = vm->frame_count;
-    unsigned long seq0 = vm_exc_dispatch_seq(vm);
-    int cl0 = vm->pending_clinit_exc;
+    int fc0;
+    unsigned long seq0;
+    int cl0;
 
     vm->cur_at = at;
     f->pc = at + 1u;
@@ -584,6 +614,9 @@ int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64
             const MethodInfo *tm = mres->m;
             if (tm->access_flags & ACC_NATIVE) {
                 f->pc = next_pc;
+                fc0 = vm->frame_count;
+                seq0 = vm_exc_dispatch_seq(vm);
+                cl0 = vm->pending_clinit_exc;
                 int nr = native_invoke(vm, f, mres->decl, tm, ac, 0, at);
                 if (nr != 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
                 return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, 0);
@@ -609,11 +642,17 @@ int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64
                     exec_fail_dbg(vm, __LINE__);
                     return CSIT_RET_ERR;
                 }
+                fc0 = vm->frame_count;
+                seq0 = vm_exc_dispatch_seq(vm);
+                cl0 = vm->pending_clinit_exc;
                 vm->frame_count++;
                 return csit_drive_pushed_frame(vm, fc0, next_pc, seq0, cl0);
             }
         } else if (mres->fast_tag == 8 && f->sp >= mres->argc) {
             f->pc = next_pc;
+            fc0 = vm->frame_count;
+            seq0 = vm_exc_dispatch_seq(vm);
+            cl0 = vm->pending_clinit_exc;
             if (static_fast_builtin(vm, f, mres, at) != 0) {
                 exec_fail_dbg(vm, __LINE__);
                 return CSIT_RET_ERR;
@@ -621,7 +660,10 @@ int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64
             return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, 0);
         } else if (mres->fast_tag == 2 && mres->lc &&
                    mres->lc->init_state == CL_INIT_DONE && f->sp >= mres->argc) {
-            unsigned long es = vm_exc_dispatch_seq(vm);
+            fc0 = vm->frame_count;
+            seq0 = vm_exc_dispatch_seq(vm);
+            cl0 = vm->pending_clinit_exc;
+            unsigned long es = seq0;
             int sbi = string_static_builtin(vm, f, mres->owner, mres->name,
                                             mres->desc, mres->argc);
             if (sbi < 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
@@ -631,6 +673,9 @@ int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64
             }
         }
     }
+    fc0 = vm->frame_count;
+    seq0 = vm_exc_dispatch_seq(vm);
+    cl0 = vm->pending_clinit_exc;
     int sr = vm_invokestatic_slow(vm, f, idx, mres, at);
     return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, sr);
 }
@@ -639,9 +684,9 @@ int CSIT_MS_ABI csit_rt_invokeinterface(Vm *vm, Frame *f, CpMethodRes *mres, uin
     uint32_t at = (uint32_t)(at_idx >> 16);
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 5u;
-    int fc0 = vm->frame_count;
-    unsigned long seq0 = vm_exc_dispatch_seq(vm);
-    int cl0 = vm->pending_clinit_exc;
+    int fc0;
+    unsigned long seq0;
+    int cl0;
 
     vm->cur_at = at;
     f->pc = at + 1u;
@@ -658,6 +703,9 @@ int CSIT_MS_ABI csit_rt_invokeinterface(Vm *vm, Frame *f, CpMethodRes *mres, uin
                 cp_pic_lookup(mres, ri->inst_class, &td, &tm)) {
                 if (tm->access_flags & ACC_NATIVE) {
                     f->pc = next_pc;
+                    fc0 = vm->frame_count;
+                    seq0 = vm_exc_dispatch_seq(vm);
+                    cl0 = vm->pending_clinit_exc;
                     int nr = native_invoke(vm, f, td, tm, ac, 1, at);
                     if (nr != 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
                     return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, 0);
@@ -683,12 +731,18 @@ int CSIT_MS_ABI csit_rt_invokeinterface(Vm *vm, Frame *f, CpMethodRes *mres, uin
                         exec_fail_dbg(vm, __LINE__);
                         return CSIT_RET_ERR;
                     }
+                    fc0 = vm->frame_count;
+                    seq0 = vm_exc_dispatch_seq(vm);
+                    cl0 = vm->pending_clinit_exc;
                     vm->frame_count++;
                     return csit_drive_pushed_frame(vm, fc0, next_pc, seq0, cl0);
                 }
             }
         }
     }
+    fc0 = vm->frame_count;
+    seq0 = vm_exc_dispatch_seq(vm);
+    cl0 = vm->pending_clinit_exc;
     int sr = vm_invokeinterface_slow(vm, f, idx, mres, at);
     return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, sr);
 }
@@ -831,13 +885,15 @@ int CSIT_MS_ABI csit_rt_newarray(Vm *vm, Frame *f, uint32_t atype, uint32_t at) 
 
     int h = heap_alloc(vm, kind);
     if (h < 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
-    (*heap_at(vm, h)).length = len;
+    Obj *ao = heap_at(vm, h);
+    ao->length = len;
+    ao->text_owned |= OBJ_FLAG_DATA_ARENA;
     size_t cnt = (size_t)(len > 0 ? len : 1);
     void *buf = NULL;
-    if (kind == OBJ_LONG_ARRAY) buf = (*heap_at(vm, h)).longs = calloc(cnt, sizeof(int64_t));
-    else if (kind == OBJ_FLOAT_ARRAY) buf = (*heap_at(vm, h)).floats = calloc(cnt, sizeof(float));
-    else if (kind == OBJ_DOUBLE_ARRAY) buf = (*heap_at(vm, h)).doubles = calloc(cnt, sizeof(double));
-    else buf = (*heap_at(vm, h)).ints = calloc(cnt, sizeof(int32_t));
+    if (kind == OBJ_LONG_ARRAY) buf = ao->longs = vm_arena_calloc(vm, cnt * sizeof(int64_t));
+    else if (kind == OBJ_FLOAT_ARRAY) buf = ao->floats = vm_arena_calloc(vm, cnt * sizeof(float));
+    else if (kind == OBJ_DOUBLE_ARRAY) buf = ao->doubles = vm_arena_calloc(vm, cnt * sizeof(double));
+    else buf = ao->ints = vm_arena_calloc(vm, cnt * sizeof(int32_t));
     if (!buf) {
         fprintf(stderr, "csgv: out of memory\n");
         exec_fail_dbg(vm, __LINE__);
@@ -867,19 +923,22 @@ int CSIT_MS_ABI csit_rt_anewarray(Vm *vm, Frame *f, uint64_t at_idx) {
         return CSIT_RET_DEOPT;
     }
 
-    int is_string = strcmp(cls_name, "java/lang/String") == 0;
+    int is_string = cls_name[0] == 'j' && strcmp(cls_name, "java/lang/String") == 0;
     int h = heap_alloc(vm, is_string ? OBJ_STRING_ARRAY : OBJ_REF_ARRAY);
     if (h < 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
-    (*heap_at(vm, h)).length = len;
+    Obj *ao = heap_at(vm, h);
+    ao->length = len;
     if (!is_string) {
-        (*heap_at(vm, h)).elem_kind = cls_name[0] == '[' ? OBJ_REF_ARRAY : OBJ_INSTANCE;
-        (*heap_at(vm, h)).elem_cls = vm_dup_str(cls_name);
-        if (!(*heap_at(vm, h)).elem_cls) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
+        ao->elem_kind = cls_name[0] == '[' ? OBJ_REF_ARRAY : OBJ_INSTANCE;
+        ao->elem_cls = vm_arena_dup_str(vm, cls_name);
+        if (!ao->elem_cls) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
+        ao->text_owned |= OBJ_FLAG_ELEM_ARENA;
     }
-    int32_t *refs = (int32_t *)malloc((size_t)(len > 0 ? len : 1) * sizeof(int32_t));
+    int32_t *refs = (int32_t *)vm_arena_alloc(vm, (size_t)(len > 0 ? len : 1) * sizeof(int32_t));
     if (!refs) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
+    ao->text_owned |= OBJ_FLAG_DATA_ARENA;
     for (int32_t i = 0; i < len; i++) refs[i] = -1;
-    (*heap_at(vm, h)).refs = refs;
+    ao->refs = refs;
     f->pc = at + 3u;
     f->stack[f->sp - 1] = v_ref(h);
     return CSIT_STAY;

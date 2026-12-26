@@ -391,7 +391,8 @@ static int string_store_units(Vm *vm, Obj *so, LoadedClass *lc,
         if (ah < 0) return -1;
         Obj *ao = &(*heap_at(vm, ah));
         ao->length = nbytes;
-        ao->ints = malloc((size_t)(nbytes > 0 ? nbytes : 1) * sizeof(int32_t));
+        ao->ints = (int32_t *)vm_arena_alloc(vm, (size_t)(nbytes > 0 ? nbytes : 1) * sizeof(int32_t));
+        ao->text_owned |= OBJ_FLAG_DATA_ARENA;
         if (!ao->ints) {
             fprintf(stderr, "csgv: out of memory for String.value\n");
             return -1;
@@ -411,6 +412,8 @@ static int string_store_units(Vm *vm, Obj *so, LoadedClass *lc,
             so->slots[g_str_coder_si].kind = VAL_INT;
             so->slots[g_str_coder_si].data = wide ? 1 : 0;
         }
+        so->length = ah + 1;
+        so->cp_index = wide ? 1 : 0;
         return 0;
     }
 
@@ -418,7 +421,8 @@ static int string_store_units(Vm *vm, Obj *so, LoadedClass *lc,
     if (ah < 0) return -1;
     Obj *ao = &(*heap_at(vm, ah));
     ao->length = count;
-    ao->ints = malloc((size_t)(count > 0 ? count : 1) * sizeof(int32_t));
+    ao->ints = (int32_t *)vm_arena_alloc(vm, (size_t)(count > 0 ? count : 1) * sizeof(int32_t));
+    ao->text_owned |= OBJ_FLAG_DATA_ARENA;
     if (!ao->ints) {
         fprintf(stderr, "csgv: out of memory for String.value\n");
         return -1;
@@ -461,7 +465,8 @@ int string_alloc(Vm *vm, const char *text, size_t len) {
         so = heap_at(vm, h);
         Obj *ao = heap_at(vm, ah);
         ao->length = (int32_t)len;
-        ao->ints = malloc((len > 0 ? len : 1u) * sizeof(int32_t));
+        ao->ints = (int32_t *)vm_arena_alloc(vm, (len > 0 ? len : 1u) * sizeof(int32_t));
+        ao->text_owned |= OBJ_FLAG_DATA_ARENA;
         if (!ao->ints) return -1;
         for (size_t i = 0; i < len; i++) ao->ints[i] = (int32_t)(uint8_t)text[i];
         so->slots[g_str_value_si].kind = VAL_REF;
@@ -470,6 +475,8 @@ int string_alloc(Vm *vm, const char *text, size_t len) {
             so->slots[g_str_coder_si].kind = VAL_INT;
             so->slots[g_str_coder_si].data = 0;
         }
+        so->length = ah + 1;
+        so->cp_index = 0;
     } else {
         int32_t stack_units[256];
         int32_t *tmp_units = (len < 256) ? stack_units
@@ -490,7 +497,7 @@ int string_alloc(Vm *vm, const char *text, size_t len) {
         so = heap_at(vm, h);
     }
 
-    char *copy = malloc(len + 1);
+    char *copy = (char *)vm_arena_alloc(vm, len + 1);
     if (!copy) {
         fprintf(stderr, "csgv: out of memory for String text cache\n");
         return -1;
@@ -498,7 +505,7 @@ int string_alloc(Vm *vm, const char *text, size_t len) {
     if (len > 0) memcpy(copy, text, len);
     copy[len] = '\0';
     so->text = copy;
-    so->text_owned = 1;
+    so->text_owned = OBJ_FLAG_DATA_ARENA;
     return h;
 }
 
@@ -724,7 +731,13 @@ int native_printstream(Vm *vm, Frame *f, LoadedClass *decl,
 static inline int string_raw_bytes(Vm *vm, Obj *so, Obj **out_arr, int *out_coder);
 static int32_t string_hash_cached(Vm *vm, Obj *so, Obj *arr, int coder);
 static Obj *string_value_array(Vm *vm, Obj *so) {
-    if (!string_is_real(so) || !so->slots) return NULL;
+    if (!string_is_real(so)) return NULL;
+    if (so->length > 0) {
+        Obj *arr = heap_get(vm, so->length - 1);
+        if (arr && (arr->kind == OBJ_CHAR_ARRAY || arr->kind == OBJ_BYTE_ARRAY) && arr->ints)
+            return arr;
+    }
+    if (!so->slots) return NULL;
     if (g_str_layout_lc != so->inst_class) {
         if (string_ensure_layout(vm, so->inst_class) != 0) return NULL;
     }
@@ -862,7 +875,8 @@ int native_string_get_bytes(Vm *vm, Frame *f, LoadedClass *decl,
     if (ah < 0) return -1;
     Obj *ao = &(*heap_at(vm, ah));
     ao->length = (int32_t)n;
-    ao->ints = malloc((size_t)(n > 0 ? n : 1) * sizeof(int32_t));
+    ao->ints = (int32_t *)vm_arena_alloc(vm, (size_t)(n > 0 ? n : 1) * sizeof(int32_t));
+    ao->text_owned |= OBJ_FLAG_DATA_ARENA;
     if (!ao->ints) return -1;
     for (size_t i = 0; i < n; i++) ao->ints[i] = (unsigned char)txt[i];
     if (getenv("CSG_DEBUG_NIO"))
@@ -1137,8 +1151,17 @@ static int locale_is_standard_ascii(Vm *vm, Value loc) {
 
 /* 提取 String 实例底层 byte[] value 与 coder（0=LATIN1, 1=UTF16），零分配无副作用。 */
 static inline int string_raw_bytes(Vm *vm, Obj *so, Obj **out_arr, int *out_coder) {
-    if (!so || so->kind != OBJ_INSTANCE || !so->inst_class || !so->slots ||
+    if (!so || so->kind != OBJ_INSTANCE || !so->inst_class ||
         !so->inst_class->is_string_class) return 0;
+    if (g_str_compact && so->length > 0) {
+        Obj *arr = heap_get(vm, so->length - 1);
+        if (arr && arr->kind == OBJ_BYTE_ARRAY && (arr->length <= 0 || arr->ints)) {
+            *out_arr = arr;
+            *out_coder = so->cp_index ? 1 : 0;
+            return 1;
+        }
+    }
+    if (!so->slots) return 0;
     if (g_str_layout_lc != so->inst_class &&
         string_ensure_layout(vm, so->inst_class) != 0) return 0;
     if (!g_str_compact || g_str_value_si < 0 || g_str_value_si >= so->slot_count) return 0;
@@ -1150,6 +1173,8 @@ static inline int string_raw_bytes(Vm *vm, Obj *so, Obj **out_arr, int *out_code
         so->slots[g_str_coder_si].kind == VAL_INT) {
         coder = so->slots[g_str_coder_si].data;
     }
+    so->length = so->slots[g_str_value_si].data + 1;
+    so->cp_index = (uint16_t)(coder ? 1 : 0);
     *out_arr = arr;
     *out_coder = coder;
     return 1;
@@ -1695,7 +1720,8 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
         if (out_h < 0) return -1;
         Obj *out = &(*heap_at(vm, out_h));
         out->length = len;
-        out->ints = malloc((size_t)(len > 0 ? len : 1) * sizeof(int32_t));
+        out->ints = (int32_t *)vm_arena_alloc(vm, (size_t)(len > 0 ? len : 1) * sizeof(int32_t));
+        out->text_owned |= OBJ_FLAG_DATA_ARENA;
         if (!out->ints) return -1;
         for (int32_t i = 0; i < len; i++)
             out->ints[i] = arr->ints[off + i] & 0xFF;

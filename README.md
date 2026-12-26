@@ -93,6 +93,8 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 **常量池/调用分派缓存（阶段 4）**：`CpMethodRes` 原先按常量池下标数组分配时每项约 256B（内嵌 7 项多态 PIC），缓存密度低；现将多态扩展移至懒分配的 `CpMethodPic`，热结构体缩至约 96B，单态调用不再触碰多态块，类释放时统一遍历释放扩展块。`LoadedClass` 新增 `is_inet_class` 预计算标记，CSIT 运行时、解释器与虚方法慢路径不再在每次热调用中 `strncmp("java/net/Inet")`。零帧微方法（空方法、常量返回、单字段 getter/setter）的字节码形态首次分析后缓存在 `MethodInfo.trivial_kind/trivial_slot`，后续调用直接按分类命中；`csit_drive_pushed_frame` 强制内联进各 `invoke*` 辅助入口。String 虚方法内建在调用点首次解析时按 `(owner,name,desc)` 归类为数字子操作 `CpMethodRes.sv_tag`，`string_virtual_builtin` 按编号直接分支，不再对 owner/name/desc 重复多轮 `strcmp`。阶段 3 结束提交 run 403/404 为 86.9s/86.0s，阶段 4 优化后 run 606/607 为 79.7s/79.2s（约 -8%）；`tests/csit.ps1`、`tests/smoke.ps1`、`tests/test.ps1`、`tests/p1-parse.ps1` 全部通过。
 
+**对象分配与调用帧内存热路径（阶段 5）**：`heap_get` 直接按块表换算返回对象，不再为合法性读取随机对象的 `kind`；`Obj` 重排让实例/数组/字符串热字段集中在首个缓存行，`native_fd/native_aux/native_handle` 连续放置并由 `heap_alloc` 以两个 qword 一次性写入 `-1` sentinel；四个 `csit_rt_invoke*` 辅助仅在可能改变帧/异常状态的路径捕获 `fc/seq/cl`，纯 `CSIT_STAY` 快路径不再读取 `frame_count`、`vm_exc_dispatch_seq` 与 `pending_clinit_exc`；`frame_cache_store` 归还槽块时不再清零 `locals/stack/cap`。String 文本缓存、String 的紧凑 `byte[] value`、`newarray/anewarray` 元素缓冲及数组 `elem_cls` 改为 VM 分块 arena 分配并通过 `Obj.text_owned` 位标志免除逐对象 `free`；String 实例将 `value` 数组句柄与 coder 缓存到实例的 `length/cp_index` 槽位，`string_raw_bytes`/`string_value_array` 免去每次随机读取实例槽与 `heap_get`。`frame_begin_call` 参数搬运与局部槽清零改为内联 `Value` 循环/展开清零，`init_instance_slots` 改用内联 `ClValue` 拷贝，避开 Cygwin DLL 的 `memcpy`/`memset` 调用开销；帧槽容量分级改为无分支位比较。阶段 4 基线 run 706 为 79.0s，阶段 5 优化后 run 711/714 为 72.1s/71.6s（约 -9.5%）；`tests/csit.ps1`、`tests/smoke.ps1`、`tests/test.ps1`、`tests/p1-parse.ps1` 全部通过。
+
 ### 分层
 
 ```mermaid

@@ -121,6 +121,42 @@ static inline Value v_null(void) {
     return v;
 }
 
+static CSG_FORCE_INLINE void value_copy_n(Value *dst, const Value *src, int n) {
+    for (int i = 0; i < n; i++) dst[i] = src[i];
+}
+
+static CSG_FORCE_INLINE void value_zero_n(Value *dst, int n) {
+    if (n <= 0) return;
+    if (n > 16) {
+        memset(dst, 0, (size_t)n * sizeof(Value));
+        return;
+    }
+    uint64_t *p = (uint64_t *)dst;
+    switch (n) {
+        case 16: p[31] = 0; p[30] = 0; /* fallthrough */
+        case 15: p[29] = 0; p[28] = 0; /* fallthrough */
+        case 14: p[27] = 0; p[26] = 0; /* fallthrough */
+        case 13: p[25] = 0; p[24] = 0; /* fallthrough */
+        case 12: p[23] = 0; p[22] = 0; /* fallthrough */
+        case 11: p[21] = 0; p[20] = 0; /* fallthrough */
+        case 10: p[19] = 0; p[18] = 0; /* fallthrough */
+        case 9:  p[17] = 0; p[16] = 0; /* fallthrough */
+        case 8:  p[15] = 0; p[14] = 0; /* fallthrough */
+        case 7:  p[13] = 0; p[12] = 0; /* fallthrough */
+        case 6:  p[11] = 0; p[10] = 0; /* fallthrough */
+        case 5:  p[9] = 0;  p[8] = 0;  /* fallthrough */
+        case 4:  p[7] = 0;  p[6] = 0;  /* fallthrough */
+        case 3:  p[5] = 0;  p[4] = 0;  /* fallthrough */
+        case 2:  p[3] = 0;  p[2] = 0;  /* fallthrough */
+        case 1:  p[1] = 0;  p[0] = 0;  break;
+        default: break;
+    }
+}
+
+static CSG_FORCE_INLINE void clvalue_copy_n(ClValue *dst, const ClValue *src, int n) {
+    for (int i = 0; i < n; i++) dst[i] = src[i];
+}
+
 typedef struct {
     Value *locals;             /* 局部变量表（按 max_locals 分配） */
     Value *stack;              /* 操作数栈（按 max_stack 分配） */
@@ -298,11 +334,17 @@ static inline int obj_is_ref_array(uint8_t kind) {
 }
 
 typedef struct {
+    /* 热字段集中到首个 64 字节缓存行：实例 kind/inst_class/slot_count/monitor/slots、
+       数组 kind/length/ints/elem_cls、字符串 kind/text/slots 均在 line0；原生句柄字段
+       native_fd/native_aux/native_handle 连续放在 line1 且 heap_alloc 只触碰 line0/line1。 */
     uint8_t kind;
     uint8_t is_fake;      /* 1 表示由 alloc_fake_instance 创建的轻量占位实例 */
     uint8_t elem_kind;    /* OBJ_REF_ARRAY：子元素期望的 ObjKind（二维外层/一维引用） */
-    uint8_t text_owned;   /* 1 表示 text 是 malloc 出来的（拼接结果），需要释放 */
+    uint8_t text_owned;   /* 位标志：1=text 为 malloc，2=元素缓冲来自 arena，4=elem_cls 来自 arena */
     uint16_t cp_index;    /* OBJ_STRING 的常量池下标，用于去重 */
+#define OBJ_FLAG_TEXT_MALLOC 1u
+#define OBJ_FLAG_DATA_ARENA  2u
+#define OBJ_FLAG_ELEM_ARENA  4u
     int32_t length;       /* 数组长度 */
     const char *text;     /* OBJ_STRING 的文本 */
     union {
@@ -312,17 +354,10 @@ typedef struct {
         double *doubles;  /* OBJ_DOUBLE_ARRAY */
         int32_t *refs;    /* OBJ_STRING_ARRAY / OBJ_REF_ARRAY：句柄，-1 表示 null */
     };
-    char *elem_cls;       /* 引用组件类二进制名；1D Object[]/Foo[] 或 2D Foo[][] */
-    const char *field_desc; /* OBJ_FIELD 字段描述符 */
     LoadedClass *inst_class; /* OBJ_INSTANCE 所属类 */
-    LoadedClass *owner_lc;   /* OBJ_METHOD / OBJ_CONSTRUCTOR 的声明类 */
     int slot_count;
     int monitor_count;    /* synchronized 单线程可重入计数 */
-    int ann_n;            /* OBJ_ANNOTATION 属性个数 */
-    int native_fd;        /* 原生资源句柄：-1 表示无（NIO SocketChannel/ServerSocketChannel 等） */
-    int native_aux;       /* J4-B：NIO 迭代器等辅助游标 */
-    intptr_t native_handle; /* J4-B：真实 SOCKET 句柄（-1 表示无效） */
-    void *native_ptr;     /* J4-B：NIO Selector / SelectionKey 原生状态 */
+    char *elem_cls;       /* 引用组件类二进制名；1D Object[]/Foo[] 或 2D Foo[][] */
     union {
         ClValue *slots;   /* OBJ_INSTANCE 非 static 字段槽（由 vm_arena_alloc 分配） */
         struct {
@@ -333,6 +368,13 @@ typedef struct {
             double *ann_dbls;
         };
     };
+    LoadedClass *owner_lc;   /* OBJ_METHOD / OBJ_CONSTRUCTOR 的声明类 */
+    const char *field_desc; /* OBJ_FIELD 字段描述符 */
+    int native_fd;        /* 原生资源句柄：-1 表示无（NIO SocketChannel/ServerSocketChannel 等） */
+    int native_aux;       /* J4-B：NIO 迭代器等辅助游标 */
+    intptr_t native_handle; /* J4-B：真实 SOCKET 句柄（-1 表示无效） */
+    void *native_ptr;     /* J4-B：NIO Selector / SelectionKey 原生状态 */
+    int ann_n;            /* OBJ_ANNOTATION 属性个数 */
 } Obj;
 enum { GT_PARAM = 1, GT_ARRAY = 2, GT_WILDCARD = 3, GT_VAR = 4 };
 
@@ -478,11 +520,10 @@ static CSG_FORCE_INLINE Obj *heap_at(Vm *vm, int handle) {
 }
 
 static CSG_FORCE_INLINE Obj *heap_get(Vm *vm, int handle) {
-    if (!vm || handle < 0 || handle >= vm->heap_count) return NULL;
-    int block = handle / HEAP_BLOCK_SIZE;
-    if (block >= vm->heap_block_count) return NULL;
-    Obj *o = &vm->heap_blocks[block][handle % HEAP_BLOCK_SIZE];
-    return o->kind == OBJ_FREE ? NULL : o;
+    /* 堆对象在 VM 生命周期内不单独回收：heap_count 之前的句柄均已分配且非空闲，
+       无需再从随机对象地址读取 kind，直接按块表换算。 */
+    if (!vm || (uint32_t)handle >= (uint32_t)vm->heap_count) return NULL;
+    return &vm->heap_blocks[(uint32_t)handle >> 16][(uint32_t)handle & (HEAP_BLOCK_SIZE - 1)];
 }
 
 /* S3 起字符串是 java/lang/String 的真实实例；OBJ_STRING 仅作为迁移期旧形态保留。 */
@@ -718,6 +759,8 @@ int get_static_ref_field(Vm *vm, const char *cls, const char *fld, Value *out);
 int gtype_invoke(Vm *vm, Frame *f, Obj *o, const char *owner, const char *name, const char *desc, int argc);
 int gtype_make_type_array(Vm *vm, const int *hs, int n);
 void *vm_arena_alloc(Vm *vm, size_t bytes);
+void *vm_arena_calloc(Vm *vm, size_t bytes);
+char *vm_arena_dup_str(Vm *vm, const char *s);
 int heap_alloc(Vm *vm, ObjKind kind);
 int heap_new_string(Vm *vm, const char *text, size_t len);
 void heap_release(Vm *vm);

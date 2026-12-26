@@ -175,6 +175,20 @@ void *vm_arena_alloc(Vm *vm, size_t bytes) {
     return p;
 }
 
+void *vm_arena_calloc(Vm *vm, size_t bytes) {
+    void *p = vm_arena_alloc(vm, bytes);
+    if (p) memset(p, 0, bytes);
+    return p;
+}
+
+char *vm_arena_dup_str(Vm *vm, const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1u;
+    char *p = (char *)vm_arena_alloc(vm, n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
 int heap_alloc(Vm *vm, ObjKind kind) {
     int handle = vm->heap_count;
     int block = handle / HEAP_BLOCK_SIZE;
@@ -201,9 +215,12 @@ int heap_alloc(Vm *vm, ObjKind kind) {
     Obj *o = heap_at(vm, handle);
     /* heap_blocks 由 calloc 整块清零且 heap_count 单调递增，无需逐对象重复 memset */
     o->kind = (uint8_t)kind;
-    o->native_fd = -1;
-    o->native_handle = -1;
-    o->native_aux = -1;
+    /* native_fd/native_aux(4+4) 与 native_handle(8) 连续，两个 qword 置全 1 即 -1 sentinel */
+    {
+        uint64_t *nf = (uint64_t *)&o->native_fd;
+        nf[0] = ~(uint64_t)0;
+        nf[1] = ~(uint64_t)0;
+    }
     vm->heap_count++;
     return handle;
 }
@@ -212,10 +229,10 @@ void heap_release(Vm *vm) {
     for (int i = 0; i < vm->heap_count; i++) {
         Obj *o = heap_at(vm, i);
         if (!o) continue;
-        if (o->text_owned) free((char *)o->text);
+        if (o->text_owned & OBJ_FLAG_TEXT_MALLOC) free((char *)o->text);
         /* ints/longs/floats/doubles/refs 共用同一匿名 union 槽位，仅释放一次 */
-        free(o->ints);
-        free(o->elem_cls);
+        if (!(o->text_owned & OBJ_FLAG_DATA_ARENA)) free(o->ints);
+        if (!(o->text_owned & OBJ_FLAG_ELEM_ARENA)) free(o->elem_cls);
         if (o->kind == OBJ_ANNOTATION && o->ann_keys) {
             for (int k = 0; k < o->ann_n; k++) free(o->ann_keys[k]);
             free(o->ann_keys);
@@ -743,20 +760,14 @@ static size_t frame_slot_bytes(int locals_cap, int stack_cap) {
 #endif
 static CSG_HOT_INLINE int frame_slot_class_up(int n) {
     if (n <= 8) return 0;
-    if (n <= 16) return 1;
-    if (n <= 32) return 2;
-    if (n <= 64) return 3;
-    if (n <= 128) return 4;
-    return -1;
+    if (n > 128) return -1;
+    return 1 + (n > 16) + (n > 32) + (n > 64);
 }
 
 static CSG_HOT_INLINE int frame_slot_class_down(int n) {
+    if (n < 8) return -1;
     if (n >= 128) return 4;
-    if (n >= 64) return 3;
-    if (n >= 32) return 2;
-    if (n >= 16) return 1;
-    if (n >= 8) return 0;
-    return -1;
+    return (n >= 16) + (n >= 32) + (n >= 64);
 }
 
 static inline int frame_slot_round(int n) {
@@ -844,10 +855,6 @@ static CSG_HOT_INLINE void frame_cache_store(Vm *vm, Frame *f) {
             b->stack_cap = f->stack_cap;
             b->bytes = bytes;
             vm->frame_cache_bytes += bytes;
-            f->locals = NULL;
-            f->stack = NULL;
-            f->locals_cap = 0;
-            f->stack_cap = 0;
             return;
         }
     }
@@ -861,10 +868,6 @@ static CSG_HOT_INLINE void frame_cache_store(Vm *vm, Frame *f) {
         b->stack_cap = f->stack_cap;
         b->bytes = bytes;
         vm->frame_cache_bytes += bytes;
-        f->locals = NULL;
-        f->stack = NULL;
-        f->locals_cap = 0;
-        f->stack_cap = 0;
         return;
     }
     frame_release(f);
@@ -904,7 +907,7 @@ int frame_begin_call(Vm *vm, Frame *nf, const MethodInfo *callee,
         /* 操作数栈由 sp=0 后逐条压入覆盖，不需要清旧内容；locals 仅清零 need 之后的非入参槽，
            避免未完整实现 definite-assignment 校验时读到上一次调用的残留。 */
         if (locals_need > need)
-            memset(nf->locals + need, 0, (size_t)(locals_need - need) * sizeof(Value));
+            value_zero_n(nf->locals + need, locals_need - need);
     } else if (frame_alloc_slots(nf, callee) != 0) {
         return -1;
     }
@@ -923,8 +926,7 @@ int frame_begin_call(Vm *vm, Frame *nf, const MethodInfo *callee,
         return -1;
     }
     if (need > 0) {
-        memcpy(nf->locals, caller->stack + (caller->sp - need),
-               (size_t)need * sizeof(Value));
+        value_copy_n(nf->locals, caller->stack + (caller->sp - need), need);
         caller->sp -= need;
     }
     nf->sp = 0;
@@ -1181,10 +1183,9 @@ int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc) {
         o->slots = NULL;
         return 0;
     }
-    size_t bsz = (size_t)n * sizeof(ClValue);
-    o->slots = (ClValue *)vm_arena_alloc(vm, bsz);
+    o->slots = (ClValue *)vm_arena_alloc(vm, (size_t)n * sizeof(ClValue));
     if (!o->slots) return -1;
-    memcpy(o->slots, lc->inst_slot_proto, bsz);
+    clvalue_copy_n(o->slots, lc->inst_slot_proto, n);
     return 0;
 }
 
