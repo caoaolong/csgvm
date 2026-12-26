@@ -514,8 +514,7 @@ static inline Obj *heap_get(Vm *vm, int handle) {
 /* S3 起字符串是 java/lang/String 的真实实例；OBJ_STRING 仅作为迁移期旧形态保留。 */
 static inline int string_is_real(const Obj *o) {
     return o && o->kind == OBJ_INSTANCE && o->inst_class &&
-           o->inst_class->name &&
-           strcmp(o->inst_class->name, "java/lang/String") == 0;
+           o->inst_class->is_string_class;
 }
 
 static inline int string_is_object(const Obj *o) {
@@ -733,7 +732,10 @@ int instance_slot_index(const ClassFile *cf, int field_index);
 int intern_class_obj(Vm *vm, const char *binary_name);
 int intern_string(Vm *vm, ClassFile *cf, uint16_t cp_index);
 int intern_tab_insert(Vm *vm, int **tab, int *cap, int *count, const char *text, int handle, int cls_mode);
+int intern_tab_insert_h(Vm *vm, int **tab, int *cap, int *count, const char *text, int handle, int cls_mode, uint32_t hv);
 int intern_tab_lookup(Vm *vm, int *tab, int cap, int cls_mode, const char *text);
+int intern_tab_lookup_h(Vm *vm, int *tab, int cap, int cls_mode, const char *text, uint32_t hv);
+uint32_t intern_str_hash(const char *s);
 int invoke_ctor_sync(Vm *vm, LoadedClass *lc, const MethodInfo *m, int obj_h, Value *args, int nargs);
 int invoke_method_sync(Vm *vm, LoadedClass *lc, const MethodInfo *m, int obj_h, Value *args, int nargs, Value *ret_out);
 void load_app_properties(const char *classpath);

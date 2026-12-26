@@ -1854,8 +1854,9 @@ Obj *instance_of(Vm *vm, const Value *v, const char *opname) {
 int intern_class_obj(Vm *vm, const char *binary_name) {
     if (!vm || !binary_name) return -1;
     if (getenv("CSG_DEBUG_INTERN")) fprintf(stderr, "[ic] lookup %s cap=%d n=%d\n", binary_name, vm->intern_cls_cap, vm->intern_cls_n);
-    int found = intern_tab_lookup(vm, vm->intern_cls_tab, vm->intern_cls_cap, 1,
-                                  binary_name);
+    uint32_t hv = intern_str_hash(binary_name);
+    int found = intern_tab_lookup_h(vm, vm->intern_cls_tab, vm->intern_cls_cap, 1,
+                                    binary_name, hv);
     if (found >= 0) { if (getenv("CSG_DEBUG_INTERN")) fprintf(stderr, "[ic] found %d\n", found); return found; }
     int handle = heap_alloc(vm, OBJ_CLASS);
     if (getenv("CSG_DEBUG_INTERN")) fprintf(stderr, "[ic] alloc %d heap=%d\n", handle, vm->heap_count);
@@ -1867,8 +1868,8 @@ int intern_class_obj(Vm *vm, const char *binary_name) {
     }
     (*heap_at(vm, handle)).text = copy;
     (*heap_at(vm, handle)).text_owned = 1;
-    int ins = intern_tab_insert(vm, &vm->intern_cls_tab, &vm->intern_cls_cap,
-                             &vm->intern_cls_n, binary_name, handle, 1);
+    int ins = intern_tab_insert_h(vm, &vm->intern_cls_tab, &vm->intern_cls_cap,
+                                  &vm->intern_cls_n, binary_name, handle, 1, hv);
     if (getenv("CSG_DEBUG_INTERN")) fprintf(stderr, "[ic] insert -> %d cap=%d n=%d\n", ins, vm->intern_cls_cap, vm->intern_cls_n);
     return ins;
 }

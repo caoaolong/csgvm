@@ -873,13 +873,13 @@ int CSIT_MS_ABI csit_rt_checkcast(Vm *vm, Frame *f, CpClassRes *cr, uint64_t at_
         f->pc = at + 3u;
         return CSIT_STAY;
     }
-    const char *target = cp_class_utf8(f->clazz, idx);
+    LoadedClass *tcl = cr ? cr->lc : NULL;
+    const char *target = tcl ? tcl->name : cp_class_utf8(f->clazz, idx);
     if (!target) {
         f->pc = at;
         csit_stat_deopt();
         return CSIT_RET_DEOPT;
     }
-    LoadedClass *tcl = cr ? cr->lc : NULL;
     if (!tcl && target[0] != '[') {
         tcl = cl_load(vm->loader, target);
         if (tcl && cr) cr->lc = tcl;
@@ -902,14 +902,14 @@ int CSIT_MS_ABI csit_rt_instanceof(Vm *vm, Frame *f, CpClassRes *cr, uint64_t at
         csit_stat_deopt();
         return CSIT_RET_DEOPT;
     }
-    const char *target = cp_class_utf8(f->clazz, idx);
+    LoadedClass *tcl = cr ? cr->lc : NULL;
+    const char *target = tcl ? tcl->name : cp_class_utf8(f->clazz, idx);
     if (!target) {
         f->pc = at;
         csit_stat_deopt();
         return CSIT_RET_DEOPT;
     }
     Value val = f->stack[--f->sp];
-    LoadedClass *tcl = cr ? cr->lc : NULL;
     if (val.kind != VAL_NULL && !tcl && target[0] != '[') {
         tcl = cl_load(vm->loader, target);
         if (tcl && cr) cr->lc = tcl;

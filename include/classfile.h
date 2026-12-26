@@ -110,7 +110,13 @@ int cf_read(const uint8_t *data, size_t len, ClassFile *out);
 /* 从 class 字节解析类级注解元数据；失败返回 -1 */
 int cf_read_annotation_meta(const uint8_t *data, size_t len, CfAnnoMeta *out);
 void cf_free(ClassFile *cf);
-const char *cf_utf8(const ClassFile *cf, uint16_t index);
+/* 常量池 UTF8 快路径：解释器/类加载高频调用，放头文件内联避免跨编译单元调用开销。 */
+static inline const char *cf_utf8(const ClassFile *cf, uint16_t index) {
+    if (!cf || !cf->cp || index == 0 || index >= cf->cp_count) return NULL;
+    const CpEntry *e = &cf->cp[index];
+    if (e->tag != 1) return NULL;
+    return (const char *)e->u.utf8.bytes;
+}
 /* this_class 的二进制名；失败返回 NULL */
 const char *cf_class_name(const ClassFile *cf);
 /* Methodref/Fieldref 的拥有者类二进制名 */

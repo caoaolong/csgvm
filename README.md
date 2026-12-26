@@ -87,6 +87,8 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 **类路径归档索引缓存（阶段 1）**：首次索引 jar/jmod 后，把归档中央目录索引（class/resource 条目、`zip_base`、`is_boot`）以 v3 紧凑格式（相邻条目名称前缀压缩 + FNV-64 校验）写入 `CSG_CP_CACHE_DIR`（默认 `TEMP`/`TMP`/`TMPDIR`）。后续相同 classpath 启动只校验每个归档的 size/mtime/ctime/inode 并顺序读取缓存，不再逐个打开 327+71 个归档；缓存命中时归档在首次取类/资源时才 `mmap`（加锁避免 Java 线程并发重复映射）。任一归档变化、缓存损坏/截断都会自动回退全量索引并以临时文件原子替换缓存。`CSG_CP_CACHE=0` 关闭；`CSG_CP_SLOW=1` 在 stderr 输出 class-index 各阶段耗时（cache hit/miss、roots、write、hash）。
 
+**类加载与字符串热路径（阶段 2）**：`LoadedClass` 增加 `is_string_class` 标记，`string_is_real`/`string_raw_bytes` 不再重复 `strcmp` 类名；`cf_utf8` 改为头文件内联减少解释器/类加载调用开销。`java/lang/String` 的 `value`/`coder`/`hash` 槽布局一次解析后缓存，原生字符串方法与 `string_virtual_builtin` 复用缓存布局；`String.hashCode()` 把计算结果写回 Java `hash` 字段（UTF16 按 code unit 计算），同一字符串重复哈希不再从头扫描。`equals`/`endsWith`/`indexOf(String)` 的 Latin1 原始 `byte[]` 路径改用 `memcmp`，`startsWith`/`indexOf(int)` 增加零解码 Latin1 快路径；`string_static_builtin` 按 owner 预分类并按位聚合 `hasNegatives`。解释器与 CSIT 运行时的 `checkcast`/`instanceof` 优先复用 `CpClassRes.lc->name`，避免每次执行都查常量池 UTF8；字符串/类对象驻留表在一次查找/插入间复用预计算的 FNV 哈希。
+
 ### 分层
 
 ```mermaid

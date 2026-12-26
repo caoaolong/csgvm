@@ -195,24 +195,33 @@ static void cl_miss_add(ClassLoader *cl, const char *name) {
 
 int cl_is_bootstrap_name(const char *binary_name) {
     if (!binary_name) return 0;
-    switch (binary_name[0]) {
-        case 'j':
-            if (strncmp(binary_name, "java/", 5) == 0) return 1;
-            if (strncmp(binary_name, "javax/", 6) == 0) return 1;
-            if (strncmp(binary_name, "jdk/", 4) == 0) return 1;
+    unsigned char c0 = (unsigned char)binary_name[0];
+    if (c0 == 'j') {
+        if (binary_name[1] == 'a' && binary_name[2] == 'v' && binary_name[3] == 'a') {
+            if (binary_name[4] == '/') return 1;
+            if (binary_name[4] == 'x' && binary_name[5] == '/') return 1;
             return 0;
-        case 's':
-            return strncmp(binary_name, "sun/", 4) == 0;
-        case 'c':
-            return strncmp(binary_name, "com/sun/", 8) == 0;
-        case 'o':
-            if (strncmp(binary_name, "org/w3c/dom/", 12) == 0) return 1;
-            if (strncmp(binary_name, "org/xml/sax/", 12) == 0) return 1;
-            if (strncmp(binary_name, "org/ietf/jgss/", 14) == 0) return 1;
-            return 0;
-        default:
-            return 0;
+        }
+        if (binary_name[1] == 'd' && binary_name[2] == 'k' && binary_name[3] == '/') return 1;
+        return 0;
     }
+    if (c0 == 'c') {
+        return binary_name[1] == 'o' && binary_name[2] == 'm' && binary_name[3] == '/' &&
+               binary_name[4] == 's' && binary_name[5] == 'u' && binary_name[6] == 'n' &&
+               binary_name[7] == '/';
+    }
+    if (c0 == 'o') {
+        if (binary_name[1] != 'r' || binary_name[2] != 'g' || binary_name[3] != '/') return 0;
+        unsigned char c4 = (unsigned char)binary_name[4];
+        if (c4 == 'w') return strncmp(binary_name + 5, "3c/dom/", 7) == 0;
+        if (c4 == 'x') return strncmp(binary_name + 5, "ml/sax/", 7) == 0;
+        if (c4 == 'i') return strncmp(binary_name + 5, "etf/jgss/", 9) == 0;
+        return 0;
+    }
+    if (c0 == 's') {
+        return binary_name[1] == 'u' && binary_name[2] == 'n' && binary_name[3] == '/';
+    }
+    return 0;
 }
 
 int cl_is_bootstrap_whitelist(const char *binary_name) {
@@ -398,6 +407,7 @@ LoadedClass *cl_define_synthetic(ClassLoader *cl, ClassFile *cf, const char *nam
         fprintf(stderr, "loader: out of memory\n");
         return NULL;
     }
+    lc->is_string_class = (strcmp(lc->name, "java/lang/String") == 0);
     lc->cf = *cf;
     cf->cp = NULL;
     cf->cp_count = 0;
@@ -1093,6 +1103,7 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
         fprintf(stderr, "loader: out of memory\n");
         return NULL;
     }
+    lc->is_string_class = (strcmp(lc->name, "java/lang/String") == 0);
     if (_pt0 > 0.0) {
         static int s_slot = -2;
         if (s_slot == -2) s_slot = prof_slot("define_class(cf_read parse)");

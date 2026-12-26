@@ -78,6 +78,8 @@ typedef struct LoadedClass {
     int class_obj_h1;
     /* hashCode()I 的实现归属：0=未判定 1=继承自 Object（身份哈希） 2=被覆写 */
     int hash_impl;
+    /* java/lang/String 标记：字符串热路径用一次字节比较代替反复 strcmp 类名 */
+    uint8_t is_string_class;
 } LoadedClass;
 
 typedef struct ClassLoader ClassLoader;

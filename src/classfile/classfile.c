@@ -18,12 +18,6 @@ void cf_set_emit_parameters(int on) {
     g_emit_parameters = on ? 1 : 0;
 }
 
-const char *cf_utf8(const ClassFile *cf, uint16_t index) {
-    if (!cf || !cf->cp || index == 0 || index >= cf->cp_count) return NULL;
-    CpEntry *e = &cf->cp[index];
-    if (e->tag != 1) return NULL;
-    return (const char *)e->u.utf8.bytes;
-}
 
 typedef struct {
     uint8_t tag;

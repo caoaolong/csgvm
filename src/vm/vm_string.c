@@ -31,7 +31,7 @@ const char *value_as_string(Vm *vm, const Value *v) {
     return NULL;
 }
 
-static uint32_t intern_str_hash(const char *s) {
+uint32_t intern_str_hash(const char *s) {
     uint32_t h = 2166136261u;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
         h ^= *p;
@@ -40,11 +40,11 @@ static uint32_t intern_str_hash(const char *s) {
     return h;
 }
 
-int intern_tab_lookup(Vm *vm, int *tab, int cap, int cls_mode,
-                             const char *text) {
+int intern_tab_lookup_h(Vm *vm, int *tab, int cap, int cls_mode,
+                             const char *text, uint32_t hv) {
     if (!tab || cap <= 0 || !text) return -1;
     uint32_t mask = (uint32_t)cap - 1;
-    uint32_t pos = intern_str_hash(text) & mask;
+    uint32_t pos = hv & mask;
     for (int probe = 0; probe < cap; probe++) {
         int h = tab[pos];
         if (h < 0) return -1;
@@ -56,6 +56,11 @@ int intern_tab_lookup(Vm *vm, int *tab, int cap, int cls_mode,
         pos = (pos + 1) & mask;
     }
     return -1;
+}
+
+int intern_tab_lookup(Vm *vm, int *tab, int cap, int cls_mode,
+                             const char *text) {
+    return intern_tab_lookup_h(vm, tab, cap, cls_mode, text, intern_str_hash(text));
 }
 
 static int intern_tab_grow(Vm *vm, int **tab, int *cap) {
@@ -83,13 +88,14 @@ static int intern_tab_grow(Vm *vm, int **tab, int *cap) {
     return 0;
 }
 
-int intern_tab_insert(Vm *vm, int **tab, int *cap, int *count,
-                             const char *text, int handle, int cls_mode) {
+int intern_tab_insert_h(Vm *vm, int **tab, int *cap, int *count,
+                             const char *text, int handle, int cls_mode,
+                             uint32_t hv) {
     if (!*tab || *count * 2 >= *cap) {
         if (intern_tab_grow(vm, tab, cap) != 0) return -1;
     }
     uint32_t mask = (uint32_t)*cap - 1;
-    uint32_t pos = intern_str_hash(text) & mask;
+    uint32_t pos = hv & mask;
     while ((*tab)[pos] >= 0) {
         int h = (*tab)[pos];
         Obj *o = heap_get(vm, h);
@@ -105,6 +111,12 @@ int intern_tab_insert(Vm *vm, int **tab, int *cap, int *count,
     return handle;
 }
 
+int intern_tab_insert(Vm *vm, int **tab, int *cap, int *count,
+                             const char *text, int handle, int cls_mode) {
+    return intern_tab_insert_h(vm, tab, cap, count, text, handle, cls_mode,
+                               intern_str_hash(text));
+}
+
 int intern_string(Vm *vm, ClassFile *cf, uint16_t cp_index) {
     if (!cf || cp_index == 0 || cp_index >= cf->cp_count) return -1;
     CpEntry *e = &cf->cp[cp_index];
@@ -112,12 +124,13 @@ int intern_string(Vm *vm, ClassFile *cf, uint16_t cp_index) {
     const char *text = cf_utf8(cf, e->u.class_ref.name_index);
     if (!text) return -1;
     /* 按文本全局去重，避免多类常量池下标碰撞；ldc 字符串具有驻留身份。 */
-    int found = intern_tab_lookup(vm, vm->intern_str_tab, vm->intern_str_cap, 0, text);
+    uint32_t hv = intern_str_hash(text);
+    int found = intern_tab_lookup_h(vm, vm->intern_str_tab, vm->intern_str_cap, 0, text, hv);
     if (found >= 0) return found;
     int h = string_alloc(vm, text, strlen(text));
     if (h < 0) return -1;
-    return intern_tab_insert(vm, &vm->intern_str_tab, &vm->intern_str_cap,
-                             &vm->intern_str_n, text, h, 0);
+    return intern_tab_insert_h(vm, &vm->intern_str_tab, &vm->intern_str_cap,
+                               &vm->intern_str_n, text, h, 0, hv);
 }
 int heap_new_string(Vm *vm, const char *text, size_t len) {
     return string_alloc(vm, text, len);
@@ -131,6 +144,7 @@ static char *string_units_to_utf8(const int32_t *units, int32_t count,
 static LoadedClass *g_str_layout_lc = NULL;
 static int g_str_value_si = -1;
 static int g_str_coder_si = -1;
+static int g_str_hash_si = -1;
 static int g_str_compact = 0;
 
 static int string_ensure_layout(Vm *vm, LoadedClass *lc) {
@@ -153,8 +167,18 @@ static int string_ensure_layout(Vm *vm, LoadedClass *lc) {
                        instance_slot_index(&coder_decl->cf, coder_fi);
         }
     }
+    int hash_si = -1;
+    {
+        LoadedClass *hash_decl = NULL;
+        int hash_fi = -1;
+        if (field_find_chain(vm, lc, "hash", &hash_decl, &hash_fi) == 0) {
+            hash_si = instance_base(vm, hash_decl) +
+                      instance_slot_index(&hash_decl->cf, hash_fi);
+        }
+    }
     g_str_value_si = value_si;
     g_str_coder_si = coder_si;
+    g_str_hash_si = hash_si;
     g_str_compact = compact;
     g_str_layout_lc = lc;
     return 0;
@@ -697,12 +721,14 @@ int native_printstream(Vm *vm, Frame *f, LoadedClass *decl,
 
 /* java/lang/String 的第一组 native 方法。与 PrintStream 不同，这些方法有返回值：
    实现自行弹掉接收者/参数，并把一个结果压回调用者操作数栈。 */
+static inline int string_raw_bytes(Vm *vm, Obj *so, Obj **out_arr, int *out_coder);
+static int32_t string_hash_cached(Vm *vm, Obj *so, Obj *arr, int coder);
 static Obj *string_value_array(Vm *vm, Obj *so) {
-    if (!string_is_real(so)) return NULL;
-    LoadedClass *decl = NULL;
-    int fi = -1;
-    if (field_find_chain(vm, so->inst_class, "value", &decl, &fi) != 0) return NULL;
-    int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
+    if (!string_is_real(so) || !so->slots) return NULL;
+    if (g_str_layout_lc != so->inst_class) {
+        if (string_ensure_layout(vm, so->inst_class) != 0) return NULL;
+    }
+    int si = g_str_value_si;
     if (si < 0 || si >= so->slot_count) return NULL;
     ClValue *v = &so->slots[si];
     if (v->kind != VAL_REF || v->data < 0) return NULL;
@@ -760,10 +786,20 @@ int native_string_hash_code(Vm *vm, Frame *f, LoadedClass *decl,
     if (!value) return -1;
 
     /* JDK String.hashCode：h = 31*h + s[i]。用无符号运算避免有符号溢出 UB，
-       最后按 Java int 的二进制值转回 int32_t。 */
+       最后按 Java int 的二进制值转回 int32_t。CompactString 的结果写回 Java
+       hash 字段（与 JDK 一致）；教学 rt 无 hash 字段时退回逐次计算。 */
+    Obj *raw = NULL;
+    int coder = 0;
+    if (string_raw_bytes(vm, so, &raw, &coder) && raw == value) {
+        int32_t hv = string_hash_cached(vm, so, raw, coder);
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_int(hv);
+        return 0;
+    }
     uint32_t h = 0;
+    const int32_t *p = value->ints;
     for (int32_t i = 0; i < value->length; i++) {
-        h = 31u * h + (uint32_t)value->ints[i];
+        h = 31u * h + (uint32_t)p[i];
     }
     if (f->sp >= f->stack_cap) return -1;
     f->stack[f->sp++] = v_int((int32_t)h);
@@ -790,11 +826,15 @@ int native_string_equals(Vm *vm, Frame *f, LoadedClass *decl,
             Obj *a = string_value_array(vm, self);
             Obj *b = string_value_array(vm, other);
             if (a && b && a->length == b->length) {
-                equal = 1;
-                for (int32_t i = 0; i < a->length; i++) {
-                    if (a->ints[i] != b->ints[i]) {
-                        equal = 0;
-                        break;
+                if (a->length == 0)
+                    equal = 1;
+                else if (a->kind == b->kind)
+                    equal = memcmp(a->ints, b->ints,
+                                   (size_t)a->length * sizeof(int32_t)) == 0;
+                else {
+                    equal = 1;
+                    for (int32_t i = 0; i < a->length; i++) {
+                        if (a->ints[i] != b->ints[i]) { equal = 0; break; }
                     }
                 }
             }
@@ -947,14 +987,11 @@ static int32_t string_index_of_code_point(const Obj *value, int32_t ch,
     }
 
     for (int32_t i = from_index; i + key_length <= length; i++) {
-        int matched = 1;
-        for (int32_t j = 0; j < key_length; j++) {
-            if (value->ints[i + j] != key[j]) {
-                matched = 0;
-                break;
-            }
+        if (key_length == 1) {
+            if (value->ints[i] == key[0]) return i;
+            continue;
         }
-        if (matched) return i;
+        if (value->ints[i] == key[0] && value->ints[i + 1] == key[1]) return i;
     }
     return -1;
 }
@@ -1100,12 +1137,10 @@ static int locale_is_standard_ascii(Vm *vm, Value loc) {
 
 /* 提取 String 实例底层 byte[] value 与 coder（0=LATIN1, 1=UTF16），零分配无副作用。 */
 static inline int string_raw_bytes(Vm *vm, Obj *so, Obj **out_arr, int *out_coder) {
-    if (!so || so->kind != OBJ_INSTANCE || !so->inst_class || !so->slots) return 0;
-    if (g_str_layout_lc != so->inst_class) {
-        if (!so->inst_class->name || strcmp(so->inst_class->name, "java/lang/String") != 0)
-            return 0;
-        if (string_ensure_layout(vm, so->inst_class) != 0) return 0;
-    }
+    if (!so || so->kind != OBJ_INSTANCE || !so->inst_class || !so->slots ||
+        !so->inst_class->is_string_class) return 0;
+    if (g_str_layout_lc != so->inst_class &&
+        string_ensure_layout(vm, so->inst_class) != 0) return 0;
     if (!g_str_compact || g_str_value_si < 0 || g_str_value_si >= so->slot_count) return 0;
     if (so->slots[g_str_value_si].kind != VAL_REF) return 0;
     Obj *arr = heap_get(vm, so->slots[g_str_value_si].data);
@@ -1118,6 +1153,34 @@ static inline int string_raw_bytes(Vm *vm, Obj *so, Obj **out_arr, int *out_code
     *out_arr = arr;
     *out_coder = coder;
     return 1;
+}
+
+/* String.hashCode 的缓存入口：把计算结果写回 JDK String.hash 字段，
+   避免 HashMap/Spring 反复对同一长字符串（类名、路径、注解值）从头扫描。 */
+static int32_t string_hash_cached(Vm *vm, Obj *so, Obj *arr, int coder) {
+    (void)vm;
+    if (g_str_hash_si >= 0 && g_str_hash_si < so->slot_count &&
+        so->slots[g_str_hash_si].kind == VAL_INT &&
+        so->slots[g_str_hash_si].data != 0) {
+        return (int32_t)so->slots[g_str_hash_si].data;
+    }
+    uint32_t h = 0;
+    const int32_t *p = arr->ints;
+    int32_t n = arr->length;
+    if (coder == 0) {
+        for (int32_t i = 0; i < n; i++) h = 31u * h + (uint32_t)(p[i] & 0xFF);
+    } else {
+        for (int32_t i = 0; i + 1 < n; i += 2) {
+            uint32_t u = (uint32_t)(p[i] & 0xFF) | ((uint32_t)(p[i + 1] & 0xFF) << 8);
+            h = 31u * h + u;
+        }
+    }
+    int32_t rh = (int32_t)h;
+    if (rh != 0 && g_str_hash_si >= 0 && g_str_hash_si < so->slot_count) {
+        so->slots[g_str_hash_si].kind = VAL_INT;
+        so->slots[g_str_hash_si].data = rh;
+    }
+    return rh;
 }
 
 int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
@@ -1191,12 +1254,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         Obj *so = heap_get(vm, recv.data);
         Obj *arr = NULL; int coder = 0;
         if (string_raw_bytes(vm, so, &arr, &coder)) {
-            if (coder != 0) return 0;
-            uint32_t h = 0;
-            const int32_t *p = arr->ints;
-            int32_t n = arr->length;
-            for (int32_t i = 0; i < n; i++) h = 31u * h + (uint32_t)(p[i] & 0xFF);
-            f->stack[f->sp - 1] = v_int((int32_t)h);
+            f->stack[f->sp - 1] = v_int(string_hash_cached(vm, so, arr, coder));
             return 1;
         }
         if (!string_is_object(so)) return 0;
@@ -1307,12 +1365,9 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
                 if (string_raw_bytes(vm, so, &sa, &sc) &&
                     string_raw_bytes(vm, ao, &aa, &ac)) {
                     if (sc == ac && sa->length == aa->length) {
-                        equal = 1;
-                        const int32_t *pa = sa->ints, *pb = aa->ints;
-                        int32_t n = sa->length;
-                        for (int32_t i = 0; i < n; i++) {
-                            if (((pa[i] ^ pb[i]) & 0xFF) != 0) { equal = 0; break; }
-                        }
+                        equal = sa->length == 0 ||
+                                memcmp(sa->ints, aa->ints,
+                                       (size_t)sa->length * sizeof(int32_t)) == 0;
                     }
                 } else {
                     const char *a = value_as_string(vm, &recv);
@@ -1343,11 +1398,10 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
             sc == 0 && pc2 == 0) {
             int yes = 0;
             if (sa->length >= pa->length) {
-                yes = 1;
                 int32_t off = sa->length - pa->length;
-                for (int32_t i = 0; i < pa->length; i++) {
-                    if (((sa->ints[off + i] ^ pa->ints[i]) & 0xFF) != 0) { yes = 0; break; }
-                }
+                yes = pa->length == 0 ||
+                      memcmp(sa->ints + off, pa->ints,
+                             (size_t)pa->length * sizeof(int32_t)) == 0;
             }
             f->sp -= 2;
             f->stack[f->sp++] = v_int(yes);
@@ -1382,11 +1436,13 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
                 int c0 = pa->ints[0] & 0xFF;
                 int32_t max = slen - plen;
                 const int32_t *sp_p = sa->ints, *pp_p = pa->ints;
+                size_t tail_bytes = (size_t)(plen - 1) * sizeof(int32_t);
                 for (int32_t i = from; i <= max; i++) {
-                    if ((sp_p[i] & 0xFF) == c0) {
-                        int32_t j = 1;
-                        while (j < plen && ((sp_p[i + j] ^ pp_p[j]) & 0xFF) == 0) j++;
-                        if (j == plen) { res = i; break; }
+                    if ((sp_p[i] & 0xFF) == c0 &&
+                        (tail_bytes == 0 ||
+                         memcmp(sp_p + i + 1, pp_p + 1, tail_bytes) == 0)) {
+                        res = i;
+                        break;
                     }
                 }
             }
@@ -1425,6 +1481,25 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         }
         int32_t off = 0;
         if (has_off && value_as_int(&offv, &off) != 0) return 0;
+
+        Obj *so = (recv.kind == VAL_REF) ? heap_get(vm, recv.data) : NULL;
+        Obj *po = (pref.kind == VAL_REF) ? heap_get(vm, pref.data) : NULL;
+        Obj *sa = NULL, *pa = NULL;
+        int sc = 0, pc2 = 0;
+        if (string_raw_bytes(vm, so, &sa, &sc) &&
+            string_raw_bytes(vm, po, &pa, &pc2) && sc == 0 && pc2 == 0) {
+            int yes = 0;
+            if (off >= 0 && pa->length <= sa->length &&
+                off <= sa->length - pa->length) {
+                yes = pa->length == 0 ||
+                      memcmp(sa->ints + off, pa->ints,
+                             (size_t)pa->length * sizeof(int32_t)) == 0;
+            }
+            f->sp -= argc + 1;
+            if (f->sp >= f->stack_cap) return -1;
+            f->stack[f->sp++] = v_int(yes);
+            return 1;
+        }
 
         const char *s = value_as_string(vm, &recv);
         const char *p = value_as_string(vm, &pref);
@@ -1469,6 +1544,24 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         if (value_as_int(&chv, &ch) != 0) return 0;
         if (from_arg && value_as_int(&fromv, &from) != 0) return 0;
 
+        Obj *so = (recv.kind == VAL_REF) ? heap_get(vm, recv.data) : NULL;
+        Obj *sa = NULL;
+        int sc = 0;
+        if (string_raw_bytes(vm, so, &sa, &sc) && sc == 0) {
+            int32_t result = -1;
+            if (from < 0) from = 0;
+            if (ch >= 0 && ch <= 0xFF && from < sa->length) {
+                const int32_t *p = sa->ints;
+                for (int32_t i = from; i < sa->length; i++) {
+                    if ((p[i] & 0xFF) == ch) { result = i; break; }
+                }
+            }
+            f->sp -= argc + 1;
+            if (f->sp >= f->stack_cap) return -1;
+            f->stack[f->sp++] = v_int(result);
+            return 1;
+        }
+
         const char *s = value_as_string(vm, &recv);
         if (!s) return 0;
         size_t len = strlen(s);
@@ -1498,7 +1591,21 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
 int string_static_builtin(Vm *vm, Frame *f, const char *owner,
                                  const char *name, const char *desc,
                                  int argc) {
-    if (strcmp(owner, "java/lang/StringUTF16") == 0 &&
+    int owner_is_latin1 = 0, owner_is_utf16 = 0;
+    int owner_is_coding = 0, owner_is_chm = 0;
+    if (owner[0] == 'j') {
+        if (strncmp(owner, "java/lang/String", 16) == 0) {
+            if (owner[16] == 'L')
+                owner_is_latin1 = (strcmp(owner, "java/lang/StringLatin1") == 0);
+            else if (owner[16] == 'U')
+                owner_is_utf16 = (strcmp(owner, "java/lang/StringUTF16") == 0);
+            else if (owner[16] == 'C')
+                owner_is_coding = (strcmp(owner, "java/lang/StringCoding") == 0);
+        } else if (strcmp(owner, "java/util/concurrent/ConcurrentHashMap") == 0) {
+            owner_is_chm = 1;
+        }
+    }
+    if (owner_is_utf16 &&
         strcmp(name, "compress") == 0 && argc == 3 &&
         strcmp(desc, "([CII)[B") == 0) {
         Value lenv = f->stack[f->sp - 1];
@@ -1532,7 +1639,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
         return 1;
     }
 
-    if (strcmp(owner, "java/lang/StringLatin1") == 0 &&
+    if (owner_is_latin1 &&
         strcmp(name, "replace") == 0 && argc == 3 &&
         strcmp(desc, "([BCC)Ljava/lang/String;") == 0) {
         Value newv = f->stack[f->sp - 1];
@@ -1571,7 +1678,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
         return 1;
     }
 
-    if (strcmp(owner, "java/lang/StringLatin1") == 0) {
+    if (owner_is_latin1) {
         if (argc == 1 && strcmp(name, "canEncode") == 0 && strcmp(desc, "(I)Z") == 0) {
             int32_t cp = 0;
             if (value_as_int(&f->stack[f->sp - 1], &cp) != 0) return 0;
@@ -1867,7 +1974,7 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
         }
     }
 
-    if (strcmp(owner, "java/lang/StringCoding") == 0 &&
+    if (owner_is_coding &&
         argc == 3 && strcmp(name, "hasNegatives") == 0 && strcmp(desc, "([BII)Z") == 0) {
         int32_t len = 0, off = 0;
         if (value_as_int(&f->stack[f->sp - 1], &len) != 0 ||
@@ -1877,18 +1984,17 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
         Obj *arr = heap_get(vm, av.data);
         if (!arr || arr->kind != OBJ_BYTE_ARRAY || off < 0 || len < 0 ||
             (int64_t)off + len > arr->length) return 0;
-        int neg = 0;
+        uint32_t acc = 0;
         const int32_t *p = arr->ints;
         int32_t end = off + len;
-        for (int32_t i = off; i < end; i++) {
-            if ((p[i] & 0x80) != 0) { neg = 1; break; }
-        }
+        for (int32_t i = off; i < end; i++) acc |= (uint32_t)p[i];
+        int neg = (acc & 0x80u) != 0;
         f->sp -= 3;
         f->stack[f->sp++] = v_int(neg);
         return 1;
     }
 
-    if (strcmp(owner, "java/util/concurrent/ConcurrentHashMap") == 0) {
+    if (owner_is_chm) {
         if (argc == 1 && strcmp(name, "spread") == 0 && strcmp(desc, "(I)I") == 0) {
             int32_t h = 0;
             if (value_as_int(&f->stack[f->sp - 1], &h) != 0) return 0;

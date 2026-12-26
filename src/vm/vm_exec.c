@@ -2481,16 +2481,16 @@ int exec_loop(Vm *vm, int min_frames) {
                 if (f->pc + 2 > f->code_len || f->sp < 1 || !f->clazz) return exec_fail_dbg(vm, __LINE__);
                 uint16_t idx = vm_u2(f->code + f->pc);
                 f->pc += 2;
-                const char *target = cp_class_utf8(f->clazz, idx);
-                if (!target) {
-                    fprintf(stderr, "csgv: bad checkcast constant\n");
-                    return exec_fail_dbg(vm, __LINE__);
-                }
                 Value *top = &f->stack[f->sp - 1];
                 if (top->kind == VAL_NULL) break;
                 CpClassRes *_tcr = (f->owner && &f->owner->cf == f->clazz)
                                        ? cp_class_slot(f->owner, idx) : NULL;
                 LoadedClass *_tcl = _tcr ? _tcr->lc : NULL;
+                const char *target = _tcl ? _tcl->name : cp_class_utf8(f->clazz, idx);
+                if (!target) {
+                    fprintf(stderr, "csgv: bad checkcast constant\n");
+                    return exec_fail_dbg(vm, __LINE__);
+                }
                 if (!_tcl && target[0] != '[') {
                     _tcl = cl_load(vm->loader, target);
                     if (_tcl && _tcr) _tcr->lc = _tcl;
@@ -2535,15 +2535,15 @@ int exec_loop(Vm *vm, int min_frames) {
                 if (f->pc + 2 > f->code_len || f->sp < 1 || !f->clazz) return exec_fail_dbg(vm, __LINE__);
                 uint16_t idx = vm_u2(f->code + f->pc);
                 f->pc += 2;
-                const char *target = cp_class_utf8(f->clazz, idx);
-                if (!target) {
-                    fprintf(stderr, "csgv: bad instanceof constant\n");
-                    return exec_fail_dbg(vm, __LINE__);
-                }
                 Value val = f->stack[--f->sp];
                 CpClassRes *_tcr = (f->owner && &f->owner->cf == f->clazz)
                                        ? cp_class_slot(f->owner, idx) : NULL;
                 LoadedClass *_tcl = _tcr ? _tcr->lc : NULL;
+                const char *target = _tcl ? _tcl->name : cp_class_utf8(f->clazz, idx);
+                if (!target) {
+                    fprintf(stderr, "csgv: bad instanceof constant\n");
+                    return exec_fail_dbg(vm, __LINE__);
+                }
                 if (val.kind != VAL_NULL && !_tcl && target[0] != '[') {
                     _tcl = cl_load(vm->loader, target);
                     if (_tcl && _tcr) _tcr->lc = _tcl;
