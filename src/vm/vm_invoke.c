@@ -3306,9 +3306,7 @@ iface_generic_resolve:
                         if (!inst->is_fake && !iface_special_call(owner)) {
                             _mres->decl = decl;
                             _mres->m = callee;
-                            _mres->ic_recv = inst->inst_class;
-                            _mres->ic_decl = decl;
-                            _mres->ic_m = callee;
+                            cp_ic_set(_mres, inst->inst_class, decl, callee);
                             _mres->state = 1;
                         } else {
                             _mres->decl = link_owner;

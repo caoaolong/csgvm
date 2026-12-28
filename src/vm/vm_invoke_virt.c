@@ -5319,9 +5319,7 @@ virt_generic_resolve:
                         if (!inst->is_fake && !virt_special_call(owner, name, desc)) {
                             _mres->decl = decl;
                             _mres->m = callee;
-                            _mres->ic_recv = inst->inst_class;
-                            _mres->ic_decl = decl;
-                            _mres->ic_m = callee;
+                            cp_ic_set(_mres, inst->inst_class, decl, callee);
                             _mres->state = 1;
                         } else {
                             /* state=2 不走单态 IC，但缓存符号链接结果。 */

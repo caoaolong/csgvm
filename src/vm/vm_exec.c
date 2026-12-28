@@ -1438,7 +1438,7 @@ int exec_loop(Vm *vm, int min_frames) {
                             LoadedClass *decl = NULL; int fi = -1;
                             if (lc && field_find_chain(vm, lc, "fd", &decl, &fi) == 0) {
                                 Obj *po = heap_get(vm, ph);
-                                int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
+                                int si = field_instance_slot(vm, decl, fi);
                                 if (po && po->slots && si >= 0 && si < po->slot_count) { po->slots[si].kind = VAL_INT; po->slots[si].data = 2; }
                             }
                         }
@@ -1481,7 +1481,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 /* 初始化的是声明该字段的类，不是引用它的类（JVMS 5.5） */
                 ENSURE_INIT_OR_BREAK(vm, decl);
                 if (!decl->statics) return exec_fail_dbg(vm, __LINE__);
-                int ss = static_slot_index(&decl->cf, fi);
+                int ss = field_static_slot(decl, fi);
                 if (ss < 0) return exec_fail_dbg(vm, __LINE__);
                 if (f->owner && &f->owner->cf == f->clazz && idx < f->owner->cf.cp_count) {
                     const char *_fd = cf_utf8(&decl->cf, decl->cf.fields[fi].desc_index);
@@ -1557,7 +1557,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 /* 初始化的是声明该字段的类，不是引用它的类（JVMS 5.5） */
                 ENSURE_INIT_OR_BREAK(vm, decl);
                 if (!decl->statics) return exec_fail_dbg(vm, __LINE__);
-                int ss = static_slot_index(&decl->cf, fi);
+                int ss = field_static_slot(decl, fi);
                 if (ss < 0) return exec_fail_dbg(vm, __LINE__);
                 const char *desc = cf_utf8(&decl->cf, decl->cf.fields[fi].desc_index);
                 if (f->owner && &f->owner->cf == f->clazz && idx < f->owner->cf.cp_count)
@@ -1636,7 +1636,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: unknown instance field '%s'\n", name ? name : "?");
                     return exec_fail_dbg(vm, __LINE__);
                 }
-                int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
+                int si = field_instance_slot(vm, decl, fi);
                 if (f->owner && &f->owner->cf == f->clazz && idx < f->owner->cf.cp_count) {
                     const char *_fd = cf_utf8(&decl->cf, decl->cf.fields[fi].desc_index);
                     cp_field_fill(f->owner, idx, decl, si, 0, _fd ? _fd[0] : 'I');
@@ -1753,7 +1753,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 }
                 LoadedClass *decl = decl0;
                 int fi = fi0;
-                int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
+                int si = field_instance_slot(vm, decl, fi);
                 if (si < 0 || si >= inst->slot_count) return exec_fail_dbg(vm, __LINE__);
                 if (f->owner && &f->owner->cf == f->clazz && idx < f->owner->cf.cp_count)
                     cp_field_fill(f->owner, idx, decl, si, 0, desc ? desc[0] : 'I');

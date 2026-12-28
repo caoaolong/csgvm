@@ -971,6 +971,7 @@ static int field_find_resolve(Vm *vm, LoadedClass *lc, const char *name,
 
 int field_find_chain(Vm *vm, LoadedClass *lc, const char *name,
                             LoadedClass **owner, int *index) {
+    if (lc && lc->link_state != 2 && lc->link_state != 3) class_link(vm, lc);
     return field_find_resolve(vm, lc, name, owner, index, 0);
 }
 
@@ -987,6 +988,8 @@ int class_is_or_extends(Vm *vm, LoadedClass *lc, const char *target) {
 int instance_base(Vm *vm, LoadedClass *lc) {
     if (!lc) return 0;
     if (lc->inst_base_ready) return lc->inst_base;
+    if (lc->link_state != 2 && lc->link_state != 3) class_link(vm, lc);
+    if (lc->inst_base_ready) return lc->inst_base;
     int total = 0;
     int guard = 0;
     LoadedClass *s = ensure_super(vm, lc);
@@ -999,13 +1002,32 @@ int instance_base(Vm *vm, LoadedClass *lc) {
     return total;
 }
 
+int field_instance_slot(Vm *vm, LoadedClass *decl, int fi) {
+    if (!decl || fi < 0 || fi >= (int)decl->cf.fields_count) return -1;
+    if (decl->link_state != 2 && decl->link_state != 3) class_link(vm, decl);
+    if (decl->link_state == 2 && decl->inst_field_slot)
+        return decl->inst_field_slot[fi];
+    int rel = instance_slot_index(&decl->cf, fi);
+    if (rel < 0) return -1;
+    return instance_base(vm, decl) + rel;
+}
+
+int field_static_slot(LoadedClass *decl, int fi) {
+    if (!decl || fi < 0 || fi >= (int)decl->cf.fields_count) return -1;
+    if (decl->link_state == 2 && decl->static_field_slot)
+        return decl->static_field_slot[fi];
+    return static_slot_index(&decl->cf, fi);
+}
+
 /* 把一个类自己声明的实例字段写进对象槽（引用类型置 null） */
 static int init_own_slots_buf(Vm *vm, ClValue *slots, int slot_count, LoadedClass *lc) {
     int base = instance_base(vm, lc);
     const ClassFile *cf = &lc->cf;
     for (uint16_t fi = 0; fi < cf->fields_count; fi++) {
         if (cf->fields[fi].access_flags & ACC_STATIC) continue;
-        int si = base + instance_slot_index(cf, (int)fi);
+        int si = (lc->link_state == 2 && lc->inst_field_slot)
+                     ? lc->inst_field_slot[fi]
+                     : base + instance_slot_index(cf, (int)fi);
         if (si < 0 || si >= slot_count) return -1;
         const char *desc = cf_utf8(cf, cf->fields[fi].desc_index);
         slots[si].kind = VAL_INT;
@@ -1036,8 +1058,10 @@ static int init_own_slots_buf(Vm *vm, ClValue *slots, int slot_count, LoadedClas
 }
 
 int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc) {
+    if (lc->link_state != 2 && lc->link_state != 3) class_link(vm, lc);
     if (!lc->inst_slot_ready) {
-        int n = instance_base(vm, lc) + count_instance_slots(&lc->cf);
+        int n = lc->link_state == 2 ? lc->inst_total_slots
+                                    : instance_base(vm, lc) + count_instance_slots(&lc->cf);
         ClValue *proto = NULL;
         if (n > 0) {
             proto = calloc((size_t)n, sizeof(ClValue));
@@ -1130,8 +1154,7 @@ static LoadedClass *iface_find_all(Vm *vm, LoadedClass *lc, const char *name,
     return NULL;
 }
 
-/* 接口方法解析（JVMS 5.4.3.4）：接口自身 → 父接口 → Object 的公有实例方法。
-   本实现的 Object 没有可调用的用户方法，最后一步省略。 */
+/* 接口方法解析（JVMS 5.4.3.4）：接口自身 → 父接口 → Object 的公有实例方法。 */
 LoadedClass *iface_resolve(Vm *vm, LoadedClass *iface, const char *name,
                                   const char *desc, const MethodInfo **out) {
     const MethodInfo *m = cf_find_method(&iface->cf, name, desc);
@@ -1139,7 +1162,21 @@ LoadedClass *iface_resolve(Vm *vm, LoadedClass *iface, const char *name,
         if (out) *out = m;
         return iface;
     }
-    return iface_find(vm, iface, name, desc, 0, out, 0);
+    LoadedClass *decl = iface_find(vm, iface, name, desc, 0, out, 0);
+    if (decl) return decl;
+    /* JVMS 5.4.3.4 第 3 步：Object 的 public 实例方法可作为接口符号引用的解析结果。 */
+    if (vm && vm->loader) {
+        LoadedClass *obj = cl_load(vm->loader, "java/lang/Object");
+        if (obj) {
+            const MethodInfo *om = cf_find_method(&obj->cf, name, desc);
+            if (om && (om->access_flags & ACC_PUBLIC) &&
+                !(om->access_flags & ACC_STATIC)) {
+                if (out) *out = om;
+                return obj;
+            }
+        }
+    }
+    return NULL;
 }
 
 /* 沿父类链查方法（JVMS 5.4.3.3 的方法解析顺序）：类链优先，再接口。
@@ -1269,7 +1306,7 @@ static void collect_defaults(Vm *vm, LoadedClass *lc, const char *name,
    返回 1=唯一命中，0=没有默认实现，-1=多个互不相关的默认实现。 */
 static int iface_pick_default(Vm *vm, LoadedClass *cls, const char *name,
                               const char *desc, LoadedClass **owner_out,
-                              const MethodInfo **out) {
+                              const MethodInfo **out, int report) {
     IfaceMethod cands[64];
     int n = 0;
     int guard = 0;
@@ -1296,8 +1333,267 @@ static int iface_pick_default(Vm *vm, LoadedClass *cls, const char *name,
         return 1;
     }
     if (best_count == 0) return 0;
-    fprintf(stderr, "csgv: %d unrelated default methods named %s\n", best_count,
-            name ? name : "?");
+    if (report)
+        fprintf(stderr, "csgv: %d unrelated default methods named %s\n", best_count,
+                name ? name : "?");
+    return -1;
+}
+
+/* ===== 类链接期一次性构建：固定字段槽位 + vtable / itable ===== */
+
+static uint32_t dispatch_hash(const char *name, const char *desc) {
+    uint32_t h = 2166136261u;
+    if (name) {
+        while (*name) { h ^= (unsigned char)*name++; h *= 16777619u; }
+    }
+    h ^= 0xffu;
+    h *= 16777619u;
+    if (desc) {
+        while (*desc) { h ^= (unsigned char)*desc++; h *= 16777619u; }
+    }
+    return h ? h : 1u;
+}
+
+static int dispatch_slot_eq(const VmDispatchSlot *s, const char *name,
+                            const char *desc, uint32_t hash) {
+    if (!s || s->hash != hash || !s->name || !s->desc) return 0;
+    if (s->name != name && strcmp(s->name, name) != 0) return 0;
+    if (s->desc != desc && strcmp(s->desc, desc) != 0) return 0;
+    return 1;
+}
+
+/* 在已链接类的 vtable+itable 中查找方法：一次哈希探测，不再沿父链/接口闭包 strcmp。 */
+static VmDispatchSlot *class_dispatch_find(const LoadedClass *lc, const char *name,
+                                           const char *desc, uint32_t *hash_out) {
+    if (!lc || lc->link_state != 2 || !lc->method_index || !lc->dispatch ||
+        !name || !desc || lc->method_index_cap <= 0)
+        return NULL;
+    uint32_t h = dispatch_hash(name, desc);
+    if (hash_out) *hash_out = h;
+    uint32_t mask = (uint32_t)lc->method_index_cap - 1u;
+    for (uint32_t probe = 0; probe < (uint32_t)lc->method_index_cap; probe++) {
+        int32_t v = lc->method_index[(h + probe) & mask];
+        if (!v) return NULL;
+        VmDispatchSlot *s = &lc->dispatch[v - 1];
+        if (dispatch_slot_eq(s, name, desc, h)) return s;
+    }
+    return NULL;
+}
+
+typedef struct {
+    const char *name;
+    const char *desc;
+} LinkIfaceMethod;
+
+static int link_iface_method_push(LinkIfaceMethod **arr, int *n, int *cap,
+                                  const char *name, const char *desc) {
+    for (int i = 0; i < *n; i++) {
+        if ((*arr)[i].name == name || strcmp((*arr)[i].name, name) == 0) {
+            if ((*arr)[i].desc == desc || strcmp((*arr)[i].desc, desc) == 0)
+                return 0;
+        }
+    }
+    if (*n >= *cap) {
+        int nc = *cap ? *cap * 2 : 32;
+        LinkIfaceMethod *tmp = realloc(*arr, (size_t)nc * sizeof(*tmp));
+        if (!tmp) return -1;
+        *arr = tmp; *cap = nc;
+    }
+    (*arr)[*n].name = name;
+    (*arr)[*n].desc = desc;
+    (*n)++;
+    return 0;
+}
+
+static int link_collect_iface_methods(Vm *vm, LoadedClass *iface,
+                                      LinkIfaceMethod **arr, int *n, int *cap,
+                                      int depth) {
+    if (!iface || depth > 32) return 0;
+    for (uint16_t i = 0; i < iface->cf.methods_count; i++) {
+        MethodInfo *m = &iface->cf.methods[i];
+        if (m->access_flags & (ACC_STATIC | ACC_PRIVATE)) continue;
+        const char *name = cf_utf8(&iface->cf, m->name_index);
+        const char *desc = cf_utf8(&iface->cf, m->desc_index);
+        if (!name || !name[0] || name[0] == '<' || !desc) continue;
+        if (link_iface_method_push(arr, n, cap, name, desc) != 0) return -1;
+    }
+    for (uint16_t i = 0; i < iface->cf.interfaces_count; i++) {
+        LoadedClass *sup = iface_at(vm, iface, i);
+        if (sup && link_collect_iface_methods(vm, sup, arr, n, cap, depth + 1) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int link_build_method_index(LoadedClass *lc, int count) {
+    if (count <= 0) return 0;
+    int cap = 16;
+    while (cap < count * 2) cap <<= 1;
+    int32_t *idx = calloc((size_t)cap, sizeof(*idx));
+    if (!idx) return -1;
+    uint32_t mask = (uint32_t)cap - 1u;
+    for (int i = 0; i < count; i++) {
+        VmDispatchSlot *s = &lc->dispatch[i];
+        uint32_t h = s->hash ? s->hash : dispatch_hash(s->name, s->desc);
+        s->hash = h;
+        uint32_t p = h & mask;
+        while (idx[p]) p = (p + 1u) & mask;
+        idx[p] = i + 1;
+    }
+    lc->method_index = idx;
+    lc->method_index_cap = cap;
+    return 0;
+}
+
+static int class_link_slow(Vm *vm, LoadedClass *lc) {
+    LoadedClass *sup = ensure_super(vm, lc);
+    int sup_vcount = 0;
+    if (sup) {
+        if (class_link(vm, sup) != 0) return -1;
+        sup_vcount = sup->vtable_count;
+    }
+
+    /* 固定字段槽位：父类槽位前缀 + 本类声明顺序，链接后不再改变。 */
+    int base = sup ? sup->inst_total_slots : 0;
+    int inst_n = count_instance_slots(&lc->cf);
+    int32_t *inst_slots = lc->cf.fields_count
+                              ? malloc((size_t)lc->cf.fields_count * sizeof(*inst_slots))
+                              : NULL;
+    int32_t *stat_slots = lc->cf.fields_count
+                              ? malloc((size_t)lc->cf.fields_count * sizeof(*stat_slots))
+                              : NULL;
+    if (lc->cf.fields_count && (!inst_slots || !stat_slots)) {
+        free(inst_slots); free(stat_slots);
+        return -1;
+    }
+    int inst_cur = 0, stat_cur = 0;
+    for (uint16_t i = 0; i < lc->cf.fields_count; i++) {
+        inst_slots[i] = -1;
+        stat_slots[i] = -1;
+        const char *d = cf_utf8(&lc->cf, lc->cf.fields[i].desc_index);
+        int w = desc_slot_width(d);
+        if (lc->cf.fields[i].access_flags & ACC_STATIC) {
+            stat_slots[i] = stat_cur;
+            stat_cur += w;
+        } else {
+            inst_slots[i] = base + inst_cur;
+            inst_cur += w;
+        }
+    }
+    lc->inst_field_slot = inst_slots;
+    lc->static_field_slot = stat_slots;
+    lc->inst_base = base;
+    lc->inst_base_ready = 1;
+    lc->inst_total_slots = base + inst_n;
+
+    /* 接口闭包里出现过的全部实例方法签名（用于生成 itable 默认实现）。 */
+    LinkIfaceMethod *ims = NULL;
+    int im_n = 0, im_cap = 0;
+    int guard = 0;
+    for (LoadedClass *c = lc; c && guard++ < 64; c = ensure_super(vm, c)) {
+        for (uint16_t i = 0; i < c->cf.interfaces_count; i++) {
+            LoadedClass *iface = iface_at(vm, c, i);
+            if (!iface) continue;
+            if (link_collect_iface_methods(vm, iface, &ims, &im_n, &im_cap, 0) != 0) {
+                free(ims);
+                return -1;
+            }
+        }
+    }
+
+    int cap = sup_vcount + (int)lc->cf.methods_count + im_n;
+    VmDispatchSlot *disp = cap > 0 ? calloc((size_t)cap, sizeof(*disp)) : NULL;
+    if (cap > 0 && !disp) { free(ims); return -1; }
+    int vcount = 0;
+    if (sup && sup_vcount > 0) {
+        memcpy(disp, sup->dispatch, (size_t)sup_vcount * sizeof(*disp));
+        vcount = sup_vcount;
+    }
+    for (uint16_t i = 0; i < lc->cf.methods_count; i++) {
+        const MethodInfo *m = &lc->cf.methods[i];
+        if (m->access_flags & ACC_STATIC) continue;
+        const char *name = cf_utf8(&lc->cf, m->name_index);
+        const char *desc = cf_utf8(&lc->cf, m->desc_index);
+        if (!name || !name[0] || name[0] == '<' || !desc) continue;
+        int found = -1;
+        for (int k = 0; k < vcount; k++) {
+            if ((disp[k].name == name || strcmp(disp[k].name, name) == 0) &&
+                (disp[k].desc == desc || strcmp(disp[k].desc, desc) == 0)) {
+                found = k;
+                break;
+            }
+        }
+        if (found >= 0) {
+            disp[found].decl = lc;
+            disp[found].m = m;
+            disp[found].hash = 0;
+        } else {
+            disp[vcount].name = name;
+            disp[vcount].desc = desc;
+            disp[vcount].decl = lc;
+            disp[vcount].m = m;
+            disp[vcount].hash = 0;
+            vcount++;
+        }
+    }
+    int icount = 0;
+    for (int i = 0; i < im_n; i++) {
+        const char *name = ims[i].name, *desc = ims[i].desc;
+        int found = -1;
+        for (int k = 0; k < vcount; k++) {
+            if ((disp[k].name == name || strcmp(disp[k].name, name) == 0) &&
+                (disp[k].desc == desc || strcmp(disp[k].desc, desc) == 0)) {
+                found = k;
+                break;
+            }
+        }
+        if (found >= 0) continue; /* 类/父类实现优先于接口默认方法 */
+        LoadedClass *idecl = NULL;
+        const MethodInfo *im = NULL;
+        if (iface_pick_default(vm, lc, name, desc, &idecl, &im, 0) != 1 || !im ||
+            !idecl)
+            continue;
+        VmDispatchSlot *s = &disp[vcount + icount];
+        s->name = name;
+        s->desc = desc;
+        s->decl = idecl;
+        s->m = im;
+        s->hash = 0;
+        icount++;
+    }
+    free(ims);
+
+    int total = vcount + icount;
+    if (total <= 0) {
+        free(disp);
+        disp = NULL;
+    }
+    lc->dispatch = disp;
+    lc->vtable_count = vcount;
+    lc->itable_count = icount;
+    lc->dispatch_count = total;
+    if (total > 0 && link_build_method_index(lc, total) != 0) return -1;
+    return 0;
+}
+
+/* 类链接入口：只在首次需要方法选择/字段槽位时执行一次；失败则回退旧解析路径。 */
+int class_link(Vm *vm, LoadedClass *lc) {
+    if (!lc) return -1;
+    if (lc->link_state == 2) return 0;
+    if (lc->link_state == 3) return -1;
+    if (lc->link_state == 1) return -1; /* 继承环或重入：本次放弃，调用方走旧路径 */
+    lc->link_state = 1;
+    int rc = class_link_slow(vm, lc);
+    if (rc == 0) {
+        lc->link_state = 2;
+        return 0;
+    }
+    lc->link_state = 3;
+    free(lc->inst_field_slot); lc->inst_field_slot = NULL;
+    free(lc->static_field_slot); lc->static_field_slot = NULL;
+    free(lc->dispatch); lc->dispatch = NULL;
+    free(lc->method_index); lc->method_index = NULL;
+    lc->vtable_count = lc->itable_count = lc->dispatch_count = lc->method_index_cap = 0;
     return -1;
 }
 
@@ -1307,6 +1603,19 @@ static int iface_pick_default(Vm *vm, LoadedClass *cls, const char *name,
 int select_impl(Vm *vm, LoadedClass *cls, const char *name,
                        const char *desc, LoadedClass **owner_out,
                        const MethodInfo **out) {
+    if (!cls || !name || !desc) return 0;
+    if (cls->link_state != 2 && cls->link_state != 3) class_link(vm, cls);
+    if (cls->link_state == 2) {
+        VmDispatchSlot *s = class_dispatch_find(cls, name, desc, NULL);
+        if (s && s->m) {
+            if (owner_out) *owner_out = s->decl;
+            if (out) *out = s->m;
+            return 1;
+        }
+        /* 链接表只收录类/父类实现与唯一默认方法；未命中时交给旧路径处理
+           抽象方法/默认方法冲突等诊断，保证报错语义不变。 */
+        return iface_pick_default(vm, cls, name, desc, owner_out, out, 1);
+    }
     int guard = 0;
     for (LoadedClass *c = cls; c && guard++ < 64; c = ensure_super(vm, c)) {
         const MethodInfo *m = cf_find_method(&c->cf, name, desc);
@@ -1316,7 +1625,7 @@ int select_impl(Vm *vm, LoadedClass *cls, const char *name,
             return 1;
         }
     }
-    return iface_pick_default(vm, cls, name, desc, owner_out, out);
+    return iface_pick_default(vm, cls, name, desc, owner_out, out, 1);
 }
 
 /* 多态方法选择的全局直接映射缓存。
@@ -1406,9 +1715,11 @@ int iface_implements(Vm *vm, LoadedClass *lc, LoadedClass *sup, int depth) {
     return s ? iface_implements(vm, s, sup, depth + 1) : 0;
 }
 
-/* (实际类, 目标类) 子类型判定结果直映缓存：类加载完成后层次关系稳定，避免每次
-   checkcast/instanceof 都沿父类链与接口图重走。 */
-#define SUBTYPE_CACHE_SIZE 16384u
+/* (实际类, 目标类) 子类型判定结果的小容量冷路径缓存。
+   checkcast/instanceof 热路径已有调用点 IC；这里只兜底 IC miss、反射/异常匹配等
+   低频路径。16K 直映数组约 384KB 会挤占 L2/L3 且被多线程共享写入，现降级为
+   512 项（12KB）直接映射缓存，仍保留跨调用点复用，后续按 profile 再决定去留。 */
+#define SUBTYPE_CACHE_SIZE 512u
 typedef struct {
     LoadedClass *sub;
     LoadedClass *sup;
@@ -1430,6 +1741,7 @@ int class_is_subtype(Vm *vm, LoadedClass *sub, LoadedClass *sup) {
     if (sub && sup && sup->is_object_class)
         return 1;
     if (!sub || !sup) return 0;
+    if (sub == sup) return 1;
     uint32_t slot = subtype_cache_slot(sub, sup);
     SubtypeCacheEnt *ce = &g_subtype_cache[slot];
     if (ce->sub == sub && ce->sup == sup) return (int)ce->res;

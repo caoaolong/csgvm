@@ -106,6 +106,18 @@ enum {
 
 /* 每个常量池项一个 invokedynamic 调用点（定义在 vm.c，loader 只负责释放数组） */
 struct CsgCallSite;
+struct LoadedClass;
+
+/* 类链接期一次性确定的方法表项：vtable 在前、itable 默认实现紧随其后，
+   由 LoadedClass.dispatch 单块持有，method_index 提供 name+desc 的哈希索引。 */
+typedef struct VmDispatchSlot {
+    const char *name;
+    const char *desc;
+    struct LoadedClass *decl;
+    const MethodInfo *m;
+    uint32_t hash;
+    uint32_t pad;
+} VmDispatchSlot;
 
 typedef struct LoadedClass {
     char *name;       /* 二进制名，如 Util 或 java/lang/Object */
@@ -157,6 +169,18 @@ typedef struct LoadedClass {
     uint8_t pad_after_flags;
     /* 良已知类型编号（WK_*），类型检查热点用整数/位掩码代替 strcmp 类名 */
     uint16_t wk;
+    /* 类链接期一次性计算的结果（link_state: 0=未链接 1=链接中 2=完成 3=失败回退旧路径） */
+    uint8_t link_state;
+    uint8_t link_pad[3];
+    int32_t inst_total_slots;     /* 本类及父类全部实例槽位数 */
+    int32_t *inst_field_slot;     /* 按 fields 下标：实例字段绝对槽位；static 字段为 -1 */
+    int32_t *static_field_slot;   /* 按 fields 下标：静态字段槽位；实例字段为 -1 */
+    VmDispatchSlot *dispatch;     /* [0, vtable_count) 为 vtable，之后为 itable 默认实现 */
+    int32_t *method_index;        /* 开放寻址哈希表，存 dispatch 下标 + 1；0 表示空 */
+    int32_t vtable_count;
+    int32_t itable_count;
+    int32_t dispatch_count;
+    int32_t method_index_cap;
 } LoadedClass;
 
 /* 短字符串逐字节内联比较：避免热点上为短类名/方法名走 PLT 进 DLL 的 strcmp。 */
@@ -185,6 +209,7 @@ typedef struct {
     LoadedClass *recv[CP_PIC_EXTRA];
     LoadedClass *decl[CP_PIC_EXTRA];
     const MethodInfo *m[CP_PIC_EXTRA];
+    void *entry[CP_PIC_EXTRA];  /* 对应目标的 CSIT 入口指针，未编译时为 NULL */
     uint8_t next;
 } CpMethodPic;
 
@@ -206,6 +231,7 @@ typedef struct CpMethodRes {
     LoadedClass *ic_recv;
     LoadedClass *ic_decl;
     const MethodInfo *ic_m;
+    void *ic_entry;     /* 与 ic_m 配套的 CSIT 机器码入口；未编译时为 NULL */
     LoadedClass *lc;    /* 常量池点名的类（cl_load(owner)） */
     LoadedClass *decl;  /* 静态/特殊绑定的目标声明类 */
     const MethodInfo *m;

@@ -565,6 +565,7 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
             if (ri && ri->kind == OBJ_INSTANCE && !ri->is_fake && ri->inst_class &&
                 cp_pic_lookup(mres, ri->inst_class, &td, &tm) &&
                 !ri->inst_class->is_inet_class) {
+                if (!mres->ic_entry) mres->ic_entry = cp_csit_entry(tm);
                 if (tm->access_flags & ACC_NATIVE) {
                     f->pc = next_pc;
                     fc0 = vm->frame_count;
@@ -801,6 +802,7 @@ int CSIT_MS_ABI csit_rt_invokeinterface(Vm *vm, Frame *f, CpMethodRes *mres, uin
                 ri = heap_get(vm, rv.data);
             if (ri && ri->kind == OBJ_INSTANCE && !ri->is_fake && ri->inst_class &&
                 cp_pic_lookup(mres, ri->inst_class, &td, &tm)) {
+                if (!mres->ic_entry) mres->ic_entry = cp_csit_entry(tm);
                 if (tm->access_flags & ACC_NATIVE) {
                     f->pc = next_pc;
                     fc0 = vm->frame_count;

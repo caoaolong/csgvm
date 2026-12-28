@@ -522,6 +522,21 @@ static CSG_FORCE_INLINE int frame_begin_call(Vm *vm, Frame *nf, const MethodInfo
    失败/特判路径不写缓存，仍走原解释路径（语义完全不变）。
    结构体定义位于 loader.h（loader 释放时需遍历懒分配的多态 PIC）。 */
 
+/* CsitMethod 的首字段是入口函数指针；调用点缓存直接保存它，热路径无需再解引用 csit_meta。 */
+static inline void *cp_csit_entry(const MethodInfo *m) {
+    if (m && m->csit_state == 1 && m->csit_meta)
+        return *(void *const *)m->csit_meta;
+    return NULL;
+}
+
+static inline void cp_ic_set(CpMethodRes *r, LoadedClass *recv,
+                             LoadedClass *decl, const MethodInfo *m) {
+    r->ic_recv = recv;
+    r->ic_decl = decl;
+    r->ic_m = m;
+    r->ic_entry = cp_csit_entry(m);
+}
+
 /* 在调用点内联缓存中按接收者实际类查找已选中的实现（命中扩展项时前移至首项）。 */
 static inline int cp_pic_lookup(CpMethodRes *r, const LoadedClass *recv,
                                 LoadedClass **decl, const MethodInfo **m) {
@@ -532,8 +547,9 @@ static inline int cp_pic_lookup(CpMethodRes *r, const LoadedClass *recv,
         if (p->recv[i] == recv && p->m[i]) {
             LoadedClass *hr = p->recv[i], *hd = p->decl[i];
             const MethodInfo *hm = p->m[i];
-            p->recv[i] = r->ic_recv; p->decl[i] = r->ic_decl; p->m[i] = r->ic_m;
-            r->ic_recv = hr; r->ic_decl = hd; r->ic_m = hm;
+            void *he = p->entry[i];
+            p->recv[i] = r->ic_recv; p->decl[i] = r->ic_decl; p->m[i] = r->ic_m; p->entry[i] = r->ic_entry;
+            r->ic_recv = hr; r->ic_decl = hd; r->ic_m = hm; r->ic_entry = he;
             *decl = hd; *m = hm;
             return 1;
         }
@@ -545,7 +561,7 @@ static inline int cp_pic_lookup(CpMethodRes *r, const LoadedClass *recv,
 static inline void cp_pic_record(CpMethodRes *r, LoadedClass *recv,
                                  LoadedClass *decl, const MethodInfo *m) {
     if (!r->ic_recv || r->ic_recv == recv) {
-        r->ic_recv = recv; r->ic_decl = decl; r->ic_m = m;
+        cp_ic_set(r, recv, decl, m);
         return;
     }
     CpMethodPic *p = r->pic;
@@ -556,12 +572,12 @@ static inline void cp_pic_record(CpMethodRes *r, LoadedClass *recv,
     }
     for (int i = 0; i < CP_PIC_EXTRA; i++) {
         if (p->recv[i] == recv || !p->recv[i]) {
-            p->recv[i] = recv; p->decl[i] = decl; p->m[i] = m;
+            p->recv[i] = recv; p->decl[i] = decl; p->m[i] = m; p->entry[i] = cp_csit_entry(m);
             return;
         }
     }
     int k = p->next++ % CP_PIC_EXTRA;
-    p->recv[k] = recv; p->decl[k] = decl; p->m[k] = m;
+    p->recv[k] = recv; p->decl[k] = decl; p->m[k] = m; p->entry[k] = cp_csit_entry(m);
 }
 
 int cp_res_ensure(LoadedClass *lc, uint32_t need);
@@ -1008,6 +1024,9 @@ void vm_typemap_free(VmTypeMap *tm);
 
 int select_impl(Vm *vm, LoadedClass *cls, const char *name, const char *desc, LoadedClass **owner_out, const MethodInfo **out);
 int select_impl_cached(Vm *vm, LoadedClass *cls, const char *name, const char *desc, LoadedClass **owner_out, const MethodInfo **out);
+int class_link(Vm *vm, LoadedClass *lc);
+int field_instance_slot(Vm *vm, LoadedClass *decl, int fi);
+int field_static_slot(LoadedClass *decl, int fi);
 int service_loader_try_invoke(Vm *vm, Frame *f, Obj *lo, const char *name, int argc);
 void start_r3_http_server_once(void);
 int static_ref_field_value(Vm *vm, const char *cls, const char *fld);

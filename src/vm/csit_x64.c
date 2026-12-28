@@ -108,6 +108,7 @@ _Static_assert(HEAP_BLOCK_SIZE == 65536, "HEAP_BLOCK_SIZE must be 65536 for >>16
 #define OFF_CMR_STATE         ((int32_t)offsetof(CpMethodRes, state))
 #define OFF_CMR_KIND          ((int32_t)offsetof(CpMethodRes, kind))
 #define OFF_CMR_FAST_TAG      ((int32_t)offsetof(CpMethodRes, fast_tag))
+#define OFF_CMR_IC_ENTRY      ((int32_t)offsetof(CpMethodRes, ic_entry))
 #define OFF_CMR_IC_RECV       ((int32_t)offsetof(CpMethodRes, ic_recv))
 #define OFF_CMR_IC_DECL       ((int32_t)offsetof(CpMethodRes, ic_decl))
 #define OFF_CMR_IC_M          ((int32_t)offsetof(CpMethodRes, ic_m))
@@ -2836,6 +2837,97 @@ static uint32_t emit_native_call_and_resume(X64Buf *b, uint32_t at, uint32_t nex
     return fast_end;
 }
 
+/* 紧凑单态虚调用直路（P0）：调用点只做一次「接收者实际类 == ic_recv」比较，
+   命中后直接用 ic_entry 调用已编译目标；任何不满足条件都跳到同一共享 C 存根。
+   入参沿用直呼协议：r11 = CpMethodRes*，r15 = sp，r14 = stack base。 */
+static uint32_t emit_compact_virt_site(X64Buf *b, CpMethodRes *mr, int op, int argc,
+                                       uint32_t pc, uint32_t next_pc) {
+    const int need = argc + 1;
+    CsitSlowJmps slow;
+    slow.n = 0;
+
+    emit_mov_ri64(b, R_R11, (uint64_t)(uintptr_t)mr);
+    emit_cmp_mem_u8(b, R_R11, OFF_CMR_STATE, 1);
+    slow_jcc(b, &slow, CC_NE);
+    emit_cmp_mem_u8(b, R_R11, OFF_CMR_KIND, op == 0xb9 ? 3 : 0);
+    slow_jcc(b, &slow, CC_NE);
+    emit_cmp_mem_u8(b, R_R11, OFF_CMR_FAST_TAG, 0);
+    slow_jcc(b, &slow, CC_NE);
+    emit_cmp_r_imm(b, 0, R_R15, need);
+    slow_jcc(b, &slow, CC_L);
+
+    /* 接收者槽 = stack[sp - 1 - argc] */
+    emit_mov_rr64(b, R_RAX, R_R15);
+    emit_sub_imm(b, 1, R_RAX, need);
+    emit_shl_imm(b, 1, R_RAX, 4);
+    emit_alu_rr(b, 1, 0x03u, R_RAX, R_R14);
+    emit_cmp_mem_u8(b, R_RAX, 0, VAL_REF);
+    slow_jcc(b, &slow, CC_NE);
+    emit_load32(b, R_RDX, R_RAX, 8);
+    emit_inline_heap_get_slow(b, &slow); /* rax = Obj* */
+    emit_cmp_mem_u8(b, R_RAX, OFF_OBJ_KIND, OBJ_INSTANCE);
+    slow_jcc(b, &slow, CC_NE);
+    emit_cmp_mem_u8(b, R_RAX, OFF_OBJ_IS_FAKE, 0);
+    slow_jcc(b, &slow, CC_NE);
+    emit_load64(b, R_R9, R_RAX, OFF_OBJ_INST_CLASS);
+    emit_test_rr(b, 1, R_R9, R_R9);
+    slow_jcc(b, &slow, CC_E);
+    /* 唯一的一次类比较：期望接收者类来自调用点缓存 */
+    emit_load64(b, R_RCX, R_R11, OFF_CMR_IC_RECV);
+    emit_alu_rr(b, 1, 0x3Bu, R_RCX, R_R9);
+    slow_jcc(b, &slow, CC_NE);
+    emit_cmp_mem_u8(b, R_R9, OFF_LC_IS_INET, 0);
+    slow_jcc(b, &slow, CC_NE);
+    emit_load64(b, R_R8, R_R11, OFF_CMR_IC_M);
+    emit_test_rr(b, 1, R_R8, R_R8);
+    slow_jcc(b, &slow, CC_E);
+    emit_load64(b, R_R9, R_R11, OFF_CMR_IC_DECL);
+    emit_test_rr(b, 1, R_R9, R_R9);
+    slow_jcc(b, &slow, CC_E);
+    if (op != 0xb9) {
+        emit_cmp_mem_i32(b, R_R9, OFF_LC_INIT_STATE, CL_INIT_DONE);
+        slow_jcc(b, &slow, CC_NE);
+    }
+    emit_loadzx16(b, R_RAX, R_R8, OFF_MI_ACCESS);
+    emit_test_eax_imm32(b, ACC_NATIVE | ACC_SYNCHRONIZED | ACC_ABSTRACT);
+    slow_jcc(b, &slow, CC_NE);
+    emit_load64(b, R_RAX, R_R11, OFF_CMR_IC_ENTRY);
+    emit_test_rr(b, 1, R_RAX, R_RAX);
+    slow_jcc(b, &slow, CC_E);
+
+    emit_inline_push_frame(b, argc, 1, pc, &slow);
+    /* 直呼目标入口：调用点缓存已保存机器码入口，无需再经 MethodInfo.csit_meta 解引用。 */
+    emit_store32(b, R_R12, OFF_FRAME_SP, R_R15);
+    emit_store32_imm(b, R_R12, OFF_FRAME_PC, (int32_t)next_pc);
+    emit_store32_imm(b, R_RBX, OFF_VM_CUR_AT, (int32_t)pc);
+    emit_add_mem_imm32(b, R_RBX, OFF_VM_FRAME_COUNT, 1);
+    emit_mov_ri64(b, R_RAX, (uint64_t)(uintptr_t)mr);
+    emit_load64(b, R_RAX, R_RAX, OFF_CMR_IC_ENTRY);
+    emit_mov_rr64(b, R_RDX, R_RCX);  /* nf */
+    emit_mov_rr64(b, R_RCX, R_RBX);  /* vm */
+    emit_mov_ri32(b, R_R8, 0);       /* resume_rip = NULL */
+    emit_mov_rr64(b, R_R9, R_RBP);   /* preempt_on */
+    emit_call_reg(b, R_RAX);
+
+    emit_cmp_r_imm(b, 0, R_RAX, CSIT_RET_RET);
+    uint32_t not_plain_ret = emit_jcc_placeholder(b, CC_NE);
+    emit_load32_sxd(b, R_R15, R_R12, OFF_FRAME_SP);
+    uint32_t fast_end = emit_jmp_placeholder(b);
+    bind_here(b, not_plain_ret);
+    emit_cmp_r_imm(b, 0, R_RAX, CSIT_RET_DEOPT);
+    uint32_t not_deopt = emit_jcc_placeholder(b, CC_NE);
+    emit_mov_ri32(b, R_RAX, CSIT_RET_CONT);
+    bind_here(b, not_deopt);
+    emit_jmp_fix(b, FIX_EPILOGUE, 0);
+
+    uint32_t slow_off = b->len;
+    for (int si = 0; si < slow.n; si++) {
+        patch_i32(b, slow.off[si],
+                  (int32_t)((int64_t)slow_off - ((int64_t)slow.off[si] + 4)));
+    }
+    return fast_end;
+}
+
 
 
 /* 内联退帧 return（caller 在机器码里直呼时无需回调度层）：
@@ -5439,6 +5531,14 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                     sfk_pre == SF_NONE && vff_pre == VFF_NONE)
                     direct = 0;
                 const MethodInfo *ctm = mr ? (is_virt_call ? mr->ic_m : mr->m) : NULL;
+                if (mr) {
+                    /* 刷新调用点缓存的目标入口指针：目标可能在本调用点首次编译后才被 CSIT 编译。 */
+                    mr->ic_entry = cp_csit_entry(ctm);
+                    if (mr->pic) {
+                        for (int _pi = 0; _pi < CP_PIC_EXTRA; _pi++)
+                            mr->pic->entry[_pi] = cp_csit_entry(mr->pic->m[_pi]);
+                    }
+                }
                 const int ct_kind = ctm ? (int)ctm->trivial_kind : 0;
                 const int want_triv = ctm && argc_est >= 0 && csit_triv_kind_inlineable(ct_kind) &&
                                       (ct_kind != 10 || (op != 0xb8u && desc_argc == 0));
@@ -5523,6 +5623,30 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                     const int need = argc + has_this;
                     const int is_virt = (op == 0xb6u || op == 0xb9u);
                     slow.n = 0;
+                    int _csfk = is_virt ? csit_string_fast_kind_cp(oname, mname, mdesc, argc, op) : SF_NONE;
+                    int _cvff = (is_virt && _csfk == SF_NONE)
+                                    ? csit_vfb_fast_kind_cp(oname, mname, mdesc, argc, op) : VFF_NONE;
+                    int _cobjk = is_virt ? csit_object_fast_kind_cp(oname, mname, mdesc, argc) : 0;
+                    int compact_ok = is_virt && argc_cp >= 0 && mr && mr->state == 1 &&
+                                     mr->fast_tag == 0 &&
+                                     mr->kind == (op == 0xb9u ? 3 : 0) &&
+                                     mr->ic_recv && mr->ic_m && mr->ic_decl && mr->ic_entry &&
+                                     _csfk == SF_NONE && _cvff == VFF_NONE && _cobjk == 0 &&
+                                     !want_triv;
+                    if (compact_ok) {
+                        fast_end = emit_compact_virt_site(&b, mr, (int)op, argc, pc,
+                                                          op == 0xb9u ? pc + 5u : pc + 3u);
+                        const uint32_t used = b.len - site_start;
+                        if ((site_budget && used > site_budget) ||
+                            (method_budget && method_expand + used > method_budget)) {
+                            x64_rollback(&b, site_start, site_fix0, site_oom0);
+                            fast_end = 0;
+                            triv_done = hot_done = str_done = obj_done = (uint32_t)-1;
+                        } else {
+                            method_expand += used;
+                            g_csit_stat_direct_sites++;
+                        }
+                    } else {
                     if (is_virt) {
                         int sfk = csit_string_fast_kind_cp(oname, mname, mdesc, argc, op);
                         if (sfk != SF_NONE) {
@@ -5736,6 +5860,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                     } else {
                         method_expand += used;
                         g_csit_stat_direct_sites++;
+                    }
                     }
                 }
                 emit_call_stay_helper(&b, fn, 1, (uint64_t)(uintptr_t)mr, 1, packed);
