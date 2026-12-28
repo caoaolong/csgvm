@@ -195,54 +195,73 @@ char *vm_arena_dup_str(Vm *vm, const char *s) {
 }
 
 static long g_heap_alloc_by_kind[64];
+/* 句柄为连续对象下标，Obj* = heap_base + handle*sizeof(Obj)，不再经过块表两级查找。
+   预留 30M 对象（约 3.8GB）虚拟地址，按 4MB 懒提交；pig4cloud 启动期约分配 1600 万对象。 */
+#define HEAP_RESERVE_OBJS (30000000u)
+#define HEAP_COMMIT_CHUNK_BYTES (4u * 1024u * 1024u)
 int heap_alloc(Vm *vm, ObjKind kind) {
     if ((int)kind >= 0 && (int)kind < 64) g_heap_alloc_by_kind[(int)kind]++;
-    int handle = vm->heap_count;
-    Obj *o = NULL;
-    int off = handle - vm->heap_cur_base;
-    if ((unsigned)off < (unsigned)HEAP_BLOCK_SIZE && vm->heap_cur_block) {
-        /* 绝大多数分配命中当前块：免除法/取模和块表二次访存 */
-        o = &vm->heap_cur_block[off];
-    } else {
-        int block = handle / HEAP_BLOCK_SIZE;
-        if (block >= vm->heap_block_count) {
-            if (block >= vm->heap_block_cap) {
-                int ncap = vm->heap_block_cap ? vm->heap_block_cap * 2 : 64;
-                while (ncap <= block) ncap *= 2;
-                Obj **nb = realloc(vm->heap_blocks, (size_t)ncap * sizeof(Obj *));
-                if (!nb) {
-                    fprintf(stderr, "csgv: out of memory growing heap\n");
-                    return -1;
-                }
-                vm->heap_blocks = nb;
-                vm->heap_block_cap = ncap;
-            }
-            /* 只分配块、不整块清零：65536 个 Obj 的整块清零会提前触发大量页错误，
-               未使用尾部也被白白触碰。改为每次分配时只清零当前对象。 */
-            Obj *entries = malloc(HEAP_BLOCK_SIZE * sizeof(Obj));
-            if (!entries) {
-                size_t arena_bytes = 0;
-                int arena_chunks = 0;
-                for (VmArenaChunk *ac = vm->arena_head; ac; ac = ac->next) {
-                    arena_bytes += ac->cap;
-                    arena_chunks++;
-                }
-                fprintf(stderr, "csgv: out of memory allocating heap block (heap_count=%d blocks=%d arena=%zuMB/%d)\n",
-                        vm->heap_count, vm->heap_block_count,
-                        arena_bytes / (1024u * 1024u), arena_chunks);
-                fprintf(stderr, "  alloc kinds:");
-                for (int k = 0; k < 64; k++)
-                    if (g_heap_alloc_by_kind[k]) fprintf(stderr, " %d=%ld", k, g_heap_alloc_by_kind[k]);
-                fprintf(stderr, "\n");
+    if (!vm || !vm->heap_base) {
+        if (!vm) return -1;
+        if (vm->heap_reserve == 0) {
+            size_t reserve_bytes = (size_t)HEAP_RESERVE_OBJS * sizeof(Obj);
+#ifdef _WIN32
+            void *p = VirtualAlloc(NULL, reserve_bytes, MEM_RESERVE, PAGE_NOACCESS);
+#else
+            void *p = mmap(NULL, reserve_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) p = NULL;
+#endif
+            if (!p) {
+                fprintf(stderr, "csgv: out of memory reserving object heap (%zu MB)\n",
+                        reserve_bytes / (1024u * 1024u));
                 return -1;
             }
-            vm->heap_blocks[block] = entries;
-            vm->heap_block_count = block + 1;
+            vm->heap_base = (Obj *)p;
+            vm->heap_used = 0;
+            vm->heap_committed = 0;
+            vm->heap_committed_bytes = 0;
+            vm->heap_reserve = HEAP_RESERVE_OBJS;
         }
-        vm->heap_cur_block = vm->heap_blocks[block];
-        vm->heap_cur_base = block * HEAP_BLOCK_SIZE;
-        o = &vm->heap_cur_block[handle - vm->heap_cur_base];
     }
+    uint32_t handle = vm->heap_used;
+    uint32_t need = handle + 1u;
+    if (need == 0 || need > vm->heap_reserve) {
+        size_t arena_bytes = 0; int arena_chunks = 0;
+        for (VmArenaChunk *ac = vm->arena_head; ac; ac = ac->next) { arena_bytes += ac->cap; arena_chunks++; }
+        fprintf(stderr, "csgv: out of memory in object heap (heap_count=%d used=%uMB arena=%zuMB/%d)\n",
+                vm->heap_count,
+                (unsigned)(((uint64_t)vm->heap_used * sizeof(Obj)) / (1024u * 1024u)),
+                arena_bytes / (1024u * 1024u), arena_chunks);
+        fprintf(stderr, "  alloc kinds:");
+        for (int k = 0; k < 64; k++)
+            if (g_heap_alloc_by_kind[k]) fprintf(stderr, " %d=%ld", k, g_heap_alloc_by_kind[k]);
+        fprintf(stderr, "\n");
+        return -1;
+    }
+    uint64_t need_bytes = (uint64_t)need * sizeof(Obj);
+    uint64_t reserve_bytes = (uint64_t)vm->heap_reserve * sizeof(Obj);
+    if (need_bytes > vm->heap_committed_bytes) {
+        uint64_t target64 = (need_bytes + HEAP_COMMIT_CHUNK_BYTES - 1) / HEAP_COMMIT_CHUNK_BYTES * HEAP_COMMIT_CHUNK_BYTES;
+        if (target64 > reserve_bytes) target64 = reserve_bytes;
+        uint32_t target = (uint32_t)target64;
+        size_t byte_off = vm->heap_committed_bytes;
+        size_t byte_len = (size_t)target - byte_off;
+#ifdef _WIN32
+        void *q = VirtualAlloc((char *)vm->heap_base + byte_off, byte_len, MEM_COMMIT, PAGE_READWRITE);
+#else
+        void *q = mprotect((char *)vm->heap_base + byte_off, byte_len, PROT_READ | PROT_WRITE) == 0
+                      ? (void *)((char *)vm->heap_base + byte_off) : NULL;
+#endif
+        if (!q) {
+            fprintf(stderr, "csgv: out of memory committing object heap at %uMB (need %uMB)\n",
+                    vm->heap_committed_bytes / (1024u * 1024u), target / (1024u * 1024u));
+            return -1;
+        }
+        vm->heap_committed_bytes = target;
+        vm->heap_committed = (uint32_t)(target / sizeof(Obj));
+        /* 末尾不足一个对象的空白不属于任何对象，修正容量向下取整即可 */
+    }
+    Obj *o = (Obj *)((char *)vm->heap_base + (uint64_t)handle * sizeof(Obj));
     memset(o, 0, sizeof(*o));
     o->kind = (uint8_t)kind;
     if (kind != OBJ_INSTANCE && kind != OBJ_STRING &&
@@ -251,42 +270,46 @@ int heap_alloc(Vm *vm, ObjKind kind) {
         o->native_aux = -1;
         o->native_handle = -1;
     }
+    vm->heap_used = need;
     vm->heap_count++;
-    return handle;
+    return (int)handle;
 }
 
 void heap_release(Vm *vm) {
-    for (int i = 0; i < vm->heap_count; i++) {
-        Obj *o = heap_at(vm, i);
-        if (!o) continue;
-        if (o->text_owned & OBJ_FLAG_TEXT_MALLOC) free((char *)o->text);
-        /* ints/longs/floats/doubles/refs 共用同一匿名 union 槽位，仅释放一次 */
-        if (!(o->text_owned & OBJ_FLAG_DATA_ARENA)) free(o->ints);
-        if (!(o->text_owned & OBJ_FLAG_ELEM_ARENA)) free(o->elem_cls);
-        if (o->kind == OBJ_ANNOTATION && o->anno) {
-            ObjAnno *an = o->anno;
-            for (int k = 0; k < an->n; k++) free(an->keys[k]);
-            free(an->keys);
-            free(an->tags);
-            free(an->refs);
-            free(an->ints);
-            free(an->dbls);
-            free(an);
-            o->anno = NULL;
+    if (!vm) return;
+    if (vm->heap_base) {
+        for (uint32_t off = 0; off + sizeof(Obj) <= ((uint64_t)vm->heap_used * sizeof(Obj)); off += (uint32_t)sizeof(Obj)) {
+            Obj *o = (Obj *)((char *)vm->heap_base + off);
+            if (o->text_owned & OBJ_FLAG_TEXT_MALLOC) free((char *)o->text);
+            /* ints/longs/floats/doubles/refs 共用同一匿名 union 槽位，仅释放一次 */
+            if (!(o->text_owned & OBJ_FLAG_DATA_ARENA)) free(o->ints);
+            if (!(o->text_owned & OBJ_FLAG_ELEM_ARENA)) free(o->elem_cls);
+            if (o->kind == OBJ_ANNOTATION && o->anno) {
+                ObjAnno *an = o->anno;
+                for (int k = 0; k < an->n; k++) free(an->keys[k]);
+                free(an->keys);
+                free(an->tags);
+                free(an->refs);
+                free(an->ints);
+                free(an->dbls);
+                free(an);
+                o->anno = NULL;
+            }
+            if (o->native_ptr) free(o->native_ptr);
+            o->native_ptr = NULL;
         }
-        if (o->native_ptr) free(o->native_ptr);
-        o->native_ptr = NULL;
+#ifdef _WIN32
+        VirtualFree(vm->heap_base, 0, MEM_RELEASE);
+#else
+        munmap(vm->heap_base, (size_t)vm->heap_reserve * sizeof(Obj));
+#endif
     }
-    for (int b = 0; b < vm->heap_block_count; b++) {
-        free(vm->heap_blocks[b]);
-    }
-    free(vm->heap_blocks);
-    vm->heap_blocks = NULL;
-    vm->heap_block_count = 0;
-    vm->heap_block_cap = 0;
+    vm->heap_base = NULL;
+    vm->heap_used = 0;
+    vm->heap_committed = 0;
+    vm->heap_committed_bytes = 0;
+    vm->heap_reserve = 0;
     vm->heap_count = 0;
-    vm->heap_cur_block = NULL;
-    vm->heap_cur_base = 0;
     VmArenaChunk *ac = vm->arena_head;
     while (ac) {
         VmArenaChunk *nx = ac->next;
@@ -2146,10 +2169,11 @@ int intern_class_obj(Vm *vm, const char *binary_name) {
 
 static int intern_method_type(Vm *vm, const char *desc) {
     if (!vm || !desc) return -1;
-    for (int i = 0; i < vm->heap_count; i++) {
-        if ((*heap_at(vm, i)).kind == OBJ_METHOD_TYPE && (*heap_at(vm, i)).text &&
-            strcmp((*heap_at(vm, i)).text, desc) == 0) {
-            return i;
+    for (uint32_t i = 0; i < vm->heap_used; i++) {
+        Obj *o = (Obj *)((char *)vm->heap_base + (uint64_t)i * sizeof(Obj));
+        if (o->kind == OBJ_METHOD_TYPE && o->text &&
+            strcmp(o->text, desc) == 0) {
+            return (int)i;
         }
     }
     int handle = heap_alloc(vm, OBJ_METHOD_TYPE);

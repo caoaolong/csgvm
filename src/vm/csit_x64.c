@@ -29,11 +29,10 @@ _Static_assert(HEAP_BLOCK_SIZE == 65536, "HEAP_BLOCK_SIZE must be 65536 for >>16
 #define OFF_FRAME_SP         ((int32_t)offsetof(Frame, sp))
 #define OFF_FRAME_PC         ((int32_t)offsetof(Frame, pc))
 
-#define OFF_VM_HEAP_BLOCKS      ((int32_t)offsetof(Vm, heap_blocks))
-#define OFF_VM_HEAP_BLOCK_COUNT ((int32_t)offsetof(Vm, heap_block_count))
 #define OFF_VM_HEAP_COUNT       ((int32_t)offsetof(Vm, heap_count))
-#define OFF_VM_HEAP_CUR_BLOCK   ((int32_t)offsetof(Vm, heap_cur_block))
-#define OFF_VM_HEAP_CUR_BASE    ((int32_t)offsetof(Vm, heap_cur_base))
+#define OFF_VM_HEAP_BASE        ((int32_t)offsetof(Vm, heap_base))
+#define OFF_VM_HEAP_USED        ((int32_t)offsetof(Vm, heap_used))
+#define OFF_VM_HEAP_COMMITTED   ((int32_t)offsetof(Vm, heap_committed))
 #define OFF_VM_ARENA_HEAD       ((int32_t)offsetof(Vm, arena_head))
 #define OFF_ARENA_USED          ((int32_t)offsetof(VmArenaChunk, used))
 #define OFF_ARENA_CAP           ((int32_t)offsetof(VmArenaChunk, cap))
@@ -683,35 +682,19 @@ static void emit_push_const2(X64Buf *b, uint8_t kind, uint64_t bits64, uint32_t 
     emit_add_imm(b, 0, R_R15, 2);
 }
 
+static inline void emit_imul_rr(X64Buf *b, int w64, int dst, int src);
+
 /* 内联 heap_get(vm, edx)：成功将有效 Obj* 放入 rax，失败跳 deopt(pc)。破坏 rax, rcx, rdx。 */
 static void emit_inline_heap_get(X64Buf *b, uint32_t pc) {
     emit_test_rr(b, 0, R_RDX, R_RDX);
     emit_jcc_deopt(b, CC_S, pc); /* edx < 0 */
-    emit_cmp_mem_r32(b, R_RDX, R_RBX, OFF_VM_HEAP_COUNT);
-    emit_jcc_deopt(b, CC_GE, pc); /* edx >= vm->heap_count */
-
-    emit_mov_rr32(b, R_RCX, R_RDX);
-    emit_shr_imm32(b, R_RCX, 16); /* ecx = block */
-    emit_cmp_mem_r32(b, R_RCX, R_RBX, OFF_VM_HEAP_BLOCK_COUNT);
-    emit_jcc_deopt(b, CC_GE, pc);
-
-    emit_load64(b, R_RAX, R_RBX, OFF_VM_HEAP_BLOCKS);
-    /* mov rax, [rax + rcx*8] */
-    emit_rex(b, 1, R_RAX, R_RCX, R_RAX, 0);
-    emit_u8(b, 0x8Bu);
-    emit_modrm_sib(b, R_RAX, R_RAX, R_RCX, 3, 0);
-    emit_test_rr(b, 1, R_RAX, R_RAX);
-    emit_jcc_deopt(b, CC_E, pc);
-
-    /* movzx edx, dx -> 0F B7 D2 */
-    emit_u8(b, 0x0Fu); emit_u8(b, 0xB7u); emit_u8(b, 0xD2u);
-    /* imul rdx, rdx, sizeof(Obj) */
-    emit_rex(b, 1, R_RDX, 0, R_RDX, 0);
-    emit_u8(b, 0x69u);
-    emit_modrm_rr(b, R_RDX, R_RDX);
-    emit_u32(b, (uint32_t)sizeof(Obj));
-
-    emit_alu_rr(b, 1, 0x03u, R_RAX, R_RDX); /* add rax, rdx */
+    emit_cmp_mem_r32(b, R_RDX, R_RBX, OFF_VM_HEAP_USED);
+    emit_jcc_deopt(b, CC_GE, pc); /* edx >= vm->heap_used（对象下标） */
+    emit_load64(b, R_RAX, R_RBX, OFF_VM_HEAP_BASE);
+    emit_mov_rr32(b, R_RDX, R_RDX);          /* 零扩展到 64 位 */
+    emit_mov_ri32(b, R_RCX, (int32_t)sizeof(Obj));
+    emit_imul_rr(b, 1, R_RDX, R_RCX);        /* byte_off = index * sizeof(Obj) */
+    emit_alu_rr(b, 1, 0x03u, R_RAX, R_RDX);  /* rax = heap_base + byte_off */
     emit_cmp_mem_u8(b, R_RAX, OFF_OBJ_KIND, OBJ_FREE);
     emit_jcc_deopt_r(b, CC_E, pc, CSIT_DEOPT_HEAP);
 }
@@ -1145,20 +1128,12 @@ static inline void emit_test_eax_imm32(X64Buf *b, int32_t imm) {
 static void emit_inline_heap_get_slow(X64Buf *b, CsitSlowJmps *s) {
     emit_test_rr(b, 0, R_RDX, R_RDX);
     slow_jcc(b, s, CC_S); /* handle < 0 */
-    emit_cmp_mem_r32(b, R_RDX, R_RBX, OFF_VM_HEAP_COUNT);
+    emit_cmp_mem_r32(b, R_RDX, R_RBX, OFF_VM_HEAP_USED);
     slow_jcc(b, s, CC_GE);
-    emit_mov_rr32(b, R_RCX, R_RDX);
-    emit_shr_imm32(b, R_RCX, 16);
-    emit_cmp_mem_r32(b, R_RCX, R_RBX, OFF_VM_HEAP_BLOCK_COUNT);
-    slow_jcc(b, s, CC_GE);
-    emit_load64(b, R_RAX, R_RBX, OFF_VM_HEAP_BLOCKS);
-    emit_rex(b, 1, R_RAX, R_RCX, R_RAX, 0);
-    emit_u8(b, 0x8Bu);
-    emit_modrm_sib(b, R_RAX, R_RAX, R_RCX, 3, 0);
-    emit_test_rr(b, 1, R_RAX, R_RAX);
-    slow_jcc(b, s, CC_E);
-    emit_movzx16_rr(b, R_RDX, R_RDX);
-    emit_imul_ri32(b, R_RDX, (int32_t)sizeof(Obj));
+    emit_mov_rr32(b, R_RDX, R_RDX);
+    emit_mov_ri32(b, R_RCX, (int32_t)sizeof(Obj));
+    emit_imul_rr(b, 1, R_RDX, R_RCX);
+    emit_load64(b, R_RAX, R_RBX, OFF_VM_HEAP_BASE);
     emit_alu_rr(b, 1, 0x03u, R_RAX, R_RDX);
 }
 
@@ -1417,18 +1392,10 @@ static void emit_inline_obj_from_slot(X64Buf *b, int dst, int32_t delta) {
     if (delta != 0) emit_add_imm(b, 1, R_RAX, delta);
     emit_shl_imm(b, 1, R_RAX, 4);
     emit_alu_rr(b, 1, 0x03u, R_RAX, R_R14); /* rax = &stack[sp+delta] */
-    emit_load32(b, R_RDX, R_RAX, 8);        /* edx = 引用位 */
-    emit_mov_rr32(b, R_RCX, R_RDX);
-    emit_shr_imm32(b, R_RCX, 16);           /* ecx = block */
-    emit_load64(b, R_RAX, R_RBX, OFF_VM_HEAP_BLOCKS);
-    emit_rex(b, 1, R_RAX, R_RCX, R_RAX, 0);
-    emit_u8(b, 0x8Bu);
-    emit_modrm_sib(b, R_RAX, R_RAX, R_RCX, 3, 0);
-    emit_u8(b, 0x0Fu); emit_u8(b, 0xB7u); emit_u8(b, 0xD2u); /* movzx edx, dx */
-    emit_rex(b, 1, R_RDX, 0, R_RDX, 0);
-    emit_u8(b, 0x69u);
-    emit_modrm_rr(b, R_RDX, R_RDX);
-    emit_u32(b, (uint32_t)sizeof(Obj));
+    emit_load32(b, R_RDX, R_RAX, 8);        /* edx = 对象下标 */
+    emit_mov_ri32(b, R_RCX, (int32_t)sizeof(Obj));
+    emit_imul_rr(b, 1, R_RDX, R_RCX);
+    emit_load64(b, R_RAX, R_RBX, OFF_VM_HEAP_BASE);
     emit_alu_rr(b, 1, 0x03u, R_RAX, R_RDX); /* rax = 对象基址 */
     if (dst != R_RAX) emit_mov_rr64(b, dst, R_RAX);
 }
@@ -4071,22 +4038,20 @@ static void bc_mark_blocks(const uint8_t *code, uint32_t bc_len, uint8_t *bstart
     }
 }
 
-/* new/newarray 共享：在当前堆块内做一次线性 bump 分配并清零 Obj。
-   成功时 R10 = Obj*（handle 可由 vm->heap_count-1 还原），R11 仍为调用者保留值；
-   当前块缺失/跨块边界时跳 slow。 */
+/* new/newarray 共享：在连续对象堆内做一次线性 bump 分配并清零 Obj。
+   成功时 R10 = Obj*，R11 仍为调用者保留值；堆空间未提交/越界时跳 slow。 */
 static void emit_inline_bump_obj(X64Buf *b, int kind, CsitSlowJmps *slow) {
-    emit_load32(b, R_R8, R_RBX, OFF_VM_HEAP_COUNT);
-    emit_load64(b, R_RAX, R_RBX, OFF_VM_HEAP_CUR_BLOCK);
-    emit_test_rr(b, 1, R_RAX, R_RAX);
-    slow_jcc(b, slow, CC_E);
-    emit_load32(b, R_RDX, R_RBX, OFF_VM_HEAP_CUR_BASE);
-    emit_mov_rr32(b, R_R10, R_R8);
-    emit_alu_rr(b, 0, 0x2Bu, R_R10, R_RDX); /* off = handle - cur_base */
-    emit_cmp_r_imm(b, 0, R_R10, HEAP_BLOCK_SIZE);
-    slow_jcc(b, slow, CC_AE);               /* 跨块/越界交给 heap_alloc 换块 */
+    emit_load32(b, R_R8, R_RBX, OFF_VM_HEAP_USED);   /* r8 = 新对象下标（即 handle） */
+    emit_mov_rr32(b, R_RDX, R_R8);
+    emit_add_imm(b, 0, R_RDX, 1);
+    emit_cmp_mem_r32(b, R_RDX, R_RBX, OFF_VM_HEAP_COMMITTED);
+    slow_jcc(b, slow, CC_A);                         /* 超出已提交对象容量：慢路径提交/扩容 */
+    emit_store32(b, R_RBX, OFF_VM_HEAP_USED, R_RDX);
     emit_add_mem_imm32(b, R_RBX, OFF_VM_HEAP_COUNT, 1);
-    emit_imul_ri32(b, R_R10, (int32_t)sizeof(Obj));
-    emit_alu_rr(b, 1, 0x03u, R_R10, R_RAX); /* r10 = &heap_cur_block[off] */
+    emit_load64(b, R_R10, R_RBX, OFF_VM_HEAP_BASE);
+    emit_mov_ri32(b, R_RCX, (int32_t)sizeof(Obj));
+    emit_imul_rr(b, 1, R_R8, R_RCX);
+    emit_alu_rr(b, 1, 0x03u, R_R10, R_R8);           /* r10 = heap_base + index*sizeof(Obj) */
     emit_mov_ri32(b, R_RAX, 0);
     for (int off = 0; off + 8 <= (int)sizeof(Obj); off += 8)
         emit_store64(b, R_R10, off, R_RAX);
@@ -4151,8 +4116,8 @@ static void emit_inline_new_site(X64Buf *b, CpClassRes *cr, uint32_t pc) {
     uint32_t no_slots_off = b->len;
     patch_i32(b, jz_no_slots, (int32_t)((int64_t)no_slots_off - ((int64_t)jz_no_slots + 4)));
 
-    /* 压入引用结果（handle = heap_count - 1） */
-    emit_load32(b, R_RAX, R_RBX, OFF_VM_HEAP_COUNT);
+    /* 压入引用结果（handle = heap_used - 1） */
+    emit_load32(b, R_RAX, R_RBX, OFF_VM_HEAP_USED);
     emit_sub_imm(b, 0, R_RAX, 1);
     emit_stack_slot_addr(b, R_R8, 0);
     emit_store_u8_imm(b, R_R8, 0, VAL_REF);
@@ -4235,7 +4200,7 @@ static void emit_inline_newarray_site(X64Buf *b, uint8_t atype, uint32_t pc) {
     patch_i32(b, jne_z, (int32_t)((int64_t)zero_loop - ((int64_t)jne_z + 4)));
     bind_here(b, z_done);
 
-    emit_load32(b, R_RAX, R_RBX, OFF_VM_HEAP_COUNT);
+    emit_load32(b, R_RAX, R_RBX, OFF_VM_HEAP_USED);
     emit_sub_imm(b, 0, R_RAX, 1);
     emit_stack_slot_addr(b, R_R8, -1);
     emit_store_u8_imm(b, R_R8, 0, VAL_REF);

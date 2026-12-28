@@ -2773,13 +2773,13 @@ const char *obj_string_field(Vm *vm, Obj *o, const char *clsname, const char *fl
     return NULL;
 }
 static int heap_handle_of_obj(Vm *vm, const Obj *o) {
-    if (!vm || !o) return -1;
-    for (int b = 0; b < vm->heap_block_count; b++) {
-        const Obj *base = vm->heap_blocks[b];
-        if (base && o >= base && o < base + HEAP_BLOCK_SIZE)
-            return b * HEAP_BLOCK_SIZE + (int)(o - base);
-    }
-    return -1;
+    if (!vm || !o || !vm->heap_base) return -1;
+    const char *base = (const char *)vm->heap_base;
+    const char *p = (const char *)o;
+    if (p < base || p >= base + (uint64_t)vm->heap_used * sizeof(Obj)) return -1;
+    size_t off = (size_t)(p - base);
+    if (off % sizeof(Obj) != 0) return -1;
+    return (int)(off / sizeof(Obj));
 }
 
 Value obj_field_value_any(Vm *vm, Obj *o, const char *fld) {

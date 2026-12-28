@@ -28,6 +28,9 @@
 #include <unistd.h>
 #endif
 #endif
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 char *csg_getenv_cached(const char *name);
 /* 调试开关散布在解释器热路径上：字面量键按调用点缓存，命中后只剩一次分支；
@@ -452,12 +455,14 @@ typedef struct {
     int trace;                 /* 非 0 时打印字节码执行踪迹 */
     volatile int stopping;     /* VM 退出清理阶段：通知后台 Java 线程停止 */
     int system_classloader_h;  /* 稳定的默认应用 ClassLoader Java 句柄，-1 表示尚未分配 */
-    Obj **heap_blocks;         /* 分块动态堆：块内地址稳定，块表可增长 */
-    int heap_block_count;      /* 已分配堆块数 */
-    int heap_block_cap;        /* heap_blocks 指针表容量 */
-    int heap_count;            /* 已分配堆对象数量 */
-    Obj *heap_cur_block;       /* 当前堆块基址缓存：heap_alloc 免去除法与块表间接寻址 */
-    int heap_cur_base;         /* 当前缓存块的首句柄 */
+    int heap_count;            /* 已分配堆对象数量（调试/统计用） */
+    /* 直接引用堆：预留一段连续虚拟地址，Obj* = heap_base + handle*sizeof(Obj)，
+       heap_get 不再经过块表两级查找。 */
+    Obj *heap_base;
+    uint32_t heap_used;        /* 已分配对象数（即下一个对象下标） */
+    uint32_t heap_committed;   /* 已提交对象容量（字节数 / sizeof(Obj)） */
+    uint32_t heap_reserve;     /* 预留对象容量 */
+    uint32_t heap_committed_bytes; /* 已提交字节数 */
     VmArenaChunk *arena_head;  /* 实例槽位线性分配池（4MB 分块，随 VM 一次性释放） */
     int *intern_cls_tab;       /* 类对象驻留哈希表：存句柄 */
     int intern_cls_cap;
@@ -700,17 +705,15 @@ typedef struct CsgvThreadState {
 typedef struct CsgvThreadState { int unused; } CsgvThreadState;
 #endif
 static CSG_FORCE_INLINE Obj *heap_at(Vm *vm, int handle) {
-    if (!vm || handle < 0) return NULL;
-    int block = handle / HEAP_BLOCK_SIZE;
-    if (block < 0 || block >= vm->heap_block_count) return NULL;
-    return &vm->heap_blocks[block][handle % HEAP_BLOCK_SIZE];
+    if (!vm || !vm->heap_base || (uint32_t)handle >= vm->heap_used) return NULL;
+    return (Obj *)((char *)vm->heap_base + (uint64_t)(uint32_t)handle * sizeof(Obj));
 }
 
 static CSG_FORCE_INLINE Obj *heap_get(Vm *vm, int handle) {
-    /* 堆对象在 VM 生命周期内不单独回收：heap_count 之前的句柄均已分配且非空闲，
-       无需再从随机对象地址读取 kind，直接按块表换算。 */
-    if (!vm || (uint32_t)handle >= (uint32_t)vm->heap_count) return NULL;
-    return &vm->heap_blocks[(uint32_t)handle >> 16][(uint32_t)handle & (HEAP_BLOCK_SIZE - 1)];
+    /* 句柄是连续对象下标：直接 base + index*sizeof(Obj) 返回 Obj*，
+       不再经过块号/块内偏移两级块表。 */
+    if (!vm || !vm->heap_base || (uint32_t)handle >= vm->heap_used) return NULL;
+    return (Obj *)((char *)vm->heap_base + (uint64_t)(uint32_t)handle * sizeof(Obj));
 }
 
 /* S3 起字符串是 java/lang/String 的真实实例；OBJ_STRING 仅作为迁移期旧形态保留。 */

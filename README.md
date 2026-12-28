@@ -96,7 +96,7 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 剩余差距的构成已经不是访存延迟，而是每轮指令条数：融合后的循环是 13 条指令（守卫已外提），其中 `sum` 的 `mov rax,r10` / `add [sum],rax` / `mov r10,rax` 与 `i` 的 `add [i],1` / `add r9d,1` 是「内存为准」必须付的对称写。再往下压需要真寄存器分配（循环携带值只在退出路径写回、累加就地写影子寄存器、循环展开），属于比基本块更上一层的结构改造。
 
-**对象模型瘦身（P1 第一阶段）**：实例字段槽由带 `kind` 标签的 16 字节 `ClValue` 改为无标签 8 字节 `uint64_t`，槽位类型统一由 `LoadedClass.inst_slot_kinds` 决定，引用槽用 `0xFFFFFFFF` 表示 null；`Obj` 内嵌 4 个 `inline_slots`，实例槽不超过 4 个时与对象头一次分配（`init_instance_slots`、`object_clone` 与 CSIT `new` 内联快路径均已接入），超过 4 槽才从 arena 分配。
+**对象模型瘦身（P1 第一阶段）**：实例字段槽由带 `kind` 标签的 16 字节 `ClValue` 改为无标签 8 字节 `uint64_t`，槽位类型统一由 `LoadedClass.inst_slot_kinds` 决定，引用槽用 `0xFFFFFFFF` 表示 null；`Obj` 内嵌 4 个 `inline_slots`，实例槽不超过 4 个时与对象头一次分配（`init_instance_slots`、`object_clone` 与 CSIT `new` 内联快路径均已接入），超过 4 槽才从 arena 分配。**直接引用堆**：删除分块句柄表，改为预留连续虚拟地址（约 30M 对象），句柄即连续对象下标，`heap_get/heap_at` 直接 `heap_base + index*sizeof(Obj)` 返回 `Obj*`；对象堆按 4MB 懒提交。CSIT 的 `heap_get`、`new/newarray` 内联 bump 分配同步改用 `heap_base + index*sizeof(Obj)`（`heap_used` 计数对象下标，`heap_committed` 为已提交对象容量）。
 
 **启动测量与剖析（阶段 0）**：`scripts/measure-pig-startup.ps1 -Kind java|csgv [-RunId n] [-CsitOff] [-CsitStats] [-ProfPc] [-ResultFile ...]` 统一测量 pig4cloud 启动并输出 JSON（`wallMs`/`totalMs`、Spring 启动里程碑、端口监听、CSIT 统计等）。CSIT 统计在原有字段后新增 `attempts`/`compile_ms`/`avg_compile_ms`/`max_compile_ms`/`wall_ms`；设置 `CSG_CSIT_STATS_MS` 后由后台线程周期写入 `CSG_CSIT_STATS_OUT`（正常结束仍写一条 `tag=exit`）。`CSG_PROF_PC=1` 为 PC-only 原生采样：自动关闭逐 op 计数钩子与 `prof_lock`，仅将主模块可执行 section 内的地址计入 caller/incl，由独立线程按 `CSG_PROF_PC_SNAP_MS`（默认 10000，0 关闭周期快照）生成临时文件并原子替换 `CSG_PROF_PC_OUT`，不再停止采样器；若确实需要 PC 与计数同时开启，显式设置 `CSG_PROF_COUNTERS=1`。`scripts/pig-run.ps1` 同步支持 `-CsitStats`、`-PcSnapMs`。
 
