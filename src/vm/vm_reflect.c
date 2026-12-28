@@ -124,8 +124,9 @@ int object_clone(Vm *vm, Value recv) {
     c->elem_kind = o->elem_kind;
     c->slot_count = o->slot_count;
     if (o->kind == OBJ_INSTANCE && o->slots && o->slot_count > 0) {
-        size_t bsz = (size_t)o->slot_count * sizeof(ClValue);
-        c->slots = (ClValue *)vm_arena_alloc(vm, bsz);
+        size_t bsz = (size_t)o->slot_count * sizeof(uint64_t);
+        if (o->slot_count <= 4) c->slots = c->inline_slots;
+        else c->slots = (uint64_t *)vm_arena_alloc(vm, bsz);
         if (!c->slots) return -1;
         memcpy(c->slots, o->slots, bsz);
     }
@@ -1314,10 +1315,10 @@ int box_primitive_value(Vm *vm, char t, int64_t iv, double dv) {
     if (fi >= 0) {
         int si = instance_base(vm, wl) + instance_slot_index(&wl->cf, fi);
         if (si >= 0 && si < o->slot_count) {
-            if (t == 'J') { o->slots[si].kind = VAL_LONG; o->slots[si].ldata = iv; }
-            else if (t == 'D') { o->slots[si].kind = VAL_DOUBLE; o->slots[si].ddata = dv; }
-            else if (t == 'F') { o->slots[si].kind = VAL_FLOAT; o->slots[si].fdata = (float)dv; }
-            else { o->slots[si].kind = VAL_INT; o->slots[si].data = (int32_t)iv; }
+            if (t == 'J') inst_slot_set_long(o, si, iv);
+            else if (t == 'D') inst_slot_set_double(o, si, dv);
+            else if (t == 'F') inst_slot_set_float(o, si, (float)dv);
+            else inst_slot_set_int(o, si, (int32_t)iv);
         }
     }
     return h;
@@ -2487,7 +2488,7 @@ int method_type_ctor_descriptor(Vm *vm, Value mtv, char *out, size_t cap) {
     if (fi < 0) return -1;
     int si = instance_base(vm, mc) + instance_slot_index(&mc->cf, fi);
     if (si < 0 || si >= mt->slot_count) return -1;
-    Obj *arr = heap_get(vm, (int)mt->slots[si].data);
+    Obj *arr = heap_get(vm, inst_slot_ref(mt, si));
     if (!arr || !obj_is_ref_array(arr->kind) || !arr->refs) return -1;
 
     size_t k = 0;
@@ -2555,7 +2556,7 @@ int method_type_full_descriptor(Vm *vm, Value mtv, char *out, size_t cap) {
     int psi = instance_base(vm, mc) + instance_slot_index(&mc->cf, pfi);
     int rsi = instance_base(vm, mc) + instance_slot_index(&mc->cf, rfi);
     if (psi < 0 || psi >= mt->slot_count || rsi < 0 || rsi >= mt->slot_count) return -1;
-    Obj *arr = heap_get(vm, (int)mt->slots[psi].data);
+    Obj *arr = heap_get(vm, inst_slot_ref(mt, psi));
     if (!arr || !obj_is_ref_array(arr->kind)) return -1;
     size_t k = 0;
     out[k++] = '(';
@@ -2569,7 +2570,8 @@ int method_type_full_descriptor(Vm *vm, Value mtv, char *out, size_t cap) {
         k += plen;
     }
     out[k++] = ')';
-    Obj *rco = (mt->slots[rsi].kind == VAL_REF && mt->slots[rsi].data >= 0) ? heap_get(vm, (int)mt->slots[rsi].data) : NULL;
+    int rch = inst_slot_ref(mt, rsi);
+    Obj *rco = rch >= 0 ? heap_get(vm, rch) : NULL;
     char rpart[600];
     append_class_type_desc((rco && rco->text) ? rco->text : "void", rpart, sizeof(rpart));
     size_t rlen = strlen(rpart);
@@ -2616,7 +2618,8 @@ int wrapper_field_to_value(Vm *vm, Obj *w, char want, Value *out) {
     if (fi < 0) return -1;
     int si = instance_base(vm, wc) + instance_slot_index(&wc->cf, fi);
     if (si < 0 || si >= w->slot_count) return -1;
-    ClValue *cv = &w->slots[si];
+    Value cvv = inst_slot_load(w, si);
+    const Value *cv = &cvv;
     char fd = 'I';
     const char *fdesc = cf_utf8(&wc->cf, wc->cf.fields[fi].desc_index);
     if (fdesc && fdesc[0]) fd = fdesc[0];
@@ -2758,13 +2761,12 @@ const char *obj_string_field(Vm *vm, Obj *o, const char *clsname, const char *fl
     int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
     if (getenv("CSG_DEBUG_RES")) fprintf(stderr, "[objfld] %s.%s decl=%s fi=%d base=%d idx=%d si=%d cap=%d\n", clsname, fld, decl?decl->name:"?", fi, instance_base(vm,decl), instance_slot_index(&decl->cf,fi), si, o->slot_count);
     if (si < 0 || si >= o->slot_count || !o->slots) return NULL;
-    ClValue *sv = &o->slots[si];
-    if (getenv("CSG_DEBUG_RES")) fprintf(stderr, "[objfld] svkind=%d\n", (int)sv->kind);
-    if (sv->kind == VAL_REF) {
-        Obj *field_obj = heap_get(vm, sv->data);
+    Value sv = inst_slot_load(o, si);
+    if (getenv("CSG_DEBUG_RES")) fprintf(stderr, "[objfld] svkind=%d\n", (int)sv.kind);
+    if (sv.kind == VAL_REF) {
+        Obj *field_obj = heap_get(vm, sv.data);
         if (field_obj && string_is_object(field_obj)) {
-            Value vv; memset(&vv, 0, sizeof(vv)); vv.kind = VAL_REF; vv.data = sv->data;
-            const char *res = value_as_string(vm, &vv);
+            const char *res = value_as_string(vm, &sv);
             if (res && strcmp(res, "null") != 0) return res;
         }
     }
@@ -2791,7 +2793,7 @@ Value obj_field_value_any(Vm *vm, Obj *o, const char *fld) {
     if (field_find_chain(vm, o->inst_class, fld, &decl, &fi) != 0) return out;
     int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
     if (si < 0 || si >= o->slot_count) return out;
-    return slot_to_value(&o->slots[si]);
+    return inst_slot_load(o, si);
 }
 static int make_boxed_instance(Vm *vm, const char *wrapper_cls, Value v, int *out_h) {
     LoadedClass *wc = cl_load(vm->loader, wrapper_cls);
@@ -2805,7 +2807,7 @@ static int make_boxed_instance(Vm *vm, const char *wrapper_cls, Value v, int *ou
     if (field_find_chain(vm, wc, "value", &decl, &fi) != 0) return -1;
     int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
     if (si < 0 || si >= o->slot_count) return -1;
-    value_to_slot(&o->slots[si], &v);
+    inst_slot_store(o, si, &v);
     *out_h = h;
     return 0;
 }

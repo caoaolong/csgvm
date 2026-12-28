@@ -58,6 +58,7 @@ _Static_assert(HEAP_BLOCK_SIZE == 65536, "HEAP_BLOCK_SIZE must be 65536 for >>16
 #define OFF_OBJ_SLOT_COUNT  ((int32_t)offsetof(Obj, slot_count))
 #define OFF_OBJ_MONITOR_CNT ((int32_t)offsetof(Obj, monitor_count))
 #define OFF_OBJ_SLOTS       ((int32_t)offsetof(Obj, slots))
+#define OFF_OBJ_INLINE_SLOTS ((int32_t)offsetof(Obj, inline_slots))
 
 #define OFF_LC_INIT_STATE   ((int32_t)offsetof(LoadedClass, init_state))
 #define OFF_LC_STATICS      ((int32_t)offsetof(LoadedClass, statics))
@@ -1576,17 +1577,15 @@ static int emit_inline_body_site(X64Buf *b, CpMethodRes *mr, uint8_t op, uint32_
             d--;
         } else if (k0 == 5) { /* getfield（引用层必定是 OBJ） */
             const CpFieldRes *fr = frs[i];
-            const int32_t off = fr->slot * 16;
+            const int32_t off = fr->slot * 8;
             const int dr = pool[localcount + (d - 1)];
             emit_load64(b, dr, OBJ, OFF_OBJ_SLOTS);
-            emit_cmp_mem_u8(b, dr, off, VAL_INT);
-            slow_jcc(b, &slow, CC_NE); /* 只在任何写字段之前，慢路径重放整个调用仍正确 */
-            emit_load32(b, dr, dr, off + 8);
+            emit_load32(b, dr, dr, off);
             st[d - 1].reg = dr;
             st[d - 1].is_const = 0;
         } else if (k0 == 6) { /* putfield（栈顶是 int 值，下面是 OBJ） */
             const CpFieldRes *fr = frs[i];
-            const int32_t off = fr->slot * 16;
+            const int32_t off = fr->slot * 8;
             const int vtmp = pool[localcount + (d - 1)];
             int vr;
             if (st[d - 1].is_const) {
@@ -1597,8 +1596,7 @@ static int emit_inline_body_site(X64Buf *b, CpMethodRes *mr, uint8_t op, uint32_
             }
             const int base = pool[localcount + (d - 2)]; /* 引用层不占池寄存器，这一格空闲 */
             emit_load64(b, base, OBJ, OFF_OBJ_SLOTS);
-            emit_store32(b, base, off + 8, vr);
-            emit_store_u8_imm(b, base, off, VAL_INT);
+            emit_store32(b, base, off, vr);
             d -= 2;
         } else { /* 二元整数运算 */
             const uint8_t bop = (uint8_t)ops[i].v;
@@ -1725,86 +1723,10 @@ static uint32_t emit_trivial_single(X64Buf *b, int k, uint8_t op, int argc, int 
         emit_load64(b, R_RCX, R_RDX, 8);
         emit_store64(b, R_R9, 8, R_RCX);
         emit_triv_finish_sp(b, need);
-    } else if (k == 11) {
-        /* 实例字段 setter：把栈顶 Value 原样写入槽（ClValue 与 Value 布局同为 16B）。 */
-        if (op == 0xb7u || need != 2) { slow_jmp(b, slow); return emit_jmp_placeholder(b); }
-        emit_load32(b, R_R9, R_R8, OFF_MI_TRIVIAL_SLOT);
-        emit_test_rr(b, 0, R_R9, R_R9);
-        slow_jcc(b, slow, CC_S);
-        emit_load32(b, R_RCX, R_R10, OFF_OBJ_SLOT_COUNT);
-        emit_alu_rr(b, 0, 0x3Bu, R_R9, R_RCX);
-        slow_jcc(b, slow, CC_GE);
-        emit_load64(b, R_RCX, R_R10, OFF_OBJ_SLOTS);
-        emit_test_rr(b, 1, R_RCX, R_RCX);
-        slow_jcc(b, slow, CC_E);
-        emit_mov_rr32(b, R_RDX, R_R9);
-        emit_shl_imm(b, 1, R_RDX, 4);
-        emit_alu_rr(b, 1, 0x03u, R_RDX, R_RCX); /* rdx = &slots[slot] */
-        emit_stack_slot_addr(b, R_R9, -1);       /* r9 = &stack[sp-1] */
-        emit_load64(b, R_RCX, R_R9, 0);
-        emit_store64(b, R_RDX, 0, R_RCX);
-        emit_load64(b, R_RCX, R_R9, 8);
-        emit_store64(b, R_RDX, 8, R_RCX);
-        emit_sub_imm(b, 0, R_R15, 2);
-    } else if (k == 10) {
-        if (op == 0xb7u) {
-            /* invokespecial：接收者是 stack[sp-1] 的引用槽 */
-            emit_triv_result_addr(b, 1, R_R9);
-            emit_cmp_mem_u8(b, R_R9, 0, VAL_REF);
-            slow_jcc(b, slow, CC_NE);
-            emit_load32(b, R_RDX, R_R9, 8);
-            emit_inline_heap_get_slow(b, slow);
-            emit_cmp_mem_u8(b, R_RAX, OFF_OBJ_KIND, OBJ_INSTANCE);
-            slow_jcc(b, slow, CC_NE);
-            emit_mov_rr64(b, R_R10, R_RAX);
-        }
-        emit_load32(b, R_R11, R_R8, OFF_MI_TRIVIAL_SLOT);
-        emit_test_rr(b, 0, R_R11, R_R11);
-        slow_jcc(b, slow, CC_S);
-        emit_load32(b, R_RCX, R_R10, OFF_OBJ_SLOT_COUNT);
-        emit_alu_rr(b, 0, 0x3Bu, R_R11, R_RCX); /* cmp slot, slot_count */
-        slow_jcc(b, slow, CC_GE);
-        emit_load64(b, R_RCX, R_R10, OFF_OBJ_SLOTS);
-        emit_test_rr(b, 1, R_RCX, R_RCX);
-        slow_jcc(b, slow, CC_E);
-        emit_mov_rr32(b, R_RDX, R_R11);
-        emit_shl_imm(b, 1, R_RDX, 4);
-        emit_alu_rr(b, 1, 0x03u, R_RDX, R_RCX); /* rdx = &slots[slot] */
-        emit_load_u8(b, R_R11, R_RDX, 0);
-        emit_triv_result_addr(b, 1, R_R9);
-        emit_cmp_r_imm(b, 0, R_R11, VAL_INT);
-        uint32_t ji = emit_jcc_placeholder(b, CC_E);
-        emit_cmp_r_imm(b, 0, R_R11, VAL_REF);
-        uint32_t jr = emit_jcc_placeholder(b, CC_E);
-        emit_cmp_r_imm(b, 0, R_R11, VAL_FLOAT);
-        uint32_t jf = emit_jcc_placeholder(b, CC_E);
-        emit_cmp_r_imm(b, 0, R_R11, VAL_NULL);
-        uint32_t jn = emit_jcc_placeholder(b, CC_E);
+    } else if (k == 11 || k == 10) {
+        /* 实例字段 getter/setter：无标签槽布局下交给共享慢路径按类元数据处理 */
         slow_jmp(b, slow);
-        bind_here(b, ji);
-        emit_store_u8_imm(b, R_R9, 0, VAL_INT);
-        emit_load32(b, R_RCX, R_RDX, 8);
-        emit_store32(b, R_R9, 8, R_RCX);
-        uint32_t d1 = emit_jmp_placeholder(b);
-        bind_here(b, jr);
-        emit_store_u8_imm(b, R_R9, 0, VAL_REF);
-        emit_load32(b, R_RCX, R_RDX, 8);
-        emit_store32(b, R_R9, 8, R_RCX);
-        uint32_t d2 = emit_jmp_placeholder(b);
-        bind_here(b, jf);
-        emit_store_u8_imm(b, R_R9, 0, VAL_FLOAT);
-        emit_load32(b, R_RCX, R_RDX, 8);
-        emit_store32(b, R_R9, 8, R_RCX);
-        uint32_t d3 = emit_jmp_placeholder(b);
-        bind_here(b, jn);
-        emit_store_u8_imm(b, R_R9, 0, VAL_NULL);
-        emit_store32_imm(b, R_R9, 8, 0);
-        uint32_t d4 = emit_jmp_placeholder(b);
-        uint32_t done_off = b->len;
-        patch_i32(b, d1, (int32_t)((int64_t)done_off - ((int64_t)d1 + 4)));
-        patch_i32(b, d2, (int32_t)((int64_t)done_off - ((int64_t)d2 + 4)));
-        patch_i32(b, d3, (int32_t)((int64_t)done_off - ((int64_t)d3 + 4)));
-        patch_i32(b, d4, (int32_t)((int64_t)done_off - ((int64_t)d4 + 4)));
+        return emit_jmp_placeholder(b);
     } else {
         slow_jmp(b, slow);
     }
@@ -2027,6 +1949,9 @@ static void emit_str_recv_guard(X64Buf *b, int need, CsitSlowJmps *fall) {
 static uint32_t emit_real_string_fast(X64Buf *b, int sfk, int argc, CsitSlowJmps *fl) {
     const int need = argc + 1;
     const int vsi = g_csit_str_vsi, csi = g_csit_str_csi, hsi = g_csit_str_hsi;
+    /* 无标签 8 字节实例槽下，String 字段快路径统一回退到 C 内建（保持语义一致） */
+    slow_jmp(b, fl);
+    return emit_jmp_placeholder(b);
     if (sfk == SF_CODER || sfk == SF_ISLATIN1) {
         if (csi < 0) { slow_jmp(b, fl); return emit_jmp_placeholder(b); }
         emit_load64(b, R_R8, R_R10, OFF_OBJ_SLOTS);
@@ -2737,21 +2662,11 @@ static uint32_t emit_vfb_fast_site(X64Buf *b, int vff) {
             emit_load32(b, R_R11, R_R10, OFF_OBJ_SLOT_COUNT);
             emit_cmp_r_imm(b, 0, R_R11, 1);
             slow_jcc(b, &fl, CC_L);
-            emit_load_u8(b, R_RDX, R_RCX, 0);
-            emit_cmp_r_imm(b, 0, R_RDX, VAL_NULL);
-            uint32_t j_bt = emit_jcc_placeholder(b, CC_E);
-            emit_cmp_r_imm(b, 0, R_RDX, VAL_REF);
-            uint32_t j_br = emit_jcc_placeholder(b, CC_E);
-            emit_load32(b, R_RDX, R_RCX, 8);
+            emit_load32(b, R_RDX, R_RCX, 0); /* 无标签 8 字节槽 0：Boolean.value(int) */
             emit_test_rr(b, 0, R_RDX, R_RDX);
             emit_setcc(b, CC_NE, R_RDX);
             emit_alu_ri32(b, R_RDX, 0xff, 4);
             uint32_t j_bw = emit_jmp_placeholder(b);
-            uint32_t btrue = b->len;
-            patch_i32(b, j_bt, (int32_t)((int64_t)btrue - ((int64_t)j_bt + 4)));
-            patch_i32(b, j_br, (int32_t)((int64_t)btrue - ((int64_t)j_br + 4)));
-            emit_mov_ri32(b, R_RDX, 1);
-            bind_here(b, j_bw);
             emit_store_u8_imm(b, R_R9, 0, VAL_INT);
             emit_store32(b, R_R9, 8, R_RDX);
         } else if (vff == VFF_OBJ_GETCLASS) {
@@ -4198,14 +4113,21 @@ static void emit_inline_new_site(X64Buf *b, CpClassRes *cr, uint32_t pc) {
     emit_test_rr(b, 0, R_R11, R_R11);
     uint32_t jz_no_slots = emit_jcc_placeholder(b, CC_E);
 
-    /* 实例字段槽从 VM arena 线性分配并拷贝 proto */
+    /* <=4 槽：直接指向 Obj 内嵌槽数组（与对象头同一次分配）；否则 arena 分配 */
+    emit_cmp_r_imm(b, 0, R_R11, 4);
+    uint32_t j_arena = emit_jcc_placeholder(b, CC_A);
+    emit_lea64_disp(b, R_R8, R_R10, OFF_OBJ_INLINE_SLOTS);
+    emit_store64(b, R_R10, OFF_OBJ_SLOTS, R_R8);
+    uint32_t j_copy_ready = emit_jmp_placeholder(b);
+    uint32_t arena_off = b->len;
+    patch_i32(b, j_arena, (int32_t)((int64_t)arena_off - ((int64_t)j_arena + 4)));
     emit_load64(b, R_RAX, R_RBX, OFF_VM_ARENA_HEAD);
     emit_test_rr(b, 1, R_RAX, R_RAX);
     slow_jcc(b, &slow, CC_E);
     emit_load64(b, R_R8, R_RAX, OFF_ARENA_USED);
     emit_load64(b, R_RDX, R_RAX, OFF_ARENA_CAP);
     emit_mov_rr64(b, R_RCX, R_R11);
-    emit_shl_imm(b, 1, R_RCX, 4);           /* n * sizeof(ClValue)=16 */
+    emit_shl_imm(b, 1, R_RCX, 3);           /* n * sizeof(uint64_t)=8 */
     emit_alu_rr(b, 1, 0x03u, R_R8, R_RCX);  /* new_used */
     emit_alu_rr(b, 1, 0x3Bu, R_R8, R_RDX);
     slow_jcc(b, &slow, CC_A);               /* 当前 arena 块不够：慢路径换块 */
@@ -4214,14 +4136,14 @@ static void emit_inline_new_site(X64Buf *b, CpClassRes *cr, uint32_t pc) {
     emit_alu_rr(b, 1, 0x03u, R_R8, R_RAX);  /* chunk + old_used */
     emit_add_imm(b, 1, R_R8, OFF_ARENA_DATA);
     emit_store64(b, R_R10, OFF_OBJ_SLOTS, R_R8);
+    uint32_t copy_ready = b->len;
+    patch_i32(b, j_copy_ready, (int32_t)((int64_t)copy_ready - ((int64_t)j_copy_ready + 4)));
     emit_load64(b, R_R9, R_R9, OFF_LC_INST_SLOT_PROTO);
     uint32_t copy_loop = b->len;
     emit_load64(b, R_RDX, R_R9, 0);
     emit_store64(b, R_R8, 0, R_RDX);
-    emit_load64(b, R_RDX, R_R9, 8);
-    emit_store64(b, R_R8, 8, R_RDX);
-    emit_add_imm(b, 1, R_R9, 16);
-    emit_add_imm(b, 1, R_R8, 16);
+    emit_add_imm(b, 1, R_R9, 8);
+    emit_add_imm(b, 1, R_R8, 8);
     emit_sub_imm(b, 1, R_R11, 1);
     uint32_t jne_copy = emit_jcc_placeholder(b, CC_NE);
     patch_i32(b, jne_copy, (int32_t)((int64_t)copy_loop - ((int64_t)jne_copy + 4)));
@@ -5715,7 +5637,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
             case 0xb4: { /* getfield */
                 uint16_t idx = vm_u2(code + pc + 1u);
                 CpFieldRes *fr = cp_field_slot(owner, idx);
-                if (!fr) { emit_deopt_at(&b, pc); break; }
+                if (!fr || fr->kind == 0) { emit_deopt_at(&b, pc); break; }
                 emit_check_pop(&b, 1, pc);
                 emit_check_push1(&b, pc); /* 宽字段结果需额外一槽 */
                 emit_stack_slot_addr(&b, R_R8, -1);
@@ -5735,53 +5657,56 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                 emit_jcc_deopt(&b, CC_E, pc);
                 emit_cmp_mem_r32(&b, R_RDX, R_RAX, OFF_OBJ_SLOT_COUNT);
                 emit_jcc_deopt(&b, CC_GE, pc);
-                emit_shl_imm(&b, 1, R_RDX, 4);
+                emit_shl_imm(&b, 1, R_RDX, 3); /* 无标签 8 字节槽 */
                 emit_alu_rr(&b, 1, 0x03u, R_RCX, R_RDX); /* rcx = &slots[slot] */
-                emit_load_u8(&b, R_RAX, R_RCX, 0); /* sv->kind */
-                emit_cmp_r_imm(&b, 0, R_RAX, VAL_LONG);
-                uint32_t gf_long = emit_jcc_placeholder(&b, CC_E);
-                emit_cmp_r_imm(&b, 0, R_RAX, VAL_DOUBLE);
-                uint32_t gf_dbl = emit_jcc_placeholder(&b, CC_E);
-                emit_cmp_r_imm(&b, 0, R_RAX, VAL_FLOAT);
-                uint32_t gf_s1 = emit_jcc_placeholder(&b, CC_E);
-                emit_cmp_r_imm(&b, 0, R_RAX, VAL_NULL);
-                uint32_t gf_s2 = emit_jcc_placeholder(&b, CC_BE);
-                emit_deopt_at(&b, pc);
-                bind_here(&b, gf_s1);
-                bind_here(&b, gf_s2);
-                emit_store_u8_reg(&b, R_R8, 0, R_RAX);
-                emit_load32(&b, R_RDX, R_RCX, 8);
-                emit_store32(&b, R_R8, 8, R_RDX);
-                uint32_t gf_done = emit_jmp_placeholder(&b);
-                bind_here(&b, gf_long);
-                bind_here(&b, gf_dbl);
-                emit_store_u8_reg(&b, R_R8, 0, R_RAX);
-                emit_load64(&b, R_RDX, R_RCX, 8);
-                emit_store64(&b, R_R8, 8, R_RDX);
-                emit_store_u8_imm(&b, R_R8, 16, VAL_TOP);
-                emit_store32_imm(&b, R_R8, 24, 0);
-                emit_add_imm(&b, 0, R_R15, 1);
-                bind_here(&b, gf_done);
+                char gfk = fr->kind;
+                if (gfk == 'J' || gfk == 'D') {
+                    emit_load64(&b, R_RDX, R_RCX, 0);
+                    emit_store_u8_imm(&b, R_R8, 0, gfk == 'J' ? VAL_LONG : VAL_DOUBLE);
+                    emit_store64(&b, R_R8, 8, R_RDX);
+                    emit_store_u8_imm(&b, R_R8, 16, VAL_TOP);
+                    emit_store32_imm(&b, R_R8, 24, 0);
+                    emit_add_imm(&b, 0, R_R15, 1);
+                } else if (gfk == 'F') {
+                    emit_load32(&b, R_RDX, R_RCX, 0);
+                    emit_store_u8_imm(&b, R_R8, 0, VAL_FLOAT);
+                    emit_store32(&b, R_R8, 8, R_RDX);
+                } else if (gfk == 'L' || gfk == '[') {
+                    emit_load32(&b, R_RDX, R_RCX, 0);
+                    emit_cmp_r_imm(&b, 0, R_RDX, (int32_t)INST_SLOT_NULL_REF);
+                    uint32_t gf_null = emit_jcc_placeholder(&b, CC_E);
+                    emit_store_u8_imm(&b, R_R8, 0, VAL_REF);
+                    emit_store32(&b, R_R8, 8, R_RDX);
+                    uint32_t gf_nulldone = emit_jmp_placeholder(&b);
+                    bind_here(&b, gf_null);
+                    emit_store_u8_imm(&b, R_R8, 0, VAL_NULL);
+                    emit_store32_imm(&b, R_R8, 8, 0);
+                    bind_here(&b, gf_nulldone);
+                } else {
+                    emit_load32(&b, R_RDX, R_RCX, 0);
+                    emit_store_u8_imm(&b, R_R8, 0, VAL_INT);
+                    emit_store32(&b, R_R8, 8, R_RDX);
+                }
                 break;
             }
             case 0xb5: { /* putfield */
                 uint16_t idx = vm_u2(code + pc + 1u);
                 CpFieldRes *fr = cp_field_slot(owner, idx);
-                if (!fr) { emit_deopt_at(&b, pc); break; }
+                if (!fr || fr->kind == 0) { emit_deopt_at(&b, pc); break; }
                 emit_mov_ri64(&b, R_R9, (uint64_t)(uintptr_t)fr);
                 emit_cmp_mem_u8(&b, R_R9, OFF_FR_STATE, 1);
                 emit_jcc_deopt(&b, CC_NE, pc);
                 emit_cmp_mem_u8(&b, R_R9, OFF_FR_IS_STATIC, 0);
                 emit_jcc_deopt(&b, CC_NE, pc);
-                emit_load_u8(&b, R_RAX, R_R9, OFF_FR_KIND);
-                emit_cmp_r_imm(&b, 0, R_RAX, 'J');
-                uint32_t pf_long = emit_jcc_placeholder(&b, CC_E);
-                emit_cmp_r_imm(&b, 0, R_RAX, 'D');
-                uint32_t pf_dbl = emit_jcc_placeholder(&b, CC_E);
-                /* 单槽 */
-                emit_check_pop(&b, 2, pc);
-                emit_stack_slot_addr(&b, R_R8, -2);
+                char pfk = fr->kind;
+                int pf_wide = (pfk == 'J' || pfk == 'D');
+                emit_check_pop(&b, pf_wide ? 3 : 2, pc);
+                emit_stack_slot_addr(&b, R_R8, pf_wide ? -3 : -2);
                 emit_expect_kind(&b, R_R8, 0, VAL_REF, pc);
+                if (pf_wide) {
+                    emit_expect_kind(&b, R_R8, 16, pfk == 'J' ? VAL_LONG : VAL_DOUBLE, pc);
+                    emit_expect_kind(&b, R_R8, 32, VAL_TOP, pc);
+                }
                 emit_load32(&b, R_RDX, R_R8, 8);
                 emit_inline_heap_get(&b, pc);
                 emit_load32_sxd(&b, R_RDX, R_R9, OFF_FR_SLOT);
@@ -5792,50 +5717,29 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                 emit_jcc_deopt(&b, CC_E, pc);
                 emit_cmp_mem_r32(&b, R_RDX, R_RAX, OFF_OBJ_SLOT_COUNT);
                 emit_jcc_deopt(&b, CC_GE, pc);
-                emit_shl_imm(&b, 1, R_RDX, 4);
+                emit_shl_imm(&b, 1, R_RDX, 3); /* 无标签 8 字节槽 */
                 emit_alu_rr(&b, 1, 0x03u, R_RCX, R_RDX);
-                emit_load_u8(&b, R_RAX, R_R8, 16);
-                emit_store_u8_reg(&b, R_RCX, 0, R_RAX);
-                emit_load32(&b, R_RAX, R_R8, 24);
-                emit_store32(&b, R_RCX, 8, R_RAX);
-                emit_sub_imm(&b, 0, R_R15, 2);
-                uint32_t pf_done = emit_jmp_placeholder(&b);
-                /* 宽槽 */
-                bind_here(&b, pf_long);
-                bind_here(&b, pf_dbl);
-                emit_check_pop(&b, 3, pc);
-                emit_stack_slot_addr(&b, R_R8, -3);
-                emit_expect_kind(&b, R_R8, 0, VAL_REF, pc);
-                emit_expect_kind(&b, R_R8, 32, VAL_TOP, pc);
-                emit_cmp_r_imm(&b, 0, R_RAX, 'J');
-                uint32_t pf_w_dbl = emit_jcc_placeholder(&b, CC_NE);
-                emit_expect_kind(&b, R_R8, 16, VAL_LONG, pc);
-                emit_mov_ri32(&b, R_R10, VAL_LONG);
-                uint32_t pf_w_join = emit_jmp_placeholder(&b);
-                bind_here(&b, pf_w_dbl);
-                emit_expect_kind(&b, R_R8, 16, VAL_DOUBLE, pc);
-                emit_mov_ri32(&b, R_R10, VAL_DOUBLE);
-                bind_here(&b, pf_w_join);
-                emit_load32(&b, R_RDX, R_R8, 8);
-                emit_inline_heap_get(&b, pc);
-                emit_load32_sxd(&b, R_RDX, R_R9, OFF_FR_SLOT);
-                emit_test_rr(&b, 1, R_RDX, R_RDX);
-                emit_jcc_deopt(&b, CC_S, pc);
-                emit_lea_r32_disp(&b, R_R11, R_RDX, 1);
-                emit_cmp_mem_r32(&b, R_R11, R_RAX, OFF_OBJ_SLOT_COUNT);
-                emit_jcc_deopt(&b, CC_GE, pc); /* slot+1 必须 < slot_count */
-                emit_load64(&b, R_RCX, R_RAX, OFF_OBJ_SLOTS);
-                emit_test_rr(&b, 1, R_RCX, R_RCX);
-                emit_jcc_deopt(&b, CC_E, pc);
-                emit_shl_imm(&b, 1, R_RDX, 4);
-                emit_alu_rr(&b, 1, 0x03u, R_RCX, R_RDX);
-                emit_store_u8_reg(&b, R_RCX, 0, R_R10);
-                emit_load64(&b, R_RAX, R_R8, 24);
-                emit_store64(&b, R_RCX, 8, R_RAX);
-                emit_store_u8_imm(&b, R_RCX, 16, VAL_TOP);
-                emit_store32_imm(&b, R_RCX, 24, 0);
-                emit_sub_imm(&b, 0, R_R15, 3);
-                bind_here(&b, pf_done);
+                int32_t voff = pf_wide ? 24 : 24;
+                if (pf_wide) {
+                    emit_load64(&b, R_RAX, R_R8, voff);
+                    emit_store64(&b, R_RCX, 0, R_RAX);
+                    emit_sub_imm(&b, 0, R_R15, 3);
+                } else if (pfk == 'L' || pfk == '[') {
+                    emit_load_u8(&b, R_RAX, R_R8, 16);
+                    emit_cmp_r_imm(&b, 0, R_RAX, VAL_NULL);
+                    uint32_t pf_null = emit_jcc_placeholder(&b, CC_E);
+                    emit_load32(&b, R_RAX, R_R8, 24);
+                    emit_store32(&b, R_RCX, 0, R_RAX);
+                    uint32_t pf_refdone = emit_jmp_placeholder(&b);
+                    bind_here(&b, pf_null);
+                    emit_store32_imm(&b, R_RCX, 0, (int32_t)INST_SLOT_NULL_REF);
+                    bind_here(&b, pf_refdone);
+                    emit_sub_imm(&b, 0, R_R15, 2);
+                } else {
+                    emit_load32(&b, R_RAX, R_R8, voff);
+                    emit_store32(&b, R_RCX, 0, R_RAX);
+                    emit_sub_imm(&b, 0, R_R15, 2);
+                }
                 break;
             }
 

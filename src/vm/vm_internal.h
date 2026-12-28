@@ -363,7 +363,7 @@ typedef struct {
     int monitor_count;    /* synchronized 单线程可重入计数 */
     char *elem_cls;       /* 引用组件类二进制名；1D Object[]/Foo[] 或 2D Foo[][] */
     union {
-        ClValue *slots;   /* OBJ_INSTANCE 非 static 字段槽（由 vm_arena_alloc 分配） */
+        uint64_t *slots;  /* OBJ_INSTANCE 非 static 字段槽：无标签 8 字节，类型见 inst_class->inst_slot_kinds */
         ObjAnno *anno;    /* OBJ_ANNOTATION 注解属性表（按需 malloc） */
     };
     LoadedClass *owner_lc;   /* OBJ_METHOD / OBJ_CONSTRUCTOR 的声明类 */
@@ -373,7 +373,75 @@ typedef struct {
     int native_aux;       /* J4-B：NIO 迭代器等辅助游标；紧凑 OBJ_STRING 复用为 coder(0=LATIN1,1=UTF16) */
     intptr_t native_handle; /* J4-B：真实 SOCKET 句柄（-1 表示无效） */
     void *native_ptr;     /* J4-B：NIO Selector / SelectionKey 原生状态 */
+    uint64_t inline_slots[4]; /* 小对象（<=4 槽）随对象头同一次分配，由 slots 指向此处 */
 } Obj;
+
+/* ===== 无标签 8 字节实例字段槽 =====
+ * 槽位类型唯一由 LoadedClass.inst_slot_kinds[slot] 决定；引用槽存 handle+1，0 表示 null，
+ * 从而无需每槽保存 16 字节 (kind,payload)。 */
+#define INST_SLOT_NULL_REF 0xFFFFFFFFu
+static CSG_FORCE_INLINE uint64_t inst_slot_ref_bits(int handle) {
+    return handle < 0 ? (uint64_t)INST_SLOT_NULL_REF : (uint64_t)(uint32_t)handle;
+}
+static CSG_FORCE_INLINE int inst_slot_ref_handle(uint64_t bits) {
+    uint32_t h = (uint32_t)bits;
+    return (h == INST_SLOT_NULL_REF) ? -1 : (int)h;
+}
+static CSG_FORCE_INLINE uint8_t inst_slot_kind(const Obj *o, int si) {
+    if (!o || !o->inst_class || !o->inst_class->inst_slot_kinds ||
+        si < 0 || si >= o->slot_count) return VAL_TOP;
+    return o->inst_class->inst_slot_kinds[si];
+}
+static CSG_FORCE_INLINE Value inst_slot_load(const Obj *o, int si) {
+    Value v;
+    uint8_t k = inst_slot_kind(o, si);
+    uint64_t bits = (o && o->slots && si >= 0 && si < o->slot_count) ? o->slots[si] : 0u;
+    v.kind = k;
+    v.ldata = 0;
+    if (k == VAL_LONG) v.ldata = (int64_t)bits;
+    else if (k == VAL_DOUBLE) { double d; memcpy(&d, &bits, 8); v.ddata = d; }
+    else if (k == VAL_FLOAT) { float f; uint32_t lo = (uint32_t)bits; memcpy(&f, &lo, 4); v.fdata = f; }
+    else if (k == VAL_REF) {
+        int h = inst_slot_ref_handle(bits);
+        if (h < 0) { v.kind = VAL_NULL; v.data = 0; }
+        else v.data = h;
+    } else if (k == VAL_INT) v.data = (int32_t)(uint32_t)bits;
+    else if (k == VAL_TOP) v.kind = VAL_TOP;
+    return v;
+}
+static CSG_FORCE_INLINE void inst_slot_store(Obj *o, int si, const Value *v) {
+    if (!o || !o->slots || si < 0 || si >= o->slot_count) return;
+    uint64_t bits = 0;
+    if (!v) { o->slots[si] = 0; return; }
+    if (v->kind == VAL_LONG) bits = (uint64_t)v->ldata;
+    else if (v->kind == VAL_DOUBLE) { double d = v->ddata; memcpy(&bits, &d, 8); }
+    else if (v->kind == VAL_FLOAT) { float f = v->fdata; uint32_t lo = 0; memcpy(&lo, &f, 4); bits = lo; }
+    else if (v->kind == VAL_REF) bits = inst_slot_ref_bits(v->data);
+    else if (v->kind == VAL_NULL) bits = (uint64_t)INST_SLOT_NULL_REF;
+    else if (v->kind == VAL_INT) bits = (uint64_t)(uint32_t)v->data;
+    o->slots[si] = bits;
+}
+static CSG_FORCE_INLINE int32_t inst_slot_int(const Obj *o, int si) {
+    return (o && o->slots && si >= 0 && si < o->slot_count) ? (int32_t)(uint32_t)o->slots[si] : 0;
+}
+static CSG_FORCE_INLINE int inst_slot_ref(const Obj *o, int si) {
+    return (o && o->slots && si >= 0 && si < o->slot_count) ? inst_slot_ref_handle(o->slots[si]) : -1;
+}
+static CSG_FORCE_INLINE void inst_slot_set_int(Obj *o, int si, int32_t x) {
+    if (o && o->slots && si >= 0 && si < o->slot_count) o->slots[si] = (uint64_t)(uint32_t)x;
+}
+static CSG_FORCE_INLINE void inst_slot_set_ref(Obj *o, int si, int h) {
+    if (o && o->slots && si >= 0 && si < o->slot_count) o->slots[si] = inst_slot_ref_bits(h);
+}
+static CSG_FORCE_INLINE void inst_slot_set_long(Obj *o, int si, int64_t x) {
+    if (o && o->slots && si >= 0 && si < o->slot_count) o->slots[si] = (uint64_t)x;
+}
+static CSG_FORCE_INLINE void inst_slot_set_double(Obj *o, int si, double d) {
+    if (o && o->slots && si >= 0 && si < o->slot_count) { uint64_t b; memcpy(&b, &d, 8); o->slots[si] = b; }
+}
+static CSG_FORCE_INLINE void inst_slot_set_float(Obj *o, int si, float f) {
+    if (o && o->slots && si >= 0 && si < o->slot_count) { uint32_t b; memcpy(&b, &f, 4); o->slots[si] = b; }
+}
 enum { GT_PARAM = 1, GT_ARRAY = 2, GT_WILDCARD = 3, GT_VAR = 4 };
 
 typedef struct {
@@ -1230,7 +1298,10 @@ static CSG_FORCE_INLINE int vm_try_trivial_call(Frame *f, const MethodInfo *tm,
         int slot = tm->trivial_slot;
         if (slot < 0 || slot >= recv_inst->slot_count || !recv_inst->slots) return 0;
         f->sp -= 1;
-        if (push_clvalue(f, &recv_inst->slots[slot]) != 0) return -1;
+        Value sv = inst_slot_load(recv_inst, slot);
+        if (sv.kind == VAL_LONG) { if (push_long(f, sv.ldata) != 0) return -1; }
+        else if (sv.kind == VAL_DOUBLE) { if (push_double(f, sv.ddata) != 0) return -1; }
+        else f->stack[f->sp++] = sv;
         return 1;
     }
     if (tk == 11) {
@@ -1238,7 +1309,7 @@ static CSG_FORCE_INLINE int vm_try_trivial_call(Frame *f, const MethodInfo *tm,
         int slot = tm->trivial_slot;
         if (slot < 0 || slot >= recv_inst->slot_count || !recv_inst->slots) return 0;
         Value val = f->stack[f->sp - 1];
-        value_to_slot(&recv_inst->slots[slot], &val);
+        inst_slot_store(recv_inst, slot, &val);
         f->sp -= 2;
         return 1;
     }

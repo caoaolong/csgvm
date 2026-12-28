@@ -854,16 +854,13 @@ static int reference_builtin_invoke(Vm *vm, Frame *f, LoadedClass *decl,
     if (s_referent_slot < 0 || s_referent_slot >= ro->slot_count) return -1;
 
     if (is_clear) {
-        ClValue *sv = &ro->slots[s_referent_slot];
-        sv->kind = VAL_NULL;
-        sv->data = 0;
+        inst_slot_set_ref(ro, s_referent_slot, -1);
         f->sp -= argc + 1;
         return 0;
     }
 
     Value target = f->stack[f->sp - argc];
-    ClValue *sv = &ro->slots[s_referent_slot];
-    int referent_h = (sv->kind == VAL_REF) ? sv->data : -1;
+    int referent_h = inst_slot_ref(ro, s_referent_slot);
     int target_h = (target.kind == VAL_REF) ? target.data : -1;
     int same = (referent_h == target_h);
 
@@ -1122,6 +1119,24 @@ int alloc_var_handle(Vm *vm, const char *owner, const char *field,
 }
 
 
+static int value_equals_for_value(const Value *cv, const char *fdesc,
+                                  const Value *expected) {
+    if (fdesc && (fdesc[0] == 'L' || fdesc[0] == '[')) {
+        if (expected->kind == VAL_NULL || expected->kind == VAL_REF) {
+            int eh = expected->kind == VAL_REF ? (int)expected->data : -1;
+            int cur = cv->kind == VAL_REF ? (int)cv->data : -1;
+            return eh == cur;
+        }
+        return 0;
+    }
+    if (fdesc && fdesc[0] == 'J')
+        return cv->kind == VAL_LONG && cv->ldata == expected->ldata;
+    if (fdesc && fdesc[0] == 'D')
+        return cv->kind == VAL_DOUBLE && cv->ddata == expected->ddata;
+    if (fdesc && fdesc[0] == 'F')
+        return cv->kind == VAL_FLOAT && cv->fdata == expected->fdata;
+    return cv->kind == VAL_INT && cv->data == expected->data;
+}
 static int value_equals_for_field(const ClValue *cv, const char *fdesc,
                                   const Value *expected) {
     if (fdesc && (fdesc[0] == 'L' || fdesc[0] == '[')) {
@@ -1200,15 +1215,15 @@ int field_updater_invoke(Vm *vm, Frame *f, const char *name, const char *desc, i
     int si = -1;
     const char *fdesc = NULL;
     if (obj_field_access(vm, &args[0], vh->text, &target, &si, &fdesc) != 0) return -1;
-    ClValue *slot = &target->slots[si];
     if (strstr(name, "compareAndSet") || strstr(name, "weakCompareAndSet")) {
-        int ok = (n >= 3) ? value_equals_for_field(slot, fdesc, &args[1]) : 0;
-        if (ok) value_to_slot(slot, &args[2]);
+        Value cur = inst_slot_load(target, si);
+        int ok = (n >= 3) ? value_equals_for_value(&cur, fdesc, &args[1]) : 0;
+        if (ok) inst_slot_store(target, si, &args[2]);
         return push_typed_result(f, ret, v_int(ok));
     }
     if (strstr(name, "getAndSet")) {
-        Value old = slot_to_value(slot);
-        if (n >= 2) value_to_slot(slot, &args[1]);
+        Value old = inst_slot_load(target, si);
+        if (n >= 2) inst_slot_store(target, si, &args[1]);
         return push_typed_result(f, ret, old);
     }
     /* Atomic{Integer,Long}FieldUpdater 的数值便捷方法：getAndAdd/addAndGet/incrementAndGet/
@@ -1222,23 +1237,23 @@ int field_updater_invoke(Vm *vm, Frame *f, const char *name, const char *desc, i
             int ret_new = strcmp(name, "incrementAndGet") == 0 || strcmp(name, "decrementAndGet") == 0 ||
                           strcmp(name, "addAndGet") == 0;
             if (fdesc && fdesc[0] == 'J') {
-                int64_t cur = slot->kind == VAL_LONG ? slot->ldata : 0;
+                int64_t cur = inst_slot_kind(target, si) == VAL_LONG ? inst_slot_load(target, si).ldata : 0;
                 int64_t delta = is_add ? args[1].ldata : (is_inc ? 1 : -1);
-                slot->kind = VAL_LONG; slot->ldata = cur + delta;
+                inst_slot_set_long(target, si, cur + delta);
                 return push_typed_result(f, ret, v_long(ret_new ? cur + delta : cur));
             } else {
-                int32_t cur = slot->data;
+                int32_t cur = inst_slot_int(target, si);
                 int32_t delta = is_add ? args[1].data : (is_inc ? 1 : -1);
-                slot->kind = VAL_INT; slot->data = cur + delta;
+                inst_slot_set_int(target, si, cur + delta);
                 return push_typed_result(f, ret, v_int(ret_new ? cur + delta : cur));
             }
         }
     }
     if (strncmp(name, "get", 3) == 0 && !strstr(name, "And")) {
-        return push_typed_result(f, ret, slot_to_value(slot));
+        return push_typed_result(f, ret, inst_slot_load(target, si));
     }
     if (strncmp(name, "set", 3) == 0 || strncmp(name, "lazySet", 7) == 0) {
-        if (n >= 2) value_to_slot(slot, &args[1]);
+        if (n >= 2) inst_slot_store(target, si, &args[1]);
         if (ret == 'V') return 0;
         return push_typed_result(f, ret, v_null());
     }
@@ -1417,7 +1432,6 @@ int var_handle_invoke(Vm *vm, Frame *f, const char *name,
                 vh->elem_cls, vh->text);
         return -1;
     }
-    ClValue *slot = &target->slots[si];
     char ret = desc_ret_type(desc);
     int is_cas = strstr(name, "compareAndSet") != NULL ||
                  strstr(name, "weakCompareAndSet") != NULL ||
@@ -1430,51 +1444,51 @@ int var_handle_invoke(Vm *vm, Frame *f, const char *name,
     if (strstr(name, "getAndBitwise")) is_get = 0;
 
     if (is_cas && n >= 3) {
-        int ok = value_equals_for_field(slot, fdesc, &args[1]);
-        Value old = slot_to_value(slot);
-        if (ok) value_to_slot(slot, &args[2]);
-        if (is_exchange) return push_typed_result(f, ret, old);
+        Value cur = inst_slot_load(target, si);
+        int ok = value_equals_for_value(&cur, fdesc, &args[1]);
+        if (ok) inst_slot_store(target, si, &args[2]);
+        if (is_exchange) return push_typed_result(f, ret, cur);
         return push_typed_result(f, ret, ok ? v_int(1) : v_int(0));
     }
     if (strstr(name, "getAndSet") && n >= 2) {
-        Value old = slot_to_value(slot);
-        value_to_slot(slot, &args[1]);
+        Value old = inst_slot_load(target, si);
+        inst_slot_store(target, si, &args[1]);
         return push_typed_result(f, ret, old);
     }
     if (strstr(name, "getAndAdd") && n >= 2) {
-        Value old = slot_to_value(slot);
+        Value old = inst_slot_load(target, si);
         if (fdesc && fdesc[0] == 'J') {
-            int64_t cur = slot->kind == VAL_LONG ? slot->ldata : 0;
-            slot->kind = VAL_LONG; slot->ldata = cur + args[1].ldata;
+            int64_t cur = inst_slot_kind(target, si) == VAL_LONG ? old.ldata : 0;
+            inst_slot_set_long(target, si, cur + args[1].ldata);
         } else {
-            int32_t cur = slot->data;
-            slot->kind = VAL_INT; slot->data = cur + args[1].data;
+            int32_t cur = inst_slot_int(target, si);
+            inst_slot_set_int(target, si, cur + args[1].data);
         }
         return push_typed_result(f, ret, old);
     }
     if (strstr(name, "getAndBitwise")) {
-        Value old = slot_to_value(slot);
+        Value old = inst_slot_load(target, si);
         int is_or = strstr(name, "Or") != NULL, is_and = strstr(name, "And") != NULL;
         if (fdesc && fdesc[0] == 'J') {
-            int64_t cur = slot->ldata;
+            int64_t cur = old.ldata;
             if (is_or) cur |= args[1].ldata;
             else if (is_and) cur &= args[1].ldata;
             else cur ^= args[1].ldata;
-            slot->kind = VAL_LONG; slot->ldata = cur;
+            inst_slot_set_long(target, si, cur);
         } else {
-            int32_t cur = slot->data;
+            int32_t cur = old.data;
             if (is_or) cur |= args[1].data;
             else if (is_and) cur &= args[1].data;
             else cur ^= args[1].data;
-            slot->kind = VAL_INT; slot->data = cur;
+            inst_slot_set_int(target, si, cur);
         }
         return push_typed_result(f, ret, old);
     }
     if (is_get) {
-        return push_typed_result(f, ret, slot_to_value(slot));
+        return push_typed_result(f, ret, inst_slot_load(target, si));
     }
     if (strncmp(name, "set", 3) == 0 && n >= 2) {
-        value_to_slot(slot, &args[1]);
+        inst_slot_store(target, si, &args[1]);
         return 0;
     }
     /* 未识别 VarHandle 操作：按返回类型默认值。 */
@@ -1913,47 +1927,47 @@ int unsafe_invoke(Vm *vm, Frame *f, const char *name,
             fprintf(stderr, "csgv: Unsafe target field %s not found\n", field);
             return -1;
         }
-        ClValue *slot = &target->slots[si];
         if (is_cas && n >= 4) {
-            int ok = value_equals_for_field(slot, fdesc, &args[2]);
-            if (ok) value_to_slot(slot, &args[3]);
+            Value cur = inst_slot_load(target, si);
+            int ok = value_equals_for_value(&cur, fdesc, &args[2]);
+            if (ok) inst_slot_store(target, si, &args[3]);
             return push_typed_result(f, ret, v_int(ok ? 1 : 0));
         }
         if (is_and_add && n >= 3) {
-            Value old = slot_to_value(slot);
+            Value old = inst_slot_load(target, si);
             if (fdesc && fdesc[0] == 'J') {
-                slot->kind = VAL_LONG; slot->ldata += args[2].ldata;
+                inst_slot_set_long(target, si, old.ldata + args[2].ldata);
             } else {
-                slot->kind = VAL_INT; slot->data += args[2].data;
+                inst_slot_set_int(target, si, old.data + args[2].data);
             }
             return push_typed_result(f, ret, old);
         }
         if (is_and_set && n >= 3) {
-            Value old = slot_to_value(slot);
-            value_to_slot(slot, &args[2]);
+            Value old = inst_slot_load(target, si);
+            inst_slot_store(target, si, &args[2]);
             return push_typed_result(f, ret, old);
         }
         if (is_and_bitwise && n >= 3) {
-            Value old = slot_to_value(slot);
+            Value old = inst_slot_load(target, si);
             int is_or = strstr(name, "Or") != NULL, is_and = strstr(name, "And") != NULL;
             if (fdesc && fdesc[0] == 'J') {
-                int64_t cur = slot->ldata;
+                int64_t cur = old.ldata;
                 if (is_or) cur |= args[2].ldata;
                 else if (is_and) cur &= args[2].ldata;
                 else cur ^= args[2].ldata;
-                slot->kind = VAL_LONG; slot->ldata = cur;
+                inst_slot_set_long(target, si, cur);
             } else {
-                int32_t cur = slot->data;
+                int32_t cur = old.data;
                 if (is_or) cur |= args[2].data;
                 else if (is_and) cur &= args[2].data;
                 else cur ^= args[2].data;
-                slot->kind = VAL_INT; slot->data = cur;
+                inst_slot_set_int(target, si, cur);
             }
             return push_typed_result(f, ret, old);
         }
-        if (is_get) return push_typed_result(f, ret, slot_to_value(slot));
+        if (is_get) return push_typed_result(f, ret, inst_slot_load(target, si));
         if (is_put && n >= 3) {
-            value_to_slot(slot, &args[2]);
+            inst_slot_store(target, si, &args[2]);
             return 0;
         }
     }

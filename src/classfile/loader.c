@@ -969,6 +969,7 @@ void cl_free(ClassLoader *cl) {
         free(lc->iface_cache);
         free(lc->refl_cache);
         free(lc->inst_slot_proto);
+        free(lc->inst_slot_kinds);
         free(lc->inst_field_slot);
         free(lc->static_field_slot);
         free(lc->dispatch);

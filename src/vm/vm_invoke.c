@@ -2948,11 +2948,11 @@ iface_mgmt_bean_body: ;
                                 if (fi >= 0) {
                                     field_si = instance_base(vm, clc) + instance_slot_index(&clc->cf, fi);
                                     if (field_si >= 0 && field_si < clo->slot_count) {
-                                        ClValue *cv = &clo->slots[field_si];
-                                        Obj *ex = (cv->kind == VAL_REF && cv->data >= 0) ? heap_get(vm, cv->data) : NULL;
+                                        int _cvh = inst_slot_ref(clo, field_si);
+                                        Obj *ex = (_cvh >= 0) ? heap_get(vm, _cvh) : NULL;
                                         if (ex && ex->kind == OBJ_INSTANCE && ex->inst_class &&
                                             strcmp(ex->inst_class->name, "java/util/concurrent/ConcurrentHashMap") == 0)
-                                            map_h = cv->data;
+                                            map_h = _cvh;
                                     }
                                 }
                             }
@@ -2962,10 +2962,8 @@ iface_mgmt_bean_body: ;
                                 int ir = create_and_invoke_ctor(vm, mcl, mi, NULL, 0, &map_h);
                                 if (ir == 2) break;
                                 if (ir != 0 || map_h < 0) return exec_fail_dbg(vm, __LINE__);
-                                if (clo && field_si >= 0 && field_si < clo->slot_count) {
-                                    clo->slots[field_si].kind = VAL_REF;
-                                    clo->slots[field_si].data = map_h;
-                                }
+                                if (clo && field_si >= 0 && field_si < clo->slot_count)
+                                    inst_slot_set_ref(clo, field_si, map_h);
                             }
                             if (vm->frame_count == 0 || f != &vm->frames[vm->frame_count - 1]) break;
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);

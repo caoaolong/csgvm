@@ -664,7 +664,7 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
                 if (ch < 0) {
                     ch = intern_class_obj(vm, ro->elem_cls ? ro->elem_cls : "");
                     if (ch < 0) return -1;
-                    ro->slots = (ClValue *)(uintptr_t)(ch + 1);
+                    ro->slots = (uint64_t *)(uintptr_t)(ch + 1);
                 }
                 f->sp -= 1;
                 return vfb_push(f, v_ref(ch));
@@ -3201,20 +3201,25 @@ refl_hash:
                             const char *fd = cro->field_desc;
                             if (!lcx || !fd) return exec_fail_dbg(vm, __LINE__);
                             uint16_t af = lcx->cf.fields[fi].access_flags;
-                            ClValue *cv = NULL;
+                            ClValue cvbuf; memset(&cvbuf, 0, sizeof(cvbuf));
+                            const ClValue *cv = NULL;
+                            Obj *to = NULL;
+                            int si = -1;
                             if (af & ACC_STATIC) {
                                 if (lcx->init_state == 0) { int ir = ensure_initialized(vm, lcx); if (ir != 0) return exec_fail_dbg(vm, __LINE__); }
                                 int ss = static_slot_index(&lcx->cf, fi);
                                 cv = (ss >= 0 && lcx->statics) ? &lcx->statics[ss] : NULL;
                             } else {
-                                if (tv.kind != VAL_REF) {
-                                    if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
-                                    f->stack[f->sp++] = v_null();
-                                    break;
+                                if (tv.kind == VAL_REF) {
+                                    to = heap_get(vm, tv.data);
+                                    si = instance_base(vm, lcx) + instance_slot_index(&lcx->cf, fi);
                                 }
-                                Obj *to = heap_get(vm, tv.data);
-                                int si = instance_base(vm, lcx) + instance_slot_index(&lcx->cf, fi);
-                                cv = (to && to->slots && si >= 0 && si < to->slot_count) ? &to->slots[si] : NULL;
+                                if (to && to->slots && si >= 0 && si < to->slot_count) {
+                                    Value _iv = inst_slot_load(to, si);
+                                    cvbuf.kind = _iv.kind;
+                                    cvbuf.ldata = _iv.ldata;
+                                    cv = &cvbuf;
+                                }
                             }
                             if (strcmp(name, "get") == 0 && fd[0] != 'L' && fd[0] != '[') {
                                 int64_t iv = 0;
@@ -3249,20 +3254,22 @@ refl_hash:
                             if (!lcx || !fd) return exec_fail_dbg(vm, __LINE__);
                             uint16_t af = lcx->cf.fields[fi].access_flags;
                             ClValue *cv = NULL;
+                            Obj *ito = NULL;
+                            int isi = -1;
                             if (af & ACC_STATIC) {
                                 if (lcx->init_state == 0) { int ir = ensure_initialized(vm, lcx); if (ir != 0) return exec_fail_dbg(vm, __LINE__); }
                                 int ss = static_slot_index(&lcx->cf, fi);
                                 if (ss >= 0 && lcx->statics) cv = &lcx->statics[ss];
+                                if (!cv) return exec_fail_dbg(vm, __LINE__);
                             } else {
-                                Obj *to = (ov.kind == VAL_REF) ? heap_get(vm, ov.data) : NULL;
-                                int si = instance_base(vm, lcx) + instance_slot_index(&lcx->cf, fi);
-                                if (to && to->slots && si >= 0 && si < to->slot_count) cv = &to->slots[si];
+                                ito = (ov.kind == VAL_REF) ? heap_get(vm, ov.data) : NULL;
+                                isi = instance_base(vm, lcx) + instance_slot_index(&lcx->cf, fi);
+                                if (!ito || !ito->slots || isi < 0 || isi >= ito->slot_count) return exec_fail_dbg(vm, __LINE__);
                             }
-                            if (!cv) return exec_fail_dbg(vm, __LINE__);
                             char ft = fd[0];
                             if (ft == 'L' || ft == '[') {
-                                if (vv.kind == VAL_NULL) { cv->kind = VAL_NULL; cv->data = 0; }
-                                else if (vv.kind == VAL_REF) { cv->kind = VAL_REF; cv->data = vv.data; }
+                                if (vv.kind == VAL_NULL) { if (cv) { cv->kind = VAL_NULL; cv->data = 0; } else inst_slot_set_ref(ito, isi, -1); }
+                                else if (vv.kind == VAL_REF) { if (cv) { cv->kind = VAL_REF; cv->data = vv.data; } else inst_slot_set_ref(ito, isi, vv.data); }
                                 else return exec_fail_dbg(vm, __LINE__);
                             } else {
                                 Value conv; memset(&conv, 0, sizeof(conv));
@@ -3278,7 +3285,7 @@ refl_hash:
                                 } else {
                                     conv = v_int(vv.data);
                                 }
-                                value_to_slot(cv, &conv);
+                                if (cv) value_to_slot(cv, &conv); else inst_slot_store(ito, isi, &conv);
                             }
                             break;
                         }

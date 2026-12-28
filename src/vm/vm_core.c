@@ -494,8 +494,9 @@ int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc) {
             Obj *eo0 = heap_get(vm, exc.data);
             if (eo0 && eo0->inst_class) {
                 for (int si = 0; si < eo0->slot_count && si < 64; si++) {
-                    if (eo0->slots[si].kind == VAL_REF) {
-                        Obj *so = heap_get(vm, eo0->slots[si].data);
+                    if (inst_slot_kind(eo0, si) == VAL_REF) {
+                        int rh = inst_slot_ref(eo0, si);
+                        Obj *so = heap_get(vm, rh);
                         if (so && string_is_object(so)) {
                             const char *ss = so->text ? so->text : string_text_slow(vm, so);
                             fprintf(stderr, "    msg[%d]=%s\n", si, ss ? ss : "?");
@@ -1019,8 +1020,9 @@ int field_static_slot(LoadedClass *decl, int fi) {
     return static_slot_index(&decl->cf, fi);
 }
 
-/* 把一个类自己声明的实例字段写进对象槽（引用类型置 null） */
-static int init_own_slots_buf(Vm *vm, ClValue *slots, int slot_count, LoadedClass *lc) {
+/* 把一个类自己声明的实例字段写进无标签槽模板（类型记录在 kinds） */
+static int init_own_slots_buf(Vm *vm, uint64_t *slots, uint8_t *kinds,
+                              int slot_count, LoadedClass *lc) {
     int base = instance_base(vm, lc);
     const ClassFile *cf = &lc->cf;
     for (uint16_t fi = 0; fi < cf->fields_count; fi++) {
@@ -1030,28 +1032,19 @@ static int init_own_slots_buf(Vm *vm, ClValue *slots, int slot_count, LoadedClas
                      : base + instance_slot_index(cf, (int)fi);
         if (si < 0 || si >= slot_count) return -1;
         const char *desc = cf_utf8(cf, cf->fields[fi].desc_index);
-        slots[si].kind = VAL_INT;
-        slots[si].data = 0;
+        kinds[si] = VAL_INT;
+        slots[si] = 0;
         if (desc && desc[0] == 'J') {
-            slots[si].kind = VAL_LONG;
-            slots[si].ldata = 0;
-            if (si + 1 < slot_count) {
-                slots[si + 1].kind = VAL_TOP;
-                slots[si + 1].data = 0;
-            }
+            kinds[si] = VAL_LONG;
+            if (si + 1 < slot_count) kinds[si + 1] = VAL_TOP;
         } else if (desc && desc[0] == 'D') {
-            slots[si].kind = VAL_DOUBLE;
-            slots[si].ddata = 0.0;
-            if (si + 1 < slot_count) {
-                slots[si + 1].kind = VAL_TOP;
-                slots[si + 1].data = 0;
-            }
+            kinds[si] = VAL_DOUBLE;
+            if (si + 1 < slot_count) kinds[si + 1] = VAL_TOP;
         } else if (desc && desc[0] == 'F') {
-            slots[si].kind = VAL_FLOAT;
-            slots[si].fdata = 0.0f;
+            kinds[si] = VAL_FLOAT;
         } else if (desc && (desc[0] == 'L' || desc[0] == '[')) {
-            slots[si].kind = VAL_NULL;
-            slots[si].data = 0;
+            kinds[si] = VAL_REF; /* sentinel = null */
+            slots[si] = (uint64_t)INST_SLOT_NULL_REF;
         }
     }
     return 0;
@@ -1062,25 +1055,24 @@ int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc) {
     if (!lc->inst_slot_ready) {
         int n = lc->link_state == 2 ? lc->inst_total_slots
                                     : instance_base(vm, lc) + count_instance_slots(&lc->cf);
-        ClValue *proto = NULL;
+        uint64_t *proto = NULL;
+        uint8_t *kinds = NULL;
         if (n > 0) {
-            proto = calloc((size_t)n, sizeof(ClValue));
-            if (!proto) return -1;
-            for (int i = 0; i < n; i++) {
-                proto[i].kind = VAL_INT;
-                proto[i].data = 0;
-            }
-            /* 父类槽位按各自声明初始化：引用类型必须是 null 而不是 0 */
+            proto = calloc((size_t)n, sizeof(uint64_t));
+            kinds = (uint8_t *)calloc((size_t)n, sizeof(uint8_t));
+            if (!proto || !kinds) { free(proto); free(kinds); return -1; }
+            /* 父类槽位按各自声明初始化：引用类型槽值 0 即 null */
             int guard = 0;
             LoadedClass *s = ensure_super(vm, lc);
             while (s && guard++ < 64) {
-                if (init_own_slots_buf(vm, proto, n, s) != 0) { free(proto); return -1; }
+                if (init_own_slots_buf(vm, proto, kinds, n, s) != 0) { free(proto); free(kinds); return -1; }
                 s = ensure_super(vm, s);
             }
-            if (init_own_slots_buf(vm, proto, n, lc) != 0) { free(proto); return -1; }
+            if (init_own_slots_buf(vm, proto, kinds, n, lc) != 0) { free(proto); free(kinds); return -1; }
         }
         lc->inst_slot_count = n;
         lc->inst_slot_proto = proto;
+        lc->inst_slot_kinds = kinds;
         lc->inst_slot_ready = 1;
     }
     int n = lc->inst_slot_count;
@@ -1089,9 +1081,14 @@ int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc) {
         o->slots = NULL;
         return 0;
     }
-    o->slots = (ClValue *)vm_arena_alloc(vm, (size_t)n * sizeof(ClValue));
-    if (!o->slots) return -1;
-    clvalue_copy_n(o->slots, lc->inst_slot_proto, n);
+    /* 小对象槽位内嵌在 Obj 尾部，与对象头同一次分配；大对象仍走 arena。 */
+    if (n <= 4) {
+        o->slots = o->inline_slots;
+    } else {
+        o->slots = (uint64_t *)vm_arena_alloc(vm, (size_t)n * sizeof(uint64_t));
+        if (!o->slots) return -1;
+    }
+    memcpy(o->slots, lc->inst_slot_proto, (size_t)n * sizeof(uint64_t));
     return 0;
 }
 

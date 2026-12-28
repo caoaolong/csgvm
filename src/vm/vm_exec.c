@@ -353,11 +353,11 @@ int exec_loop(Vm *vm, int min_frames) {
             if (!fr || fr->state != 1 || fr->is_static) goto q_out;
             Obj *io = heap_get(vm, qs[sp - 1].data);
             if (!io || !io->slots || fr->slot < 0 || fr->slot >= io->slot_count) goto q_out;
-            const ClValue *sv = &io->slots[fr->slot];
-            switch (sv->kind) {
-                case VAL_INT: qs[sp - 1] = v_int(sv->data); break;
-                case VAL_REF: qs[sp - 1] = v_ref(sv->data); break;
-                case VAL_FLOAT: qs[sp - 1] = v_float(sv->fdata); break;
+            Value sv = inst_slot_load(io, fr->slot);
+            switch (sv.kind) {
+                case VAL_INT: qs[sp - 1] = v_int(sv.data); break;
+                case VAL_REF: qs[sp - 1] = v_ref(sv.data); break;
+                case VAL_FLOAT: qs[sp - 1] = v_float(sv.fdata); break;
                 case VAL_LONG:
                 case VAL_DOUBLE: goto q_out;
                 default: qs[sp - 1] = v_null(); break;
@@ -371,11 +371,7 @@ int exec_loop(Vm *vm, int min_frames) {
             if (!fr || fr->state != 1 || fr->is_static || fr->kind == 'J' || fr->kind == 'D') goto q_out;
             Obj *io = heap_get(vm, qs[sp - 2].data);
             if (!io || !io->slots || fr->slot < 0 || fr->slot >= io->slot_count) goto q_out;
-            ClValue *sv = &io->slots[fr->slot];
-            const Value *vv = &qs[sp - 1];
-            sv->kind = vv->kind;
-            if (vv->kind == VAL_FLOAT) sv->fdata = vv->fdata;
-            else sv->data = vv->data;
+            inst_slot_store(io, fr->slot, &qs[sp - 1]);
             sp -= 2; pc += 3;
             Q_NEXT();
         }
@@ -1439,7 +1435,7 @@ int exec_loop(Vm *vm, int min_frames) {
                             if (lc && field_find_chain(vm, lc, "fd", &decl, &fi) == 0) {
                                 Obj *po = heap_get(vm, ph);
                                 int si = field_instance_slot(vm, decl, fi);
-                                if (po && po->slots && si >= 0 && si < po->slot_count) { po->slots[si].kind = VAL_INT; po->slots[si].data = 2; }
+                                if (po && po->slots && si >= 0 && si < po->slot_count) inst_slot_set_int(po, si, 2);
                             }
                         }
                         if (want_err) ss_err = ph; else ss_out = ph;
@@ -1601,7 +1597,10 @@ int exec_loop(Vm *vm, int min_frames) {
                             if (_io && _io->slots && _fr->slot >= 0 && _fr->slot < _io->slot_count) {
                                 f->pc += 2;
                                 f->sp--;
-                                if (push_clvalue(f, &_io->slots[_fr->slot]) != 0) return exec_fail_dbg(vm, __LINE__);
+                                Value _sv = inst_slot_load(_io, _fr->slot);
+                                if (_sv.kind == VAL_LONG) { if (push_long(f, _sv.ldata) != 0) return exec_fail_dbg(vm, __LINE__); }
+                                else if (_sv.kind == VAL_DOUBLE) { if (push_double(f, _sv.ddata) != 0) return exec_fail_dbg(vm, __LINE__); }
+                                else f->stack[f->sp++] = _sv;
                                 break;
                             }
                         }
@@ -1641,24 +1640,24 @@ int exec_loop(Vm *vm, int min_frames) {
                     const char *_fd = cf_utf8(&decl->cf, decl->cf.fields[fi].desc_index);
                     cp_field_fill(f->owner, idx, decl, si, 0, _fd ? _fd[0] : 'I');
                 }
-                ClValue *sv = &inst->slots[si];
-                if (sv->kind == VAL_LONG) {
-                    if (push_long(f, sv->ldata) != 0) return exec_fail_dbg(vm, __LINE__);
-                } else if (sv->kind == VAL_DOUBLE) {
-                    if (push_double(f, sv->ddata) != 0) return exec_fail_dbg(vm, __LINE__);
-                } else if (sv->kind == VAL_FLOAT) {
-                    f->stack[f->sp++] = v_float(sv->fdata);
-                } else if (sv->kind == VAL_INT) {
-                    f->stack[f->sp++] = v_int(sv->data);
-                } else if (sv->kind == VAL_REF) {
+                Value sv = inst_slot_load(inst, si);
+                if (sv.kind == VAL_LONG) {
+                    if (push_long(f, sv.ldata) != 0) return exec_fail_dbg(vm, __LINE__);
+                } else if (sv.kind == VAL_DOUBLE) {
+                    if (push_double(f, sv.ddata) != 0) return exec_fail_dbg(vm, __LINE__);
+                } else if (sv.kind == VAL_FLOAT) {
+                    f->stack[f->sp++] = v_float(sv.fdata);
+                } else if (sv.kind == VAL_INT) {
+                    f->stack[f->sp++] = v_int(sv.data);
+                } else if (sv.kind == VAL_REF) {
                     if (getenv("CSG_DEBUG_APP") && name && strcmp(name, "application") == 0) {
-                        Obj *_vo = heap_get(vm, sv->data);
+                        Obj *_vo = heap_get(vm, sv.data);
                         fprintf(stderr, "[gf-app] inst=%d class=%s slot=%d si=%d valh=%d valkind=%d valcls=%s\n",
                                 recv.data, inst->inst_class&&inst->inst_class->name?inst->inst_class->name:"?",
-                                (int)sv->kind, si, sv->data, _vo? (int)_vo->kind : -1,
+                                (int)sv.kind, si, sv.data, _vo? (int)_vo->kind : -1,
                                 (_vo&&_vo->kind==OBJ_CLASS&&_vo->text)?_vo->text:"?");
                     }
-                    f->stack[f->sp++] = v_ref(sv->data);
+                    f->stack[f->sp++] = v_ref(sv.data);
                 } else {
                     f->stack[f->sp++] = v_null();
                 }
@@ -1682,23 +1681,18 @@ int exec_loop(Vm *vm, int min_frames) {
                                 Obj *_io = heap_get(vm, _rv.data);
                                 if (_io && _io->slots && _fr->slot >= 0 &&
                                     _fr->slot + (_wide ? 1 : 0) < _io->slot_count) {
-                                    ClValue *_sv = &_io->slots[_fr->slot];
                                     if (_wide) {
                                         Value _vv = f->stack[f->sp - 2];
                                         if (f->stack[f->sp - 1].kind == VAL_TOP &&
                                             _vv.kind == (_k == 'J' ? VAL_LONG : VAL_DOUBLE)) {
-                                            if (_k == 'J') { _sv->kind = VAL_LONG; _sv->ldata = _vv.ldata; }
-                                            else { _sv->kind = VAL_DOUBLE; _sv->ddata = _vv.ddata; }
-                                            _sv[1].kind = VAL_TOP; _sv[1].data = 0;
+                                            if (_k == 'J') inst_slot_set_long(_io, _fr->slot, _vv.ldata);
+                                            else inst_slot_set_double(_io, _fr->slot, _vv.ddata);
                                             f->sp -= 3;
                                             f->pc += 2;
                                             break;
                                         }
                                     } else {
-                                        Value _vv = f->stack[f->sp - 1];
-                                        _sv->kind = _vv.kind;
-                                        if (_vv.kind == VAL_FLOAT) _sv->fdata = _vv.fdata;
-                                        else _sv->data = _vv.data;
+                                        inst_slot_store(_io, _fr->slot, &f->stack[f->sp - 1]);
                                         f->sp -= 2;
                                         f->pc += 2;
                                         break;
@@ -1758,19 +1752,11 @@ int exec_loop(Vm *vm, int min_frames) {
                 if (f->owner && &f->owner->cf == f->clazz && idx < f->owner->cf.cp_count)
                     cp_field_fill(f->owner, idx, decl, si, 0, desc ? desc[0] : 'I');
                 if (desc && desc[0] == 'J') {
-                    inst->slots[si].kind = VAL_LONG;
-                    inst->slots[si].ldata = lv;
-                    inst->slots[si + 1].kind = VAL_TOP;
-                    inst->slots[si + 1].data = 0;
+                    inst_slot_set_long(inst, si, lv);
                 } else if (desc && desc[0] == 'D') {
-                    inst->slots[si].kind = VAL_DOUBLE;
-                    inst->slots[si].ddata = dv;
-                    inst->slots[si + 1].kind = VAL_TOP;
-                    inst->slots[si + 1].data = 0;
+                    inst_slot_set_double(inst, si, dv);
                 } else {
-                    inst->slots[si].kind = val.kind;
-                    if (val.kind == VAL_FLOAT) inst->slots[si].fdata = val.fdata;
-                    else inst->slots[si].data = val.data;
+                    inst_slot_store(inst, si, &val);
                 }
                 (void)fdesc;
                 break;

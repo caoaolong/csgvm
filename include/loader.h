@@ -153,7 +153,8 @@ typedef struct LoadedClass {
     int inst_base;
     int inst_slot_ready;
     int inst_slot_count;
-    ClValue *inst_slot_proto;
+    uint64_t *inst_slot_proto;   /* 无标签 8 字节实例槽默认值模板 */
+    uint8_t *inst_slot_kinds;    /* 按绝对槽位：ValueKind（类型由类元数据决定） */
     /* 该类对应 java/lang/Class 对象的堆句柄 + 1（0 表示未缓存），供 getClass 快路径复用 */
     int class_obj_h1;
     /* hashCode()I 的实现归属：0=未判定 1=继承自 Object（身份哈希） 2=被覆写 */

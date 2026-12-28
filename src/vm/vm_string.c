@@ -273,9 +273,9 @@ const char *string_text_slow(Vm *vm, Obj *o) {
     if (string_ensure_layout(vm, o->inst_class) == 0) {
         int si = g_str_value_si;
         if (si < 0 || si >= o->slot_count) return "";
-        ClValue *sv = &o->slots[si];
-        if (sv->kind != VAL_REF) return "";
-        Obj *arr = heap_get(vm, sv->data);
+        int rh = inst_slot_ref(o, si);
+        if (rh < 0) return "";
+        Obj *arr = heap_get(vm, rh);
         if (!arr || !arr->ints) return "";
         if (!g_str_compact) {
             char *txt = string_units_to_utf8(arr->ints, arr->length, NULL);
@@ -286,8 +286,8 @@ const char *string_text_slow(Vm *vm, Obj *o) {
         }
         int coder = 0;
         if (g_str_coder_si >= 0 && g_str_coder_si < o->slot_count &&
-            o->slots[g_str_coder_si].kind == VAL_INT)
-            coder = o->slots[g_str_coder_si].data & 1;
+            inst_slot_kind(o, g_str_coder_si) == VAL_INT)
+            coder = inst_slot_int(o, g_str_coder_si) & 1;
         /* Latin1 纯 ASCII 快路径：无需分配中间 units 数组 */
         if (coder == 0) {
             int all_ascii = 1;
@@ -337,9 +337,9 @@ const char *string_text_slow(Vm *vm, Obj *o) {
     const char *vdesc = cf_utf8(&decl->cf, decl->cf.fields[fi].desc_index);
     if (!vdesc) return "";
     if (vdesc[0] == '[' && vdesc[1] == 'C') {
-        ClValue *sv = &o->slots[si];
-        if (sv->kind != VAL_REF) return "";
-        Obj *arr = heap_get(vm, sv->data);
+        int rh = inst_slot_ref(o, si);
+        if (rh < 0) return "";
+        Obj *arr = heap_get(vm, rh);
         if (!arr || !arr->ints) return "";
         char *txt = string_units_to_utf8(arr->ints, arr->length, NULL);
         if (!txt) return "";
@@ -348,16 +348,16 @@ const char *string_text_slow(Vm *vm, Obj *o) {
         return o->text;
     }
     if (vdesc[0] == '[' && vdesc[1] == 'B') {
-        ClValue *sv = &o->slots[si];
-        if (sv->kind != VAL_REF) return "";
-        Obj *arr = heap_get(vm, sv->data);
+        int rh = inst_slot_ref(o, si);
+        if (rh < 0) return "";
+        Obj *arr = heap_get(vm, rh);
         if (!arr || !arr->ints) return "";
         int coder = 0;
         LoadedClass *cd = NULL; int cfidx = -1;
         if (field_find_chain(vm, o->inst_class, "coder", &cd, &cfidx) == 0) {
             int csi = instance_base(vm, cd) + instance_slot_index(&cd->cf, cfidx);
-            if (csi >= 0 && csi < o->slot_count && o->slots[csi].kind == VAL_INT)
-                coder = o->slots[csi].data & 1;
+            if (csi >= 0 && csi < o->slot_count && inst_slot_kind(o, csi) == VAL_INT)
+                coder = inst_slot_int(o, csi) & 1;
         }
         char *txt = NULL;
         if (coder == 0) {
@@ -489,11 +489,9 @@ static int string_store_units(Vm *vm, Obj *so, LoadedClass *lc,
                 ao->ints[i] = (int32_t)c;
             }
         }
-        so->slots[value_si].kind = VAL_REF;
-        so->slots[value_si].data = ah;
+        inst_slot_set_ref(so, value_si, ah);
         if (g_str_coder_si >= 0 && g_str_coder_si < so->slot_count) {
-            so->slots[g_str_coder_si].kind = VAL_INT;
-            so->slots[g_str_coder_si].data = wide ? 1 : 0;
+            inst_slot_set_int(so, g_str_coder_si, wide ? 1 : 0);
         }
         so->length = ah + 1;
         so->cp_index = wide ? 1 : 0;
@@ -511,8 +509,7 @@ static int string_store_units(Vm *vm, Obj *so, LoadedClass *lc,
         return -1;
     }
     if (count > 0) memcpy(ao->ints, units, (size_t)count * sizeof(int32_t));
-    so->slots[value_si].kind = VAL_REF;
-    so->slots[value_si].data = ah;
+    inst_slot_set_ref(so, value_si, ah);
     return 0;
 }
 
@@ -554,10 +551,8 @@ int string_materialize_real(Vm *vm, int handle) {
     so->text_owned = saved_owned;
     so->native_fd = -1;
     so->native_aux = -1;
-    if (saved_hash != 0 && g_str_hash_si >= 0 && g_str_hash_si < so->slot_count) {
-        so->slots[g_str_hash_si].kind = VAL_INT;
-        so->slots[g_str_hash_si].data = saved_hash;
-    }
+    if (saved_hash != 0 && g_str_hash_si >= 0 && g_str_hash_si < so->slot_count)
+        inst_slot_set_int(so, g_str_hash_si, saved_hash);
     return 0;
 }
 
@@ -637,12 +632,9 @@ int string_alloc(Vm *vm, const char *text, size_t len) {
             }
             for (; si < len; si++) dst[si] = (int32_t)(uint8_t)text[si];
         }
-        so->slots[g_str_value_si].kind = VAL_REF;
-        so->slots[g_str_value_si].data = ah;
-        if (g_str_coder_si >= 0 && g_str_coder_si < so->slot_count) {
-            so->slots[g_str_coder_si].kind = VAL_INT;
-            so->slots[g_str_coder_si].data = 0;
-        }
+        inst_slot_set_ref(so, g_str_value_si, ah);
+        if (g_str_coder_si >= 0 && g_str_coder_si < so->slot_count)
+            inst_slot_set_int(so, g_str_coder_si, 0);
         so->length = ah + 1;
         so->cp_index = 0;
     } else {
@@ -778,8 +770,8 @@ static FILE *printstream_out(Vm *vm, Value recv) {
     if (field_find_chain(vm, o->inst_class, "fd", &decl, &fi) != 0) return stdout;
     int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
     if (!o->slots || si < 0 || si >= o->slot_count) return stdout;
-    if (o->slots[si].kind != VAL_INT) return stdout;
-    return (int32_t)o->slots[si].data == 2 ? stderr : stdout;
+    if (inst_slot_kind(o, si) != VAL_INT) return stdout;
+    return inst_slot_int(o, si) == 2 ? stderr : stdout;
 }
 
 /* 一个实参的文本形态。教学简化照旧：实例对象打印它的类名（不是 toString），
@@ -928,9 +920,9 @@ static Obj *string_value_array(Vm *vm, Obj *so) {
     }
     int si = g_str_value_si;
     if (si < 0 || si >= so->slot_count) return NULL;
-    ClValue *v = &so->slots[si];
-    if (v->kind != VAL_REF || v->data < 0) return NULL;
-    Obj *arr = heap_get(vm, v->data);
+    int vh = inst_slot_ref(so, si);
+    if (vh < 0) return NULL;
+    Obj *arr = heap_get(vm, vh);
     if (!arr || (arr->kind != OBJ_CHAR_ARRAY && arr->kind != OBJ_BYTE_ARRAY) ||
         !arr->ints) return NULL;
     return arr;
@@ -1322,8 +1314,9 @@ static int locale_is_standard_ascii(Vm *vm, Value loc) {
         s_bl_si = instance_base(vm, d) + instance_slot_index(&d->cf, fi);
         s_loc_lc = lo->inst_class;
     }
-    if (s_bl_si < 0 || s_bl_si >= lo->slot_count || lo->slots[s_bl_si].kind != VAL_REF) return 1;
-    Obj *blo = heap_get(vm, lo->slots[s_bl_si].data);
+    int blh = (s_bl_si >= 0 && s_bl_si < lo->slot_count) ? inst_slot_ref(lo, s_bl_si) : -1;
+    if (blh < 0) return 1;
+    Obj *blo = heap_get(vm, blh);
     if (!blo || blo->kind != OBJ_INSTANCE || !blo->inst_class || !blo->slots) return 1;
     if (s_bl_lc != blo->inst_class) {
         LoadedClass *d = NULL; int fi = -1;
@@ -1331,8 +1324,9 @@ static int locale_is_standard_ascii(Vm *vm, Value loc) {
         s_lang_si = instance_base(vm, d) + instance_slot_index(&d->cf, fi);
         s_bl_lc = blo->inst_class;
     }
-    if (s_lang_si < 0 || s_lang_si >= blo->slot_count || blo->slots[s_lang_si].kind != VAL_REF) return 1;
-    Value lv = v_ref(blo->slots[s_lang_si].data);
+    int lgh = (s_lang_si >= 0 && s_lang_si < blo->slot_count) ? inst_slot_ref(blo, s_lang_si) : -1;
+    if (lgh < 0) return 1;
+    Value lv = v_ref(lgh);
     const char *lang = value_as_string(vm, &lv);
     if (!lang || !lang[0]) return 1;
     if (lang[0] == 't' && lang[1] == 'r' && lang[2] == 0) return 0;
@@ -1357,15 +1351,16 @@ static inline int string_raw_bytes(Vm *vm, Obj *so, Obj **out_arr, int *out_code
     if (g_str_layout_lc != so->inst_class &&
         string_ensure_layout(vm, so->inst_class) != 0) return 0;
     if (!g_str_compact || g_str_value_si < 0 || g_str_value_si >= so->slot_count) return 0;
-    if (so->slots[g_str_value_si].kind != VAL_REF) return 0;
-    Obj *arr = heap_get(vm, so->slots[g_str_value_si].data);
+    int vh = inst_slot_ref(so, g_str_value_si);
+    if (vh < 0) return 0;
+    Obj *arr = heap_get(vm, vh);
     if (!arr || arr->kind != OBJ_BYTE_ARRAY || (arr->length > 0 && !arr->ints)) return 0;
     int coder = 0;
     if (g_str_coder_si >= 0 && g_str_coder_si < so->slot_count &&
-        so->slots[g_str_coder_si].kind == VAL_INT) {
-        coder = so->slots[g_str_coder_si].data;
+        inst_slot_kind(so, g_str_coder_si) == VAL_INT) {
+        coder = inst_slot_int(so, g_str_coder_si);
     }
-    so->length = so->slots[g_str_value_si].data + 1;
+    so->length = vh + 1;
     so->cp_index = (uint16_t)(coder ? 1 : 0);
     *out_arr = arr;
     *out_coder = coder;
@@ -1411,9 +1406,9 @@ static int32_t string_hash_compact(Obj *so) {
 static int32_t string_hash_cached(Vm *vm, Obj *so, Obj *arr, int coder) {
     (void)vm;
     if (g_str_hash_si >= 0 && g_str_hash_si < so->slot_count &&
-        so->slots[g_str_hash_si].kind == VAL_INT &&
-        so->slots[g_str_hash_si].data != 0) {
-        return (int32_t)so->slots[g_str_hash_si].data;
+        inst_slot_kind(so, g_str_hash_si) == VAL_INT &&
+        inst_slot_int(so, g_str_hash_si) != 0) {
+        return inst_slot_int(so, g_str_hash_si);
     }
     uint32_t h = 0;
     const int32_t *p = arr->ints;
@@ -1427,10 +1422,8 @@ static int32_t string_hash_cached(Vm *vm, Obj *so, Obj *arr, int coder) {
         }
     }
     int32_t rh = (int32_t)h;
-    if (rh != 0 && g_str_hash_si >= 0 && g_str_hash_si < so->slot_count) {
-        so->slots[g_str_hash_si].kind = VAL_INT;
-        so->slots[g_str_hash_si].data = rh;
-    }
+    if (rh != 0 && g_str_hash_si >= 0 && g_str_hash_si < so->slot_count)
+        inst_slot_set_int(so, g_str_hash_si, rh);
     return rh;
 }
 

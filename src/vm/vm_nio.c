@@ -587,7 +587,7 @@ static int nio_bb_set_int_field(Vm *vm, Obj *bo, const char *fld, int val) {
     int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
     if (si < 0 || si >= bo->slot_count) return -1;
     Value v = v_int(val);
-    value_to_slot(&bo->slots[si], &v);
+    inst_slot_store(bo, si, &v);
     return 0;
 }
 
@@ -598,7 +598,7 @@ int nio_set_ref_field(Vm *vm, Obj *o, const char *fld, int ref_h) {
     int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
     if (si < 0 || si >= o->slot_count) return -1;
     Value v = (ref_h >= 0) ? v_ref(ref_h) : v_null();
-    value_to_slot(&o->slots[si], &v);
+    inst_slot_store(o, si, &v);
     return 0;
 }
 
@@ -806,30 +806,25 @@ int fake_main_thread_handle(Vm *vm) {
     Obj *tgo = NULL; int tsi = -1;
     if (obj_field_access(vm, &tgv, "name", &tgo, &tsi, NULL) == 0) {
         int sh = string_alloc(vm, "main", 4);
-        if (sh >= 0) {
-            tgo->slots[tsi].kind = VAL_REF;
-            tgo->slots[tsi].data = sh;
-        }
+        if (sh >= 0) inst_slot_set_ref(tgo, tsi, sh);
     }
     if (obj_field_access(vm, &tgv, "maxPriority", &tgo, &tsi, NULL) == 0) {
-        tgo->slots[tsi].kind = VAL_INT;
-        tgo->slots[tsi].data = 10;
+        inst_slot_set_int(tgo, tsi, 10);
     }
     Value thv = v_ref(th);
     Obj *to = NULL; int si = -1;
     if (obj_field_access(vm, &thv, "group", &to, &si, NULL) == 0) {
-        to->slots[si].kind = VAL_REF;
-        to->slots[si].data = tg;
+        inst_slot_set_ref(to, si, tg);
     }
     if (obj_field_access(vm, &thv, "name", &to, &si, NULL) == 0) {
         int sh = string_alloc(vm, "main", 4);
-        if (sh >= 0) { to->slots[si].kind = VAL_REF; to->slots[si].data = sh; }
+        if (sh >= 0) inst_slot_set_ref(to, si, sh);
     }
     if (obj_field_access(vm, &thv, "priority", &to, &si, NULL) == 0) {
-        to->slots[si].kind = VAL_INT; to->slots[si].data = 5;
+        inst_slot_set_int(to, si, 5);
     }
     if (obj_field_access(vm, &thv, "daemon", &to, &si, NULL) == 0) {
-        to->slots[si].kind = VAL_INT; to->slots[si].data = 0;
+        inst_slot_set_int(to, si, 0);
     }
     g_fake_main_thread = th;
     return th;

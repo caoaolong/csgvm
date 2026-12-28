@@ -991,24 +991,15 @@ static int lambda_invoke(Vm *vm, Frame *f, struct CsgCallSite *cs) {
         if (si < 0 || si >= o->slot_count) return -1;
         char k = cs->arg_kind[i];
         if (k == 'J') {
-            o->slots[si].kind = VAL_LONG;
-            o->slots[si].ldata = caps[i].ldata;
-            o->slots[si + 1].kind = VAL_TOP;
-            o->slots[si + 1].data = 0;
+            inst_slot_set_long(o, si, caps[i].ldata);
         } else if (k == 'D') {
-            o->slots[si].kind = VAL_DOUBLE;
-            o->slots[si].ddata = caps[i].ddata;
-            o->slots[si + 1].kind = VAL_TOP;
-            o->slots[si + 1].data = 0;
+            inst_slot_set_double(o, si, caps[i].ddata);
         } else if (k == 'F') {
-            o->slots[si].kind = VAL_FLOAT;
-            o->slots[si].fdata = caps[i].fdata;
+            inst_slot_set_float(o, si, caps[i].fdata);
         } else if (k == 'L' || k == '[') {
-            o->slots[si].kind = caps[i].kind;
-            o->slots[si].data = caps[i].data;
+            inst_slot_store(o, si, &caps[i]);
         } else {
-            o->slots[si].kind = VAL_INT;
-            o->slots[si].data = caps[i].data;
+            inst_slot_set_int(o, si, caps[i].data);
         }
     }
     f->stack[f->sp++] = v_ref(h);
