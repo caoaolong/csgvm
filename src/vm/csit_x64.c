@@ -197,6 +197,13 @@ static void x64_free(X64Buf *b) {
     memset(b, 0, sizeof(*b));
 }
 
+/* 丢弃自 len/fix_n 之后新发射的代码（调用点预算超限时整段回滚）。 */
+static void x64_rollback(X64Buf *b, uint32_t len, uint32_t fix_n, int oom) {
+    b->len = len;
+    b->fix_n = fix_n;
+    b->oom = oom;
+}
+
 static int x64_reserve(X64Buf *b, uint32_t extra) {
     if (b->oom) return 0;
     if (b->len + extra <= b->cap) return 1;
@@ -914,6 +921,54 @@ static int csit_direct_enabled(void) {
     return g_csit_direct_on;
 }
 
+/* ===== 调用点直呼展开的代码预算 =====
+ * 直呼序列（含字符串/VM 内建快路径、零帧内联、trivial 分派、建帧+call+恢复）
+ * 每个调用点会展开 0.5~3KB 机器码。Spring 启动期有数万个调用点，全部展开会把
+ * 原生代码从 ~57MB 推到 ~164MB，指令缓存与 TLB 压力抵消了直呼收益。
+ * 这里给「单站点展开」和「单方法累计展开」各设一份预算，超限的站点整段回滚，
+ * 只保留轻量的 emit_call_stay_helper 存根调用（语义完全不变）。
+ *   CSG_CSIT_SITE_BUDGET   单站点展开字节上限（默认 2048，0=禁止展开）
+ *   CSG_CSIT_METHOD_BUDGET 单方法累计展开字节上限（默认 4096，0=禁止展开）
+ *   CSG_CSIT_METHOD_CAP    单方法总原生字节软上限，达到后不再展开后续站点（默认 32768，0=不限）
+ */
+static uint32_t csit_budget_parse(const char *e, uint32_t dflt) {
+    if (!e || !e[0]) return dflt;
+    char *end = NULL;
+    unsigned long v = strtoul(e, &end, 10);
+    if (end == e) return dflt;
+    return (uint32_t)v;
+}
+static uint32_t csit_site_budget(void) {
+    static uint32_t v;
+    static int init = 0;
+    if (!init) {
+        const char *e = getenv("CSG_CSIT_SITE_BUDGET");
+        v = csit_budget_parse(e, 2048u);
+        init = 1;
+    }
+    return v;
+}
+static uint32_t csit_method_budget(void) {
+    static uint32_t v;
+    static int init = 0;
+    if (!init) {
+        const char *e = getenv("CSG_CSIT_METHOD_BUDGET");
+        v = csit_budget_parse(e, 4096u);
+        init = 1;
+    }
+    return v;
+}
+static uint32_t csit_method_cap(void) {
+    static uint32_t v;
+    static int init = 0;
+    if (!init) {
+        const char *e = getenv("CSG_CSIT_METHOD_CAP");
+        v = csit_budget_parse(e, 32768u);
+        init = 1;
+    }
+    return v;
+}
+
 /* 需要跳到 L_slow 的补丁位集合（发射完快路径后再统一回填）
    容量必须覆盖最坏情况：内联方法体最多 48 条指令，字段守卫去重后仍可能近 48 组，
    每组 4~5 条跳转；加上调用点的接收者/参数/帧容量守卫。溢出会导致守卫被静默丢弃。 */
@@ -1546,56 +1601,34 @@ static inline void emit_triv_finish_sp(X64Buf *b, int need) {
     else if (need > 1) emit_sub_imm(b, 0, R_R15, need - 1);
 }
 
-static uint32_t emit_trivial_dispatch(X64Buf *b, uint8_t op, int argc, int need,
-                                      CsitSlowJmps *slow) {
-    const int is_static = (op == 0xb8u);
-    uint32_t hoff[15];
-    for (int i = 0; i < 15; i++) hoff[i] = (uint32_t)-1;
-    static const int kinds[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14 };
-    emit_loadsx8(b, R_R11, R_R8, OFF_MI_TRIVIAL);
-    for (size_t ki = 0; ki < sizeof(kinds) / sizeof(kinds[0]); ki++) {
-        int k = kinds[ki];
-        if (k == 10 && (is_static || argc != 0)) continue;
-        emit_cmp_r_imm(b, 0, R_R11, k);
-        hoff[k] = emit_jcc_placeholder(b, CC_E);
-    }
-    slow_jmp(b, slow); /* trivial_kind=11/13 等未覆盖类型交给存根 */
-    uint32_t sj[16];
-    int sjn = 0;
-#define TRIV_BEGIN(k) do { if (hoff[(k)] != (uint32_t)-1) bind_here(b, hoff[(k)]); } while (0)
-#define TRIV_END() do { sj[sjn++] = emit_jmp_placeholder(b); } while (0)
+static int csit_triv_kind_inlineable(int k) {
+    return (k >= 1 && k <= 10) || k == 12 || k == 14;
+}
 
-    TRIV_BEGIN(1);
-    if (need > 0) emit_sub_imm(b, 0, R_R15, need);
-    TRIV_END();
-
-    for (int k = 2; k <= 9; k++) {
-        if (hoff[k] == (uint32_t)-1) continue;
-        TRIV_BEGIN(k);
+/* 单种类 trivial 微方法内联：调用点编译期已知目标 MethodInfo* 及其 trivial_kind，
+   运行期先守 R8 == 目标指针，再只展开该一种 kind 的代码（旧实现每站展开全部 12 种
+   分派，约 0.6~0.9KB，是调用点代码膨胀的主要来源之一）。 */
+static uint32_t emit_trivial_single(X64Buf *b, int k, uint8_t op, int argc, int need,
+                                    CsitSlowJmps *slow) {
+    (void)argc;
+    if (k == 1) {
+        if (need > 0) emit_sub_imm(b, 0, R_R15, need);
+    } else if (k >= 2 && k <= 9) {
         emit_triv_result_addr(b, need, R_R9);
-        if (k == 2) {
-            emit_store_u8_imm(b, R_R9, 0, VAL_NULL);
-            emit_store32_imm(b, R_R9, 8, 0);
-        } else {
+        emit_store_u8_imm(b, R_R9, 0, VAL_NULL);
+        emit_store32_imm(b, R_R9, 8, 0);
+        if (k != 2) {
             emit_store_u8_imm(b, R_R9, 0, VAL_INT);
             emit_store32_imm(b, R_R9, 8, k - 4);
         }
         emit_triv_finish_sp(b, need);
-        TRIV_END();
-    }
-
-    if (hoff[14] != (uint32_t)-1) {
-        TRIV_BEGIN(14);
+    } else if (k == 14) {
         emit_triv_result_addr(b, need, R_R9);
         emit_store_u8_imm(b, R_R9, 0, VAL_INT);
         emit_load32(b, R_RCX, R_R8, OFF_MI_TRIVIAL_SLOT);
         emit_store32(b, R_R9, 8, R_RCX);
         emit_triv_finish_sp(b, need);
-        TRIV_END();
-    }
-
-    if (hoff[12] != (uint32_t)-1) {
-        TRIV_BEGIN(12);
+    } else if (k == 12) {
         emit_triv_result_addr(b, need, R_R9);
         emit_load32(b, R_R11, R_R8, OFF_MI_TRIVIAL_SLOT);
         emit_test_rr(b, 0, R_R11, R_R11);
@@ -1610,11 +1643,7 @@ static uint32_t emit_trivial_dispatch(X64Buf *b, uint8_t op, int argc, int need,
         emit_load64(b, R_RCX, R_RDX, 8);
         emit_store64(b, R_R9, 8, R_RCX);
         emit_triv_finish_sp(b, need);
-        TRIV_END();
-    }
-
-    if (hoff[10] != (uint32_t)-1) {
-        TRIV_BEGIN(10);
+    } else if (k == 10) {
         if (op == 0xb7u) {
             /* invokespecial：接收者是 stack[sp-1] 的引用槽 */
             emit_triv_result_addr(b, 1, R_R9);
@@ -1673,15 +1702,10 @@ static uint32_t emit_trivial_dispatch(X64Buf *b, uint8_t op, int argc, int need,
         patch_i32(b, d2, (int32_t)((int64_t)done_off - ((int64_t)d2 + 4)));
         patch_i32(b, d3, (int32_t)((int64_t)done_off - ((int64_t)d3 + 4)));
         patch_i32(b, d4, (int32_t)((int64_t)done_off - ((int64_t)d4 + 4)));
-        TRIV_END();
+    } else {
+        slow_jmp(b, slow);
     }
-#undef TRIV_BEGIN
-#undef TRIV_END
-    uint32_t success_off = b->len;
-    uint32_t out = emit_jmp_placeholder(b);
-    for (int i = 0; i < sjn; i++)
-        patch_i32(b, sj[i], (int32_t)((int64_t)success_off - ((int64_t)sj[i] + 4)));
-    return out;
+    return emit_jmp_placeholder(b);
 }
 
 /* 识别高频静态内建（invokestatic fast_tag=2），在 CSIT 机器码内直接展开，
@@ -3637,6 +3661,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
 
     X64Buf b;
     x64_init(&b, bc_len * 20u + 256u);
+    uint32_t method_expand = 0; /* 本方法已接受的调用点直呼展开字节数 */
 
     /* ===== 发射统一序言（Prologue） =====
      * 入参：rcx=vm, rdx=f, r8=resume_rip, r9d=preempt_on */
@@ -4926,19 +4951,47 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                 uint32_t hot_done = (uint32_t)-1;
                 uint32_t str_done = (uint32_t)-1;
                 uint32_t obj_done = (uint32_t)-1;
+                const uint32_t site_start = b.len;
+                const uint32_t site_fix0 = b.fix_n;
+                const int site_oom0 = b.oom;
+                const uint32_t site_budget = csit_site_budget();
+                const uint32_t method_budget = csit_method_budget();
+                const uint32_t method_cap = csit_method_cap();
+                int budget_ok = (site_budget > 0 && method_budget > 0);
+                if (method_cap && b.len >= method_cap) budget_ok = 0;
+                if (method_budget && method_expand >= method_budget) budget_ok = 0;
                 const int argc_cp = csit_cp_argc(owner, idx);
                 const char *mdesc = NULL;
                 const char *mname = ref_full(&owner->cf, idx, &mdesc);
                 const char *oname = ref_owner_name(&owner->cf, idx);
                 const int desc_argc = mdesc ? desc_arg_slots(mdesc) : -1;
-                int direct = csit_can_direct(op, mr, argc_cp);
-                if (op == 0xb8u && mr) {
+                /* trivial 分派整套展开每站约 0.6~0.9KB；只有编译期已知目标确实是
+                   trivial 微方法时才值得发射，否则大多数站点永远走不到这些分支。 */
+                const int is_virt_call = (op == 0xb6u || op == 0xb9u);
+                const int argc_est = argc_cp >= 0 ? argc_cp : (mr ? mr->argc : -1);
+                int sfk_pre = SF_NONE, vff_pre = VFF_NONE;
+                if (is_virt_call && oname && strcmp(oname, "java/lang/String") == 0) {
+                    sfk_pre = csit_string_fast_kind_cp(oname, mname, mdesc, argc_est, op);
+                    if (sfk_pre == SF_NONE)
+                        vff_pre = csit_vfb_fast_kind_cp(oname, mname, mdesc, argc_est, op);
+                }
+                int direct = budget_ok && csit_can_direct(op, mr, argc_cp);
+                /* 紧凑 String 接收者不是 OBJ_INSTANCE：未做特化的 String 方法总是落存根，
+                   调用点上整套直呼守卫/建帧代码永远不会命中，直接不发射。 */
+                if (direct && is_virt_call && oname && strcmp(oname, "java/lang/String") == 0 &&
+                    sfk_pre == SF_NONE && vff_pre == VFF_NONE)
+                    direct = 0;
+                const MethodInfo *ctm = mr ? (is_virt_call ? mr->ic_m : mr->m) : NULL;
+                const int ct_kind = ctm ? (int)ctm->trivial_kind : 0;
+                const int want_triv = ctm && csit_triv_kind_inlineable(ct_kind) &&
+                                      (ct_kind != 10 || (op != 0xb8u && desc_argc == 0));
+                if (budget_ok && op == 0xb8u && mr) {
                     int hk = csit_hot_static_kind_cp(oname, mname, mdesc);
                     if (hk > 0)
                         hot_done = emit_hot_static_site(&b, mr, hk, desc_argc);
                 }
                 /* 零帧内联优先：极小纯算术方法（静态 / 单态虚调用或接口调用去虚拟化后）直接在调用点展开 */
-                if ((op == 0xb8u || op == 0xb6u || op == 0xb9u) && mr && csit_direct_enabled() &&
+                if (budget_ok && (op == 0xb8u || op == 0xb6u || op == 0xb9u) && mr && csit_direct_enabled() &&
                     mr->state == 1 &&
                     ((op == 0xb8u && mr->kind == 2 && mr->is_static) ||
                      ((op == 0xb6u || op == 0xb9u) &&
@@ -4962,7 +5015,18 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                                 (void *)(mr->ic_m ? mr->ic_m : NULL), (void *)(mr->m ? mr->m : NULL),
                                 (void *)(mr->ic_decl ? mr->ic_decl : NULL), (void *)(mr->decl ? mr->decl : NULL));
                     }
-                    if (inl) break;
+                    if (inl) {
+                        const uint32_t used = b.len - site_start;
+                        if ((site_budget && used > site_budget) ||
+                            (method_budget && method_expand + used > method_budget)) {
+                            x64_rollback(&b, site_start, site_fix0, site_oom0);
+                            if (g_csit_stat_inline_sites > 0) g_csit_stat_inline_sites--;
+                            emit_call_stay_helper(&b, fn, 1, (uint64_t)(uintptr_t)mr, 1, packed);
+                        } else {
+                            method_expand += used;
+                        }
+                        break;
+                    }
                 }
                 if (getenv("CSG_CSIT_DBG2")) {
                     fprintf(stderr, "[direct-site] op=%02x idx=%u pc=%u direct=%d state=%d kind=%d argc=%d "
@@ -5108,12 +5172,13 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                         uint32_t ft0_off = b.len;
                         bind_here(&b, j_ft0);
                         patch_i32(&b, j_ft1, (int32_t)((int64_t)ft0_off - ((int64_t)j_ft1 + 4)));
-                        emit_loadsx8(&b, R_RCX, R_R8, OFF_MI_TRIVIAL);
-                        emit_test_rr(&b, 0, R_RCX, R_RCX);
-                        uint32_t j_norm0 = emit_jcc_placeholder(&b, CC_LE);
-                        triv_done = emit_trivial_dispatch(&b, op, argc, need, &slow);
-                        uint32_t norm_off = b.len;
-                        patch_i32(&b, j_norm0, (int32_t)((int64_t)norm_off - ((int64_t)j_norm0 + 4)));
+                        if (want_triv) {
+                            /* 只展开编译期目标的这一种 trivial_kind；目标变化则走存根 */
+                            emit_mov_ri64(&b, R_RCX, (uint64_t)(uintptr_t)ctm);
+                            emit_alu_rr(&b, 1, 0x3Bu, R_R8, R_RCX);
+                            slow_jcc(&b, &slow, CC_NE);
+                            triv_done = emit_trivial_single(&b, ct_kind, op, argc, need, &slow);
+                        }
                         emit_loadzx16(&b, R_RAX, R_R8, OFF_MI_ACCESS);
                         emit_test_eax_imm32(&b, ACC_NATIVE | ACC_SYNCHRONIZED | ACC_ABSTRACT);
                         slow_jcc(&b, &slow, CC_NE);
@@ -5153,13 +5218,12 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                             emit_cmp_mem_u8(&b, R_RAX, 0, VAL_REF);
                             slow_jcc(&b, &slow, CC_NE);
                         }
-                        emit_loadsx8(&b, R_RCX, R_R8, OFF_MI_TRIVIAL);
-                        emit_test_rr(&b, 0, R_RCX, R_RCX);
-                        uint32_t j_notriv = emit_jcc_placeholder(&b, CC_LE);
-                        triv_done = emit_trivial_dispatch(&b, op, argc, need, &slow);
-                        uint32_t norm_off = b.len;
-                        patch_i32(&b, j_notriv,
-                                  (int32_t)((int64_t)norm_off - ((int64_t)j_notriv + 4)));
+                        if (want_triv) {
+                            emit_mov_ri64(&b, R_RCX, (uint64_t)(uintptr_t)ctm);
+                            emit_alu_rr(&b, 1, 0x3Bu, R_R8, R_RCX);
+                            slow_jcc(&b, &slow, CC_NE);
+                            triv_done = emit_trivial_single(&b, ct_kind, op, argc, need, &slow);
+                        }
                         emit_loadzx16(&b, R_RAX, R_R8, OFF_MI_ACCESS);
                         emit_test_eax_imm32(&b, ACC_NATIVE | ACC_SYNCHRONIZED | ACC_ABSTRACT);
                         slow_jcc(&b, &slow, CC_NE);
@@ -5180,12 +5244,22 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                         }
                         emit_inline_push_frame(&b, argc, has_this, pc, &slow);
                     }
-                    g_csit_stat_direct_sites++;
                     fast_end = emit_native_call_and_resume(&b, pc, op == 0xb9u ? pc + 5u : pc + 3u);
                     uint32_t slow_off = b.len;
                     for (int si = 0; si < slow.n; si++) {
                         patch_i32(&b, slow.off[si],
                                   (int32_t)((int64_t)slow_off - ((int64_t)slow.off[si] + 4)));
+                    }
+                    const uint32_t used = b.len - site_start;
+                    if ((site_budget && used > site_budget) ||
+                        (method_budget && method_expand + used > method_budget)) {
+                        /* 单站或本方法累计展开超预算：整段回滚，只保留轻量存根 */
+                        x64_rollback(&b, site_start, site_fix0, site_oom0);
+                        fast_end = 0;
+                        triv_done = hot_done = str_done = obj_done = (uint32_t)-1;
+                    } else {
+                        method_expand += used;
+                        g_csit_stat_direct_sites++;
                     }
                 }
                 emit_call_stay_helper(&b, fn, 1, (uint64_t)(uintptr_t)mr, 1, packed);
