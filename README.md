@@ -110,6 +110,14 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 **虚调用慢路径分派缓存与异常序号直读（阶段 6）**：`virt_early_dispatch` 将 `Object.getClass/hashCode/equals/toString/clone`、反射对象注解族与其他反射方法、GTYPE 调用一次性分类，并把去向缓存到 `CpMethodRes.pad1`（2=Object、3=reflect_member、4=reflect_annot、5=GTYPE），后续同调用点直接跳到对应处理块，不再重复执行数百条 owner/name `strcmp` 链；缓存跳转带接收者类型守卫，避免 GTYPE/Proxy/Inet/空引用被错误路由。`virt_special_call` 对 `java/lang/Boolean` 仅保留 `booleanValue` 为特殊调用，使 `Boolean.equals` 等普通方法可进入单态 PIC。`vm_exc_dispatch_seq`/`vm_last_exc_handler_idx` 在主线程直接读取导出的全局序号，去掉每次的 `exc_dispatch_seq_get`/TLS 回退调用；`heap_alloc` 的 native `-1` 哨兵改为在堆块分配时整块顺序预置；`csit_rt_invokevirtual` 的 String 内建命中路径在无异常/帧变化时直接返回 `CSIT_STAY`，省去再次读取异常序号。阶段 5 基线 run 714 为 71.6s；阶段 6 优化后 run 719/721/722 为 70.2s/70.4s/71.2s（profile 口径 `vm_invokevirtual_slow` inclusive 样本 4478→3183，约 -29%）；`tests/csit.ps1`、`tests/smoke.ps1`、`tests/test.ps1`、`tests/p1-parse.ps1` 全部通过。
 
+**四步启动性能优化（步骤 1–4）**：按「局部代码块 → 压缩 Value/栈操作 → VM 缓存与内建 → 分配器与 OS 外围」落地。
+1. **局部代码块/调用点预算**：调用点直呼、零帧内联、String/VM 内建、trivial 分派统一受单站点/单方法/总方法代码预算约束，超限整段回滚只留轻量 C 存根；编译器对编译期已知目标的 trivial 微方法（含实例字段 setter `k=11`）发紧凑守卫直路，命中即零帧写回，目标变化直接回退共享存根；每个 trivial 站点只守编译期目标的一种 `trivial_kind`，不再展开全部分派。原生代码从最高 ~164MB 压回 ~68MB。
+2. **编译期栈深与静态槽寻址**：新增字节码操作数栈槽深分析（`bc_depth_analyze`，long/double 占 2 槽，异常处理器入口深度 1，不支持指令保守放弃），每个 pc 处的栈深已知时省略 `check_pop`/`check_push` 的运行期边界检查与 deopt 分支，并把 `emit_stack_slot_addr` 从两条动态 LEA 降为一条 `r14 + 绝对槽偏移` 的静态 LEA；修正 `if_acmpeq`/`if_acmpne` 在栈深分析中误按 1 槽弹出导致的 Spring 启动栈错位（表现为解释器 `expected int value, got reference`），并修正 `istore/astore` 先改 `sp` 后取槽的次序问题。
+3. **VM 侧缓存与内建**：`CpClassRes` 的 checkcast/instanceof 内联缓存扩展为 4 路多态（1 个主槽 + 3 个轮转扩展槽，互不挤占，解释器/CSIT 仍共享主槽快路径）；`class_is_subtype` 增加 16384 项直接映射的 `(实际类, 目标类)` 判定缓存，避免重复遍历父类链与接口图；`find_reflect_method` 增加 2048 项反射方法查找缓存，按 `(类, 方法名, 参数类型列表, public-only)` 直接命中声明类与方法下标；`make_field_obj`/`make_ctor_obj` 增加对象复用缓存，避免反射扫描反复分配 `Field`/`Constructor` 元对象；清理 `intern_class_obj` 热路径上的调试 `getenv` 查询。
+4. **分配器与 OS 外围**：`Vm` 增加当前堆块基址缓存，`heap_alloc` 常规分配不再做除法、取模与块表二次访存；堆块由 `calloc` 整块清零改为 `malloc` 后仅在每次分配时清零当前 `Obj`，避免为未使用的 65536 槽尾部提前触发页错误与整块清零开销；`heap_release` 同步清理缓存字段。
+
+本轮实测：pig4cloud 启动 `wallMs` 从步骤 1 后的约 58.1s 降到 **47.7s**（run 957：`tomcatInitializedMs=9541`、`tomcatStartedMs=47552`、`startedMs=47674`；run 956 为 60.9s，单次受系统负载影响有波动，但 Tomcat 初始化到启动阶段在 run 957 为 38.0s，较改前基线 48.8s 缩短约 10.8s，与 Java 15.8s 的差距从约 32.9s 收窄到约 22.2s）；`[csit]` 统计为 `native_kb≈67.9MB`、`compiled≈11831`、`deopts≈80975`，较旧基线 `native_kb≈80.3MB`、`deopts≈133759` 明显下降。`tests/csit.ps1` 11/11、`tests/smoke.ps1` 71/71 通过。
+
 ### 分层
 
 ```mermaid

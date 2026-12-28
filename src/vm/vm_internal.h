@@ -388,6 +388,8 @@ typedef struct {
     int heap_block_count;      /* 已分配堆块数 */
     int heap_block_cap;        /* heap_blocks 指针表容量 */
     int heap_count;            /* 已分配堆对象数量 */
+    Obj *heap_cur_block;       /* 当前堆块基址缓存：heap_alloc 免去除法与块表间接寻址 */
+    int heap_cur_base;         /* 当前缓存块的首句柄 */
     VmArenaChunk *arena_head;  /* 实例槽位线性分配池（4MB 分块，随 VM 一次性释放） */
     int *intern_cls_tab;       /* 类对象驻留哈希表：存句柄 */
     int intern_cls_cap;

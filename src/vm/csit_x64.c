@@ -181,6 +181,11 @@ typedef struct {
     uint32_t  fix_n;
     uint32_t  fix_cap;
     int       oom;
+    /* 当前正在发射的方法的编译期栈深分析；NULL 或未覆盖的 pc 仍发运行期栈检查 */
+    const int16_t *sdepth;
+    uint32_t  sdepth_len;
+    uint32_t  cur_pc;
+    int32_t   smax;
 } X64Buf;
 
 static void x64_init(X64Buf *b, uint32_t est_cap) {
@@ -567,14 +572,30 @@ static void emit_lea64_sib(X64Buf *b, int dst, int base, int index, int scale_sh
     emit_modrm_sib(b, dst, base, index, scale_shift, disp);
 }
 
+static inline void emit_lea64_disp(X64Buf *b, int dst, int base, int32_t disp);
+
 static void emit_stack_slot_addr(X64Buf *b, int dst_reg, int32_t slot_delta) {
+    /* 编译期栈深已知时直接以 r14 + 绝对槽偏移寻址（一条 LEA），否则用两条 LEA 算 16*sp。 */
+    if (b->sdepth && b->cur_pc < b->sdepth_len && b->sdepth[b->cur_pc] >= 0) {
+        int32_t abs_slot = (int32_t)b->sdepth[b->cur_pc] + slot_delta;
+        emit_lea64_disp(b, dst_reg, R_R14, abs_slot * 16);
+        return;
+    }
     /* r14 + r15*16 + delta*16：缩放只能到 8，所以用两条 LEA 拼出 16（原来是 mov+shl+add+add） */
     emit_lea64_sib(b, dst_reg, R_R14, R_R15, 3, 0);
     emit_lea64_sib(b, dst_reg, dst_reg, R_R15, 3, slot_delta * 16);
 }
 
+/* 编译期栈深已知且合法时，栈下溢/上溢由字节码验证与 max_stack 保证，可省去运行期检查 */
+static inline int sdepth_at(const X64Buf *b, uint32_t pc) {
+    if (!b->sdepth || pc >= b->sdepth_len) return -1;
+    return (int)b->sdepth[pc];
+}
+
 /* 检查 sp >= need_pop */
 static void emit_check_pop(X64Buf *b, int32_t need_pop, uint32_t pc) {
+    int d = sdepth_at(b, pc);
+    if (d >= need_pop) return;
     emit_rex(b, 0, 0, 0, R_R15, 0);
     emit_u8(b, 0x83u);
     emit_modrm_rr(b, 7, R_R15); /* cmp r15d, imm8 */
@@ -584,11 +605,15 @@ static void emit_check_pop(X64Buf *b, int32_t need_pop, uint32_t pc) {
 
 /* 检查 sp + need_push <= stack_cap (edi) */
 static void emit_check_push1(X64Buf *b, uint32_t pc) {
+    int d = sdepth_at(b, pc);
+    if (d >= 0 && (b->smax <= 0 || d + 1 <= b->smax)) return;
     emit_alu_rr(b, 0, 0x3Bu, R_R15, R_RDI); /* cmp r15d, edi */
     emit_jcc_deopt(b, CC_GE, pc);
 }
 
 static void emit_check_push2(X64Buf *b, uint32_t pc) {
+    int d = sdepth_at(b, pc);
+    if (d >= 0 && (b->smax <= 0 || d + 2 <= b->smax)) return;
     emit_mov_rr32(b, R_RAX, R_R15);
     emit_add_imm(b, 0, R_RAX, 2);
     emit_alu_rr(b, 0, 0x3Bu, R_RAX, R_RDI); /* cmp eax, edi */
@@ -1602,7 +1627,7 @@ static inline void emit_triv_finish_sp(X64Buf *b, int need) {
 }
 
 static int csit_triv_kind_inlineable(int k) {
-    return (k >= 1 && k <= 10) || k == 12 || k == 14;
+    return (k >= 1 && k <= 12) || k == 14;
 }
 
 /* 单种类 trivial 微方法内联：调用点编译期已知目标 MethodInfo* 及其 trivial_kind，
@@ -1643,6 +1668,27 @@ static uint32_t emit_trivial_single(X64Buf *b, int k, uint8_t op, int argc, int 
         emit_load64(b, R_RCX, R_RDX, 8);
         emit_store64(b, R_R9, 8, R_RCX);
         emit_triv_finish_sp(b, need);
+    } else if (k == 11) {
+        /* 实例字段 setter：把栈顶 Value 原样写入槽（ClValue 与 Value 布局同为 16B）。 */
+        if (op == 0xb7u || need != 2) { slow_jmp(b, slow); return emit_jmp_placeholder(b); }
+        emit_load32(b, R_R9, R_R8, OFF_MI_TRIVIAL_SLOT);
+        emit_test_rr(b, 0, R_R9, R_R9);
+        slow_jcc(b, slow, CC_S);
+        emit_load32(b, R_RCX, R_R10, OFF_OBJ_SLOT_COUNT);
+        emit_alu_rr(b, 0, 0x3Bu, R_R9, R_RCX);
+        slow_jcc(b, slow, CC_GE);
+        emit_load64(b, R_RCX, R_R10, OFF_OBJ_SLOTS);
+        emit_test_rr(b, 1, R_RCX, R_RCX);
+        slow_jcc(b, slow, CC_E);
+        emit_mov_rr32(b, R_RDX, R_R9);
+        emit_shl_imm(b, 1, R_RDX, 4);
+        emit_alu_rr(b, 1, 0x03u, R_RDX, R_RCX); /* rdx = &slots[slot] */
+        emit_stack_slot_addr(b, R_R9, -1);       /* r9 = &stack[sp-1] */
+        emit_load64(b, R_RCX, R_R9, 0);
+        emit_store64(b, R_RDX, 0, R_RCX);
+        emit_load64(b, R_RCX, R_R9, 8);
+        emit_store64(b, R_RDX, 8, R_RCX);
+        emit_sub_imm(b, 0, R_R15, 2);
     } else if (k == 10) {
         if (op == 0xb7u) {
             /* invokespecial：接收者是 stack[sp-1] 的引用槽 */
@@ -1706,6 +1752,97 @@ static uint32_t emit_trivial_single(X64Buf *b, int k, uint8_t op, int argc, int 
         slow_jmp(b, slow);
     }
     return emit_jmp_placeholder(b);
+}
+
+/* ===== 轻量 trivial 调用点内联 =====
+ * trivial 微方法（getter/setter/常量/参数转发）在调用点占绝大多数，但其目标已知后
+ * 只需很短的守卫链。旧路径先走完整的直呼守卫（接收者/类初始化/PIC/建帧准备）再
+ * 才轮到 trivial 展开，单站 ~1KB，很快吃光方法级预算后被整段回滚成 C 存根。
+ * 这里单独发一条紧凑直路：只保留「res 解析结果 + 单态接收者 + 目标指针」守卫，
+ * 命中即原地写回返回值，失败跳到紧随其后的共享 C 存根。返回成功跳转补丁位。 */
+static uint32_t emit_trivial_fast_site(X64Buf *b, CpMethodRes *mr, uint8_t op,
+                                       const MethodInfo *tm, int kind_exp, int argc) {
+    if (!mr || !tm) return (uint32_t)-1;
+    const int k = (int)tm->trivial_kind;
+    if (!csit_triv_kind_inlineable(k)) return (uint32_t)-1;
+    const int is_static = (op == 0xb8u);
+    const int need = argc + (is_static ? 0 : 1);
+    if (op == 0xb7u) return (uint32_t)-1;
+    if (k == 10 && (is_static || argc != 0)) return (uint32_t)-1;
+    if (k == 11 && (is_static || need != 2)) return (uint32_t)-1;
+    if (k == 12 && tm->trivial_slot < 0) return (uint32_t)-1;
+    CsitSlowJmps slow;
+    slow.n = 0;
+
+    emit_mov_ri64(b, R_R11, (uint64_t)(uintptr_t)mr);
+    emit_cmp_mem_u8(b, R_R11, OFF_CMR_STATE, 1);
+    slow_jcc(b, &slow, CC_NE);
+    emit_cmp_mem_u8(b, R_R11, OFF_CMR_KIND, (uint8_t)kind_exp);
+    slow_jcc(b, &slow, CC_NE);
+    emit_cmp_mem_u8(b, R_R11, OFF_CMR_FAST_TAG, 0);
+    slow_jcc(b, &slow, CC_NE);
+
+    if (is_static) {
+        /* 与 csit_rt_invokestatic 的 trivial 分支一致：声明类与解析类都必须已初始化 */
+        emit_load64(b, R_R9, R_R11, OFF_CMR_LC);
+        emit_test_rr(b, 1, R_R9, R_R9);
+        slow_jcc(b, &slow, CC_E);
+        emit_cmp_mem_i32(b, R_R9, OFF_LC_INIT_STATE, CL_INIT_DONE);
+        slow_jcc(b, &slow, CC_NE);
+        emit_load64(b, R_R9, R_R11, OFF_CMR_DECL);
+        emit_test_rr(b, 1, R_R9, R_R9);
+        slow_jcc(b, &slow, CC_E);
+        emit_cmp_mem_u8(b, R_R9, OFF_LC_IS_INET, 0);
+        slow_jcc(b, &slow, CC_NE);
+        emit_cmp_mem_i32(b, R_R9, OFF_LC_INIT_STATE, CL_INIT_DONE);
+        slow_jcc(b, &slow, CC_NE);
+        emit_cmp_r_imm(b, 0, R_R15, argc);
+        slow_jcc(b, &slow, CC_L);
+        emit_load64(b, R_R8, R_R11, OFF_CMR_M);
+        emit_test_rr(b, 1, R_R8, R_R8);
+        slow_jcc(b, &slow, CC_E);
+        emit_mov_ri64(b, R_RDX, (uint64_t)(uintptr_t)tm);
+        emit_alu_rr(b, 1, 0x3Bu, R_R8, R_RDX);
+        slow_jcc(b, &slow, CC_NE);
+    } else {
+        const LoadedClass *recv_snap = mr->ic_recv;
+        if (!recv_snap) return (uint32_t)-1;
+        emit_cmp_r_imm(b, 0, R_R15, need);
+        slow_jcc(b, &slow, CC_L);
+        emit_mov_rr64(b, R_RAX, R_R15);
+        emit_sub_imm(b, 1, R_RAX, need);
+        emit_shl_imm(b, 1, R_RAX, 4);
+        emit_alu_rr(b, 1, 0x03u, R_RAX, R_R14);
+        emit_cmp_mem_u8(b, R_RAX, 0, VAL_REF);
+        slow_jcc(b, &slow, CC_NE);
+        emit_load32(b, R_RDX, R_RAX, 8);
+        emit_inline_heap_get_slow(b, &slow);
+        emit_cmp_mem_u8(b, R_RAX, OFF_OBJ_KIND, OBJ_INSTANCE);
+        slow_jcc(b, &slow, CC_NE);
+        emit_cmp_mem_u8(b, R_RAX, OFF_OBJ_IS_FAKE, 0);
+        slow_jcc(b, &slow, CC_NE);
+        emit_mov_rr64(b, R_R10, R_RAX); /* 接收者 Obj*，供 trivial getter 使用 */
+        emit_load64(b, R_R9, R_RAX, OFF_OBJ_INST_CLASS);
+        emit_test_rr(b, 1, R_R9, R_R9);
+        slow_jcc(b, &slow, CC_E);
+        emit_mov_ri64(b, R_RDX, (uint64_t)(uintptr_t)recv_snap);
+        emit_alu_rr(b, 1, 0x3Bu, R_R9, R_RDX);
+        slow_jcc(b, &slow, CC_NE);
+        emit_cmp_mem_u8(b, R_R9, OFF_LC_IS_INET, 0);
+        slow_jcc(b, &slow, CC_NE);
+        emit_load64(b, R_R8, R_R11, OFF_CMR_IC_M);
+        emit_test_rr(b, 1, R_R8, R_R8);
+        slow_jcc(b, &slow, CC_E);
+        emit_mov_ri64(b, R_RDX, (uint64_t)(uintptr_t)tm);
+        emit_alu_rr(b, 1, 0x3Bu, R_R8, R_RDX);
+        slow_jcc(b, &slow, CC_NE);
+    }
+    uint32_t done = emit_trivial_single(b, k, op, argc, need, &slow);
+    uint32_t slow_off = b->len;
+    for (int i = 0; i < slow.n; i++)
+        patch_i32(b, slow.off[i],
+                  (int32_t)((int64_t)slow_off - ((int64_t)slow.off[i] + 4)));
+    return done;
 }
 
 /* 识别高频静态内建（invokestatic fast_tag=2），在 CSIT 机器码内直接展开，
@@ -3529,6 +3666,277 @@ static int emit_block_super(X64Buf *dst, const MethodInfo *m, ClassFile *cf,
     return fused;
 }
 
+/* ===== 编译期操作数栈深度分析 =====
+ * 仅计算每个字节码 pc 处的操作数栈槽深（long/double 占 2 槽），用于消除逐条
+ * check_pop/check_push 的运行期比较和 deopt 分支。遇到不支持/不一致/非法字节码
+ * 时整体返回 NULL，调用方保持旧的运行期检查语义。 */
+static int bc_desc_slots(const char *desc, int *out_params, int *out_ret) {
+    if (!desc || desc[0] != '(') return 0;
+    int params = 0;
+    const char *s = desc + 1;
+    while (*s && *s != ')') {
+        if (*s == '[') {
+            while (*s == '[') s++;
+            if (*s == 'L') {
+                while (*s && *s != ';') s++;
+                if (*s == ';') s++;
+            } else if (*s) {
+                s++;
+            }
+            params += 1;
+        } else if (*s == 'L') {
+            while (*s && *s != ';') s++;
+            if (*s == ';') s++;
+            params += 1;
+        } else {
+            params += (*s == 'J' || *s == 'D') ? 2 : 1;
+            s++;
+        }
+    }
+    if (*s != ')') return 0;
+    s++;
+    int ret = 0;
+    if (*s == 'V') ret = 0;
+    else if (*s == 'J' || *s == 'D') ret = 2;
+    else ret = 1;
+    *out_params = params;
+    *out_ret = ret;
+    return 1;
+}
+
+static const char *bc_cp_desc(const ClassFile *cf, uint16_t idx) {
+    if (!cf || !cf->cp || idx == 0 || idx >= cf->cp_count) return NULL;
+    const CpEntry *e = &cf->cp[idx];
+    if (e->tag != 9 && e->tag != 10 && e->tag != 11 &&
+        e->tag != 17 && e->tag != 18) return NULL;
+    uint16_t ni = e->u.ref.name_and_type_index;
+    if (ni == 0 || ni >= cf->cp_count || cf->cp[ni].tag != 12) return NULL;
+    return cf_utf8(cf, cf->cp[ni].u.nat.desc_index);
+}
+
+static int bc_field_slots(const char *desc) {
+    if (!desc || !desc[0]) return -1;
+    return (desc[0] == 'J' || desc[0] == 'D') ? 2 : 1;
+}
+
+/* 成功返回 1 并给出 pop/push 槽数；不支持或非法返回 0。 */
+static int bc_stack_fx(const ClassFile *cf, const uint8_t *code, uint32_t len,
+                       uint32_t pc, uint8_t op, int *out_pop, int *out_push) {
+    int pop = 0, push = 0;
+    switch (op) {
+        case 0x00: break;
+        case 0x01: push = 1; break;
+        case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
+            push = 1; break;
+        case 0x09: case 0x0a: push = 2; break;
+        case 0x0b: case 0x0c: case 0x0d: push = 1; break;
+        case 0x0e: case 0x0f: push = 2; break;
+        case 0x10: case 0x11: push = 1; break;
+        case 0x12: case 0x13: {
+            uint16_t idx = (op == 0x12u) ? (uint16_t)code[pc + 1u] : vm_u2(code + pc + 1u);
+            if (!cf || !cf->cp || idx == 0 || idx >= cf->cp_count) return 0;
+            uint8_t tag = cf->cp[idx].tag;
+            if (tag == 5 || tag == 6) push = 2;
+            else if (tag == 17 || tag == 18) {
+                const char *d = bc_cp_desc(cf, idx);
+                if (!d) return 0;
+                if (d[0] != 'L' && d[0] != '[') {
+                    push = (d[0] == 'J' || d[0] == 'D') ? 2 : 1;
+                } else push = 1;
+            } else push = 1;
+            break;
+        }
+        case 0x14: push = 2; break;
+        case 0x15: case 0x17: case 0x19: push = 1; break;
+        case 0x16: case 0x18: push = 2; break;
+        case 0x1a: case 0x1b: case 0x1c: case 0x1d: push = 1; break;
+        case 0x1e: case 0x1f: case 0x20: case 0x21: push = 2; break;
+        case 0x22: case 0x23: case 0x24: case 0x25: push = 1; break;
+        case 0x26: case 0x27: case 0x28: case 0x29: push = 2; break;
+        case 0x2a: case 0x2b: case 0x2c: case 0x2d: push = 1; break;
+        case 0x2e: case 0x30: case 0x32: case 0x33: case 0x34: case 0x35:
+            pop = 2; push = 1; break;
+        case 0x2f: case 0x31: pop = 2; push = 2; break;
+        case 0x36: case 0x38: case 0x3a: pop = 1; break;
+        case 0x37: case 0x39: pop = 2; break;
+        case 0x3b: case 0x3c: case 0x3d: case 0x3e: pop = 1; break;
+        case 0x3f: case 0x40: case 0x41: case 0x42: pop = 2; break;
+        case 0x43: case 0x44: case 0x45: case 0x46: pop = 1; break;
+        case 0x47: case 0x48: case 0x49: case 0x4a: pop = 2; break;
+        case 0x4b: case 0x4c: case 0x4d: case 0x4e: pop = 1; break;
+        case 0x4f: case 0x51: case 0x53: case 0x54: case 0x55: case 0x56:
+            pop = 3; break;
+        case 0x50: case 0x52: pop = 4; break;
+        case 0x57: pop = 1; break;
+        case 0x58: pop = 2; break;
+        case 0x59: pop = 1; push = 2; break;
+        case 0x5a: pop = 2; push = 3; break;
+        case 0x5b: pop = 3; push = 4; break;
+        case 0x5c: pop = 2; push = 4; break;
+        case 0x5d: pop = 3; push = 5; break;
+        case 0x5e: pop = 4; push = 6; break;
+        case 0x5f: pop = 2; push = 2; break;
+        case 0x60: case 0x62: case 0x64: case 0x66: case 0x68: case 0x6a:
+        case 0x6c: case 0x6e: case 0x70: case 0x72:
+        case 0x78: case 0x7a: case 0x7c: case 0x7e: case 0x80: case 0x82:
+            pop = 2; push = 1; break;
+        case 0x61: case 0x63: case 0x65: case 0x67: case 0x69: case 0x6b:
+        case 0x6d: case 0x6f: case 0x71: case 0x73:
+            pop = 4; push = 2; break;
+        case 0x74: case 0x76: break;
+        case 0x75: case 0x77: pop = 2; push = 2; break;
+        case 0x79: case 0x7b: case 0x7d:
+            pop = 3; push = 2; break;
+        case 0x7f: case 0x81: case 0x83:
+            pop = 4; push = 2; break;
+        case 0x84: break;
+        case 0x85: case 0x87: case 0x8c: case 0x8d: pop = 1; push = 2; break;
+        case 0x86: case 0x8b: case 0x91: case 0x92: case 0x93: pop = 1; push = 1; break;
+        case 0x88: case 0x89: case 0x8e: case 0x90: pop = 2; push = 1; break;
+        case 0x8a: case 0x8f: pop = 2; push = 2; break;
+        case 0x94: case 0x97: case 0x98: pop = 4; push = 1; break;
+        case 0x95: case 0x96: pop = 2; push = 1; break;
+        case 0x99: case 0x9a: case 0x9b: case 0x9c: case 0x9d: case 0x9e:
+        case 0xc6: case 0xc7: pop = 1; break;
+        case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4:
+        case 0xa5: case 0xa6: pop = 2; break;
+        case 0xa7: case 0xc8: break;
+        case 0xaa: case 0xab: pop = 1; break;
+        case 0xac: case 0xae: case 0xb0: pop = 1; break;
+        case 0xad: case 0xaf: pop = 2; break;
+        case 0xb1: break;
+        case 0xb2: case 0xb3: case 0xb4: case 0xb5: {
+            uint16_t idx = vm_u2(code + pc + 1u);
+            int fs = bc_field_slots(bc_cp_desc(cf, idx));
+            if (fs < 0) return 0;
+            if (op == 0xb2u) push = fs;
+            else if (op == 0xb3u) pop = fs;
+            else if (op == 0xb4u) { pop = 1; push = fs; }
+            else pop = 1 + fs;
+            break;
+        }
+        case 0xb6: case 0xb7: case 0xb8: case 0xb9: case 0xba: {
+            uint16_t idx = vm_u2(code + pc + 1u);
+            int ps = 0, rs = 0;
+            if (!bc_desc_slots(bc_cp_desc(cf, idx), &ps, &rs)) return 0;
+            pop = ps + (op == 0xb8u || op == 0xbau ? 0 : 1);
+            push = rs;
+            break;
+        }
+        case 0xbb: push = 1; break;
+        case 0xbc: case 0xbd: pop = 1; push = 1; break;
+        case 0xbe: pop = 1; push = 1; break;
+        case 0xbf: pop = 1; break;
+        case 0xc0: case 0xc1: pop = 1; push = 1; break;
+        case 0xc2: case 0xc3: pop = 1; break;
+        case 0xc4: {
+            uint8_t wop = code[pc + 1u];
+            if (wop == 0x15u || wop == 0x17u || wop == 0x19u) push = 1;
+            else if (wop == 0x16u || wop == 0x18u) push = 2;
+            else if (wop == 0x36u || wop == 0x38u || wop == 0x3au) pop = 1;
+            else if (wop == 0x37u || wop == 0x39u) pop = 2;
+            else if (wop == 0x84u) { /* iinc */ }
+            else return 0;
+            break;
+        }
+        case 0xc5: {
+            if (pc + 4u > len) return 0;
+            int dims = (int)code[pc + 3u];
+            if (dims <= 0) return 0;
+            pop = dims; push = 1;
+            break;
+        }
+        default: return 0;
+    }
+    *out_pop = pop;
+    *out_push = push;
+    return 1;
+}
+
+static int16_t *bc_depth_analyze(const MethodInfo *m, const ClassFile *cf,
+                                 const uint8_t *code, uint32_t len,
+                                 const uint8_t *valid_pc) {
+    if (!m || !code || len == 0 || len > 65535u) return NULL;
+    int16_t *dep = (int16_t *)malloc((size_t)len * sizeof(int16_t));
+    uint32_t *q = (uint32_t *)malloc((size_t)len * sizeof(uint32_t));
+    if (!dep || !q) { free(dep); free(q); return NULL; }
+    for (uint32_t i = 0; i < len; i++) dep[i] = -1;
+    int qh = 0, qt = 0;
+    int bad = 0;
+
+#define BC_ADD(t_, d_) do { \
+        uint32_t _t = (uint32_t)(t_); \
+        if (_t >= len || !valid_pc[_t]) { bad = 1; break; } \
+        if (dep[_t] < 0) { dep[_t] = (int16_t)(d_); q[qt++] = _t; } \
+        else if (dep[_t] != (int16_t)(d_)) { bad = 1; break; } \
+    } while (0)
+
+    dep[0] = 0;
+    q[qt++] = 0;
+    for (uint16_t ei = 0; ei < m->exception_count; ei++) {
+        uint32_t hp = m->exceptions[ei].handler_pc;
+        if (hp >= len || !valid_pc[hp]) { bad = 1; break; }
+        if (dep[hp] < 0) { dep[hp] = 1; q[qt++] = hp; }
+        else if (dep[hp] != 1) { bad = 1; break; }
+    }
+    while (!bad && qh < qt) {
+        uint32_t pc = q[qh++];
+        uint32_t ilen = bc_insn_len(code, len, pc);
+        if (!ilen) { bad = 1; break; }
+        uint8_t op = code[pc];
+        int pop = 0, push = 0;
+        if (!bc_stack_fx(cf, code, len, pc, op, &pop, &push)) { bad = 1; break; }
+        int d = (int)dep[pc];
+        if (d < pop) { bad = 1; break; }
+        int nd = d - pop + push;
+        if (nd < 0 || (m->max_stack > 0 && nd > (int)m->max_stack)) { bad = 1; break; }
+        int32_t tgt = 0;
+        if (op == 0xa7u || op == 0xc8u) {
+            tgt = (op == 0xa7u) ? (int32_t)pc + (int16_t)vm_u2(code + pc + 1u)
+                                : (int32_t)pc + (int32_t)vm_u4(code + pc + 1u);
+            BC_ADD(tgt, nd);
+        } else if ((op >= 0x99u && op <= 0xa6u) || op == 0xc6u || op == 0xc7u) {
+            tgt = (int32_t)pc + (int16_t)vm_u2(code + pc + 1u);
+            BC_ADD(tgt, nd);
+            if (pc + ilen < len) BC_ADD(pc + ilen, nd);
+            else bad = 1;
+        } else if (op == 0xaau) { /* tableswitch */
+            uint32_t pad = (4u - ((pc + 1u) % 4u)) % 4u;
+            if (pc + 1u + pad + 12u > len) { bad = 1; break; }
+            const uint8_t *base = code + pc + 1u + pad;
+            int32_t dflt = (int32_t)vm_u4(base);
+            int32_t low = (int32_t)vm_u4(base + 4u);
+            int32_t high = (int32_t)vm_u4(base + 8u);
+            BC_ADD((int32_t)pc + dflt, nd);
+            for (int64_t k = 0; k <= (int64_t)high - (int64_t)low; k++) {
+                int32_t off = (int32_t)vm_u4(base + 12u + (uint32_t)k * 4u);
+                BC_ADD((int32_t)pc + off, nd);
+            }
+        } else if (op == 0xabu) { /* lookupswitch */
+            uint32_t pad = (4u - ((pc + 1u) % 4u)) % 4u;
+            if (pc + 1u + pad + 8u > len) { bad = 1; break; }
+            const uint8_t *base = code + pc + 1u + pad;
+            int32_t dflt = (int32_t)vm_u4(base);
+            int32_t npairs = (int32_t)vm_u4(base + 4u);
+            BC_ADD((int32_t)pc + dflt, nd);
+            for (int64_t k = 0; k < (int64_t)npairs; k++) {
+                int32_t off = (int32_t)vm_u4(base + 8u + (uint32_t)k * 8u + 4u);
+                BC_ADD((int32_t)pc + off, nd);
+            }
+        } else if ((op >= 0xacu && op <= 0xb1u) || op == 0xbfu) {
+            /* return / athrow：无后继 */
+        } else {
+            if (pc + ilen <= len) BC_ADD(pc + ilen, nd);
+            else bad = 1;
+        }
+        if (bad) break;
+    }
+#undef BC_ADD
+    free(q);
+    if (bad) { free(dep); return NULL; }
+    return dep;
+}
+
 /* 基本块起点位图：方法入口、跳转目标、分支/返回/athrow 之后、switch 的每个目标 */
 static void bc_mark_blocks(const uint8_t *code, uint32_t bc_len, uint8_t *bstart,
                            uint8_t *hard) {
@@ -3640,10 +4048,13 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
         valid_pc[pc] = 1;
         pc += ilen;
     }
+    int16_t *sdepth = getenv("CSG_CSIT_NO_SDEPTH") ? NULL
+                    : bc_depth_analyze(m, cf, code, bc_len, valid_pc);
 
     CsitMethod *cm = (CsitMethod *)calloc(1, sizeof(CsitMethod) + bc_len * sizeof(uint32_t));
     if (!cm) {
         free(valid_pc);
+        free(sdepth);
         m->csit_state = -1;
         csit_stat_skipped();
         return -1;
@@ -3661,6 +4072,9 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
 
     X64Buf b;
     x64_init(&b, bc_len * 20u + 256u);
+    b.sdepth = sdepth;
+    b.sdepth_len = sdepth ? bc_len : 0;
+    b.smax = (int32_t)m->max_stack;
     uint32_t method_expand = 0; /* 本方法已接受的调用点直呼展开字节数 */
 
     /* ===== 发射统一序言（Prologue） =====
@@ -3699,6 +4113,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
         uint32_t ilen = bc_insn_len(code, bc_len, pc);
         cm->entry_off[pc] = b.len;
         uint8_t op = code[pc];
+        b.cur_pc = pc;
 
         /* 先尝试把这个基本块整段融合成寄存器版机器码；不成立就逐条发射 */
         if (bstart && bstart[pc]) {
@@ -3844,8 +4259,8 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                               : (op <= 0x3eu ? (uint16_t)(op - 0x3bu) : (uint16_t)(op - 0x4bu));
                 if (slot >= m->max_locals) { emit_deopt_at(&b, pc); break; }
                 emit_check_pop(&b, 1, pc);
+                emit_stack_slot_addr(&b, R_RAX, -1);
                 emit_sub_imm(&b, 0, R_R15, 1);
-                emit_stack_slot_addr(&b, R_RAX, 0);
                 emit_load_v128(&b, 0, R_RAX, 0);
                 emit_store_v128(&b, R_R13, (int32_t)slot * 16, 0);
                 break;
@@ -4983,8 +5398,27 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                     direct = 0;
                 const MethodInfo *ctm = mr ? (is_virt_call ? mr->ic_m : mr->m) : NULL;
                 const int ct_kind = ctm ? (int)ctm->trivial_kind : 0;
-                const int want_triv = ctm && csit_triv_kind_inlineable(ct_kind) &&
+                const int want_triv = ctm && argc_est >= 0 && csit_triv_kind_inlineable(ct_kind) &&
                                       (ct_kind != 10 || (op != 0xb8u && desc_argc == 0));
+                int triv_fast_dis = getenv("CSG_CSIT_NO_TRIV_FAST") != NULL;
+                /* 紧凑 trivial 直路优先：只发很短的守卫链与零帧写回，不占完整直呼的预算。 */
+                if (!triv_fast_dis && budget_ok && want_triv && (op == 0xb6u || op == 0xb8u || op == 0xb9u)) {
+                    const int kind_exp = (op == 0xb8u) ? 2 : (op == 0xb9u ? 3 : 0);
+                    uint32_t td = emit_trivial_fast_site(&b, mr, op, ctm, kind_exp, argc_est);
+                    if (td != (uint32_t)-1) {
+                        const uint32_t used = b.len - site_start;
+                        if ((site_budget && used > site_budget) ||
+                            (method_budget && method_expand + used > method_budget) ||
+                            (method_cap && b.len > method_cap)) {
+                            x64_rollback(&b, site_start, site_fix0, site_oom0);
+                        } else {
+                            method_expand += used;
+                            emit_call_stay_helper(&b, fn, 1, (uint64_t)(uintptr_t)mr, 1, packed);
+                            patch_i32(&b, td, (int32_t)((int64_t)b.len - ((int64_t)td + 4)));
+                            break;
+                        }
+                    }
+                }
                 if (budget_ok && op == 0xb8u && mr) {
                     int hk = csit_hot_static_kind_cp(oname, mname, mdesc);
                     if (hk > 0)
@@ -5418,6 +5852,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
         free(bstart);
         free(bhard);
         free(valid_pc);
+        free(sdepth);
         m->csit_state = -1;
         csit_stat_skipped();
         return -1;
@@ -5430,6 +5865,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
         free(bstart);
         free(bhard);
         free(valid_pc);
+        free(sdepth);
         m->csit_state = -1;
         csit_stat_skipped();
         return -1;
@@ -5450,6 +5886,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
     free(bstart);
     free(bhard);
     free(valid_pc);
+    free(sdepth);
 
     cm->fn = (CsitEntryFn)exec;
     cm->code_base = (const uint8_t *)exec;

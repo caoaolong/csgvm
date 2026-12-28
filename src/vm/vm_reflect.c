@@ -1793,33 +1793,117 @@ static int collect_all_ifaces_bfs(Vm *vm, LoadedClass *root, LoadedClass **out, 
     return n;
 }
 
+/* Class.getMethod/getDeclaredMethod 查找结果缓存：同一 (类, 方法名, 参数类型列表,
+   public-only) 在 Spring 反射扫描中会被重复查找成千上万次，原先每次都要线性扫
+   方法表并逐个解析描述符（count_desc_params/param_desc_at）。 */
+#define REFL_MCACHE_SIZE 2048u
+#define REFL_MCACHE_NAME 96
+#define REFL_MCACHE_SIG  192
+typedef struct {
+    uint64_t hash;
+    Vm *vm;
+    LoadedClass *self;
+    LoadedClass *out_lc;
+    int32_t mi;
+    int32_t want_n;
+    uint8_t pub;
+    uint8_t used;
+    char name[REFL_MCACHE_NAME];
+    char sig[REFL_MCACHE_SIG];
+} ReflMethodCacheEnt;
+static ReflMethodCacheEnt g_refl_method_cache[REFL_MCACHE_SIZE];
+
+static uint64_t refl_hash_key(Vm *vm, LoadedClass *self, const char *mname,
+                              const char *sig, int want_n, int pub) {
+    uint64_t h = 1469598103934665603ULL;
+#define RH_MIX(x) do { h ^= (uint64_t)(uintptr_t)(x); h *= 1099511628211ULL; } while (0)
+    RH_MIX(vm);
+    RH_MIX(self);
+    RH_MIX((uintptr_t)(uint32_t)want_n);
+    RH_MIX((uintptr_t)(uint32_t)(pub ? 1 : 0));
+    for (const unsigned char *p = (const unsigned char *)(mname ? mname : ""); *p; p++) {
+        h ^= (uint64_t)*p; h *= 1099511628211ULL;
+    }
+    h ^= 0xffu; h *= 1099511628211ULL;
+    for (const unsigned char *p = (const unsigned char *)sig; *p; p++) {
+        h ^= (uint64_t)*p; h *= 1099511628211ULL;
+    }
+#undef RH_MIX
+    return h;
+}
+
 int find_reflect_method(Vm *vm, LoadedClass *self, const char *mname,
                                int want_n, Obj *pva, int pub, LoadedClass **out_lc) {
     if (out_lc) *out_lc = NULL;
     if (!self) return -1;
+
+    char sig[REFL_MCACHE_SIG];
+    int cacheable = (mname && mname[0] && strlen(mname) < REFL_MCACHE_NAME && want_n >= 0);
+    size_t sp = 0;
+    sig[0] = 0;
+    if (cacheable && want_n > 0) {
+        if (!pva || !pva->refs) cacheable = 0;
+        for (int i = 0; cacheable && i < want_n; i++) {
+            int ph = pva->refs[i];
+            Obj *pco = ph >= 0 ? heap_get(vm, ph) : NULL;
+            if (!pco || pco->kind != OBJ_CLASS || !pco->text) { cacheable = 0; break; }
+            size_t tl = strlen(pco->text);
+            if (sp + tl + 2u >= sizeof(sig)) { cacheable = 0; break; }
+            memcpy(sig + sp, pco->text, tl);
+            sp += tl;
+            sig[sp++] = '|';
+            sig[sp] = 0;
+        }
+    }
+    uint64_t h = 0;
+    uint32_t ci = 0;
+    if (cacheable) {
+        h = refl_hash_key(vm, self, mname, sig, want_n, pub);
+        ci = (uint32_t)(h & (REFL_MCACHE_SIZE - 1u));
+        ReflMethodCacheEnt *e = &g_refl_method_cache[ci];
+        if (e->used && e->hash == h && e->vm == vm && e->self == self &&
+            e->want_n == want_n && (e->pub != 0) == (pub != 0) &&
+            strcmp(e->name, mname) == 0 && strcmp(e->sig, sig) == 0) {
+            if (out_lc) *out_lc = e->out_lc;
+            return (int)e->mi;
+        }
+    }
+
+    int res = -1;
+    LoadedClass *res_lc = NULL;
     if (!pub) {
-        int mi = find_method_in_single_lc(vm, self, mname, want_n, pva, 0);
-        if (mi >= 0 && out_lc) *out_lc = self;
-        return mi;
-    }
-    int guard = 0;
-    for (LoadedClass *c = self; c && guard++ < 64; c = ensure_super(vm, c)) {
-        int mi = find_method_in_single_lc(vm, c, mname, want_n, pva, 1);
-        if (mi >= 0) {
-            if (out_lc) *out_lc = c;
-            return mi;
+        res = find_method_in_single_lc(vm, self, mname, want_n, pva, 0);
+        if (res >= 0) res_lc = self;
+    } else {
+        int guard = 0;
+        for (LoadedClass *c = self; c && guard++ < 64; c = ensure_super(vm, c)) {
+            int mi = find_method_in_single_lc(vm, c, mname, want_n, pva, 1);
+            if (mi >= 0) { res = mi; res_lc = c; break; }
+        }
+        if (res < 0) {
+            LoadedClass *ifaces[256];
+            int nif = collect_all_ifaces_bfs(vm, self, ifaces, 256);
+            for (int k = 0; k < nif; k++) {
+                int mi = find_method_in_single_lc(vm, ifaces[k], mname, want_n, pva, 1);
+                if (mi >= 0) { res = mi; res_lc = ifaces[k]; break; }
+            }
         }
     }
-    LoadedClass *ifaces[256];
-    int nif = collect_all_ifaces_bfs(vm, self, ifaces, 256);
-    for (int k = 0; k < nif; k++) {
-        int mi = find_method_in_single_lc(vm, ifaces[k], mname, want_n, pva, 1);
-        if (mi >= 0) {
-            if (out_lc) *out_lc = ifaces[k];
-            return mi;
-        }
+    if (cacheable && res >= 0 && res_lc) {
+        ReflMethodCacheEnt *e = &g_refl_method_cache[ci];
+        e->hash = h;
+        e->vm = vm;
+        e->self = self;
+        e->out_lc = res_lc;
+        e->mi = res;
+        e->want_n = want_n;
+        e->pub = (uint8_t)(pub ? 1 : 0);
+        e->used = 1;
+        snprintf(e->name, sizeof(e->name), "%s", mname);
+        snprintf(e->sig, sizeof(e->sig), "%s", sig);
     }
-    return -1;
+    if (res >= 0 && out_lc) *out_lc = res_lc;
+    return res;
 }
 
 int make_empty_annotation_array(Vm *vm);
@@ -1969,8 +2053,21 @@ int filter_annotation_array_by_type(Vm *vm, int src_h, const char *want) {
     return ah;
 }
 
+#define CTOR_OBJ_CACHE_SIZE 1024u
+typedef struct {
+    Vm *vm;
+    LoadedClass *lc;
+    int32_t mi;
+    int32_t h;
+} CtorObjCacheEnt;
+static CtorObjCacheEnt g_ctor_obj_cache[CTOR_OBJ_CACHE_SIZE];
+
 int make_ctor_obj(Vm *vm, LoadedClass *lc, int mi) {
     if (!lc || mi < 0 || mi >= (int)lc->cf.methods_count) return -1;
+    uint32_t slot = (uint32_t)((((uintptr_t)lc >> 4) ^ ((uintptr_t)mi * 2654435761u)) &
+                                (CTOR_OBJ_CACHE_SIZE - 1u));
+    CtorObjCacheEnt *ce = &g_ctor_obj_cache[slot];
+    if (ce->vm == vm && ce->lc == lc && ce->mi == mi && ce->h >= 0) return ce->h;
     int h = heap_alloc(vm, OBJ_CONSTRUCTOR);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h);
@@ -1980,6 +2077,10 @@ int make_ctor_obj(Vm *vm, LoadedClass *lc, int mi) {
     o->length = mi;
     o->cp_index = lc->cf.methods[mi].access_flags;
     o->owner_lc = lc;
+    ce->vm = vm;
+    ce->lc = lc;
+    ce->mi = mi;
+    ce->h = h;
     return h;
 }
 

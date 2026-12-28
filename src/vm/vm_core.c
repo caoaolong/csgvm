@@ -198,45 +198,52 @@ static long g_heap_alloc_by_kind[64];
 int heap_alloc(Vm *vm, ObjKind kind) {
     if ((int)kind >= 0 && (int)kind < 64) g_heap_alloc_by_kind[(int)kind]++;
     int handle = vm->heap_count;
-    int block = handle / HEAP_BLOCK_SIZE;
-    if (block >= vm->heap_block_count) {
-        if (block >= vm->heap_block_cap) {
-            int ncap = vm->heap_block_cap ? vm->heap_block_cap * 2 : 64;
-            while (ncap <= block) ncap *= 2;
-            Obj **nb = realloc(vm->heap_blocks, (size_t)ncap * sizeof(Obj *));
-            if (!nb) {
-                fprintf(stderr, "csgv: out of memory growing heap\n");
+    Obj *o = NULL;
+    int off = handle - vm->heap_cur_base;
+    if ((unsigned)off < (unsigned)HEAP_BLOCK_SIZE && vm->heap_cur_block) {
+        /* 绝大多数分配命中当前块：免除法/取模和块表二次访存 */
+        o = &vm->heap_cur_block[off];
+    } else {
+        int block = handle / HEAP_BLOCK_SIZE;
+        if (block >= vm->heap_block_count) {
+            if (block >= vm->heap_block_cap) {
+                int ncap = vm->heap_block_cap ? vm->heap_block_cap * 2 : 64;
+                while (ncap <= block) ncap *= 2;
+                Obj **nb = realloc(vm->heap_blocks, (size_t)ncap * sizeof(Obj *));
+                if (!nb) {
+                    fprintf(stderr, "csgv: out of memory growing heap\n");
+                    return -1;
+                }
+                vm->heap_blocks = nb;
+                vm->heap_block_cap = ncap;
+            }
+            /* 只分配块、不整块清零：65536 个 Obj 的整块清零会提前触发大量页错误，
+               未使用尾部也被白白触碰。改为每次分配时只清零当前对象。 */
+            Obj *entries = malloc(HEAP_BLOCK_SIZE * sizeof(Obj));
+            if (!entries) {
+                size_t arena_bytes = 0;
+                int arena_chunks = 0;
+                for (VmArenaChunk *ac = vm->arena_head; ac; ac = ac->next) {
+                    arena_bytes += ac->cap;
+                    arena_chunks++;
+                }
+                fprintf(stderr, "csgv: out of memory allocating heap block (heap_count=%d blocks=%d arena=%zuMB/%d)\n",
+                        vm->heap_count, vm->heap_block_count,
+                        arena_bytes / (1024u * 1024u), arena_chunks);
+                fprintf(stderr, "  alloc kinds:");
+                for (int k = 0; k < 64; k++)
+                    if (g_heap_alloc_by_kind[k]) fprintf(stderr, " %d=%ld", k, g_heap_alloc_by_kind[k]);
+                fprintf(stderr, "\n");
                 return -1;
             }
-            vm->heap_blocks = nb;
-            vm->heap_block_cap = ncap;
+            vm->heap_blocks[block] = entries;
+            vm->heap_block_count = block + 1;
         }
-        Obj *entries = calloc(HEAP_BLOCK_SIZE, sizeof(Obj));
-        if (!entries) {
-            size_t arena_bytes = 0;
-            int arena_chunks = 0;
-            for (VmArenaChunk *ac = vm->arena_head; ac; ac = ac->next) {
-                arena_bytes += ac->cap;
-                arena_chunks++;
-            }
-            fprintf(stderr, "csgv: out of memory allocating heap block (heap_count=%d blocks=%d arena=%zuMB/%d)\n",
-                    vm->heap_count, vm->heap_block_count,
-                    arena_bytes / (1024u * 1024u), arena_chunks);
-            fprintf(stderr, "  alloc kinds:");
-            for (int k = 0; k < 64; k++)
-                if (g_heap_alloc_by_kind[k]) fprintf(stderr, " %d=%ld", k, g_heap_alloc_by_kind[k]);
-            fprintf(stderr, "\n");
-            return -1;
-        }
-        /* 不再整块预置 native -1：字符串/普通实例/数组占分配绝大多数且从不读这些哨兵，
-           整块循环会为每个 65536 槽块额外触碰每个对象的一条缓存行并提前触发页错误。
-           仅对实际使用原生/反射字段的少量对象种类在下面初始化；OBJ_INSTANCE 的轻量占位
-           由 alloc_fake_instance 单独置哨兵。 */
-        vm->heap_blocks[block] = entries;
-        vm->heap_block_count = block + 1;
+        vm->heap_cur_block = vm->heap_blocks[block];
+        vm->heap_cur_base = block * HEAP_BLOCK_SIZE;
+        o = &vm->heap_cur_block[handle - vm->heap_cur_base];
     }
-    Obj *o = heap_at(vm, handle);
-    /* heap_blocks 由 calloc 整块清零且 heap_count 单调递增，无需逐对象重复 memset */
+    memset(o, 0, sizeof(*o));
     o->kind = (uint8_t)kind;
     if (kind != OBJ_INSTANCE && kind != OBJ_STRING &&
         !obj_is_prim_array((uint8_t)kind) && !obj_is_ref_array((uint8_t)kind)) {
@@ -278,6 +285,8 @@ void heap_release(Vm *vm) {
     vm->heap_block_count = 0;
     vm->heap_block_cap = 0;
     vm->heap_count = 0;
+    vm->heap_cur_block = NULL;
+    vm->heap_cur_base = 0;
     VmArenaChunk *ac = vm->arena_head;
     while (ac) {
         VmArenaChunk *nx = ac->next;
@@ -1379,16 +1388,43 @@ int iface_implements(Vm *vm, LoadedClass *lc, LoadedClass *sup, int depth) {
     return s ? iface_implements(vm, s, sup, depth + 1) : 0;
 }
 
+/* (实际类, 目标类) 子类型判定结果直映缓存：类加载完成后层次关系稳定，避免每次
+   checkcast/instanceof 都沿父类链与接口图重走。 */
+#define SUBTYPE_CACHE_SIZE 16384u
+typedef struct {
+    LoadedClass *sub;
+    LoadedClass *sup;
+    uint8_t res;
+} SubtypeCacheEnt;
+static SubtypeCacheEnt g_subtype_cache[SUBTYPE_CACHE_SIZE];
+
+static inline uint32_t subtype_cache_slot(const LoadedClass *sub, const LoadedClass *sup) {
+    uint64_t a = (uint64_t)(uintptr_t)sub;
+    uint64_t b = (uint64_t)(uintptr_t)sup;
+    uint64_t h = (a >> 4) * 0x9e3779b97f4a7c15ULL ^ (b >> 4) * 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 29;
+    return (uint32_t)(h & (SUBTYPE_CACHE_SIZE - 1u));
+}
+
 /* sub 是否是 sup 的同类、子类，或实现了 sup 这个接口。
    cl_load 按类名缓存，所以指针比较是可靠的。 */
 int class_is_subtype(Vm *vm, LoadedClass *sub, LoadedClass *sup) {
     if (sub && sup && sup->is_object_class)
         return 1;
+    if (!sub || !sup) return 0;
+    uint32_t slot = subtype_cache_slot(sub, sup);
+    SubtypeCacheEnt *ce = &g_subtype_cache[slot];
+    if (ce->sub == sub && ce->sup == sup) return (int)ce->res;
+    int res = 0;
     int guard = 0;
     for (LoadedClass *c = sub; c && guard++ < 64; c = ensure_super(vm, c)) {
-        if (c == sup) return 1;
+        if (c == sup) { res = 1; break; }
     }
-    return iface_implements(vm, sub, sup, 0);
+    if (!res) res = iface_implements(vm, sub, sup, 0);
+    ce->sub = sub;
+    ce->sup = sup;
+    ce->res = (uint8_t)(res ? 1 : 0);
+    return res;
 }
 
 
@@ -1667,9 +1703,12 @@ int value_instanceof_ic(Vm *vm, const Value *val, const char *target,
         if (o && o->kind == OBJ_INSTANCE) recv = o->inst_class;
     }
 
-    if (cr && recv && target_lc && cr->sub_ready &&
-        cr->lc == target_lc && cr->sub_recv == recv) {
-        return cr->sub_result;
+    if (cr && recv && target_lc && cr->lc == target_lc) {
+        if (cr->sub_ready && cr->sub_recv == recv) return cr->sub_result;
+        for (int k = 0; k < 3; k++) {
+            if (cr->sub_ready_alt[k] && cr->sub_recv_alt[k] == recv)
+                return cr->sub_result_alt[k];
+        }
     }
 
     uint16_t wk = 0;
@@ -1685,9 +1724,17 @@ int value_instanceof_ic(Vm *vm, const Value *val, const char *target,
     }
     int yes = value_instanceof_cached(vm, val, target, target_lc, wk, lc_tried);
     if (cr && recv && target_lc) {
-        cr->sub_ready = 1;
-        cr->sub_recv = recv;
-        cr->sub_result = (uint8_t)(yes ? 1 : 0);
+        if (!cr->sub_ready) {
+            cr->sub_ready = 1;
+            cr->sub_recv = recv;
+            cr->sub_result = (uint8_t)(yes ? 1 : 0);
+        } else {
+            int k = cr->sub_next % 3;
+            cr->sub_next = (uint8_t)((k + 1) % 3);
+            cr->sub_ready_alt[k] = 1;
+            cr->sub_recv_alt[k] = recv;
+            cr->sub_result_alt[k] = (uint8_t)(yes ? 1 : 0);
+        }
     }
     return yes;
 }
@@ -1752,13 +1799,11 @@ Obj *instance_of(Vm *vm, const Value *v, const char *opname) {
 
 int intern_class_obj(Vm *vm, const char *binary_name) {
     if (!vm || !binary_name) return -1;
-    if (getenv("CSG_DEBUG_INTERN")) fprintf(stderr, "[ic] lookup %s cap=%d n=%d\n", binary_name, vm->intern_cls_cap, vm->intern_cls_n);
     uint32_t hv = intern_str_hash(binary_name);
     int found = intern_tab_lookup_h(vm, vm->intern_cls_tab, vm->intern_cls_cap, 1,
                                     binary_name, hv);
-    if (found >= 0) { if (getenv("CSG_DEBUG_INTERN")) fprintf(stderr, "[ic] found %d\n", found); return found; }
+    if (found >= 0) { return found; }
     int handle = heap_alloc(vm, OBJ_CLASS);
-    if (getenv("CSG_DEBUG_INTERN")) fprintf(stderr, "[ic] alloc %d heap=%d\n", handle, vm->heap_count);
     if (handle < 0) return -1;
     char *copy = vm_dup_str(binary_name);
     if (!copy) {
@@ -1769,7 +1814,6 @@ int intern_class_obj(Vm *vm, const char *binary_name) {
     (*heap_at(vm, handle)).text_owned = 1;
     int ins = intern_tab_insert_h(vm, &vm->intern_cls_tab, &vm->intern_cls_cap,
                                   &vm->intern_cls_n, binary_name, handle, 1, hv);
-    if (getenv("CSG_DEBUG_INTERN")) fprintf(stderr, "[ic] insert -> %d cap=%d n=%d\n", ins, vm->intern_cls_cap, vm->intern_cls_n);
     return ins;
 }
 
@@ -2063,8 +2107,21 @@ int make_enum_constants_array(Vm *vm, const char *raw) {
     return ah;
 }
 
+#define FIELD_OBJ_CACHE_SIZE 4096u
+typedef struct {
+    Vm *vm;
+    LoadedClass *lc;
+    int32_t fi;
+    int32_t h;
+} FieldObjCacheEnt;
+static FieldObjCacheEnt g_field_obj_cache[FIELD_OBJ_CACHE_SIZE];
+
 int make_field_obj(Vm *vm, LoadedClass *lc, int fi) {
     if (!lc || fi < 0 || fi >= (int)lc->cf.fields_count) return -1;
+    uint32_t slot = (uint32_t)((((uintptr_t)lc >> 4) ^ ((uintptr_t)fi * 2654435761u)) &
+                                (FIELD_OBJ_CACHE_SIZE - 1u));
+    FieldObjCacheEnt *ce = &g_field_obj_cache[slot];
+    if (ce->vm == vm && ce->lc == lc && ce->fi == fi && ce->h >= 0) return ce->h;
     int h = heap_alloc(vm, OBJ_FIELD);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h);
@@ -2073,6 +2130,10 @@ int make_field_obj(Vm *vm, LoadedClass *lc, int fi) {
     o->field_desc = cf_utf8(&lc->cf, lc->cf.fields[fi].desc_index);
     o->length = fi;
     o->cp_index = lc->cf.fields[fi].access_flags;
+    ce->vm = vm;
+    ce->lc = lc;
+    ce->fi = fi;
+    ce->h = h;
     return h;
 }
 

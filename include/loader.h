@@ -225,6 +225,11 @@ typedef struct {
     uint8_t sub_ready;
     uint8_t sub_result;
     uint8_t sub_pad[6];
+    /* checkcast/instanceof 多态扩展槽：同一调用点常见 2~4 种实际类，避免交替 Miss。 */
+    LoadedClass *sub_recv_alt[3];
+    uint8_t sub_ready_alt[3];
+    uint8_t sub_result_alt[3];
+    uint8_t sub_next;
     /* 调用点首次解析后缓存：良已知类型编号 + cl_load 失败标记（避免伪类型每次重试 cl_load） */
     uint16_t wk;
     uint8_t wk_ready;
