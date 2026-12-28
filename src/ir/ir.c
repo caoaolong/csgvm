@@ -243,7 +243,7 @@ void ir_free(IrProgram *program) {
         for (int i = 0; i < program->method_count; i++) free_method(&program->methods[i]);
         free(program->methods);
     }
-    if (program->type_decls) {
+    if (program->type_decls && !program->type_decls_borrowed) {
         for (int i = 0; i < program->type_decl_count; i++) {
             free(program->type_decls[i].name);
             free(program->type_decls[i].super_name);
@@ -253,6 +253,9 @@ void ir_free(IrProgram *program) {
         }
         free(program->type_decls);
     }
+    program->type_decls = NULL;
+    program->type_decl_count = 0;
+    program->type_decls_borrowed = 0;
     free(program->class_name);
     free(program->super_name);
     free(program->enclosing_class);
@@ -260,8 +263,6 @@ void ir_free(IrProgram *program) {
     free(program->enclosing_desc);
     for (int i = 0; i < program->iface_count; i++) free(program->ifaces[i]);
     free(program->ifaces);
-    program->type_decls = NULL;
-    program->type_decl_count = 0;
     program->class_name = NULL;
     program->super_name = NULL;
     program->methods = NULL;

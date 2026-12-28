@@ -5,6 +5,7 @@ param(
     [switch]$CsitOff,
     [switch]$LegacyNio,
     [switch]$CsitStats,
+    [switch]$CallStats,
     [int]$CsitStatsMs = 5000,
     [switch]$ProfPc,
     [int]$PcSnapMs = 10000,
@@ -78,8 +79,20 @@ function Get-LastCsitLine([string]$Path) {
 }
 
 if (-not $SkipDbCheck) {
-    if (-not (Test-PortListening 18271)) {
-        throw 'csdbm is not listening on 127.0.0.1:18271. Start csdbm first (or pass -SkipDbCheck).'
+    $dbWait = [System.Diagnostics.Stopwatch]::StartNew()
+    $dbOk = $false
+    while ($dbWait.ElapsedMilliseconds -lt 2000) {
+        try {
+            $tcp = New-Object System.Net.Sockets.TcpClient
+            try {
+                $ar = $tcp.BeginConnect('192.168.10.92', 3306, $null, $null)
+                if ($ar.AsyncWaitHandle.WaitOne(500) -and $tcp.Connected) { $dbOk = $true }
+            } finally { $tcp.Close() }
+        } catch {}
+        if ($dbOk) { break }
+    }
+    if (-not $dbOk) {
+        throw 'MySQL 192.168.10.92:3306 is not reachable. Start DB first (or pass -SkipDbCheck).'
     }
 }
 
@@ -103,22 +116,33 @@ Remove-Item -LiteralPath "$pcProfOut.tmp" -Force -ErrorAction SilentlyContinue
 $logFile = Join-Path $root 'logs\pig-boot\debug.log'
 $startLogLen = if (Test-Path $logFile) { (Get-Item $logFile).Length } else { 0 }
 
-$env:CSG_JDK17 = 'C:\Program Files\Amazon Corretto\jdk17.0.20_10'
-$env:JAVA_HOME = 'C:\Program Files\Amazon Corretto\jdk17.0.20_10'
+$jdk17 = if ($env:CSG_JDK17 -and (Test-Path (Join-Path $env:CSG_JDK17 'bin\java.exe'))) {
+    $env:CSG_JDK17
+} elseif (Test-Path 'C:\Program Files\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
+    'C:\Program Files\Amazon Corretto\jdk17.0.20_10'
+} elseif (Test-Path 'D:\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
+    'D:\Amazon Corretto\jdk17.0.20_10'
+} else { throw 'JDK17 not found: set CSG_JDK17' }
+$env:CSG_JDK17 = $jdk17
+$env:JAVA_HOME = $jdk17
 $env:CSG_R3_LEGACY = if ($LegacyNio) { '1' } else { '0' }
 if ($CsitOff) { $env:CSG_CSIT = '0' } else { $env:CSG_CSIT = $null }
 
 if ($Kind -eq 'java') {
-    $file = 'C:\Program Files\Amazon Corretto\jdk17.0.20_10\bin\java.exe'
+    $file = Join-Path $jdk17 'bin\java.exe'
+    $resDirFs = (Join-Path $root 'build\pig-csgc\runtime-resources') -replace '\\', '/'
     $argList = @(
-        '-jar', 'D:\csgvm\java\pig\pig-boot\target\pig-boot.jar',
-        '--spring.config.additional-location=file:D:/csgvm/build/pig-csgc/runtime-resources/'
+        '-jar', (Join-Path $root 'java\pig\pig-boot\target\pig-boot.jar'),
+        "--spring.config.additional-location=file:$resDirFs/"
     )
 } else {
     if ($CsitStats) {
         $env:CSG_CSIT_STATS = '1'
         $env:CSG_CSIT_STATS_MS = "$CsitStatsMs"
         $env:CSG_CSIT_STATS_OUT = $csitFile
+    }
+    if ($CallStats) {
+        $env:CSG_CSIT_CALLSTATS = '1'
     }
     if ($ProfPc) {
         $env:CSG_PROF_PC = '1'

@@ -1,5 +1,11 @@
 #include "vm_internal.h"
 
+#if defined(_WIN32) || defined(__CYGWIN__)
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 /* ==================== 原生方法（ACC_NATIVE，JVMS 2.6 / 4.6） ====================
 
    native 方法在 class 文件里只有方法头、没有 Code 属性：实现必须由执行引擎提供。
@@ -658,6 +664,19 @@ static int native_seed_generate(Vm *vm, Frame *f, LoadedClass *decl, const Metho
     return 0;
 }
 
+/* sun/net/dns/ResolverConfigurationImpl.notifyAddrChange0()I
+   真实 JDK 在 Windows 上阻塞等待网卡地址变化；csgv 不实现该等待：
+   直接返回 1（地址已变化 / 无监听能力），AddressChangeListener 线程随即退出，
+   避免空转占住全局 VM 锁导致其它线程（Netty 定时器等）饿死。 */
+static int native_notify_addr_change(Vm *vm, Frame *f, LoadedClass *decl,
+                                     const MethodInfo *m, int argc,
+                                     uint32_t call_pc) {
+    (void)vm; (void)decl; (void)m; (void)argc; (void)call_pc;
+    if (f->sp >= f->stack_cap) return -1;
+    f->stack[f->sp++] = v_int(1);
+    return 0;
+}
+
 static int native_runtime_info(Vm *vm, Frame *f, LoadedClass *decl,
                                const MethodInfo *m, int argc, uint32_t call_pc) {
     (void)vm; (void)argc; (void)call_pc;
@@ -692,6 +711,7 @@ static const NativeEntry NATIVES[] = {
     {"java/math/BigInteger", "implMontgomerySquare", "([I[IIJ[I)[I", native_bignum, 1},
     {"java/math/MutableBigInteger", "mulsub", "([I[IIII)I", native_bignum, 0},
     {"sun/security/provider/NativeSeedGenerator", "nativeGenerateSeed", "([B)Z", native_seed_generate, 1},
+    {"sun/net/dns/ResolverConfigurationImpl", "notifyAddrChange0", "()I", native_notify_addr_change, 1},
     {"java/lang/Double", "doubleToRawLongBits", "(D)J", native_float_double_bits, 1},
     {"java/lang/Double", "longBitsToDouble", "(J)D", native_float_double_bits, 1},
     {"java/lang/Float", "floatToRawIntBits", "(F)I", native_float_double_bits, 1},
@@ -2077,14 +2097,33 @@ const char *vm_sysprop(const char *key) {
     if (strcmp(key, "java.specification.vendor") == 0) return "Oracle Corporation";
     if (strcmp(key, "java.class.version") == 0) return "61.0";
     if (strcmp(key, "jdk.debug") == 0) return "release";
-    if (strcmp(key, "java.home") == 0)
+    if (strcmp(key, "java.home") == 0) {
+        const char *h = getenv("CSG_JDK17");
+        if (h && h[0]) return h;
+        h = getenv("JAVA_HOME");
+        if (h && h[0]) return h;
         return "C:\\Program Files\\Amazon Corretto\\jdk17.0.20_10";
+    }
     if (strcmp(key, "user.language") == 0 || strcmp(key, "user.language.format") == 0 || strcmp(key, "user.language.display") == 0) return "en";
     if (strcmp(key, "user.country") == 0 || strcmp(key, "user.country.format") == 0 || strcmp(key, "user.country.display") == 0) return "US";
     if (strcmp(key, "user.script") == 0 || strcmp(key, "user.variant") == 0 || strcmp(key, "user.extensions") == 0) return "";
     if (strcmp(key, "java.class.path") == 0) return ".";
     if (strcmp(key, "java.library.path") == 0) return ".";
-    if (strcmp(key, "user.dir") == 0) return "D:\\csgvm";
+    if (strcmp(key, "user.dir") == 0) {
+        static char cwd_buf[1024];
+        if (!cwd_buf[0]) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+            /* Cygwin getcwd 返回 /cygdrive/...，JDK 的 WindowsFileSystem 只接受
+               Windows 绝对路径（D:\...）：用 Win32 API 取本机格式当前目录 */
+            DWORD len = GetCurrentDirectoryA((DWORD)sizeof(cwd_buf), cwd_buf);
+            if (len == 0 || len >= sizeof(cwd_buf)) cwd_buf[0] = 0;
+#else
+            if (!getcwd(cwd_buf, sizeof(cwd_buf))) cwd_buf[0] = 0;
+#endif
+        }
+        if (cwd_buf[0]) return cwd_buf;
+        return "D:\\csgvm";
+    }
     if (strcmp(key, "user.home") == 0) {
         const char *h = getenv("USERPROFILE");
         return h ? h : "C:\\Users\\eason";

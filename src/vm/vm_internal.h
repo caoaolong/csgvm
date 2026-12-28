@@ -327,6 +327,15 @@ static inline int obj_is_ref_array(uint8_t kind) {
     return kind == OBJ_STRING_ARRAY || kind == OBJ_REF_ARRAY;
 }
 
+typedef struct ObjAnno {
+    char **keys;
+    uint8_t *tags;
+    int32_t *refs;
+    int64_t *ints;
+    double *dbls;
+    int n;
+} ObjAnno;
+
 typedef struct {
     /* 热字段集中到首个 64 字节缓存行：实例 kind/inst_class/slot_count/monitor/slots、
        数组 kind/length/ints/elem_cls、字符串 kind/text/slots 均在 line0；原生句柄字段
@@ -339,6 +348,7 @@ typedef struct {
 #define OBJ_FLAG_TEXT_MALLOC 1u
 #define OBJ_FLAG_DATA_ARENA  2u
 #define OBJ_FLAG_ELEM_ARENA  4u
+#define OBJ_FLAG_STR_ASCII   8u  /* 紧凑 OBJ_STRING：text 为纯 ASCII，length=字节数=UTF-16 长度 */
     int32_t length;       /* 数组长度 */
     const char *text;     /* OBJ_STRING 的文本 */
     union {
@@ -354,21 +364,15 @@ typedef struct {
     char *elem_cls;       /* 引用组件类二进制名；1D Object[]/Foo[] 或 2D Foo[][] */
     union {
         ClValue *slots;   /* OBJ_INSTANCE 非 static 字段槽（由 vm_arena_alloc 分配） */
-        struct {
-            char **ann_keys;
-            uint8_t *ann_tags;
-            int32_t *ann_refs;
-            int64_t *ann_ints;
-            double *ann_dbls;
-        };
+        ObjAnno *anno;    /* OBJ_ANNOTATION 注解属性表（按需 malloc） */
     };
     LoadedClass *owner_lc;   /* OBJ_METHOD / OBJ_CONSTRUCTOR 的声明类 */
     const char *field_desc; /* OBJ_FIELD 字段描述符 */
-    int native_fd;        /* 原生资源句柄：-1 表示无（NIO SocketChannel/ServerSocketChannel 等） */
-    int native_aux;       /* J4-B：NIO 迭代器等辅助游标 */
+    int native_fd;        /* 原生资源句柄：-1 表示无（NIO SocketChannel/ServerSocketChannel 等）；
+                             OBJ_STRING（紧凑串）复用该字段缓存 String.hashCode，0=未计算 */
+    int native_aux;       /* J4-B：NIO 迭代器等辅助游标；紧凑 OBJ_STRING 复用为 coder(0=LATIN1,1=UTF16) */
     intptr_t native_handle; /* J4-B：真实 SOCKET 句柄（-1 表示无效） */
     void *native_ptr;     /* J4-B：NIO Selector / SelectionKey 原生状态 */
-    int ann_n;            /* OBJ_ANNOTATION 属性个数 */
 } Obj;
 enum { GT_PARAM = 1, GT_ARRAY = 2, GT_WILDCARD = 3, GT_VAR = 4 };
 
@@ -657,6 +661,18 @@ static inline const char *ref_name(ClassFile *cf, uint16_t index) {
     return ref_full(cf, index, NULL);
 }
 
+/* 取 Methodref/Fieldref/InterfaceMethodref 的声明类二进制名（class 常量里的 UTF-8）。 */
+static inline const char *ref_owner_name(ClassFile *cf, uint16_t index) {
+    if (!cf || index == 0 || index >= cf->cp_count) return NULL;
+    CpEntry *e = &cf->cp[index];
+    if (e->tag != 9 && e->tag != 10 && e->tag != 11) return NULL;
+    uint16_t ci = e->u.ref.class_index;
+    if (ci == 0 || ci >= cf->cp_count) return NULL;
+    CpEntry *ce = &cf->cp[ci];
+    if (ce->tag != 7) return NULL;
+    return cf_utf8(cf, ce->u.class_ref.name_index);
+}
+
 /* ---------------- invokedynamic 调用点 ---------------- */
 
 #define INDY_MAX_ARGS 32
@@ -874,6 +890,7 @@ Obj *instance_of(Vm *vm, const Value *v, const char *opname);
 int instance_slot_index(const ClassFile *cf, int field_index);
 int intern_class_obj(Vm *vm, const char *binary_name);
 int intern_string(Vm *vm, ClassFile *cf, uint16_t cp_index);
+int intern_string_text(Vm *vm, const char *text);
 int intern_tab_insert(Vm *vm, int **tab, int *cap, int *count, const char *text, int handle, int cls_mode);
 int intern_tab_insert_h(Vm *vm, int **tab, int *cap, int *count, const char *text, int handle, int cls_mode, uint32_t hv);
 int intern_tab_lookup(Vm *vm, int *tab, int cap, int cls_mode, const char *text);
@@ -979,8 +996,12 @@ void start_r3_http_server_once(void);
 int static_ref_field_value(Vm *vm, const char *cls, const char *fld);
 int static_slot_index(const ClassFile *cf, int field_index);
 int string_alloc(Vm *vm, const char *text, size_t len);
+int string_layout_export(Vm *vm, int *value_si, int *coder_si, int *hash_si);
 int string_static_builtin(Vm *vm, Frame *f, const char *owner, const char *name, const char *desc, int argc, uint16_t *tagp);
 const char *string_text_slow(Vm *vm, Obj *o);
+/* 紧凑字符串（OBJ_STRING）在需要真实 java/lang/String 字段/反射/未内建方法时
+   原地物化为完整 OBJ_INSTANCE（分配 value 字段并写回槽），句柄不变。 */
+int string_materialize_real(Vm *vm, int handle);
 #define SV_TAG_DEAD 0xFFFFu
 #define SV_OWNER_STRING 1
 #define SV_OWNER_OBJECT 2

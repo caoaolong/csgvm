@@ -2984,6 +2984,76 @@ static int lower_type_decls(const AstProgram *prog, IrProgram *out) {
     return 0;
 }
 
+/* ===== 共享类型表（javac Symtab 的对应物之一） =====
+   模块批编译时每个类的 IrProgram 都要带上「同源文件全部类型」供 StackMap
+   层次合并。过去是每类一份全量深拷贝（n 类 → O(n²) 字符串与结构复制）；
+   现在整个编译构建一次共享表，各 IrProgram 借用同一份数据
+   （IrProgram.type_decls_borrowed = 1，ir_free 跳过释放）。 */
+
+static IrTypeDecl *g_shared_type_decls;
+static int g_shared_type_decl_count;
+
+void lower_set_shared_type_table(IrTypeDecl *table, int count) {
+    g_shared_type_decls = table;
+    g_shared_type_decl_count = count;
+}
+
+IrTypeDecl *lower_build_type_table(const AstProgram *prog, int *out_count) {
+    if (out_count) *out_count = 0;
+    if (!prog || prog->class_count <= 0) return NULL;
+    IrTypeDecl *table = calloc((size_t)prog->class_count, sizeof(*table));
+    if (!table) return NULL;
+    for (int i = 0; i < prog->class_count; i++) {
+        const AstClass *src = &prog->classes[i];
+        IrTypeDecl *dst = &table[i];
+        dst->name = dup_text(src->name);
+        dst->super_name = src->super_name ? dup_text(src->super_name) : NULL;
+        dst->is_interface = src->is_interface;
+        dst->is_public = src->is_public || src->nested_public;
+        dst->is_final = src->is_final || src->is_record;
+        dst->is_abstract = src->is_abstract;
+        dst->is_enum = src->is_enum;
+        dst->is_annotation = src->is_annotation;
+        dst->is_static_nested = src->is_static_nested || src->is_interface ||
+                                src->is_enum || src->is_annotation ||
+                                src->is_record;
+        if (!dst->name || (src->super_name && !dst->super_name)) {
+            lower_type_table_free(table, prog->class_count);
+            return NULL;
+        }
+        if (src->iface_count > 0) {
+            dst->ifaces = calloc((size_t)src->iface_count, sizeof(*dst->ifaces));
+            if (!dst->ifaces) {
+                lower_type_table_free(table, prog->class_count);
+                return NULL;
+            }
+            for (int j = 0; j < src->iface_count; j++) {
+                dst->ifaces[j] = dup_text(src->ifaces[j]);
+                if (!dst->ifaces[j]) {
+                    dst->iface_count = (int)src->iface_count;
+                    lower_type_table_free(table, prog->class_count);
+                    return NULL;
+                }
+                dst->iface_count++;
+            }
+        }
+    }
+    if (out_count) *out_count = prog->class_count;
+    return table;
+}
+
+void lower_type_table_free(IrTypeDecl *table, int count) {
+    if (!table) return;
+    for (int i = 0; i < count; i++) {
+        free(table[i].name);
+        free(table[i].super_name);
+        for (int j = 0; j < table[i].iface_count; j++)
+            free(table[i].ifaces[j]);
+        free(table[i].ifaces);
+    }
+    free(table);
+}
+
 static IrAnnoValue *lower_anno_value(const AstAnnoValue *v);
 
 static IrAnno *lower_one_anno(const AstAnno *a) {
@@ -3239,7 +3309,15 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
         }
     }
 
-    if (lower_type_decls(prog, out) != 0) return -1;
+    /* 类型声明表：模块批编译走共享表（借用，O(1)）；单文件/未设置共享表
+       时按原样为本程序构建一份（自有，ir_free 释放）。 */
+    if (g_shared_type_decls || g_shared_type_decl_count > 0) {
+        out->type_decls = g_shared_type_decls;
+        out->type_decl_count = g_shared_type_decl_count;
+        out->type_decls_borrowed = 1;
+    } else if (lower_type_decls(prog, out) != 0) {
+        return -1;
+    }
 
     if (ast->field_count > 0) {
         out->fields = calloc((size_t)ast->field_count, sizeof(IrField));

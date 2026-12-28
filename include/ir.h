@@ -544,6 +544,9 @@ typedef struct {
     int method_count;
     IrTypeDecl *type_decls; /* 同一源文件内全部类型，供 StackMap 层次合并 */
     int type_decl_count;
+    /* 1=type_decls 是共享类型表的借用（lower_set_shared_type_table 装上），
+       ir_free 跳过释放；0=自建自有，ir_free 全量释放。 */
+    int type_decls_borrowed;
     /* EnclosingMethod 属性（匿名类/局部类）：外层类名 + 方法名/描述符 */
     char *enclosing_class;
     char *enclosing_method;

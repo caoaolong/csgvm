@@ -1615,11 +1615,12 @@ int g_r3_route_count = 0;
 static int g_r3_routes_built = 0;
 
 static int r3_ann_find_str(Vm *vm, Obj *ao, const char *key, char *out, size_t cap) {
-    if (!ao || ao->kind != OBJ_ANNOTATION) return -1;
-    for (int i = 0; i < ao->ann_n; i++) {
-        if (!ao->ann_keys || !ao->ann_keys[i] || strcmp(ao->ann_keys[i], key) != 0) continue;
-        uint8_t tag = ao->ann_tags ? ao->ann_tags[i] : 0;
-        int ref = ao->ann_refs ? ao->ann_refs[i] : -1;
+    if (!ao || ao->kind != OBJ_ANNOTATION || !ao->anno) return -1;
+    ObjAnno *an = ao->anno;
+    for (int i = 0; i < an->n; i++) {
+        if (!an->keys || !an->keys[i] || strcmp(an->keys[i], key) != 0) continue;
+        uint8_t tag = an->tags ? an->tags[i] : 0;
+        int ref = an->refs ? an->refs[i] : -1;
         Obj *vo = ref >= 0 ? heap_get(vm, ref) : NULL;
         if (tag == 's' && vo) {
             const char *txt = string_text_of(vo);

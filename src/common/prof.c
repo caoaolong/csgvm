@@ -10,6 +10,7 @@
 
 #if defined(_WIN32) || defined(__CYGWIN__)
 #include <windows.h>
+#include <tlhelp32.h>
 #endif
 
 static int prof_env_on(const char *name) {
@@ -132,6 +133,8 @@ static ProfPc g_pc[PROF_PC_BUCKETS];       /* 叶子 PC */
 static ProfPc g_pc_exe[PROF_PC_BUCKETS];   /* 叶子在 DLL 时，回溯到的首个 exe 内调用点 */
 static ProfPc g_pc_incl[PROF_PC_BUCKETS];  /* 包含式：每个样本栈上的 exe 内返回地址（同样本去重） */
 static ProfPc g_pc_scan[3][PROF_PC_BUCKETS]; /* 可选原始栈扫描到的前 3 个 exe 可执行地址 */
+static ProfPc g_pc_caller_nt[PROF_PC_BUCKETS];  /* 叶子在 ntdll 时回溯到的首个 exe 调用点 */
+static ProfPc g_pc_caller_cyg[PROF_PC_BUCKETS]; /* 叶子在 cygwin1 时回溯到的首个 exe 调用点 */
 static unsigned long long g_pc_stack_hi = 0;
 #define PROF_PC_RAW 400
 static unsigned long long g_pc_raw[PROF_PC_RAW][PROF_PC_DEPTH_MAX];
@@ -150,10 +153,51 @@ static int g_pc_range_count = 0;
 static int g_pc_scan_stack = 0;
 static int g_pc_snap_ms = 0;
 
+#define PROF_PC_MODULES_MAX 256
+typedef struct { unsigned long long lo, hi; char name[64]; } ProfPcModule;
+static ProfPcModule g_pc_mods[PROF_PC_MODULES_MAX];
+static int g_pc_mod_count = 0;
+
 static int prof_pc_in_exe(unsigned long long pc) {
     for (int i = 0; i < g_pc_range_count; i++)
         if (pc >= g_pc_ranges[i].lo && pc < g_pc_ranges[i].hi) return 1;
     return 0;
+}
+
+/* 仅在已加载 PE 模块（exe/DLL）地址内才使用 .pdata 展开；JIT 代码没有 unwind 信息，
+   继续按叶子帧猜测会读出垃圾返回地址甚至越界，直接停在叶子 PC。 */
+static int prof_pc_in_module(unsigned long long pc) {
+    for (int i = 0; i < g_pc_mod_count; i++)
+        if (pc >= g_pc_mods[i].lo && pc < g_pc_mods[i].hi) return 1;
+    return 0;
+}
+
+static const char *prof_pc_mod_name(unsigned long long pc) {
+    for (int i = 0; i < g_pc_mod_count; i++)
+        if (pc >= g_pc_mods[i].lo && pc < g_pc_mods[i].hi) return g_pc_mods[i].name;
+    return NULL;
+}
+
+static void prof_pc_collect_modules(void) {
+    g_pc_mod_count = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
+                                           GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) return;
+    MODULEENTRY32 me;
+    me.dwSize = sizeof(me);
+    if (Module32First(snap, &me)) {
+        do {
+            if (g_pc_mod_count >= PROF_PC_MODULES_MAX) break;
+            ProfPcModule *m = &g_pc_mods[g_pc_mod_count++];
+            m->lo = (unsigned long long)(size_t)me.modBaseAddr;
+            m->hi = m->lo + (unsigned long long)me.modBaseSize;
+            size_t n = strlen(me.szModule);
+            if (n >= sizeof(m->name)) n = sizeof(m->name) - 1;
+            memcpy(m->name, me.szModule, n);
+            m->name[n] = 0;
+        } while (Module32Next(snap, &me));
+    }
+    CloseHandle(snap);
 }
 
 static void prof_pc_hit(ProfPc *tab, unsigned long long pc) {
@@ -194,6 +238,7 @@ static DWORD WINAPI prof_pc_thread(LPVOID arg) {
                 unsigned long long pc = (unsigned long long)ctx.Rip;
                 if (!pc) break;
                 stk[depth] = pc;
+                if (!prof_pc_in_module(pc)) { depth++; break; } /* JIT 代码：停止展开 */
                 DWORD64 img = 0;
                 PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(ctx.Rip, &img, NULL);
                 if (!fe) {
@@ -228,10 +273,17 @@ static DWORD WINAPI prof_pc_thread(LPVOID arg) {
             g_pc_raw_n++;
         }
         int exe_seen = 0;
+        const char *leaf_mod = prof_pc_mod_name(stk[0]);
+        int leaf_is_nt = leaf_mod && strstr(leaf_mod, "ntdll") != NULL;
+        int leaf_is_cyg = leaf_mod && strstr(leaf_mod, "cygwin1") != NULL;
         for (int i = 0; i < depth; i++) {
             unsigned long long pc = stk[i];
             if (!prof_pc_in_exe(pc)) continue;
-            if (!leaf_in_exe && !exe_seen) prof_pc_hit(g_pc_exe, pc);
+            if (!leaf_in_exe && !exe_seen) {
+                prof_pc_hit(g_pc_exe, pc);
+                if (leaf_is_nt) prof_pc_hit(g_pc_caller_nt, pc);
+                if (leaf_is_cyg) prof_pc_hit(g_pc_caller_cyg, pc);
+            }
             exe_seen = 1;
             int dup = 0;
             for (int j = 0; j < i; j++) if (stk[j] == pc) { dup = 1; break; }
@@ -247,6 +299,7 @@ static void prof_pc_start(void) {
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
                          &g_pc_target, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0))
         return;
+    prof_pc_collect_modules();
     g_pc_base = (unsigned long long)(size_t)GetModuleHandleA(NULL);
     {
         const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)(size_t)g_pc_base;
@@ -316,9 +369,14 @@ static void prof_pc_write_snapshot(const char *tag) {
         fprintf(fp, "# base=0x%llx end=0x%llx total=%ld snap_ms=%.1f tag=%s\n",
                 g_pc_base, g_pc_end, (long)g_pc_total,
                 prof_qpc_ms() - g_prof_start_ms, tag ? tag : "");
-        prof_pc_write_tab(fp, "leaf", g_pc, 4000);
-        prof_pc_write_tab(fp, "caller", g_pc_exe, 4000);
-        prof_pc_write_tab(fp, "incl", g_pc_incl, 8000);
+        for (int i = 0; i < g_pc_mod_count; i++)
+            fprintf(fp, "#mod 0x%llx 0x%llx %s\n", g_pc_mods[i].lo, g_pc_mods[i].hi,
+                    g_pc_mods[i].name);
+        prof_pc_write_tab(fp, "leaf", g_pc, 40000);
+        prof_pc_write_tab(fp, "caller", g_pc_exe, 12000);
+        prof_pc_write_tab(fp, "ntcaller", g_pc_caller_nt, 4000);
+        prof_pc_write_tab(fp, "cygcaller", g_pc_caller_cyg, 4000);
+        prof_pc_write_tab(fp, "incl", g_pc_incl, 20000);
         prof_pc_write_tab(fp, "scan1", g_pc_scan[0], 2000);
         prof_pc_write_tab(fp, "scan2", g_pc_scan[1], 2000);
         prof_pc_write_tab(fp, "scan3", g_pc_scan[2], 2000);

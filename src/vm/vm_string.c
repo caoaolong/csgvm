@@ -132,8 +132,79 @@ int intern_string(Vm *vm, ClassFile *cf, uint16_t cp_index) {
     return intern_tab_insert_h(vm, &vm->intern_str_tab, &vm->intern_str_cap,
                                &vm->intern_str_n, text, h, 0, hv);
 }
+/* 按 UTF-8 文本取驻留 String 句柄（不存在则创建并登记）。
+   反射 getName / Class.getName 等高频路径用它避免每次调用都新分配字符串对象。 */
+int intern_string_text(Vm *vm, const char *text) {
+    if (!vm) return -1;
+    if (!text) text = "";
+    uint32_t hv = intern_str_hash(text);
+    if (vm->intern_str_tab && vm->intern_str_cap > 0) {
+        int found = intern_tab_lookup_h(vm, vm->intern_str_tab, vm->intern_str_cap,
+                                        0, text, hv);
+        if (found >= 0) return found;
+    }
+    int h = string_alloc(vm, text, strlen(text));
+    if (h < 0) return -1;
+    return intern_tab_insert_h(vm, &vm->intern_str_tab, &vm->intern_str_cap,
+                               &vm->intern_str_n, text, h, 0, hv);
+}
 int heap_new_string(Vm *vm, const char *text, size_t len) {
     return string_alloc(vm, text, len);
+}
+
+/* 为紧凑 OBJ_STRING 预计算 CSIT 常用字段：length=UTF-16 长度（Java String.length），
+   native_aux=coder(0=LATIN1/1=UTF16)，text_owned 高位标记纯 ASCII。
+   使机器码快路径无需回 C 即可处理 length/isEmpty/coder/charAt/equals/startsWith。 */
+static void string_compact_meta(Obj *so, const char *text, size_t len) {
+    if (!so) return;
+    int ascii = 1;
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, text + i, 8);
+        if (w & 0x8080808080808080ULL) { ascii = 0; break; }
+        i += 8;
+    }
+    if (ascii) {
+        for (; i < len; i++)
+            if ((unsigned char)text[i] >= 0x80u) { ascii = 0; break; }
+    }
+    if (ascii) {
+        so->length = (int32_t)len;
+        so->native_aux = 0;
+        so->text_owned |= OBJ_FLAG_STR_ASCII;
+        return;
+    }
+    int32_t units = 0;
+    int coder = 0;
+    const unsigned char *p = (const unsigned char *)text;
+    const unsigned char *end = p + len;
+    while (p < end) {
+        uint32_t cp = *p++;
+        if (cp < 0x80u) {
+            units++;
+        } else if ((cp & 0xE0u) == 0xC0u && p < end) {
+            cp = ((cp & 0x1Fu) << 6) | (*p++ & 0x3Fu);
+            units++;
+            if (cp > 0xFFu) coder = 1;
+        } else if ((cp & 0xF0u) == 0xE0u && p + 1 < end) {
+            cp = ((cp & 0x0Fu) << 12) | ((uint32_t)(p[0] & 0x3Fu) << 6) | (p[1] & 0x3Fu);
+            p += 2;
+            units++;
+            if (cp > 0xFFu) coder = 1;
+        } else if ((cp & 0xF8u) == 0xF0u && p + 2 < end) {
+            cp = ((cp & 0x07u) << 18) | ((uint32_t)(p[0] & 0x3Fu) << 12) |
+                 ((uint32_t)(p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu);
+            p += 3;
+            units += 2;
+            coder = 1;
+        } else {
+            units++;
+            coder = 1;
+        }
+    }
+    so->length = units;
+    so->native_aux = coder;
 }
 
 /* 父类链占用的实例槽数：父类字段在前，子类追加（long 占 2） */
@@ -181,6 +252,18 @@ static int string_ensure_layout(Vm *vm, LoadedClass *lc) {
     g_str_hash_si = hash_si;
     g_str_compact = compact;
     g_str_layout_lc = lc;
+    return 0;
+}
+
+static LoadedClass *string_class(Vm *vm);
+
+/* 导出 java/lang/String 实例字段槽位布局，供 CSIT 机器码快速读取真实 String 实例。 */
+int string_layout_export(Vm *vm, int *value_si, int *coder_si, int *hash_si) {
+    LoadedClass *lc = string_class(vm);
+    if (!lc || string_ensure_layout(vm, lc) != 0) return -1;
+    if (value_si) *value_si = g_str_value_si;
+    if (coder_si) *coder_si = g_str_coder_si;
+    if (hash_si) *hash_si = g_str_hash_si;
     return 0;
 }
 
@@ -433,6 +516,51 @@ static int string_store_units(Vm *vm, Obj *so, LoadedClass *lc,
     return 0;
 }
 
+/* 把紧凑字符串（OBJ_STRING）原地升级为完整 OBJ_INSTANCE（有 value/coder/hash 槽）。
+   句柄保持不变，旧引用继续有效；升级后 string_is_real 成立。 */
+int string_materialize_real(Vm *vm, int handle) {
+    Obj *so = heap_get(vm, handle);
+    if (!so || so->kind != OBJ_STRING) return 0;
+    LoadedClass *lc = string_class(vm);
+    if (!lc) return -1;
+    if (string_ensure_layout(vm, lc) != 0) return -1;
+
+    const char *saved_text = so->text ? so->text : "";
+    uint8_t saved_owned = (uint8_t)(so->text_owned & (uint8_t)~OBJ_FLAG_STR_ASCII);
+    int32_t saved_hash = (int32_t)so->native_fd; /* 紧凑串缓存的 hashCode */
+    size_t tlen = strlen(saved_text);
+    int32_t stack_units[256];
+    int32_t *units = (tlen < 256) ? stack_units
+                                  : (int32_t *)malloc((tlen + 1) * sizeof(int32_t));
+    if (!units) return -1;
+    int32_t uc = 0;
+    if (utf8_decode_to_units((const uint8_t *)saved_text, tlen, units, &uc) != 0) {
+        if (units != stack_units) free(units);
+        return -1;
+    }
+
+    so->kind = OBJ_INSTANCE;
+    so->inst_class = lc;
+    if (init_instance_slots(vm, so, lc) != 0) {
+        if (units != stack_units) free(units);
+        return -1;
+    }
+    if (string_store_units(vm, so, lc, units, uc) != 0) {
+        if (units != stack_units) free(units);
+        return -1;
+    }
+    if (units != stack_units) free(units);
+    so->text = saved_text;
+    so->text_owned = saved_owned;
+    so->native_fd = -1;
+    so->native_aux = -1;
+    if (saved_hash != 0 && g_str_hash_si >= 0 && g_str_hash_si < so->slot_count) {
+        so->slots[g_str_hash_si].kind = VAL_INT;
+        so->slots[g_str_hash_si].data = saved_hash;
+    }
+    return 0;
+}
+
 /* 创建一个 java/lang/String 实例：真实对象槽 + value/coder + VM UTF-8 缓存。 */
 int string_alloc(Vm *vm, const char *text, size_t len) {
     if (!vm) return -1;
@@ -445,6 +573,26 @@ int string_alloc(Vm *vm, const char *text, size_t len) {
     if (!lc) {
         fprintf(stderr, "csgv: cannot load java/lang/String\n");
         return -1;
+    }
+
+    /* JDK17 紧凑字符串：只分配一个 OBJ_STRING + UTF-8 文本缓存，不预建
+       byte[] value/槽位；真正访问 String 字段的代码路径由
+       string_materialize_real 原地升级为完整实例。rt 模式保留真实实例。 */
+    if (g_str_compact) {
+        int h = heap_alloc(vm, OBJ_STRING);
+        if (h < 0) return -1;
+        Obj *so = &(*heap_at(vm, h));
+        char *copy = (char *)vm_arena_alloc(vm, len + 1);
+        if (!copy) {
+            fprintf(stderr, "csgv: out of memory for String text cache\n");
+            return -1;
+        }
+        if (len > 0) memcpy(copy, text, len);
+        copy[len] = '\0';
+        so->text = copy;
+        so->text_owned = OBJ_FLAG_DATA_ARENA;
+        string_compact_meta(so, copy, len);
+        return h;
     }
 
     int h = heap_alloc(vm, OBJ_INSTANCE);
@@ -584,6 +732,21 @@ static int string_alloc_from_units(Vm *vm, const int32_t *units, int32_t count) 
     if (!lc) {
         fprintf(stderr, "csgv: cannot load java/lang/String\n");
         return -1;
+    }
+
+    if (g_str_compact) {
+        char *text = string_units_to_utf8(units, count, NULL);
+        if (!text) {
+            fprintf(stderr, "csgv: out of memory for String text cache\n");
+            return -1;
+        }
+        int h = heap_alloc(vm, OBJ_STRING);
+        if (h < 0) { free(text); return -1; }
+        Obj *so = &(*heap_at(vm, h));
+        so->text = text;
+        so->text_owned = OBJ_FLAG_TEXT_MALLOC;
+        string_compact_meta(so, text, strlen(text));
+        return h;
     }
 
     int h = heap_alloc(vm, OBJ_INSTANCE);
@@ -750,6 +913,7 @@ int native_printstream(Vm *vm, Frame *f, LoadedClass *decl,
    实现自行弹掉接收者/参数，并把一个结果压回调用者操作数栈。 */
 static inline int string_raw_bytes(Vm *vm, Obj *so, Obj **out_arr, int *out_coder);
 static int32_t string_hash_cached(Vm *vm, Obj *so, Obj *arr, int coder);
+static int32_t string_hash_compact(Obj *so);
 static Obj *string_value_array(Vm *vm, Obj *so) {
     if (!string_is_real(so)) return NULL;
     if (so->length > 0) {
@@ -814,7 +978,12 @@ int native_string_hash_code(Vm *vm, Frame *f, LoadedClass *decl,
     (void)call_pc;
     if (argc != 0 || f->sp < 1) return -1;
     Value recv = f->stack[--f->sp];
-    Obj *so = heap_get(vm, recv.data);
+    Obj *so = (recv.kind == VAL_REF) ? heap_get(vm, recv.data) : NULL;
+    if (so && so->kind == OBJ_STRING) {
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_int(string_hash_compact(so));
+        return 0;
+    }
     Obj *value = string_value_array(vm, so);
     if (!value) return -1;
 
@@ -1202,6 +1371,40 @@ static inline int string_raw_bytes(Vm *vm, Obj *so, Obj **out_arr, int *out_code
     return 1;
 }
 
+/* 紧凑字符串（OBJ_STRING，未物化为真实 String 实例）的 hashCode：
+   结果缓存在 native_fd（0 表示未计算，与 JDK String.hash 语义一致），
+   避免 ConcurrentHashMap/HashMap 查找时对同一文本反复扫描 UTF-8 字节。 */
+static int32_t string_hash_compact(Obj *so) {
+    int32_t cached = (int32_t)so->native_fd;
+    if (cached != 0) return cached;
+    const unsigned char *p = (const unsigned char *)(so->text ? so->text : "");
+    uint32_t h = 0;
+    while (*p) {
+        uint32_t cp = *p++;
+        if (cp < 0x80u) { h = 31u * h + cp; continue; }
+        uint32_t v;
+        int extra;
+        if ((cp & 0xE0u) == 0xC0u) { v = cp & 0x1Fu; extra = 1; }
+        else if ((cp & 0xF0u) == 0xE0u) { v = cp & 0x0Fu; extra = 2; }
+        else if ((cp & 0xF8u) == 0xF0u) { v = cp & 0x07u; extra = 3; }
+        else { h = 31u * h + cp; continue; }
+        for (int i = 0; i < extra; i++) {
+            if ((*p & 0xC0u) != 0x80u) break;
+            v = (v << 6) | (*p++ & 0x3Fu);
+        }
+        if (v < 0x10000u) {
+            h = 31u * h + v;
+        } else {
+            v -= 0x10000u;
+            h = 31u * h + (0xD800u + (v >> 10));
+            h = 31u * h + (0xDC00u + (v & 0x3FFu));
+        }
+    }
+    int32_t rh = (int32_t)h;
+    if (rh != 0) so->native_fd = rh;
+    return rh;
+}
+
 /* String.hashCode 的缓存入口：把计算结果写回 JDK String.hash 字段，
    避免 HashMap/Spring 反复对同一长字符串（类名、路径、注解值）从头扫描。 */
 static int32_t string_hash_cached(Vm *vm, Obj *so, Obj *arr, int coder) {
@@ -1296,6 +1499,10 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         if (recv.kind == VAL_NULL) return owner_is_str ? (throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
         if (recv.kind != VAL_REF) return 0;
         Obj *so = heap_get(vm, recv.data);
+        if (so && so->kind == OBJ_STRING && so->length >= 0) {
+            f->stack[f->sp - 1] = v_int(so->length);
+            return 1;
+        }
         Obj *arr = NULL; int coder = 0;
         if (string_raw_bytes(vm, so, &arr, &coder)) {
             f->stack[f->sp - 1] = v_int(coder == 0 ? arr->length : (arr->length >> 1));
@@ -1318,6 +1525,10 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         if (recv.kind == VAL_NULL) return owner_is_str ? (throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
         if (recv.kind != VAL_REF) return 0;
         Obj *so = heap_get(vm, recv.data);
+        if (so && so->kind == OBJ_STRING && so->length >= 0) {
+            f->stack[f->sp - 1] = v_int(so->length == 0 ? 1 : 0);
+            return 1;
+        }
         Obj *arr = NULL; int coder = 0;
         if (string_raw_bytes(vm, so, &arr, &coder)) {
             f->stack[f->sp - 1] = v_int(arr->length == 0 ? 1 : 0);
@@ -1336,6 +1547,11 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         if (recv.kind == VAL_NULL) return throw_null_pointer(vm, call_pc) == 0 ? 1 : -1;
         if (recv.kind != VAL_REF) return 0;
         Obj *so = heap_get(vm, recv.data);
+        if (so && so->kind == OBJ_STRING) {
+            int coder = so->native_aux;
+            f->stack[f->sp - 1] = v_int(name[0] == 'c' ? coder : (coder == 0 ? 1 : 0));
+            return 1;
+        }
         Obj *arr = NULL; int coder = 0;
         if (string_raw_bytes(vm, so, &arr, &coder)) {
             f->stack[f->sp - 1] = v_int(name[0] == 'c' ? coder : (coder == 0 ? 1 : 0));
@@ -1349,6 +1565,10 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         if (recv.kind == VAL_NULL) return owner_is_str ? (throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
         if (recv.kind != VAL_REF) return 0;
         Obj *so = heap_get(vm, recv.data);
+        if (so && so->kind == OBJ_STRING) {
+            f->stack[f->sp - 1] = v_int(string_hash_compact(so));
+            return 1;
+        }
         Obj *arr = NULL; int coder = 0;
         if (string_raw_bytes(vm, so, &arr, &coder)) {
             f->stack[f->sp - 1] = v_int(string_hash_cached(vm, so, arr, coder));
@@ -1374,6 +1594,12 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         int32_t idx = 0;
         if (value_as_int(&idxv, &idx) != 0 || idx < 0) return 0;
         Obj *so = heap_get(vm, recv.data);
+        if (so && so->kind == OBJ_STRING && (so->text_owned & OBJ_FLAG_STR_ASCII) &&
+            idx < so->length) {
+            f->sp -= 2;
+            f->stack[f->sp++] = v_int((unsigned char)so->text[idx]);
+            return 1;
+        }
         Obj *arr = NULL; int coder = 0;
         if (string_raw_bytes(vm, so, &arr, &coder)) {
             if (coder == 0 && idx < arr->length) {

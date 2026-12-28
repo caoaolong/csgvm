@@ -11,6 +11,7 @@
 #include "parser.h"
 #include "sema.h"
 #include "names.h"
+#include "sym.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -316,6 +317,9 @@ static void free_unit_shell(AstProgram *p) {
 int compile_module(const char *src_root, const char *out_dir,
                    const char *classpath, int parse_only, int parameters) {
     if (!src_root) return -1;
+    /* 每次编译入口重建符号表：清上一次编译的名池/外部类缓存，
+       保证库形态反复调用不泄漏（javac: 每个.Context 一套 Symtab）。 */
+    symtab_reset();
     PathList files;
     memset(&files, 0, sizeof(files));
     walk_java_files(src_root, &files);
@@ -414,6 +418,10 @@ int compile_module(const char *src_root, const char *out_dir,
         }
         names_set_module_decls(mod_decls, mod_decl_count);
     }
+    /* Enter（javac: comp.Enter）：模块类入全局 Symtab，
+       名称解析的 module_has_class / find_local_class_decl 走 O(1) 查找。
+       mod_names[i] 与 mod_decls[i] 来自同一遍循环，按下标对齐。 */
+    symtab_enter_module(mod_names, mod_count, mod_decls);
 
     const char *user_cp = (classpath && classpath[0]) ? classpath : ".";
     size_t cp_need = strlen(user_cp) + strlen(out_dir) + 2;
@@ -441,6 +449,10 @@ int compile_module(const char *src_root, const char *out_dir,
     for (int i = 0; i < parsed && rc == 0; i++) {
         if (resolve_unit_names_headers(units[i], effective_cp) != 0) rc = -1;
     }
+    /* 此后全部模块类名已改写为二进制名（resolve_unit_names_impl 末尾的
+       统一改名），names.c 启用 find_local_class_decl 的 O(1) 快路径。
+       headers 失败时解析循环不会执行，标记只是无害地提前设置。 */
+    names_set_module_binary_phase();
     for (int i = 0; i < parsed && rc == 0; i++) {
         if (progress && (i % 25 == 0 || i + 1 == parsed)) {
             fprintf(stderr, "csgc[progress]: resolve names %d/%d\n", i, parsed);
@@ -516,6 +528,13 @@ int compile_module(const char *src_root, const char *out_dir,
         char *combined_cp = compiler_build_classpath(effective_cp);
         if (!combined_cp) rc = -1;
         else {
+            /* 共享类型表：整个模块构建一次（javac Symtab 思路），
+               各类 IrProgram 借用；替代过去每类一份的全量深拷贝。 */
+            int shared_decl_count = 0;
+            IrTypeDecl *shared_decls =
+                lower_build_type_table(&combined, &shared_decl_count);
+            if (combined.class_count > 0 && !shared_decls) rc = -1;
+            if (rc == 0) lower_set_shared_type_table(shared_decls, shared_decl_count);
             for (int ci = 0; ci < combined.class_count && rc == 0; ci++) {
                 const AstClass *cl = &combined.classes[ci];
                 if (progress && (ci % 25 == 0 || ci + 1 == combined.class_count)) {
@@ -545,6 +564,8 @@ int compile_module(const char *src_root, const char *out_dir,
                 }
                 ir_free(&program);
             }
+            lower_set_shared_type_table(NULL, 0);
+            lower_type_table_free(shared_decls, shared_decl_count);
             free(combined_cp);
         }
     }
@@ -570,6 +591,7 @@ int compile_module(const char *src_root, const char *out_dir,
 int compile_source_to_class(const char *src_path, const char *out_path,
                             const char *out_dir, const char *classpath,
                             int dump_ir, int dump_ast, int dump_class) {
+    symtab_reset();
     size_t len = 0;
     uint8_t *text = read_file(src_path, &len);
     if (!text) {
@@ -623,50 +645,64 @@ int compile_source_to_class(const char *src_path, const char *out_path,
         }
     }
 
-    for (int ci = 0; ci < ast.class_count && rc == 0; ci++) {
-        const AstClass *cl = &ast.classes[ci];
-        IrProgram program;
-        memset(&program, 0, sizeof(program));
-        rc = lower_program(&ast, cl, &program);
-        if (getenv("CSGC_DEBUG_ARGS")) fprintf(stderr, "LOWER_RC=%d\n", rc);
-        if (rc != 0) {
+    /* 共享类型表：单文件多类时同样只建一份（javac Symtab 思路）；
+       单类情形也就是一次构建，行为等价。 */
+    {
+        int shared_decl_count = 0;
+        IrTypeDecl *shared_decls = lower_build_type_table(&ast, &shared_decl_count);
+        if (ast.class_count > 0 && !shared_decls) {
+            free(combined_cp);
+            ast_free(&ast);
+            return -1;
+        }
+        lower_set_shared_type_table(shared_decls, shared_decl_count);
+        for (int ci = 0; ci < ast.class_count && rc == 0; ci++) {
+            const AstClass *cl = &ast.classes[ci];
+            IrProgram program;
+            memset(&program, 0, sizeof(program));
+            rc = lower_program(&ast, cl, &program);
+            if (getenv("CSGC_DEBUG_ARGS")) fprintf(stderr, "LOWER_RC=%d\n", rc);
+            if (rc != 0) {
+                ir_free(&program);
+                break;
+            }
+            program.classpath = combined_cp;
+
+            char path_buf[512];
+            const char *path = path_buf;
+            if (out_root) {
+                snprintf(path_buf, sizeof(path_buf), "%s/%s.class", out_root, cl->name);
+            } else if (out_path) {
+                snprintf(path_buf, sizeof(path_buf), "%s", out_path);
+            } else {
+                snprintf(path_buf, sizeof(path_buf), "%s.class", cl->name);
+            }
+
+            Buffer out;
+            buf_init(&out);
+            rc = cf_write_program(&program, &out);
+            if (getenv("CSGC_DEBUG_ARGS")) fprintf(stderr, "WRITE_RC=%d cls=%s\n", rc, cl->name);
+            if (rc == 0) {
+                /* 包里的类写到 <out_root>/<pkg>/Name.class，父目录按需创建 */
+                ensure_parent_dirs(path);
+                rc = write_file(path, out.data, out.len);
+                if (rc == 0) printf("csgc: wrote %s (%zu bytes)\n", path, out.len);
+            }
+            /* 多类时 -o 指向主类的别名路径，保持单类用法不变 */
+            if (rc == 0 && out_root && out_path && ci == primary &&
+                strcmp(path, out_path) != 0) {
+                ensure_parent_dirs(out_path);
+                rc = write_file(out_path, out.data, out.len);
+                if (rc == 0) printf("csgc: wrote %s (%zu bytes)\n", out_path, out.len);
+            }
+            if (rc == 0 && (dump_ir || dump_ast || dump_class)) {
+                rc = dump_sidecars(path, &ast, &program, dump_ir, dump_ast, dump_class);
+            }
+            buf_free(&out);
             ir_free(&program);
-            break;
         }
-        program.classpath = combined_cp;
-
-        char path_buf[512];
-        const char *path = path_buf;
-        if (out_root) {
-            snprintf(path_buf, sizeof(path_buf), "%s/%s.class", out_root, cl->name);
-        } else if (out_path) {
-            snprintf(path_buf, sizeof(path_buf), "%s", out_path);
-        } else {
-            snprintf(path_buf, sizeof(path_buf), "%s.class", cl->name);
-        }
-
-        Buffer out;
-        buf_init(&out);
-        rc = cf_write_program(&program, &out);
-        if (getenv("CSGC_DEBUG_ARGS")) fprintf(stderr, "WRITE_RC=%d cls=%s\n", rc, cl->name);
-        if (rc == 0) {
-            /* 包里的类写到 <out_root>/<pkg>/Name.class，父目录按需创建 */
-            ensure_parent_dirs(path);
-            rc = write_file(path, out.data, out.len);
-            if (rc == 0) printf("csgc: wrote %s (%zu bytes)\n", path, out.len);
-        }
-        /* 多类时 -o 指向主类的别名路径，保持单类用法不变 */
-        if (rc == 0 && out_root && out_path && ci == primary &&
-            strcmp(path, out_path) != 0) {
-            ensure_parent_dirs(out_path);
-            rc = write_file(out_path, out.data, out.len);
-            if (rc == 0) printf("csgc: wrote %s (%zu bytes)\n", out_path, out.len);
-        }
-        if (rc == 0 && (dump_ir || dump_ast || dump_class)) {
-            rc = dump_sidecars(path, &ast, &program, dump_ir, dump_ast, dump_class);
-        }
-        buf_free(&out);
-        ir_free(&program);
+        lower_set_shared_type_table(NULL, 0);
+        lower_type_table_free(shared_decls, shared_decl_count);
     }
 
     free(combined_cp);

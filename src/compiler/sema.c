@@ -6,6 +6,7 @@
 #include "loader.h"
 #include "names.h"
 #include "compiler.h"
+#include "sym.h"
 #include <stdio.h>
 #include <ctype.h>
 #include <stdlib.h>
@@ -71,6 +72,10 @@ typedef struct {
     int in_instance_field_init; /* 姝ｅ湪妫€鏌ラ潪 static 瀛楁鍒濆鍖栧紡 */
     ClassInfo *classes;
     int class_count;
+    /* 类名 → classes 下标 的 O(1) 哈希（sym.c 的 sym_index）。
+       sema 阶段类表与类名均不变（setup_* 只改成员不改名），建立一次全程有效；
+       键经 sym_name 驻留快照，悬垂风险为零。NULL 时退回原线性扫描。 */
+    void *cls_hash;
     SemaLocals locals;
     int *marks;
     int mark_count;
@@ -965,23 +970,21 @@ static int prepare_compound_rhs(Sema *S, AstTypeRef dst, AstExpr **rhs,
     return 0;
 }
 
+/* 全局驻留名池（javac: util.Names）：同一文本整个编译期只有一份副本，
+   比较可退化为指针比较；由 Symtab 生命周期统一释放（symtab_reset）。
+   返回值只借用不拥有——绝不 free；赋值目标必须是「借用语义」字段
+   （AstTypeRef.cls/.sig、generic_sig、erased_desc 等，已审计）。
+   旧实现的 scratch 移交机制因此退化为空操作，保留字段不删。 */
 static const char *sema_intern(Sema *S, const char *s) {
-    if (!s) return NULL;
-    if (S->scratch_count >= S->scratch_cap) {
-        int cap = S->scratch_cap ? S->scratch_cap * 2 : 8;
-        char **tmp = realloc(S->scratch, (size_t)cap * sizeof(*tmp));
-        if (!tmp) return NULL;
-        S->scratch = tmp;
-        S->scratch_cap = cap;
-    }
-    char *copy = dup_text(s);
-    if (!copy) return NULL;
-    S->scratch[S->scratch_count++] = copy;
-    return copy;
+    (void)S;
+    return sym_name(s);
 }
 
 static int class_index(const Sema *S, const char *name) {
     if (!S || !name) return -1;
+    /* O(1) 快路径：哈希键是建立时的类名驻留快照；sema 阶段类名不变，
+       查找结果与逐项 strcmp 扫描一致。 */
+    if (S->cls_hash) return sym_index_get(S->cls_hash, name);
     for (int i = 0; i < S->class_count; i++) {
         if (S->classes[i].decl->name && strcmp(S->classes[i].decl->name, name) == 0) {
             return i;
@@ -1035,42 +1038,18 @@ static int classpath_super_name(const Sema *S, const char *name, char *buf, size
         }
         return -1;
     }
-    uint8_t *data = NULL;
-    size_t len = 0;
-    if (cp_read_class(S->classpath, name, &data, &len) != 0) return -1;
-    ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
-    if (cf_read(data, len, &cf) != 0) {
-        free(data);
-        return -1;
-    }
-    free(data);
-    if (cf.super_class == 0) {
-        cf_free(&cf);
-        return -1;
-    }
-    const char *sup = cf_utf8(&cf, cf.cp[cf.super_class].u.class_ref.name_index);
-    if (!sup) {
-        cf_free(&cf);
-        return -1;
-    }
-    snprintf(buf, cap, "%s", sup);
-    cf_free(&cf);
-    return 0;
+    /* 外部类直接父类：走 Symtab 懒加载缓存——每个类至多读盘+解析一次，
+       子类型链上反复回访同一外部类不再重复 I/O。 */
+    return symtab_external_super(name, S->classpath, buf, cap);
 }
 
 static int classpath_is_interface(Sema *S, const char *name) {
-    uint8_t *data = NULL;
-    size_t len = 0;
-    if (!name || cp_read_class(S->classpath, name, &data, &len) != 0) return -1;
-    ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
-    int rc = cf_read(data, len, &cf);
-    free(data);
-    if (rc != 0) return -1;
-    int is_iface = (cf.access_flags & ACC_INTERFACE) ? 1 : 0;
-    cf_free(&cf);
-    return is_iface;
+    if (!name) return -1;
+    /* 走 Symtab 懒加载缓存；-1（找不到/解析失败）与 0/1（标志位）语义
+       与原实现一致：调用方用 <0 区分 unknown 与 非接口 两种诊断。 */
+    SymClass *sc = symtab_external(name, S->classpath);
+    if (!sc || !sc->cf) return -1;
+    return (sc->cf->access_flags & ACC_INTERFACE) ? 1 : 0;
 }
 
 static int binary_is_subtype_named(const Sema *S, const char *src, const char *dst,
@@ -1107,25 +1086,16 @@ static int binary_is_subtype_named(const Sema *S, const char *src, const char *d
         return 0;
     }
 
-    uint8_t *data = NULL;
-    size_t len = 0;
-    if (cp_read_class(S->classpath, src, &data, &len) != 0) return 0;
-
-    ClassFile cf;
-    if (cf_read(data, len, &cf) != 0) {
-        free(data);
-        return 0;
-    }
-    free(data);
-    for (uint16_t i = 0; i < cf.interfaces_count; i++) {
-        uint16_t name_idx = cf.cp[cf.interfaces[i]].u.class_ref.name_index;
-        const char *iname = cf_utf8(&cf, name_idx);
+    /* 外部类接口图：Symtab 缓存（同一外部类至多解析一次） */
+    const ClassFile *cf = symtab_external_cf(src, S->classpath);
+    if (!cf) return 0;
+    for (uint16_t i = 0; i < cf->interfaces_count; i++) {
+        uint16_t name_idx = cf->cp[cf->interfaces[i]].u.class_ref.name_index;
+        const char *iname = cf_utf8(cf, name_idx);
         if (iname && binary_is_subtype_named(S, iname, dst, depth + 1)) {
-            cf_free(&cf);
             return 1;
         }
     }
-    cf_free(&cf);
     return 0;
 }
 
@@ -1657,23 +1627,15 @@ walk_super: {
         return;
     }
 
-    uint8_t *data = NULL;
-    size_t len = 0;
-    if (cp_read_class(S->classpath, name, &data, &len) != 0) return;
-    ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
-    if (cf_read(data, len, &cf) != 0) {
-        free(data);
-        return;
-    }
-    free(data);
-    for (uint16_t i = 0; i < cf.interfaces_count; i++) {
+    /* 外部类接口闭包：Symtab 缓存 */
+    const ClassFile *cf = symtab_external_cf(name, S->classpath);
+    if (!cf) return;
+    for (uint16_t i = 0; i < cf->interfaces_count; i++) {
         const char *iname =
-            cf_utf8(&cf, cf.cp[cf.interfaces[i]].u.class_ref.name_index);
+            cf_utf8(cf, cf->cp[cf->interfaces[i]].u.class_ref.name_index);
         if (iname)
             collect_interface_closure(S, iname, out, count, cap, depth + 1);
     }
-    cf_free(&cf);
 }
 
 static const char *common_class_lub(Sema *S, const char *a, const char *b) {
@@ -2809,20 +2771,15 @@ static int concrete_sig_matches(const ConcreteSig *cs, int n,
 static void ext_sam_shape_walk(const Sema *S, const char *cls, SamShape *out,
                                int *count, int max, int depth) {
     if (!cls || !cls[0] || depth > 16) return;
-    uint8_t *data = NULL;
-    size_t len = 0;
-    if (cp_read_class(S->classpath, cls, &data, &len) != 0) return;
-    ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
-    int rc = cf_read(data, len, &cf);
-    free(data);
-    if (rc != 0) return;
-    for (uint16_t i = 0; i < cf.methods_count; i++) {
-        const MethodInfo *mi = &cf.methods[i];
+    /* 外部 SAM 形状遍历：Symtab 缓存（同一外部类至多解析一次） */
+    const ClassFile *cf = symtab_external_cf(cls, S->classpath);
+    if (!cf) return;
+    for (uint16_t i = 0; i < cf->methods_count; i++) {
+        const MethodInfo *mi = &cf->methods[i];
         if (!(mi->access_flags & ACC_ABSTRACT)) continue;
         if (mi->access_flags & ACC_STATIC) continue;
-        const char *mn = cf_utf8(&cf, mi->name_index);
-        const char *md = cf_utf8(&cf, mi->desc_index);
+        const char *mn = cf_utf8(cf, mi->name_index);
+        const char *md = cf_utf8(cf, mi->desc_index);
         if (!mn || !md || sam_desc_is_object_sig(mn, md)) continue;
         int dup = 0;
         for (int k = 0; k < *count; k++) {
@@ -2839,23 +2796,23 @@ static void ext_sam_shape_walk(const Sema *S, const char *cls, SamShape *out,
     }
     int base_count = *count;
     ConcreteSig concrete[32];
-    int nconcrete = cf_collect_concrete_sigs(&cf, concrete, 32);
+    int nconcrete = cf_collect_concrete_sigs(cf, concrete, 32);
     char sup[256];
     sup[0] = 0;
-    if (cf.super_class && cf.super_class < cf.cp_count) {
-        const char *sn = cf_utf8(&cf, cf.cp[cf.super_class].u.class_ref.name_index);
+    if (cf->super_class && cf->super_class < cf->cp_count) {
+        const char *sn = cf_utf8(cf, cf->cp[cf->super_class].u.class_ref.name_index);
         if (sn) snprintf(sup, sizeof(sup), "%s", sn);
     }
-    int ic = cf.interfaces_count;
+    int ic = cf->interfaces_count;
     char (*inames)[256] = NULL;
     if (ic > 0) {
         inames = calloc((size_t)ic, sizeof(*inames));
         if (inames) {
             for (int k = 0; k < ic; k++) {
                 const char *in = NULL;
-                uint16_t idx = cf.interfaces[k];
-                if (idx && idx < cf.cp_count && cf.cp[idx].tag == 7)
-                    in = cf_utf8(&cf, cf.cp[idx].u.class_ref.name_index);
+                uint16_t idx = cf->interfaces[k];
+                if (idx && idx < cf->cp_count && cf->cp[idx].tag == 7)
+                    in = cf_utf8(cf, cf->cp[idx].u.class_ref.name_index);
                 if (in) snprintf(inames[k], sizeof(inames[k]), "%s", in);
                 else inames[k][0] = 0;
             }
@@ -2863,7 +2820,6 @@ static void ext_sam_shape_walk(const Sema *S, const char *cls, SamShape *out,
             ic = 0;
         }
     }
-    cf_free(&cf);
     if (sup[0] && strcmp(sup, cls) != 0)
         ext_sam_shape_walk(S, sup, out, count, max, depth + 1);
     for (int k = 0; k < ic; k++) {
@@ -2896,16 +2852,9 @@ static int poly_target_sam_arity(const Sema *S, const char *cls) {
         if (n != 1) return -1;
         return sams[0]->param_count;
     }
-    uint8_t *data = NULL;
-    size_t len = 0;
-    if (cp_read_class(S->classpath, cls, &data, &len) != 0) return -2;
-    ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
-    int rc = cf_read(data, len, &cf);
-    free(data);
-    if (rc != 0) return -2;
-    int is_iface = (cf.access_flags & ACC_INTERFACE) ? 1 : 0;
-    cf_free(&cf);
+    const ClassFile *cf = symtab_external_cf(cls, S->classpath);
+    if (!cf) return -2;
+    int is_iface = (cf->access_flags & ACC_INTERFACE) ? 1 : 0;
     if (!is_iface) return -1;
     SamShape sigs[8];
     int n = 0;
@@ -2926,16 +2875,9 @@ static int poly_target_sam_is_void(const Sema *S, const char *cls) {
         if (n != 1) return -1;
         return sams[0]->return_type.kind == AST_TY_VOID;
     }
-    uint8_t *data = NULL;
-    size_t len = 0;
-    if (cp_read_class(S->classpath, cls, &data, &len) != 0) return -1;
-    ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
-    int rc = cf_read(data, len, &cf);
-    free(data);
-    if (rc != 0) return -1;
-    int is_iface = (cf.access_flags & ACC_INTERFACE) ? 1 : 0;
-    cf_free(&cf);
+    const ClassFile *cf = symtab_external_cf(cls, S->classpath);
+    if (!cf) return -1;
+    int is_iface = (cf->access_flags & ACC_INTERFACE) ? 1 : 0;
     if (!is_iface) return -1;
     SamShape sigs[8];
     int n = 0;
@@ -5094,27 +5036,22 @@ static int external_lookup_walk(Sema *S, const char *cls_name, const char *metho
                                 ExternalMethodHit *out, int depth,
                                 int inherit, int static_only) {
     if (depth > 32 || !cls_name || !cls_name[0]) return 0;
-    size_t len = 0;
-    uint8_t *bytes = NULL;
-    if (cp_read_class(S->classpath, cls_name, &bytes, &len) != 0) return 0;
-    ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
-    if (cf_read(bytes, len, &cf) != 0) {
-        free(bytes);
-        return 0;
-    }
+    /* Symtab 缓存：同一外部类至多读盘+解析一次；命中后复制的字符串
+       立刻 dup（out->* 自有），借用 cf 不跨越本层递归。 */
+    const ClassFile *cf = symtab_external_cf(cls_name, S->classpath);
+    if (!cf) return 0;
     int found = 0;
     int best_score = -1;
     if (depth == 0) {
-        out->receiver_is_interface = (cf.access_flags & ACC_INTERFACE) ? 1 : 0;
+        out->receiver_is_interface = (cf->access_flags & ACC_INTERFACE) ? 1 : 0;
     }
-    for (uint16_t i = 0; i < cf.methods_count; i++) {
-        const MethodInfo *mi = &cf.methods[i];
-        const char *nm = cf_utf8(&cf, mi->name_index);
+    for (uint16_t i = 0; i < cf->methods_count; i++) {
+        const MethodInfo *mi = &cf->methods[i];
+        const char *nm = cf_utf8(cf, mi->name_index);
         if (!nm || strcmp(nm, method_name) != 0) continue;
-        if (mi->access_flags & ACC_BRIDGE) continue; /* 璺宠繃娉涘瀷妗ユ柟娉?*/
+        if (mi->access_flags & ACC_BRIDGE) continue; /* 跳过泛型桥方法 */
         if (static_only && !(mi->access_flags & ACC_STATIC)) continue;
-        const char *d = cf_utf8(&cf, mi->desc_index);
+        const char *d = cf_utf8(cf, mi->desc_index);
         if (!d) continue;
         int match = 0;
         if (mode == LOOK_ANY) {
@@ -5176,7 +5113,7 @@ static int external_lookup_walk(Sema *S, const char *cls_name, const char *metho
         }
         best_score = spec_score;
         const char *sig = mi->signature_index
-                              ? cf_utf8(&cf, mi->signature_index)
+                              ? cf_utf8(cf, mi->signature_index)
                               : NULL;
         out->desc = dup_text(d);
         out->signature = sig ? dup_text(sig) : NULL;
@@ -5192,12 +5129,10 @@ static int external_lookup_walk(Sema *S, const char *cls_name, const char *metho
                 out->desc = NULL;
                 out->signature = NULL;
                 out->decl_owner = NULL;
-                cf_free(&cf);
-                free(bytes);
                 return -1;
             }
             for (uint16_t ti = 0; ti < mi->throws_count; ti++) {
-                const char *en = cf_cp_class_name_at(&cf, mi->throws_types[ti]);
+                const char *en = cf_cp_class_name_at(cf, mi->throws_types[ti]);
                 out->throws_names[ti] = en ? dup_text(en) : NULL;
             }
             out->throws_count = mi->throws_count;
@@ -5216,45 +5151,33 @@ static int external_lookup_walk(Sema *S, const char *cls_name, const char *metho
             out->decl_owner = NULL;
             out->throws_names = NULL;
             out->throws_count = 0;
-            cf_free(&cf);
-            free(bytes);
             return -1;
         }
         out->flags = mi->access_flags;
         out->access = ast_access_from_flags(mi->access_flags);
         out->is_static = (mi->access_flags & ACC_STATIC) ? 1 : 0;
         out->is_varargs = (mi->access_flags & ACC_VARARGS) ? 1 : 0;
-        out->is_interface_owner = (cf.access_flags & ACC_INTERFACE) ? 1 : 0;
-        out->owner_flags = cf.access_flags;
+        out->is_interface_owner = (cf->access_flags & ACC_INTERFACE) ? 1 : 0;
+        out->owner_flags = cf->access_flags;
         found = 1;
         continue;
     }
-    if (found) {
-        cf_free(&cf);
-        free(bytes);
-        return 1;
-    }
+    if (found) return 1;
     char super_name[256];
     super_name[0] = 0;
-    const char *sn = cf_cp_class_name_at(&cf, cf.super_class);
+    const char *sn = cf_cp_class_name_at(cf, cf->super_class);
     if (sn && strlen(sn) < sizeof(super_name)) strcpy(super_name, sn);
-    int icount = cf.interfaces_count;
+    int icount = cf->interfaces_count;
     char (*inames)[256] = NULL;
     if (icount > 0) {
         inames = calloc((size_t)icount, sizeof(*inames));
-        if (!inames) {
-            cf_free(&cf);
-            free(bytes);
-            return -1;
-        }
+        if (!inames) return -1;
         for (int k = 0; k < icount; k++) {
-            const char *in = cf_cp_class_name_at(&cf, cf.interfaces[k]);
+            const char *in = cf_cp_class_name_at(cf, cf->interfaces[k]);
             if (in && strlen(in) < sizeof(inames[k])) strcpy(inames[k], in);
             else inames[k][0] = 0;
         }
     }
-    cf_free(&cf);
-    free(bytes);
 
     int r = 0;
     if (inherit && super_name[0] && strcmp(super_name, cls_name) != 0) {
@@ -5326,32 +5249,25 @@ typedef struct {
 static int external_field_walk(Sema *S, const char *cls_name, const char *field_name,
                                ExternalFieldHit *out, int depth) {
     if (depth > 32 || !cls_name || !cls_name[0] || !field_name) return 0;
-    size_t len = 0;
-    uint8_t *bytes = NULL;
-    if (cp_read_class(S->classpath, cls_name, &bytes, &len) != 0) return 0;
-    if (!bytes) return 0;
-    ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
-    if (cf_read(bytes, len, &cf) != 0) {
-        free(bytes);
-        return 0;
-    }
+    /* Symtab 缓存：同一外部类至多读盘+解析一次 */
+    const ClassFile *cf = symtab_external_cf(cls_name, S->classpath);
+    if (!cf) return 0;
     int found = 0;
-    for (uint16_t i = 0; i < cf.fields_count; i++) {
-        const FieldInfo *fi = &cf.fields[i];
-        const char *nm = cf_utf8(&cf, fi->name_index);
+    for (uint16_t i = 0; i < cf->fields_count; i++) {
+        const FieldInfo *fi = &cf->fields[i];
+        const char *nm = cf_utf8(cf, fi->name_index);
         if (!nm || strcmp(nm, field_name) != 0) continue;
-        const char *d = cf_utf8(&cf, fi->desc_index);
+        const char *d = cf_utf8(cf, fi->desc_index);
         if (!d) continue;
         const char *sig = fi->signature_index
-                              ? cf_utf8(&cf, fi->signature_index)
+                              ? cf_utf8(cf, fi->signature_index)
                               : NULL;
         const char *cs = NULL;
         if (fi->constantvalue_index &&
-            fi->constantvalue_index < cf.cp_count &&
-            cf.cp[fi->constantvalue_index].tag == 8) {
-            uint16_t si = cf.cp[fi->constantvalue_index].u.class_ref.name_index;
-            cs = cf_utf8(&cf, si);
+            fi->constantvalue_index < cf->cp_count &&
+            cf->cp[fi->constantvalue_index].tag == 8) {
+            uint16_t si = cf->cp[fi->constantvalue_index].u.class_ref.name_index;
+            cs = cf_utf8(cf, si);
         }
         out->desc = dup_text(d);
         out->signature = sig ? dup_text(sig) : NULL;
@@ -5367,8 +5283,6 @@ static int external_field_walk(Sema *S, const char *cls_name, const char *field_
             out->signature = NULL;
             out->decl_owner = NULL;
             out->const_str = NULL;
-            cf_free(&cf);
-            free(bytes);
             return -1;
         }
         out->flags = fi->access_flags;
@@ -5378,33 +5292,23 @@ static int external_field_walk(Sema *S, const char *cls_name, const char *field_
         found = 1;
         break;
     }
-    if (found) {
-        cf_free(&cf);
-        free(bytes);
-        return 1;
-    }
+    if (found) return 1;
 
     char super_name[256];
     super_name[0] = 0;
-    const char *sn = cf_cp_class_name_at(&cf, cf.super_class);
+    const char *sn = cf_cp_class_name_at(cf, cf->super_class);
     if (sn && strlen(sn) < sizeof(super_name)) strcpy(super_name, sn);
-    int icount = cf.interfaces_count;
+    int icount = cf->interfaces_count;
     char (*inames)[256] = NULL;
     if (icount > 0) {
         inames = calloc((size_t)icount, sizeof(*inames));
-        if (!inames) {
-            cf_free(&cf);
-            free(bytes);
-            return -1;
-        }
+        if (!inames) return -1;
         for (int k = 0; k < icount; k++) {
-            const char *in = cf_cp_class_name_at(&cf, cf.interfaces[k]);
+            const char *in = cf_cp_class_name_at(cf, cf->interfaces[k]);
             if (in && strlen(in) < sizeof(inames[k])) strcpy(inames[k], in);
             else inames[k][0] = 0;
         }
     }
-    cf_free(&cf);
-    free(bytes);
 
     int r = 0;
     if (super_name[0] && strcmp(super_name, cls_name) != 0) {
@@ -5453,10 +5357,7 @@ static void external_field_hit_free(ExternalFieldHit *hit) {
     hit->const_str = NULL;
 }
 
-/* ---------- 澶栭儴娉涘瀷 Signature 鐨勬渶灏忓疄鍙傛浛鎹?---------- */
-
-static int ext_read_class(Sema *S, const char *name, ClassFile *cf,
-                          uint8_t **bytes);
+/* ---------- 外部泛型 Signature 的最小实参替换 ---------- */
 
 typedef struct {
     char name[64];
@@ -6197,15 +6098,11 @@ static int generic_sig_parse_type(Sema *S, const char *p,
 
 static int ext_generic_formal_names(Sema *S, const char *owner,
                                     ExtTypeMap *formals) {
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    memset(&cf, 0, sizeof(cf));
-    if (ext_read_class(S, owner, &cf, &bytes) == 0) {
-        const char *sig = cf.signature_index ? cf_utf8(&cf, cf.signature_index) : NULL;
-        int n = sig ? generic_sig_collect_formals(sig, formals) : 0;
-        cf_free(&cf);
-        free(bytes);
-        return n;
+    /* Symtab 缓存：外部 owner 类至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(owner, S->classpath);
+    if (cf) {
+        const char *sig = cf->signature_index ? cf_utf8(cf, cf->signature_index) : NULL;
+        return sig ? generic_sig_collect_formals(sig, formals) : 0;
     }
     /* 本单元正在编译的本地类没有 .class 可读：用源码类型参数表作为形参名。 */
     int ci = class_index(S, owner);
@@ -6226,11 +6123,9 @@ static int ext_generic_formal_names(Sema *S, const char *owner,
 static AstTypeRef ext_generic_formal_bound(Sema *S, const char *owner, int index) {
     AstTypeRef obj = ast_ty_object(sema_intern(S, "java/lang/Object"));
     if (!owner || index < 0) return obj;
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    memset(&cf, 0, sizeof(cf));
-    if (ext_read_class(S, owner, &cf, &bytes) != 0) return obj;
-    const char *sig = cf.signature_index ? cf_utf8(&cf, cf.signature_index) : NULL;
+    const ClassFile *cf = symtab_external_cf(owner, S->classpath);
+    if (!cf) return obj;
+    const char *sig = cf->signature_index ? cf_utf8(cf, cf->signature_index) : NULL;
     AstTypeRef result = obj;
     const char *p = sig;
     if (p && *p == '<') {
@@ -6267,8 +6162,6 @@ static AstTypeRef ext_generic_formal_bound(Sema *S, const char *owner, int index
             i++;
         }
     }
-    cf_free(&cf);
-    free(bytes);
     return result;
 }
 
@@ -6341,13 +6234,13 @@ static int ext_generic_map_walk(Sema *S, const char *current,
         return 1;
     }
 
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    memset(&cf, 0, sizeof(cf));
-    if (ext_read_class(S, current, &cf, &bytes) != 0) return 0;
+    /* Symtab 缓存：外部类至多解析一次；Signature 指针常驻缓存，
+       递归读下一层类前不再需要手动释放。 */
+    const ClassFile *cf = symtab_external_cf(current, S->classpath);
+    if (!cf) return 0;
 
     ExtTypeMap child_map = *current_map;
-    const char *sig = cf.signature_index ? cf_utf8(&cf, cf.signature_index) : NULL;
+    const char *sig = cf->signature_index ? cf_utf8(cf, cf->signature_index) : NULL;
     const char *p = sig ? generic_sig_skip_formals(sig) : NULL;
 
     char super_raw[256] = {0};
@@ -6364,20 +6257,20 @@ static int ext_generic_map_walk(Sema *S, const char *current,
         }
     }
     if (!super_raw[0]) {
-        const char *sn = cf_cp_class_name_at(&cf, cf.super_class);
+        const char *sn = cf_cp_class_name_at(cf, cf->super_class);
         if (sn) snprintf(super_raw, sizeof(super_raw), "%s", sn);
     }
 
     char (*ifaces)[256] = NULL;
     ExtTypeMap *iface_maps = NULL;
-    int icount = (int)cf.interfaces_count;
+    int icount = (int)cf->interfaces_count;
     if (icount > 0) {
         ifaces = calloc((size_t)icount, sizeof(*ifaces));
         iface_maps = calloc((size_t)icount, sizeof(*iface_maps));
         if (ifaces && iface_maps) {
             const char *ip = p;
             for (int i = 0; i < icount; i++) {
-                const char *in = cf_cp_class_name_at(&cf, cf.interfaces[i]);
+                const char *in = cf_cp_class_name_at(cf, cf->interfaces[i]);
                 if (in) snprintf(ifaces[i], sizeof(ifaces[i]), "%s", in);
 
                 memset(&iface_maps[i], 0, sizeof(iface_maps[i]));
@@ -6406,9 +6299,6 @@ static int ext_generic_map_walk(Sema *S, const char *current,
     }
 
     /* Signature 涓殑鎸囬拡鎸囧悜 ClassFile 甯搁噺姹狅紝閫掑綊璇诲彇涓嬩竴涓被鍓嶅厛閲婃斁銆?*/
-    cf_free(&cf);
-    free(bytes);
-
     int found = 0;
     if (super_raw[0] &&
         ext_generic_map_walk(S, super_raw, wanted_decl, &super_map,
@@ -6798,20 +6688,18 @@ static int infer_method_ref_arg(Sema *S, AstExpr *arg, const char *ps,
     }
     if (praw[0] == '[') return 0;
 
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    memset(&cf, 0, sizeof(cf));
-    if (ext_read_class(S, praw, &cf, &bytes) != 0) return 0;
+    const ClassFile *cf = symtab_external_cf(praw, S->classpath);
+    if (!cf) return 0;
     ExtTypeMap formals;
     memset(&formals, 0, sizeof(formals));
-    const char *csig = cf.signature_index ? cf_utf8(&cf, cf.signature_index) : NULL;
+    const char *csig = cf->signature_index ? cf_utf8(cf, cf->signature_index) : NULL;
     int fn = csig ? generic_sig_collect_formals(csig, &formals) : 0;
     const MethodInfo *smi = NULL;
     int abst = 0;
-    for (uint16_t i = 0; i < cf.methods_count; i++) {
-        const MethodInfo *cand = &cf.methods[i];
+    for (uint16_t i = 0; i < cf->methods_count; i++) {
+        const MethodInfo *cand = &cf->methods[i];
         if (!(cand->access_flags & ACC_ABSTRACT)) continue;
-        const char *mn = cf_utf8(&cf, cand->name_index);
+        const char *mn = cf_utf8(cf, cand->name_index);
         if (mn && (strcmp(mn, "equals") == 0 || strcmp(mn, "hashCode") == 0 ||
                    strcmp(mn, "toString") == 0))
             continue;
@@ -6821,20 +6709,16 @@ static int infer_method_ref_arg(Sema *S, AstExpr *arg, const char *ps,
     if (getenv("CSGC_DEBUG_INFER"))
         fprintf(stderr, "[MREF-INFER] praw=%s fn=%d abst=%d smi=%p sigidx=%d\n", praw, fn, abst, (void *)smi, smi ? (int)smi->signature_index : -1);
     if (fn <= 0 || abst != 1 || !smi || !smi->signature_index) {
-        cf_free(&cf);
-        free(bytes);
         return 0;
     }
-    const char *ssig = cf_utf8(&cf, smi->signature_index);
-    const char *sdesc = cf_utf8(&cf, smi->desc_index);
+    const char *ssig = cf_utf8(cf, smi->signature_index);
+    const char *sdesc = cf_utf8(cf, smi->desc_index);
     const char *rp = ssig ? strchr(ssig, ')') : NULL;
     if (getenv("CSGC_DEBUG_INFER"))
         fprintf(stderr, "[MREF-INFER] ssig=%s sdesc=%s rp=%p formal0=%s\n",
                 ssig ? ssig : "(null)", sdesc ? sdesc : "(null)", (void *)rp,
                 fn > 0 ? formals.items[0].name : "-");
     if (!rp || !sdesc) {
-        cf_free(&cf);
-        free(bytes);
         return 0;
     }
     int arity = 0;
@@ -6931,8 +6815,6 @@ static int infer_method_ref_arg(Sema *S, AstExpr *arg, const char *ps,
         }
     }
     fpar[fp] = 0;
-    cf_free(&cf);
-    free(bytes);
     if (!subbed && !psub) return 0;
 
     char *owner_alloc = NULL;
@@ -7583,33 +7465,26 @@ static int retype_external_call_with_expected(Sema *S, AstExpr *call,
         return 1;
     }
 
-    uint8_t *bytes = NULL;
-    size_t len = 0;
-    if (cp_read_class(S->classpath, owner, &bytes, &len) != 0) return 0;
-    ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
-    if (cf_read(bytes, len, &cf) != 0) {
-        free(bytes);
-        return 0;
-    }
+    /* Symtab 缓存：外部 owner 类至多解析一次；命中方法的泛型签名
+       仍按原逻辑立刻 dup 为 msig_copy（下游自有、照旧释放）。 */
+    const ClassFile *cf = symtab_external_cf(owner, S->classpath);
+    if (!cf) return 0;
     const MethodInfo *mi = NULL;
     const char *msig = NULL;
-    for (uint16_t i = 0; i < cf.methods_count; i++) {
-        const MethodInfo *cand = &cf.methods[i];
-        const char *mn = cf_utf8(&cf, cand->name_index);
-        const char *ds = cf_utf8(&cf, cand->desc_index);
+    for (uint16_t i = 0; i < cf->methods_count; i++) {
+        const MethodInfo *cand = &cf->methods[i];
+        const char *mn = cf_utf8(cf, cand->name_index);
+        const char *ds = cf_utf8(cf, cand->desc_index);
         if (mn && ds && strcmp(mn, name) == 0 &&
             strcmp(ds, call->u.call.desc) == 0) {
             mi = cand;
             if (cand->signature_index)
-                msig = cf_utf8(&cf, cand->signature_index);
+                msig = cf_utf8(cf, cand->signature_index);
             break;
         }
     }
     uint16_t flags = mi ? mi->access_flags : 0;
     char *msig_copy = msig ? dup_text(msig) : NULL;
-    cf_free(&cf);
-    free(bytes);
     msig = msig_copy;
     if (!mi || !msig) { if (getenv("CSGC_DEBUG_ARGS")) fprintf(stderr, "RETYPE no-method mi=%p msig=%s\n", (void*)mi, msig ? msig : "-"); free(msig_copy); return 0; }
 
@@ -7810,9 +7685,7 @@ static int call_return_target_poly(Sema *S, const AstExpr *e) {
 
     const char *msig = NULL;
     char *local_sig = NULL;
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    int external = 0;
+    const ClassFile *cf = NULL;
 
     int ci = class_index(S, owner);
     if (ci >= 0) {
@@ -7838,11 +7711,13 @@ static int call_return_target_poly(Sema *S, const AstExpr *e) {
             if (msig) break;
             ci = S->classes[ci].super;
         }
-    } else if (ext_read_class(S, owner, &cf, &bytes) == 0) {
-        external = 1;
-        const MethodInfo *mi = cf_find_method(&cf, name, desc);
-        if (mi && mi->signature_index)
-            msig = cf_utf8(&cf, mi->signature_index);
+    } else {
+        cf = symtab_external_cf(owner, S->classpath);
+        if (cf) {
+            const MethodInfo *mi = cf_find_method(cf, name, desc);
+            if (mi && mi->signature_index)
+                msig = cf_utf8(cf, mi->signature_index);
+        }
     }
 
     int result = 0;
@@ -7877,10 +7752,7 @@ static int call_return_target_poly(Sema *S, const AstExpr *e) {
     }
 
     free(local_sig);
-    if (external) {
-        cf_free(&cf);
-        free(bytes);
-    }
+    /* cf 为 Symtab 缓存借用，无需释放 */
     return result;
 }
 
@@ -9286,22 +9158,6 @@ static void ext_iface_req_free(ExtIfaceReq *req) {
     free(req->desc);
 }
 
-static int ext_read_class(Sema *S, const char *name, ClassFile *cf,
-                          uint8_t **bytes) {
-    *bytes = NULL;
-    memset(cf, 0, sizeof(*cf));
-    if (!name) return -1;
-    size_t len = 0;
-    if (cp_read_class(S->classpath, name, bytes, &len) != 0) return -1;
-    if (!*bytes) return -1;
-    if (cf_read(*bytes, len, cf) != 0) {
-        free(*bytes);
-        *bytes = NULL;
-        return -1;
-    }
-    return 0;
-}
-
 static int ext_iface_req_contains(const ExtIfaceReq *reqs, int count,
                                   const char *owner, const char *name,
                                   const char *desc) {
@@ -9319,16 +9175,16 @@ static int ext_iface_collect_abstract(Sema *S, const char *iface, int depth,
                                       const char *root,
                                       ExtIfaceReq **reqs, int *count, int *cap) {
     if (depth > 32 || !iface) return 0;
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    if (ext_read_class(S, iface, &cf, &bytes) != 0) return 0;
+    /* Symtab 缓存：外部接口至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(iface, S->classpath);
+    if (!cf) return 0;
 
-    for (uint16_t i = 0; i < cf.methods_count; i++) {
-        const MethodInfo *mi = &cf.methods[i];
+    for (uint16_t i = 0; i < cf->methods_count; i++) {
+        const MethodInfo *mi = &cf->methods[i];
         if (!(mi->access_flags & ACC_ABSTRACT) || (mi->access_flags & ACC_STATIC))
             continue;
-        const char *nm = cf_utf8(&cf, mi->name_index);
-        const char *ds = cf_utf8(&cf, mi->desc_index);
+        const char *nm = cf_utf8(cf, mi->name_index);
+        const char *ds = cf_utf8(cf, mi->desc_index);
         if (!nm || !ds || nm[0] == '<') continue;
         if (ext_iface_req_contains(*reqs, *count, iface, nm, ds)) continue;
 
@@ -9336,8 +9192,6 @@ static int ext_iface_collect_abstract(Sema *S, const char *iface, int depth,
             int ncap = *cap ? *cap * 2 : 8;
             ExtIfaceReq *nreq = realloc(*reqs, (size_t)ncap * sizeof(*nreq));
             if (!nreq) {
-                cf_free(&cf);
-                free(bytes);
                 return -1;
             }
             *reqs = nreq;
@@ -9351,8 +9205,6 @@ static int ext_iface_collect_abstract(Sema *S, const char *iface, int depth,
         r->desc = dup_text(ds);
         if (!r->root || !r->owner || !r->name || !r->desc) {
             ext_iface_req_free(r);
-            cf_free(&cf);
-            free(bytes);
             return -1;
         }
         (*count)++;
@@ -9360,26 +9212,23 @@ static int ext_iface_collect_abstract(Sema *S, const char *iface, int depth,
 
     int base_count = *count;
     ConcreteSig concrete[32];
-    int nconcrete = cf_collect_concrete_sigs(&cf, concrete, 32);
+    int nconcrete = cf_collect_concrete_sigs(cf, concrete, 32);
     char (*parents)[256] = NULL;
-    int n = (int)cf.interfaces_count;
+    int n = (int)cf->interfaces_count;
     if (n > 0) {
         parents = calloc((size_t)n, sizeof(*parents));
         if (!parents) {
-            cf_free(&cf);
-            free(bytes);
+            free(parents);
             return -1;
         }
         for (int i = 0; i < n; i++) {
-            const char *p = cf_cp_class_name_at(&cf, cf.interfaces[i]);
+            const char *p = cf_cp_class_name_at(cf, cf->interfaces[i]);
             if (p) {
                 strncpy(parents[i], p, sizeof(parents[i]) - 1);
                 parents[i][sizeof(parents[i]) - 1] = 0;
             }
         }
     }
-    cf_free(&cf);
-    free(bytes);
 
     for (int i = 0; i < n; i++) {
         if (!parents[i][0]) continue;
@@ -9513,21 +9362,21 @@ static int ext_iface_collect_abstract_map(Sema *S, const char *iface,
                                           const char *root,
                                           ExtIfaceReq **reqs, int *count, int *cap) {
     if (depth > 32 || !iface) return 0;
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    if (ext_read_class(S, iface, &cf, &bytes) != 0) return 0;
+    /* Symtab 缓存：外部接口至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(iface, S->classpath);
+    if (!cf) return 0;
 
-    for (uint16_t i = 0; i < cf.methods_count; i++) {
-        const MethodInfo *mi = &cf.methods[i];
+    for (uint16_t i = 0; i < cf->methods_count; i++) {
+        const MethodInfo *mi = &cf->methods[i];
         if (!(mi->access_flags & ACC_ABSTRACT) || (mi->access_flags & ACC_STATIC))
             continue;
-        const char *nm = cf_utf8(&cf, mi->name_index);
-        const char *ds = cf_utf8(&cf, mi->desc_index);
+        const char *nm = cf_utf8(cf, mi->name_index);
+        const char *ds = cf_utf8(cf, mi->desc_index);
         if (!nm || !ds || nm[0] == '<') continue;
         char spec[1024];
         const char *use_ds = ds;
         if (has_map && mi->signature_index) {
-            const char *msig = cf_utf8(&cf, mi->signature_index);
+            const char *msig = cf_utf8(cf, mi->signature_index);
             if (msig && ext_iface_desc_from_sig(S, msig, class_map,
                                                 spec, sizeof(spec)))
                 use_ds = spec;
@@ -9537,8 +9386,6 @@ static int ext_iface_collect_abstract_map(Sema *S, const char *iface,
             int ncap = *cap ? *cap * 2 : 8;
             ExtIfaceReq *nreq = realloc(*reqs, (size_t)ncap * sizeof(*nreq));
             if (!nreq) {
-                cf_free(&cf);
-                free(bytes);
                 return -1;
             }
             *reqs = nreq;
@@ -9552,8 +9399,6 @@ static int ext_iface_collect_abstract_map(Sema *S, const char *iface,
         r->desc = dup_text(use_ds);
         if (!r->root || !r->owner || !r->name || !r->desc) {
             ext_iface_req_free(r);
-            cf_free(&cf);
-            free(bytes);
             return -1;
         }
         (*count)++;
@@ -9562,7 +9407,7 @@ static int ext_iface_collect_abstract_map(Sema *S, const char *iface,
     char view_sig[1024];
     view_sig[0] = 0;
     {
-        const char *csig = cf.signature_index ? cf_utf8(&cf, cf.signature_index) : NULL;
+        const char *csig = cf->signature_index ? cf_utf8(cf, cf->signature_index) : NULL;
         ExtTypeMap formals;
         memset(&formals, 0, sizeof(formals));
         int fn = csig ? generic_sig_collect_formals(csig, &formals) : 0;
@@ -9617,17 +9462,17 @@ static int ext_iface_collect_abstract_map(Sema *S, const char *iface,
     int base_count = *count;
     ConcreteSig concrete[32];
     int nconcrete = 0;
-    for (uint16_t i = 0; i < cf.methods_count && nconcrete < 32; i++) {
-        const MethodInfo *mi = &cf.methods[i];
+    for (uint16_t i = 0; i < cf->methods_count && nconcrete < 32; i++) {
+        const MethodInfo *mi = &cf->methods[i];
         if (mi->access_flags & ACC_ABSTRACT) continue;
         if (mi->access_flags & ACC_STATIC) continue;
-        const char *mn = cf_utf8(&cf, mi->name_index);
-        const char *md = cf_utf8(&cf, mi->desc_index);
+        const char *mn = cf_utf8(cf, mi->name_index);
+        const char *md = cf_utf8(cf, mi->desc_index);
         if (!mn || !md || mn[0] == '<') continue;
         char spec2[1024];
         const char *use_md = md;
         if (has_map && mi->signature_index) {
-            const char *msig2 = cf_utf8(&cf, mi->signature_index);
+            const char *msig2 = cf_utf8(cf, mi->signature_index);
             if (msig2 && ext_iface_desc_from_sig(S, msig2, class_map,
                                                  spec2, sizeof(spec2)))
                 use_md = spec2;
@@ -9639,24 +9484,21 @@ static int ext_iface_collect_abstract_map(Sema *S, const char *iface,
         nconcrete++;
     }
     char (*parents)[256] = NULL;
-    int n = (int)cf.interfaces_count;
+    int n = (int)cf->interfaces_count;
     if (n > 0) {
         parents = calloc((size_t)n, sizeof(*parents));
         if (!parents) {
-            cf_free(&cf);
-            free(bytes);
+            free(parents);
             return -1;
         }
         for (int i = 0; i < n; i++) {
-            const char *p = cf_cp_class_name_at(&cf, cf.interfaces[i]);
+            const char *p = cf_cp_class_name_at(cf, cf->interfaces[i]);
             if (p) {
                 strncpy(parents[i], p, sizeof(parents[i]) - 1);
                 parents[i][sizeof(parents[i]) - 1] = 0;
             }
         }
     }
-    cf_free(&cf);
-    free(bytes);
 
     for (int i = 0; i < n; i++) {
         if (!parents[i][0]) continue;
@@ -9695,21 +9537,21 @@ static int ext_iface_is_subtype(Sema *S, const char *sub, const char *sup,
     if (depth > 32 || !sub || !sup) return 0;
     if (strcmp(sub, sup) == 0) return 1;
 
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    if (ext_read_class(S, sub, &cf, &bytes) != 0) return 0;
+    if (strcmp(sub, sup) == 0) return 1;
+
+    /* Symtab 缓存：外部类至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(sub, S->classpath);
+    if (!cf) return 0;
 
     int result = 0;
-    for (uint16_t i = 0; i < cf.interfaces_count; i++) {
-        const char *p = cf_cp_class_name_at(&cf, cf.interfaces[i]);
+    for (uint16_t i = 0; i < cf->interfaces_count; i++) {
+        const char *p = cf_cp_class_name_at(cf, cf->interfaces[i]);
         if (p && (strcmp(p, sup) == 0 ||
                   ext_iface_is_subtype(S, p, sup, depth + 1))) {
             result = 1;
             break;
         }
     }
-    cf_free(&cf);
-    free(bytes);
     return result;
 }
 
@@ -9744,16 +9586,16 @@ static int ext_iface_collect_defaults(Sema *S, const char *iface, int depth,
                                       ExtDefaultMethod **defs, int *count,
                                       int *cap) {
     if (depth > 32 || !iface) return 0;
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    if (ext_read_class(S, iface, &cf, &bytes) != 0) return 0;
+    /* Symtab 缓存：外部接口至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(iface, S->classpath);
+    if (!cf) return 0;
 
-    for (uint16_t i = 0; i < cf.methods_count; i++) {
-        const MethodInfo *mi = &cf.methods[i];
+    for (uint16_t i = 0; i < cf->methods_count; i++) {
+        const MethodInfo *mi = &cf->methods[i];
         uint16_t bad = ACC_ABSTRACT | ACC_STATIC | ACC_PRIVATE;
         if (mi->access_flags & bad) continue;
-        const char *nm = cf_utf8(&cf, mi->name_index);
-        const char *ds = cf_utf8(&cf, mi->desc_index);
+        const char *nm = cf_utf8(cf, mi->name_index);
+        const char *ds = cf_utf8(cf, mi->desc_index);
         if (!nm || !ds || nm[0] == '<') continue;
         if (ext_default_contains(*defs, *count, iface, nm, ds)) continue;
 
@@ -9762,8 +9604,6 @@ static int ext_iface_collect_defaults(Sema *S, const char *iface, int depth,
             ExtDefaultMethod *next =
                 realloc(*defs, (size_t)ncap * sizeof(*next));
             if (!next) {
-                cf_free(&cf);
-                free(bytes);
                 return -1;
             }
             *defs = next;
@@ -9776,32 +9616,27 @@ static int ext_iface_collect_defaults(Sema *S, const char *iface, int depth,
         d->desc = dup_text(ds);
         if (!d->owner || !d->name || !d->desc) {
             ext_default_method_free(d);
-            cf_free(&cf);
-            free(bytes);
             return -1;
         }
         (*count)++;
     }
 
     char (*parents)[256] = NULL;
-    int n = (int)cf.interfaces_count;
+    int n = (int)cf->interfaces_count;
     if (n > 0) {
         parents = calloc((size_t)n, sizeof(*parents));
         if (!parents) {
-            cf_free(&cf);
-            free(bytes);
+            free(parents);
             return -1;
         }
         for (int i = 0; i < n; i++) {
-            const char *p = cf_cp_class_name_at(&cf, cf.interfaces[i]);
+            const char *p = cf_cp_class_name_at(cf, cf->interfaces[i]);
             if (p) {
                 strncpy(parents[i], p, sizeof(parents[i]) - 1);
                 parents[i][sizeof(parents[i]) - 1] = 0;
             }
         }
     }
-    cf_free(&cf);
-    free(bytes);
 
     for (int i = 0; i < n; i++) {
         if (!parents[i][0]) continue;
@@ -9870,15 +9705,15 @@ static int ext_super_has_concrete(Sema *S, const char *super_name,
                                   int depth) {
     if (depth > 32 || !super_name || strcmp(super_name, "java/lang/Object") == 0)
         return 0;
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    if (ext_read_class(S, super_name, &cf, &bytes) != 0) return 0;
+    /* Symtab 缓存：外部父类至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(super_name, S->classpath);
+    if (!cf) return 0;
 
     int found = 0;
-    for (uint16_t i = 0; i < cf.methods_count; i++) {
-        const MethodInfo *mi = &cf.methods[i];
-        const char *nm = cf_utf8(&cf, mi->name_index);
-        const char *ds = cf_utf8(&cf, mi->desc_index);
+    for (uint16_t i = 0; i < cf->methods_count; i++) {
+        const MethodInfo *mi = &cf->methods[i];
+        const char *nm = cf_utf8(cf, mi->name_index);
+        const char *ds = cf_utf8(cf, mi->desc_index);
         if (!nm || !ds || strcmp(nm, name) != 0 || strcmp(ds, desc) != 0)
             continue;
         if (!(mi->access_flags & (ACC_ABSTRACT | ACC_STATIC))) found = 1;
@@ -9887,14 +9722,12 @@ static int ext_super_has_concrete(Sema *S, const char *super_name,
 
     char next[256] = {0};
     if (!found) {
-        const char *sn = cf_cp_class_name_at(&cf, cf.super_class);
+        const char *sn = cf_cp_class_name_at(cf, cf->super_class);
         if (sn) {
             strncpy(next, sn, sizeof(next) - 1);
             next[sizeof(next) - 1] = 0;
         }
     }
-    cf_free(&cf);
-    free(bytes);
 
     if (found) return 1;
     return next[0] ? ext_super_has_concrete(S, next, name, desc, depth + 1) : 0;
@@ -9907,21 +9740,20 @@ static int ext_super_collect_ifaces(Sema *S, const char *super_name, int depth,
                                     int *dcap) {
     if (depth > 32 || !super_name || strcmp(super_name, "java/lang/Object") == 0)
         return 0;
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    if (ext_read_class(S, super_name, &cf, &bytes) != 0) return 0;
+    /* Symtab 缓存：外部父类至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(super_name, S->classpath);
+    if (!cf) return 0;
 
     char (*ifaces)[256] = NULL;
-    int n = (int)cf.interfaces_count;
+    int n = (int)cf->interfaces_count;
     if (n > 0) {
         ifaces = calloc((size_t)n, sizeof(*ifaces));
         if (!ifaces) {
-            cf_free(&cf);
-            free(bytes);
+            free(ifaces);
             return -1;
         }
         for (int i = 0; i < n; i++) {
-            const char *p = cf_cp_class_name_at(&cf, cf.interfaces[i]);
+            const char *p = cf_cp_class_name_at(cf, cf->interfaces[i]);
             if (p) {
                 strncpy(ifaces[i], p, sizeof(ifaces[i]) - 1);
                 ifaces[i][sizeof(ifaces[i]) - 1] = 0;
@@ -9930,13 +9762,11 @@ static int ext_super_collect_ifaces(Sema *S, const char *super_name, int depth,
     }
 
     char next[256] = {0};
-    const char *sn = cf_cp_class_name_at(&cf, cf.super_class);
+    const char *sn = cf_cp_class_name_at(cf, cf->super_class);
     if (sn) {
         strncpy(next, sn, sizeof(next) - 1);
         next[sizeof(next) - 1] = 0;
     }
-    cf_free(&cf);
-    free(bytes);
 
     for (int i = 0; i < n; i++) {
         if (!ifaces[i][0]) continue;
@@ -10368,35 +10198,24 @@ static int sema_inherited_member_walk(Sema *S, const char *owner,
         return 0;
     }
     if (!strchr(owner, '/')) return 0;
-    uint8_t *bytes = NULL;
-    size_t len = 0;
-    if (cp_read_class(S->classpath, owner, &bytes, &len) != 0 || !bytes) {
-        free(bytes);
-        return 0;
-    }
-    ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
-    if (cf_read(bytes, len, &cf) != 0) {
-        free(bytes);
-        return 0;
-    }
-    free(bytes);
+    /* Symtab 缓存：外部父类/接口至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(owner, S->classpath);
+    if (!cf) return 0;
     char sup[256];
     sup[0] = 0;
-    if (cf.super_class > 0 && cf.super_class < cf.cp_count &&
-        cf.cp[cf.super_class].tag == 7) {
-        const char *sn = cf_utf8(&cf, cf.cp[cf.super_class].u.class_ref.name_index);
+    if (cf->super_class > 0 && cf->super_class < cf->cp_count &&
+        cf->cp[cf->super_class].tag == 7) {
+        const char *sn = cf_utf8(cf, cf->cp[cf->super_class].u.class_ref.name_index);
         if (sn) snprintf(sup, sizeof(sup), "%s", sn);
     }
     char ifaces[32][256];
     int ic = 0;
-    for (uint16_t i = 0; i < cf.interfaces_count && ic < 32; i++) {
-        uint16_t idx = cf.interfaces[i];
-        if (!idx || idx >= cf.cp_count || cf.cp[idx].tag != 7) continue;
-        const char *in = cf_utf8(&cf, cf.cp[idx].u.class_ref.name_index);
+    for (uint16_t i = 0; i < cf->interfaces_count && ic < 32; i++) {
+        uint16_t idx = cf->interfaces[i];
+        if (!idx || idx >= cf->cp_count || cf->cp[idx].tag != 7) continue;
+        const char *in = cf_utf8(cf, cf->cp[idx].u.class_ref.name_index);
         if (in) snprintf(ifaces[ic++], sizeof(ifaces[0]), "%s", in);
     }
-    cf_free(&cf);
     if (sup[0] && strcmp(sup, owner) != 0 &&
         sema_inherited_member_walk(S, sup, simple, depth + 1, out, cap))
         return 1;
@@ -12637,18 +12456,15 @@ static int provisional_external_call(Sema *S, AstExpr *a) {
     if (a->u.call.receiver || !a->u.call.owner || !a->u.call.name) return 0;
     if (class_index(S, a->u.call.owner) >= 0) return 0;
     if (!call_has_poly_arg(a)) return 0;
-    uint8_t *bytes = NULL;
-    size_t len = 0;
-    if (cp_read_class(S->classpath, a->u.call.owner, &bytes, &len) != 0) return 0;
-    ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
-    if (cf_read(bytes, len, &cf) != 0) { free(bytes); return 0; }
+    /* Symtab 缓存：外部 owner 类至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(a->u.call.owner, S->classpath);
+    if (!cf) return 0;
     char desc[512];
     int matches = 0, flags_match = 0;
-    for (uint16_t i = 0; i < cf.methods_count; i++) {
-        const MethodInfo *cand = &cf.methods[i];
-        const char *mn = cf_utf8(&cf, cand->name_index);
-        const char *ds = cf_utf8(&cf, cand->desc_index);
+    for (uint16_t i = 0; i < cf->methods_count; i++) {
+        const MethodInfo *cand = &cf->methods[i];
+        const char *mn = cf_utf8(cf, cand->name_index);
+        const char *ds = cf_utf8(cf, cand->desc_index);
         if (mn && ds && strcmp(mn, a->u.call.name) == 0 &&
             desc_param_count(ds) == a->u.call.arg_count) {
             matches++;
@@ -12658,8 +12474,6 @@ static int provisional_external_call(Sema *S, AstExpr *a) {
             }
         }
     }
-    cf_free(&cf);
-    free(bytes);
     if (matches != 1) return 0;
     free(a->u.call.desc);
     a->u.call.desc = dup_text(desc);
@@ -13620,18 +13434,17 @@ static int ext_sam_load(Sema *S, AstTypeRef expected, AstExpr *at,
         goto fail;
     }
 
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    if (ext_read_class(S, reqs[chosen].owner, &cf, &bytes) != 0) {
+    const ClassFile *cf = symtab_external_cf(reqs[chosen].owner, S->classpath);
+    if (!cf) {
         fail_at(S, at->line, at->col, "functional interface class is unavailable");
         goto fail;
     }
 
     const MethodInfo *mi = NULL;
-    for (uint16_t i = 0; i < cf.methods_count; i++) {
-        const MethodInfo *candidate = &cf.methods[i];
-        const char *mn = cf_utf8(&cf, candidate->name_index);
-        const char *ds = cf_utf8(&cf, candidate->desc_index);
+    for (uint16_t i = 0; i < cf->methods_count; i++) {
+        const MethodInfo *candidate = &cf->methods[i];
+        const char *mn = cf_utf8(cf, candidate->name_index);
+        const char *ds = cf_utf8(cf, candidate->desc_index);
         if (mn && ds && strcmp(mn, reqs[chosen].name) == 0 &&
             strcmp(ds, reqs[chosen].desc) == 0) {
             mi = candidate;
@@ -13639,14 +13452,12 @@ static int ext_sam_load(Sema *S, AstTypeRef expected, AstExpr *at,
         }
     }
     if (!mi) {
-        cf_free(&cf);
-        free(bytes);
         fail_at(S, at->line, at->col, "functional interface method is unavailable");
         goto fail;
     }
 
     const char *sig = mi->signature_index
-                          ? cf_utf8(&cf, mi->signature_index)
+                          ? cf_utf8(cf, mi->signature_index)
                           : NULL;
     out->hit.desc = dup_text(reqs[chosen].desc);
     out->hit.signature = sig ? dup_text(sig) : NULL;
@@ -13660,16 +13471,12 @@ static int ext_sam_load(Sema *S, AstTypeRef expected, AstExpr *at,
         (sig && !out->hit.signature) || !out->hit.decl_owner ||
         external_desc_to_ast_method(S, reqs[chosen].desc, mi->access_flags,
                                     &out->method) != 0) {
-        cf_free(&cf);
-        free(bytes);
         fail_at(S, at->line, at->col, "out of memory");
         goto fail;
     }
     out->method.name = dup_text(reqs[chosen].name);
     out->method.erased_desc = sema_intern(S, reqs[chosen].desc);
     if (!out->method.name || !out->method.erased_desc) {
-        cf_free(&cf);
-        free(bytes);
         fail_at(S, at->line, at->col, "out of memory");
         goto fail;
     }
@@ -13678,7 +13485,7 @@ static int ext_sam_load(Sema *S, AstTypeRef expected, AstExpr *at,
             calloc((size_t)mi->throws_count, sizeof(char *));
         if (out->hit.throws_names) {
             for (uint16_t ti = 0; ti < mi->throws_count; ti++) {
-                const char *en = cf_cp_class_name_at(&cf, mi->throws_types[ti]);
+                const char *en = cf_cp_class_name_at(cf, mi->throws_types[ti]);
                 out->hit.throws_names[ti] = en ? dup_text(en) : NULL;
             }
             out->hit.throws_count = mi->throws_count;
@@ -13687,8 +13494,6 @@ static int ext_sam_load(Sema *S, AstTypeRef expected, AstExpr *at,
         }
     }
     out->loaded = 1;
-    cf_free(&cf);
-    free(bytes);
 
     ext_generic_apply_method(S, &out->hit, expected.cls, expected.sig,
                              NULL, 0, &out->method);
@@ -14233,56 +14038,50 @@ static int ext_find_method_ref_walk(Sema *S, const char *owner,
     if (depth > 32 || !owner)
         return 0;
 
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    if (ext_read_class(S, owner, &cf, &bytes) != 0) return 0;
+    /* Symtab 缓存：外部类至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(owner, S->classpath);
+    if (!cf) return 0;
 
-    int owner_iface = (cf.access_flags & ACC_INTERFACE) != 0;
+    int owner_iface = (cf->access_flags & ACC_INTERFACE) != 0;
     int found = 0;
-    for (uint16_t i = 0; i < cf.methods_count && !found; i++) {
-        const MethodInfo *mi = &cf.methods[i];
-        const char *mn = cf_utf8(&cf, mi->name_index);
-        const char *ds = cf_utf8(&cf, mi->desc_index);
+    for (uint16_t i = 0; i < cf->methods_count && !found; i++) {
+        const MethodInfo *mi = &cf->methods[i];
+        const char *mn = cf_utf8(cf, mi->name_index);
+        const char *ds = cf_utf8(cf, mi->desc_index);
         if (!mn || !ds || mn[0] == '<' || strcmp(mn, name) != 0) continue;
         if (prefer_varargs && !(mi->access_flags & ACC_VARARGS)) continue;
-        const char *gs = mi->signature_index ? cf_utf8(&cf, mi->signature_index) : NULL;
+        const char *gs = mi->signature_index ? cf_utf8(cf, mi->signature_index) : NULL;
         int rc = ext_method_ref_match(S, owner, mn, ds, gs, mi->access_flags,
                                       owner_iface, sam, bound, want_static, hit);
         if (rc < 0) {
-            cf_free(&cf);
-            free(bytes);
             return -1;
         }
         if (rc > 0) found = 1;
     }
 
     char super_name[256] = {0};
-    const char *sn = cf_cp_class_name_at(&cf, cf.super_class);
+    const char *sn = cf_cp_class_name_at(cf, cf->super_class);
     if (sn) {
         strncpy(super_name, sn, sizeof(super_name) - 1);
         super_name[sizeof(super_name) - 1] = 0;
     }
 
-    int in = (int)cf.interfaces_count;
+    int in = (int)cf->interfaces_count;
     char (*ifaces)[256] = NULL;
     if (!found && in > 0) {
         ifaces = calloc((size_t)in, sizeof(*ifaces));
         if (!ifaces) {
-            cf_free(&cf);
-            free(bytes);
+            free(ifaces);
             return -1;
         }
         for (int i = 0; i < in; i++) {
-            const char *p = cf_cp_class_name_at(&cf, cf.interfaces[i]);
+            const char *p = cf_cp_class_name_at(cf, cf->interfaces[i]);
             if (p) {
                 strncpy(ifaces[i], p, sizeof(ifaces[i]) - 1);
                 ifaces[i][sizeof(ifaces[i]) - 1] = 0;
             }
         }
     }
-
-    cf_free(&cf);
-    free(bytes);
 
     if (!found && super_name[0]) {
         int rc = ext_find_method_ref_walk(S, super_name, name, depth + 1,
@@ -14310,21 +14109,19 @@ static AstTypeRef type_external_ctor_ref(Sema *S, AstExpr *e,
                                          const AstMethod *sam,
                                          AstTypeRef expected,
                                          char *owner_bin) {
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    if (ext_read_class(S, owner_bin, &cf, &bytes) != 0) {
+    /* Symtab 缓存：外部类至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(owner_bin, S->classpath);
+    if (!cf) {
         fail_at(S, e->line, e->col, "no suitable constructor for method reference");
         free(owner_bin);
         return ast_ty_builtin(AST_TY_VOID);
     }
 
-    if (cf.access_flags & (ACC_INTERFACE | ACC_ABSTRACT)) {
+    if (cf->access_flags & (ACC_INTERFACE | ACC_ABSTRACT)) {
         char msg[224];
         snprintf(msg, sizeof(msg), "%s is abstract; cannot be instantiated",
                  owner_bin);
         fail_at(S, e->line, e->col, msg);
-        cf_free(&cf);
-        free(bytes);
         free(owner_bin);
         return ast_ty_builtin(AST_TY_VOID);
     }
@@ -14332,25 +14129,21 @@ static AstTypeRef type_external_ctor_ref(Sema *S, AstExpr *e,
     ExtMethodRefHit hit;
     memset(&hit, 0, sizeof(hit));
     int found = 0;
-    for (uint16_t i = 0; i < cf.methods_count && !found; i++) {
-        const MethodInfo *mi = &cf.methods[i];
-        const char *mn = cf_utf8(&cf, mi->name_index);
-        const char *ds = cf_utf8(&cf, mi->desc_index);
+    for (uint16_t i = 0; i < cf->methods_count && !found; i++) {
+        const MethodInfo *mi = &cf->methods[i];
+        const char *mn = cf_utf8(cf, mi->name_index);
+        const char *ds = cf_utf8(cf, mi->desc_index);
         if (!mn || !ds || strcmp(mn, "<init>") != 0) continue;
-        const char *gs = mi->signature_index ? cf_utf8(&cf, mi->signature_index) : NULL;
+        const char *gs = mi->signature_index ? cf_utf8(cf, mi->signature_index) : NULL;
         int rc = ext_method_ref_match(S, owner_bin, mn, ds, gs, mi->access_flags,
                                       0, sam, 1, 0, &hit);
         if (rc < 0) {
-            cf_free(&cf);
-            free(bytes);
             free(owner_bin);
             fail_at(S, e->line, e->col, "out of memory");
             return ast_ty_builtin(AST_TY_VOID);
         }
         if (rc > 0) found = 1;
     }
-    cf_free(&cf);
-    free(bytes);
 
     if (!found) {
         fail_at(S, e->line, e->col,
@@ -15826,14 +15619,10 @@ static int is_enum_class_name(Sema *S, const char *cls) {
     if (!cls) return 0;
     int ci = class_index(S, cls);
     if (ci >= 0) return S->classes[ci].decl && S->classes[ci].decl->is_enum;
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    memset(&cf, 0, sizeof(cf));
-    if (ext_read_class(S, cls, &cf, &bytes) != 0) return 0;
-    int is_enum = (cf.access_flags & 0x4000u) != 0;
-    cf_free(&cf);
-    free(bytes);
-    return is_enum;
+    /* Symtab 缓存：外部类至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(cls, S->classpath);
+    if (!cf) return 0;
+    return (cf->access_flags & 0x4000u) != 0;
 }
 
 static int enum_constant_ordinal(Sema *S, const char *cls, const char *name,
@@ -15854,15 +15643,14 @@ static int enum_constant_ordinal(Sema *S, const char *cls, const char *name,
         }
         return 0;
     }
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    memset(&cf, 0, sizeof(cf));
-    if (ext_read_class(S, cls, &cf, &bytes) != 0) return 0;
+    /* Symtab 缓存：外部枚举类至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(cls, S->classpath);
+    if (!cf) return 0;
     int ord = 0, ok = 0;
-    for (uint16_t i = 0; i < cf.fields_count; i++) {
-        const FieldInfo *fi = &cf.fields[i];
+    for (uint16_t i = 0; i < cf->fields_count; i++) {
+        const FieldInfo *fi = &cf->fields[i];
         if (!(fi->access_flags & 0x4000u)) continue;
-        const char *fn = cf_utf8(&cf, fi->name_index);
+        const char *fn = cf_utf8(cf, fi->name_index);
         if (fn && strcmp(fn, name) == 0) {
             *out = ord;
             ok = 1;
@@ -15870,8 +15658,6 @@ static int enum_constant_ordinal(Sema *S, const char *cls, const char *name,
         }
         ord++;
     }
-    cf_free(&cf);
-    free(bytes);
     return ok;
 }
 
@@ -16021,23 +15807,18 @@ static int class_or_ext_has_method(Sema *S, const char *cls, const char *name,
         }
         return 0;
     }
-    uint8_t *bytes = NULL;
-    size_t len = 0;
-    if (cp_read_class(S->classpath, cls, &bytes, &len) != 0) return 0;
-    ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
-    if (cf_read(bytes, len, &cf) != 0) { free(bytes); return 0; }
+    /* Symtab 缓存：外部类至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(cls, S->classpath);
+    if (!cf) return 0;
     int ok = 0;
-    for (uint16_t i = 0; i < cf.methods_count; i++) {
-        const char *mn = cf_utf8(&cf, cf.methods[i].name_index);
-        const char *ds = cf_utf8(&cf, cf.methods[i].desc_index);
+    for (uint16_t i = 0; i < cf->methods_count; i++) {
+        const char *mn = cf_utf8(cf, cf->methods[i].name_index);
+        const char *ds = cf_utf8(cf, cf->methods[i].desc_index);
         if (mn && ds && strcmp(mn, name) == 0 && desc_param_count(ds) == argc) {
             ok = 1;
             break;
         }
     }
-    cf_free(&cf);
-    free(bytes);
     return ok;
 }
 
@@ -16221,17 +16002,17 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                 if (e->u.new_object.type_args &&
                     e->u.new_object.type_args[0] == '\0' &&
                     e->u.new_object.arg_count > 0) {
-                    ClassFile dcf;
-                    uint8_t *db = NULL;
-                    if (ext_read_class(S, cls, &dcf, &db) == 0) {
+                    /* Symtab 缓存：外部类至多解析一次 */
+                    const ClassFile *dcf = symtab_external_cf(cls, S->classpath);
+                    if (dcf) {
                         const char *csig = NULL;
-                        for (uint16_t mi = 0; mi < dcf.methods_count; mi++) {
-                            const MethodInfo *m = &dcf.methods[mi];
-                            const char *mn = cf_utf8(&dcf, m->name_index);
-                            const char *md = cf_utf8(&dcf, m->desc_index);
+                        for (uint16_t mi = 0; mi < dcf->methods_count; mi++) {
+                            const MethodInfo *m = &dcf->methods[mi];
+                            const char *mn = cf_utf8(dcf, m->name_index);
+                            const char *md = cf_utf8(dcf, m->desc_index);
                             if (mn && md && strcmp(mn, "<init>") == 0 &&
                                 strcmp(md, desc) == 0 && m->signature_index) {
-                                csig = cf_utf8(&dcf, m->signature_index);
+                                csig = cf_utf8(dcf, m->signature_index);
                                 break;
                             }
                         }
@@ -16316,8 +16097,6 @@ static AstTypeRef type_of(Sema *S, AstExpr *e) {
                                 }
                             }
                         }
-                        cf_free(&dcf);
-                        free(db);
                     }
                 }
             } else {
@@ -20409,22 +20188,20 @@ static int sema_anno_elem_expected(Sema *S, AstAnno *a, const char *ename) {
         if (n > 0 && n < sizeof(bin)) {
             for (size_t i = 0; i <= n; i++)
                 bin[i] = a->type_name[i] == '.' ? '/' : a->type_name[i];
-            ClassFile cf;
-            uint8_t *bytes = NULL;
-            if (ext_read_class(S, bin, &cf, &bytes) == 0) {
+            /* Symtab 缓存：外部注解类至多解析一次 */
+            const ClassFile *cf = symtab_external_cf(bin, S->classpath);
+            if (cf) {
                 int kind = -1;
-                for (uint16_t i = 0; i < cf.methods_count && kind < 0; i++) {
-                    const MethodInfo *m = &cf.methods[i];
-                    const char *mn = cf_utf8(&cf, m->name_index);
+                for (uint16_t i = 0; i < cf->methods_count && kind < 0; i++) {
+                    const MethodInfo *m = &cf->methods[i];
+                    const char *mn = cf_utf8(cf, m->name_index);
                     if (!mn || strcmp(mn, ename) != 0) continue;
-                    const char *desc = cf_utf8(&cf, m->desc_index);
+                    const char *desc = cf_utf8(cf, m->desc_index);
                     if (desc && desc[0] == '(') {
                         const char *rp = strchr(desc, ')');
                         if (rp) kind = sema_anno_kind_from_desc(rp + 1);
                     }
                 }
-                cf_free(&cf);
-                free(bytes);
                 if (kind >= 0) return kind;
             }
         }
@@ -21785,10 +21562,10 @@ static void sema_setup_bridge_external(Sema *S, AstClass *cl,
                                        const char *owner_name,
                                        const char *owner_args_text) {
     if (!cl || !owner_name) return;
-    ClassFile cf;
-    uint8_t *bytes = NULL;
-    if (ext_read_class(S, owner_name, &cf, &bytes) != 0) return;
-    const char *csig = cf.signature_index ? cf_utf8(&cf, cf.signature_index) : NULL;
+    /* Symtab 缓存：外部接口/父类至多解析一次 */
+    const ClassFile *cf = symtab_external_cf(owner_name, S->classpath);
+    if (!cf) return;
+    const char *csig = cf->signature_index ? cf_utf8(cf, cf->signature_index) : NULL;
     ExtTypeMap formals;
     memset(&formals, 0, sizeof(formals));
     int fn = csig ? generic_sig_collect_formals(csig, &formals) : 0;
@@ -21804,8 +21581,6 @@ static void sema_setup_bridge_external(Sema *S, AstClass *cl,
             an = sema_parse_src_arg_types(S, owner_args_text, cvars, cn,
                                           actuals, 32);
         if (an <= 0) {
-            cf_free(&cf);
-            free(bytes);
             return;
         }
         for (int i = 0; i < fn; i++) {
@@ -21815,13 +21590,13 @@ static void sema_setup_bridge_external(Sema *S, AstClass *cl,
         }
     }
 
-    for (int mi = 0; mi < cf.methods_count; mi++) {
-        const MethodInfo *im = &cf.methods[mi];
+    for (int mi = 0; mi < cf->methods_count; mi++) {
+        const MethodInfo *im = &cf->methods[mi];
         if (!im) continue;
         if (im->access_flags & (ACC_STATIC | ACC_PRIVATE | ACC_BRIDGE | 0x1000u))
             continue;
-        const char *mname = cf_utf8(&cf, im->name_index);
-        const char *mdesc = cf_utf8(&cf, im->desc_index);
+        const char *mname = cf_utf8(cf, im->name_index);
+        const char *mdesc = cf_utf8(cf, im->desc_index);
         if (!mname || !mdesc || mname[0] == '<') continue;
 
         AstTypeRef erased_params[32];
@@ -21835,7 +21610,7 @@ static void sema_setup_bridge_external(Sema *S, AstClass *cl,
         AstTypeRef spec_params[32];
         AstTypeRef spec_ret = erased_ret;
         int have_spec = 0;
-        const char *msig = im->signature_index ? cf_utf8(&cf, im->signature_index) : NULL;
+        const char *msig = im->signature_index ? cf_utf8(cf, im->signature_index) : NULL;
         if (msig && epc <= 32) {
             const char *p = msig;
             if (*p == '<') {
@@ -22020,8 +21795,6 @@ static void sema_setup_bridge_external(Sema *S, AstClass *cl,
         }
         free(tdesc);
     }
-    cf_free(&cf);
-    free(bytes);
 }
 
 static void setup_bridge_methods(Sema *S, AstProgram *program) {
@@ -22165,6 +21938,15 @@ int sema_analyze(AstProgram *program, const char *classpath) {
             S.classes[i].decl = &program->classes[i];
             S.classes[i].super = -1;
         }
+        /* 类名 → classes 下标 的 O(1) 哈希（javac Symtab 的最小对应物）。
+           键经名池驻留快照；sema 阶段类名不变，查找结果与线性 strcmp 一致。 */
+        S.cls_hash = sym_index_new(S.class_count);
+        if (S.cls_hash) {
+            for (int i = 0; i < S.class_count; i++) {
+                const char *nm = S.classes[i].decl->name;
+                if (nm) sym_index_add(S.cls_hash, sym_name(nm), i);
+            }
+        }
     }
 
     /* 澹版槑渚ф硾鍨嬶細绫诲瀷鍙橀噺鍏堟寜鎿﹂櫎涓婄晫褰掍竴鍖栵紝鍚庣画妫€鏌ヤ笌鎻忚堪绗︽墠鏈変竴鑷寸被鍨嬨€?*/
@@ -22173,6 +21955,7 @@ int sema_analyze(AstProgram *program, const char *classpath) {
         if (setup_record_class(&S, &program->classes[i]) != 0) {
             locals_free(&S);
             for (int k = 0; k < S.class_count; k++) free(S.classes[k].ifaces);
+            sym_index_free(S.cls_hash);
             free(S.classes);
             free(cpbuf);
             return -1;
@@ -22226,6 +22009,7 @@ int sema_analyze(AstProgram *program, const char *classpath) {
 done:
     locals_free(&S);
     for (int i = 0; i < S.class_count; i++) free(S.classes[i].ifaces);
+    sym_index_free(S.cls_hash);
     free(S.classes);
     free(cpbuf);
 

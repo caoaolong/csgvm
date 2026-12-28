@@ -16,9 +16,9 @@ static inline long csit_xchg_long(volatile long *p, long v) {
 #define CSIT_XCHG_LONG(p, v) csit_xchg_long((p), (v))
 #endif
 
-/* ===== 可执行代码缓存（按 4MB 分块扩容，上限 128MB） ===== */
+/* ===== 可执行代码缓存（按 4MB 分块扩容，上限 256MB） ===== */
 #define CSIT_CHUNK_SIZE (4u * 1024u * 1024u)
-#define CSIT_MAX_CHUNKS 32
+#define CSIT_MAX_CHUNKS 64
 
 typedef struct {
     uint8_t *base;
@@ -67,6 +67,80 @@ static double g_stat_compile_max_ms = 0.0;
 static double g_stat_start_ms = 0.0;
 static volatile long g_stats_dumped = 0;
 
+/* 可选：统计 compiled 代码经 stub 进入的调用点分布（CSG_CSIT_CALLSTATS=1 时启用）。
+   用于定位 csit_rt_invoke* 的最大来源，正常关闭时仅一次分支预测失败判断。 */
+#define CSIT_CALLSTAT_CAP 65536
+typedef struct { CpMethodRes *key; unsigned long long n; } CsitCallStat;
+static CsitCallStat *g_callstat_tab = NULL;
+static volatile long g_callstat_lock = 0;
+static int g_callstat_on = -1;
+
+static void callstat_inc(CpMethodRes *mr) {
+    if (!mr) return;
+    if (g_callstat_on < 0) {
+        const char *e = getenv("CSG_CSIT_CALLSTATS");
+        g_callstat_on = (e && e[0] && strcmp(e, "0") != 0) ? 1 : 0;
+        if (g_callstat_on) {
+            g_callstat_tab = (CsitCallStat *)calloc(CSIT_CALLSTAT_CAP, sizeof(CsitCallStat));
+            if (!g_callstat_tab) g_callstat_on = 0;
+        }
+    }
+    if (!g_callstat_on || !g_callstat_tab) return;
+    uintptr_t v = (uintptr_t)mr;
+    uint32_t pos = (uint32_t)((v >> 4) * 2654435761u) & (CSIT_CALLSTAT_CAP - 1);
+    for (int probe = 0; probe < 64; probe++) {
+        if (g_callstat_tab[pos].key == mr) { g_callstat_tab[pos].n++; return; }
+        if (!g_callstat_tab[pos].key) {
+            /* 单线程写入热点桶即可（近似统计，允许并发丢少量计数） */
+            g_callstat_tab[pos].key = mr;
+            g_callstat_tab[pos].n++;
+            return;
+        }
+        pos = (pos + 1) & (CSIT_CALLSTAT_CAP - 1);
+    }
+}
+
+static void callstat_dump(void) {
+    if (!g_callstat_tab) return;
+    static const int TOP = 36;
+    int *idx = (int *)malloc((size_t)CSIT_CALLSTAT_CAP * sizeof(int));
+    unsigned long long *cnt = (unsigned long long *)malloc((size_t)CSIT_CALLSTAT_CAP * sizeof(unsigned long long));
+    if (!idx || !cnt) { free(idx); free(cnt); return; }
+    int n = 0;
+    for (int i = 0; i < CSIT_CALLSTAT_CAP; i++) {
+        if (g_callstat_tab[i].key && g_callstat_tab[i].n) {
+            idx[n] = i;
+            cnt[n] = g_callstat_tab[i].n;
+            n++;
+        }
+    }
+    for (int i = 0; i < n; i++) { /* 小顶堆思路简化：部分选择排序取 top */
+        if (i >= TOP) break;
+        int best = i;
+        for (int j = i + 1; j < n; j++) if (cnt[j] > cnt[best]) best = j;
+        if (best != i) {
+            int ti = idx[i]; idx[i] = idx[best]; idx[best] = ti;
+            unsigned long long tc = cnt[i]; cnt[i] = cnt[best]; cnt[best] = tc;
+        }
+    }
+    int show = n < TOP ? n : TOP;
+    for (int i = 0; i < show; i++) {
+        CsitCallStat *e = &g_callstat_tab[idx[i]];
+        CpMethodRes *mr = e->key;
+        const MethodInfo *tm = mr->m ? mr->m : mr->ic_m;
+        fprintf(stderr, "[callstat] n=%llu %s.%s%s ft=%u st=%u kind=%u argc=%d triv=%d cstate=%d p0=%u p1=%u sv=%u recv=%s\n",
+                e->n,
+                mr->owner ? mr->owner : "?", mr->name ? mr->name : "?", mr->desc ? mr->desc : "?",
+                (unsigned)mr->fast_tag, (unsigned)mr->state, (unsigned)mr->kind, mr->argc,
+                tm ? (int)tm->trivial_kind : -9,
+                ((mr->ic_m && mr->ic_m->csit_state == 1) || (mr->m && mr->m->csit_state == 1)) ? 1 : 0,
+                (unsigned)mr->pad0, (unsigned)mr->pad1, (unsigned)mr->sv_tag,
+                mr->ic_recv && mr->ic_recv->name ? mr->ic_recv->name : (mr->decl && mr->decl->name ? mr->decl->name : "-"));
+    }
+    free(idx);
+    free(cnt);
+}
+
 static int csit_stats_env_on(void) {
     const char *e = getenv("CSG_CSIT_STATS");
     return (e && e[0] && strcmp(e, "0") != 0) ? 1 : 0;
@@ -111,6 +185,7 @@ static void csit_stats_write_line(const char *tag) {
         fflush(stderr);
     }
     InterlockedExchange(&g_stats_io_lock, 0);
+    callstat_dump();
 }
 
 static DWORD WINAPI csit_stats_reporter_thread(LPVOID arg) {
@@ -162,6 +237,7 @@ static void csit_stats_write_line(const char *tag) {
             g_stat_compile_attempts, g_stat_compile_ms, avg,
             g_stat_compile_max_ms, wall, tag ? tag : "");
     fflush(fp);
+    callstat_dump();
 }
 static void csit_stats_maybe_start_reporter(void) {}
 #endif
@@ -394,6 +470,8 @@ static inline int csit_finish_sync_call(Vm *vm, Frame *f, int fc0, uint32_t next
 
 int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint64_t at_idx) {
     g_csit_stat_stub_virt++;
+    if (__builtin_expect(g_callstat_on != 0, 0)) callstat_inc(mres);
+
     uint32_t at = (uint32_t)(at_idx >> 16);
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 3u;
@@ -480,6 +558,10 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
             LoadedClass *td = NULL;
             const MethodInfo *tm = NULL;
             Obj *ri = (rv.kind == VAL_REF) ? heap_get(vm, rv.data) : NULL;
+            if (ri && ri->kind == OBJ_STRING && !ri->is_fake &&
+                mres->ic_recv && mres->ic_recv->is_string_class &&
+                string_materialize_real(vm, rv.data) == 0)
+                ri = heap_get(vm, rv.data);
             if (ri && ri->kind == OBJ_INSTANCE && !ri->is_fake && ri->inst_class &&
                 cp_pic_lookup(mres, ri->inst_class, &td, &tm) &&
                 !ri->inst_class->is_inet_class) {
@@ -530,6 +612,7 @@ int CSIT_MS_ABI csit_rt_invokevirtual(Vm *vm, Frame *f, CpMethodRes *mres, uint6
 }
 
 int CSIT_MS_ABI csit_rt_invokespecial(Vm *vm, Frame *f, CpMethodRes *mres, uint64_t at_idx) {
+    if (__builtin_expect(g_callstat_on != 0, 0)) callstat_inc(mres);
     uint32_t at = (uint32_t)(at_idx >> 16);
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 3u;
@@ -603,6 +686,7 @@ int CSIT_MS_ABI csit_rt_invokespecial(Vm *vm, Frame *f, CpMethodRes *mres, uint6
 
 int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64_t at_idx) {
     g_csit_stat_stub_stat++;
+    if (__builtin_expect(g_callstat_on != 0, 0)) callstat_inc(mres);
     uint32_t at = (uint32_t)(at_idx >> 16);
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 3u;
@@ -692,6 +776,7 @@ int CSIT_MS_ABI csit_rt_invokestatic(Vm *vm, Frame *f, CpMethodRes *mres, uint64
 
 int CSIT_MS_ABI csit_rt_invokeinterface(Vm *vm, Frame *f, CpMethodRes *mres, uint64_t at_idx) {
     g_csit_stat_stub_iface++;
+    if (__builtin_expect(g_callstat_on != 0, 0)) callstat_inc(mres);
     uint32_t at = (uint32_t)(at_idx >> 16);
     uint16_t idx = (uint16_t)(at_idx & 0xFFFFu);
     uint32_t next_pc = at + 5u;
@@ -710,6 +795,10 @@ int CSIT_MS_ABI csit_rt_invokeinterface(Vm *vm, Frame *f, CpMethodRes *mres, uin
             Obj *ri = heap_get(vm, rv.data);
             LoadedClass *td = NULL;
             const MethodInfo *tm = NULL;
+            if (ri && ri->kind == OBJ_STRING && !ri->is_fake &&
+                mres->ic_recv && mres->ic_recv->is_string_class &&
+                string_materialize_real(vm, rv.data) == 0)
+                ri = heap_get(vm, rv.data);
             if (ri && ri->kind == OBJ_INSTANCE && !ri->is_fake && ri->inst_class &&
                 cp_pic_lookup(mres, ri->inst_class, &td, &tm)) {
                 if (tm->access_flags & ACC_NATIVE) {

@@ -21,6 +21,7 @@ enum {
     WK_JAVA_UTIL_SET,
     WK_JAVA_UTIL_COLLECTION,
     WK_JAVA_UTIL_ITERATOR,
+    WK_JAVA_UTIL_ENUMERATION,
     WK_JAVA_UTIL_PROPERTIES,
     WK_JAVA_UTIL_HASHTABLE,
     WK_JAVA_UTIL_DICTIONARY,
@@ -199,7 +200,8 @@ typedef struct CpMethodRes {
     uint8_t pad1;
     uint16_t sv_tag; /* 低 8 位=String 虚方法子操作，高 8 位=owner 分类；0=未分类走兼容 strcmp */
     int32_t argc;
-    int32_t pad4;
+    /* 慢路径特殊分支缓存（vm_invoke_virtual_slow 内的分派标签，0=未分类） */
+    int32_t slow_tag;
     /* 单态内联缓存（invokevirtual / invokeinterface）：接收者实际类 → 选中实现 */
     LoadedClass *ic_recv;
     LoadedClass *ic_decl;

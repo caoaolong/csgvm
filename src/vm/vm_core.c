@@ -194,7 +194,9 @@ char *vm_arena_dup_str(Vm *vm, const char *s) {
     return p;
 }
 
+static long g_heap_alloc_by_kind[64];
 int heap_alloc(Vm *vm, ObjKind kind) {
+    if ((int)kind >= 0 && (int)kind < 64) g_heap_alloc_by_kind[(int)kind]++;
     int handle = vm->heap_count;
     int block = handle / HEAP_BLOCK_SIZE;
     if (block >= vm->heap_block_count) {
@@ -211,7 +213,19 @@ int heap_alloc(Vm *vm, ObjKind kind) {
         }
         Obj *entries = calloc(HEAP_BLOCK_SIZE, sizeof(Obj));
         if (!entries) {
-            fprintf(stderr, "csgv: out of memory allocating heap block\n");
+            size_t arena_bytes = 0;
+            int arena_chunks = 0;
+            for (VmArenaChunk *ac = vm->arena_head; ac; ac = ac->next) {
+                arena_bytes += ac->cap;
+                arena_chunks++;
+            }
+            fprintf(stderr, "csgv: out of memory allocating heap block (heap_count=%d blocks=%d arena=%zuMB/%d)\n",
+                    vm->heap_count, vm->heap_block_count,
+                    arena_bytes / (1024u * 1024u), arena_chunks);
+            fprintf(stderr, "  alloc kinds:");
+            for (int k = 0; k < 64; k++)
+                if (g_heap_alloc_by_kind[k]) fprintf(stderr, " %d=%ld", k, g_heap_alloc_by_kind[k]);
+            fprintf(stderr, "\n");
             return -1;
         }
         /* 不再整块预置 native -1：字符串/普通实例/数组占分配绝大多数且从不读这些哨兵，
@@ -242,13 +256,16 @@ void heap_release(Vm *vm) {
         /* ints/longs/floats/doubles/refs 共用同一匿名 union 槽位，仅释放一次 */
         if (!(o->text_owned & OBJ_FLAG_DATA_ARENA)) free(o->ints);
         if (!(o->text_owned & OBJ_FLAG_ELEM_ARENA)) free(o->elem_cls);
-        if (o->kind == OBJ_ANNOTATION && o->ann_keys) {
-            for (int k = 0; k < o->ann_n; k++) free(o->ann_keys[k]);
-            free(o->ann_keys);
-            free(o->ann_tags);
-            free(o->ann_refs);
-            free(o->ann_ints);
-            free(o->ann_dbls);
+        if (o->kind == OBJ_ANNOTATION && o->anno) {
+            ObjAnno *an = o->anno;
+            for (int k = 0; k < an->n; k++) free(an->keys[k]);
+            free(an->keys);
+            free(an->tags);
+            free(an->refs);
+            free(an->ints);
+            free(an->dbls);
+            free(an);
+            o->anno = NULL;
         }
         if (o->native_ptr) free(o->native_ptr);
         o->native_ptr = NULL;
@@ -1478,6 +1495,19 @@ static int value_instanceof_cached(Vm *vm, const Value *val, const char *target,
         if (!lc) return 0;
         return class_is_subtype(vm, o->inst_class, lc);
     }
+    if (o->kind == OBJ_STRING) {
+        if (target[0] == '[') return 0;
+        if (wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_LANG_STRING ||
+            wk == WK_JAVA_IO_SERIALIZABLE || wk == WK_JAVA_LANG_COMPARABLE) return 1;
+        LoadedClass *t = target_lc;
+        if (!t) {
+            if (lc_tried) return 0;
+            t = vm->loader ? cl_load(vm->loader, target) : NULL;
+        }
+        if (!t) return 0;
+        LoadedClass *sc = vm->loader ? cl_load(vm->loader, "java/lang/String") : NULL;
+        return sc ? class_is_subtype(vm, sc, t) : 0;
+    }
     if (o->kind == OBJ_PROXY) {
         if (target[0] == '[') return 0;
         return proxy_implements(vm, o, target, target_lc);
@@ -1563,6 +1593,11 @@ static int value_instanceof_cached(Vm *vm, const Value *val, const char *target,
         case OBJ_EMPTY_SET:
             return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_UTIL_SET ||
                    wk == WK_JAVA_UTIL_COLLECTION || wk == WK_JAVA_LANG_ITERABLE;
+        case OBJ_URL_ENUM:
+        case OBJ_EMPTY_ENUMERATION:
+            /* ClassLoader.getResources()/getSystemResources() 的枚举结果
+               （make_url_enum / OBJ_EMPTY_ENUMERATION）实现 java.util.Enumeration。 */
+            return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_UTIL_ENUMERATION;
         case OBJ_SERVICE_LOADER:
             return wk == WK_JAVA_LANG_OBJECT || wk == WK_JAVA_UTIL_SERVICELOADER ||
                    wk == WK_JAVA_LANG_ITERABLE || wk == WK_JAVA_UTIL_ITERATOR;
@@ -1694,6 +1729,12 @@ Obj *instance_of(Vm *vm, const Value *v, const char *opname) {
         return NULL;
     }
     Obj *o = heap_get(vm, v->data);
+    if (o && o->kind == OBJ_STRING) {
+        /* 紧凑字符串被当作普通实例访问（字段读写、未内建的 String 方法等）：
+           原地物化，后面按 OBJ_INSTANCE 正常处理 */
+        if (string_materialize_real(vm, v->data) != 0) return NULL;
+        o = heap_get(vm, v->data);
+    }
     if (!o || !(o->kind == OBJ_INSTANCE || o->kind == OBJ_CLASS ||
                 o->kind == OBJ_METHOD_TYPE || o->kind == OBJ_METHOD_HANDLE ||
                 o->kind == OBJ_LOOKUP || o->kind == OBJ_VAR_HANDLE)) {
@@ -2305,6 +2346,10 @@ static DWORD WINAPI csgv_watchdog_thread(LPVOID arg) {
         int n = fc < 30 ? fc : 30;
         fprintf(stderr, "[watchdog] fc=%d top=%d heap=%d intern_str=%d\n",
                 fc, n, vm->heap_count, vm->intern_str_n);
+        fprintf(stderr, "  alloc kinds:");
+        for (int k = 0; k < 64; k++)
+            if (g_heap_alloc_by_kind[k]) fprintf(stderr, " %d=%ld", k, g_heap_alloc_by_kind[k]);
+        fprintf(stderr, "\n");
         for (int di = fc - 1; di >= fc - n; di--) {
             Frame *df = &vm->frames[di];
             const char *dcn = (df->owner && df->owner->name) ? df->owner->name : "?";

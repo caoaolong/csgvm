@@ -762,12 +762,18 @@ int gtype_invoke(Vm *vm, Frame *f, Obj *o, const char *owner, const char *name,
 }
 
 typedef struct {
+    uint8_t state; /* 0=未解析 1=无注解默认值 2=有默认值 */
+    AnnVal val;
+} ClassReflDef;
+
+typedef struct {
     Vm *vm_owner;
     int class_ann_h;
     int decl_methods_h;
     int pub_methods_h;
     int methods_cap;
     int fields_cap;
+    ClassReflDef *mdefs; /* 每个方法的注解默认值缓存（避免高频重复解析字节码属性） */
 } ClassReflCache;
 
 static Vm *g_refl_empty_vm = NULL;
@@ -793,12 +799,15 @@ static ClassReflCache *refl_cache_get(Vm *vm, LoadedClass *lc,
     ClassReflCache *rc = (ClassReflCache *)lc->refl_cache;
     if (!rc || rc->methods_cap != mcap || rc->fields_cap != fcap) {
         free(rc);
-        size_t sz = sizeof(ClassReflCache) + ((size_t)mcap * 2u + (size_t)fcap) * sizeof(int);
+        size_t int_bytes = (((size_t)mcap * 2u + (size_t)fcap) * sizeof(int) + 7u) & ~(size_t)7u;
+        size_t sz = sizeof(ClassReflCache) + int_bytes +
+                    (size_t)mcap * sizeof(ClassReflDef);
         rc = (ClassReflCache *)malloc(sz);
         if (!rc) { lc->refl_cache = NULL; return NULL; }
         rc->vm_owner = NULL;
         rc->methods_cap = mcap;
         rc->fields_cap = fcap;
+        rc->mdefs = (ClassReflDef *)((uint8_t *)(rc + 1) + int_bytes);
         lc->refl_cache = rc;
     }
     int *mobjs = (int *)(rc + 1);
@@ -812,6 +821,7 @@ static ClassReflCache *refl_cache_get(Vm *vm, LoadedClass *lc,
         for (int i = 0; i < mcap; i++) {
             mobjs[i] = -1;
             manns[i] = -1;
+            rc->mdefs[i].state = 0;
         }
         for (int i = 0; i < fcap; i++) {
             fanns[i] = -1;
@@ -836,9 +846,15 @@ static int shallow_clone_ref_array(Vm *vm, int proto_h) {
     Obj *dst = heap_at(vm, ah);
     dst->length = n;
     dst->elem_kind = ek;
-    dst->elem_cls = src->elem_cls ? vm_dup_str(src->elem_cls) : NULL;
-    dst->refs = malloc((size_t)n * sizeof(int32_t));
-    if (!dst->refs) return -1;
+    /* 反射数组的 elem_cls 为只读共享字符串、refs 从 VM arena 分配：
+       避免每次 getDeclaredMethods()/getAnnotations() 克隆都 malloc+free 两块堆内存，
+       显著降低 AOP 注解扫描阶段的高频元数据克隆开销（heap_release 会按标志位跳过）。 */
+    dst->elem_cls = src->elem_cls;
+    dst->text_owned |= OBJ_FLAG_ELEM_ARENA;
+    int32_t *refs = (int32_t *)vm_arena_alloc(vm, (size_t)n * sizeof(int32_t));
+    if (!refs) return -1;
+    dst->refs = refs;
+    dst->text_owned |= OBJ_FLAG_DATA_ARENA;
     memcpy(dst->refs, src->refs, (size_t)n * sizeof(int32_t));
     return ah;
 }
@@ -1036,26 +1052,31 @@ static int build_ann_obj(Vm *vm, LoadedClass *lc, AnnRd *ar, uint16_t ti, int *o
     Obj *ao = heap_at(vm, ah);
     ao->elem_cls = vm_dup_str(nb);
     ao->text = ao->elem_cls;
+    ObjAnno *an = NULL;
     if (np > 0) {
-        ao->ann_keys = calloc(np, sizeof(char *));
-        ao->ann_tags = calloc(np, sizeof(uint8_t));
-        ao->ann_refs = calloc(np, sizeof(int32_t));
-        ao->ann_ints = calloc(np, sizeof(int64_t));
-        ao->ann_dbls = calloc(np, sizeof(double));
+        an = calloc(1, sizeof(*an));
+        if (an) {
+            an->keys = calloc((size_t)np, sizeof(char *));
+            an->tags = calloc((size_t)np, sizeof(uint8_t));
+            an->refs = calloc((size_t)np, sizeof(int32_t));
+            an->ints = calloc((size_t)np, sizeof(int64_t));
+            an->dbls = calloc((size_t)np, sizeof(double));
+        }
+        ao->anno = an;
     }
     for (int k = 0; k < np && !ar->err; k++) {
         uint16_t ni = ard_u2(ar);
         const char *nm = cf_utf8(&lc->cf, ni);
         AnnVal av; memset(&av, 0, sizeof(av)); av.ref = -1;
         if (parse_ann_elem(vm, lc, ar, &av) != 0) return -1;
-        if (!nm || !ao->ann_keys) continue;
-        int i = ao->ann_n++;
-        ao->ann_keys[i] = vm_dup_str(nm);
+        if (!nm || !an || !an->keys) continue;
+        int i = an->n++;
+        an->keys[i] = vm_dup_str(nm);
         if (getenv("CSG_DEBUG_ANN") && strstr(nb, "annotation/Import") != NULL) fprintf(stderr, "[ann-attr] %s.%s tag=%c ref=%d\n", nb, nm, av.tag, av.ref);
-        ao->ann_tags[i] = av.tag;
-        ao->ann_refs[i] = av.ref;
-        ao->ann_ints[i] = av.iv;
-        ao->ann_dbls[i] = av.dv;
+        an->tags[i] = av.tag;
+        an->refs[i] = av.ref;
+        an->ints[i] = av.iv;
+        an->dbls[i] = av.dv;
     }
     if (ar->err) return -1;
     *out_h = ah; return 0;
@@ -1177,9 +1198,10 @@ static int parse_ann_elem(Vm *vm, LoadedClass *lc, AnnRd *r, AnnVal *out) {
     }
 }
 static int ann_attr_find(Obj *ao, const char *name) {
-    if (!ao || ao->kind != OBJ_ANNOTATION || !name || !ao->ann_keys) return -1;
-    for (int i = 0; i < ao->ann_n; i++)
-        if (ao->ann_keys[i] && strcmp(ao->ann_keys[i], name) == 0) return i;
+    if (!ao || ao->kind != OBJ_ANNOTATION || !name || !ao->anno || !ao->anno->keys) return -1;
+    ObjAnno *an = ao->anno;
+    for (int i = 0; i < an->n; i++)
+        if (an->keys[i] && strcmp(an->keys[i], name) == 0) return i;
     return -1;
 }
 int push_ann_val(Vm *vm, Frame *f, AnnVal *av, const char *rp) {
@@ -1202,12 +1224,23 @@ int push_ann_val(Vm *vm, Frame *f, AnnVal *av, const char *rp) {
 static int push_annotation_attr_value(Vm *vm, Frame *f, Obj *ao, const char *mname, const char *rp) {
     int ai = ann_attr_find(ao, mname);
     if (ai < 0) return 1;
-    AnnVal av; memset(&av, 0, sizeof(av)); av.tag = ao->ann_tags[ai];
-    av.ref = ao->ann_refs[ai]; av.iv = ao->ann_ints[ai]; av.dv = ao->ann_dbls[ai];
+    AnnVal av; memset(&av, 0, sizeof(av)); av.tag = ao->anno->tags[ai];
+    av.ref = ao->anno->refs[ai]; av.iv = ao->anno->ints[ai]; av.dv = ao->anno->dbls[ai];
     return push_ann_val(vm, f, &av, rp) == 0 ? 0 : -1;
 }
 int load_method_annotation_default(Vm *vm, LoadedClass *lc, int mi, AnnVal *out) {
     if (!lc || !lc->bytes || mi < 0) return 1;
+    /* 注解成员默认值在 AOP/注解元数据扫描时会被反复读取（每次都要遍历方法属性表并解析
+       AnnotationDefault）；按 (类, 方法下标) 缓存解析结果。 */
+    ClassReflDef *def = NULL;
+    {
+        ClassReflCache *rc = refl_cache_get(vm, lc, NULL, NULL, NULL);
+        if (rc && rc->mdefs && mi < rc->methods_cap) {
+            def = &rc->mdefs[mi];
+            if (def->state == 1) return 1;
+            if (def->state == 2) { *out = def->val; return 0; }
+        }
+    }
     size_t apos = 0; int ac = 0;
     if (ard_find_attrs(lc, 1, mi, &apos, &ac) != 0) return 1;
     AnnRd r = { lc->bytes, lc->bytes_len, apos + 2, 0 };
@@ -1217,12 +1250,15 @@ int load_method_annotation_default(Vm *vm, LoadedClass *lc, int mi, AnnVal *out)
         const char *aname = cf_utf8(&lc->cf, an);
         if (aname && strcmp(aname, "AnnotationDefault") == 0 && end <= r.len) {
             AnnRd ar = { lc->bytes, end, r.pos, 0 };
-            memset(out, 0, sizeof(*out)); out->ref = -1;
-            if (parse_ann_elem(vm, lc, &ar, out) != 0) return -1;
+            AnnVal av; memset(&av, 0, sizeof(av)); av.ref = -1;
+            if (parse_ann_elem(vm, lc, &ar, &av) != 0) return -1;
+            *out = av;
+            if (def) { def->state = 2; def->val = av; }
             return 0;
         }
         r.pos = end;
     }
+    if (def) def->state = 1;
     return 1;
 }
 int box_primitive_value(Vm *vm, char t, int64_t iv, double dv) {
@@ -1263,8 +1299,8 @@ int push_annotation_result(Vm *vm, Frame *f, Obj *ao, const char *mname,
     AnnVal av; int have = 0;
     int ai = ann_attr_find(ao, mname);
     if (ai >= 0) {
-        memset(&av, 0, sizeof(av)); av.tag = ao->ann_tags[ai];
-        av.ref = ao->ann_refs[ai]; av.iv = ao->ann_ints[ai]; av.dv = ao->ann_dbls[ai];
+        memset(&av, 0, sizeof(av)); av.tag = ao->anno->tags[ai];
+        av.ref = ao->anno->refs[ai]; av.iv = ao->anno->ints[ai]; av.dv = ao->anno->dbls[ai];
         have = 1;
     } else if (dlc && mi >= 0) {
         int lr = load_method_annotation_default(vm, dlc, mi, &av);
@@ -1311,7 +1347,7 @@ int build_annotation_array(Vm *vm, LoadedClass *lc, int is_method, int mi) {
                     int ah = -1;
                     if (build_ann_obj(vm, lc, &ar, ti, &ah) != 0) return -1;
                     Obj *ao = heap_at(vm, ah);
-                    if (getenv("CSG_DEBUG_ANN")) fprintf(stderr, "[ann] %s%s -> %s (%d attrs)\n", lc->name ? lc->name : "?", is_method ? "#method" : "", ao->elem_cls ? ao->elem_cls : "?", ao->ann_n);
+                    if (getenv("CSG_DEBUG_ANN")) fprintf(stderr, "[ann] %s%s -> %s (%d attrs)\n", lc->name ? lc->name : "?", is_method ? "#method" : "", ao->elem_cls ? ao->elem_cls : "?", ao->anno ? ao->anno->n : 0);
                     hs[n++] = ah;
                 }
             }
@@ -2066,15 +2102,22 @@ int reflect_exec_equal(Vm *vm, Obj *a, Obj *b) {
     return 1;
 }
 int reflect_exec_hash(Obj *p) {
+    if (!p) return 0;
+    /* Method/Field/Constructor 的 hashCode 在 AOP 扫描里被 ConcurrentReferenceHashMap 等
+       高频调用；首次计算后缓存在 native_handle（该字段对反射对象未被占用，-1=未缓存；
+       结果非负，不会与哨兵冲突）。 */
+    if (p->native_handle >= 0) return (int)p->native_handle;
     unsigned h = 5381u;
     const char *parts[2] = {
-        p && p->elem_cls ? p->elem_cls : "",
-        p && p->field_desc ? p->field_desc : ""
+        p->elem_cls ? p->elem_cls : "",
+        p->field_desc ? p->field_desc : ""
     };
     for (int k = 0; k < 2; k++)
         for (const char *q = parts[k]; *q; q++) h = h * 33u + (unsigned char)*q;
-    if (p) h = h * 33u + (unsigned)(p->length + 1);
-    return (int)(h & 0x7fffffffu);
+    h = h * 33u + (unsigned)(p->length + 1);
+    int hv = (int)(h & 0x7fffffffu);
+    p->native_handle = hv;
+    return hv;
 }
 /* 比较两个反射 Parameter：同一可执行对象的同一参数下标即相等。 */
 int parameter_reflect_equal(Vm *vm, Obj *a, Obj *b) {
@@ -2086,18 +2129,20 @@ int parameter_reflect_equal(Vm *vm, Obj *a, Obj *b) {
     return reflect_exec_equal(vm, ha, hb);
 }
 int parameter_reflect_hash(Obj *p) {
+    if (!p) return 0;
+    if (p->native_handle >= 0) return (int)p->native_handle;
     unsigned h = 5381u;
     const char *parts[2] = {
-        p && p->elem_cls ? p->elem_cls : "",
-        p && p->field_desc ? p->field_desc : ""
+        p->elem_cls ? p->elem_cls : "",
+        p->field_desc ? p->field_desc : ""
     };
     for (int k = 0; k < 2; k++)
         for (const char *q = parts[k]; *q; q++) h = h * 33u + (unsigned char)*q;
-    if (p) {
-        h = h * 33u + (unsigned)(p->length + 1);
-        h = h * 33u + (unsigned)(p->native_aux + 1);
-    }
-    return (int)(h & 0x7fffffffu);
+    h = h * 33u + (unsigned)(p->length + 1);
+    h = h * 33u + (unsigned)(p->native_aux + 1);
+    int hv = (int)(h & 0x7fffffffu);
+    p->native_handle = hv;
+    return hv;
 }
 
 /* 优先从宿主方法/构造器的 MethodParameters 属性读取参数名。 */
@@ -2566,8 +2611,22 @@ const char *obj_string_field(Vm *vm, Obj *o, const char *clsname, const char *fl
     }
     return NULL;
 }
+static int heap_handle_of_obj(Vm *vm, const Obj *o) {
+    if (!vm || !o) return -1;
+    for (int b = 0; b < vm->heap_block_count; b++) {
+        const Obj *base = vm->heap_blocks[b];
+        if (base && o >= base && o < base + HEAP_BLOCK_SIZE)
+            return b * HEAP_BLOCK_SIZE + (int)(o - base);
+    }
+    return -1;
+}
+
 Value obj_field_value_any(Vm *vm, Obj *o, const char *fld) {
     Value out; memset(&out, 0, sizeof(out)); out.kind = VAL_NULL;
+    if (o && o->kind == OBJ_STRING) {
+        int h = heap_handle_of_obj(vm, o);
+        if (h >= 0 && string_materialize_real(vm, h) == 0) o = heap_get(vm, h);
+    }
     if (!o || o->kind != OBJ_INSTANCE || !o->inst_class || !o->slots || !vm->loader) return out;
     LoadedClass *decl = NULL; int fi = -1;
     if (field_find_chain(vm, o->inst_class, fld, &decl, &fi) != 0) return out;
@@ -2937,11 +2996,14 @@ int make_synthesized_annotation(Vm *vm, Value handler_v, int *out_h) {
     ao->elem_cls = vm_dup_str(ancls);
     ao->text = ao->elem_cls;
     int cap = alc->cf.methods_count > 0 ? alc->cf.methods_count : 1;
-    ao->ann_keys = calloc((size_t)cap, sizeof(char *));
-    ao->ann_tags = calloc((size_t)cap, sizeof(uint8_t));
-    ao->ann_refs = calloc((size_t)cap, sizeof(int32_t));
-    ao->ann_ints = calloc((size_t)cap, sizeof(int64_t));
-    ao->ann_dbls = calloc((size_t)cap, sizeof(double));
+    ObjAnno *an = calloc(1, sizeof(*an));
+    if (!an) return -1;
+    ao->anno = an;
+    an->keys = calloc((size_t)cap, sizeof(char *));
+    an->tags = calloc((size_t)cap, sizeof(uint8_t));
+    an->refs = calloc((size_t)cap, sizeof(int32_t));
+    an->ints = calloc((size_t)cap, sizeof(int64_t));
+    an->dbls = calloc((size_t)cap, sizeof(double));
     int n = 0;
     for (uint16_t mi = 0; mi < alc->cf.methods_count; mi++) {
         const MethodInfo *m = &alc->cf.methods[mi];
@@ -2973,14 +3035,14 @@ int make_synthesized_annotation(Vm *vm, Value handler_v, int *out_h) {
         }
         AnnVal av;
         ann_val_from_object(vm, rv, rd[0], &av);
-        ao->ann_keys[n] = vm_dup_str(mn);
-        ao->ann_tags[n] = av.tag;
-        ao->ann_refs[n] = av.ref;
-        ao->ann_ints[n] = av.iv;
-        ao->ann_dbls[n] = av.dv;
+        ao->anno->keys[n] = vm_dup_str(mn);
+        ao->anno->tags[n] = av.tag;
+        ao->anno->refs[n] = av.ref;
+        ao->anno->ints[n] = av.iv;
+        ao->anno->dbls[n] = av.dv;
         n++;
     }
-    ao->ann_n = n;
+    ao->anno->n = n;
     *out_h = ah;
     return 0;
 }

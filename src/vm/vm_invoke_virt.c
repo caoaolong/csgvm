@@ -315,6 +315,31 @@ enum {
     VFB_STR_GETBYTES
 };
 
+/* CpMethodRes.slow_tag：慢路径内高频反射/Class/字符串分支的分类结果缓存 */
+enum {
+    VST_NONE = 0,
+    VST_GENERIC_SAFE = 1,
+    VST_OBJ_GETCLASS,
+    VST_REFL_HASH,
+    VST_REFL_METHOD_EXCEPTIONS,
+    VST_REFL_METHOD_DEFAULT,
+    VST_REFL_METHOD_INVOKE,
+    VST_REFL_METHOD_MODS,
+    VST_REFL_METHOD_ANNOTBYTYPE,
+    VST_REFL_CTOR_NEWINSTANCE,
+    VST_ANNOT_GETALL,
+    VST_ANNOT_GETONE,
+    VST_CLS_GETCLASSLOADER,
+    VST_CLS_CONSTRUCTOR,
+    VST_CLS_GETMETHOD,
+    VST_CLS_ANN,
+    VST_CLS_KIND,
+    VST_CLS_COMPONENT,
+    VST_CLS_ISINSTANCE,
+    VST_CLS_FIRST = VST_CLS_GETCLASSLOADER,
+    VST_CLS_LAST = VST_CLS_ISINSTANCE
+};
+
 static uint8_t virt_builtin_classify(const char *owner, const char *name, const char *desc) {
     if (strncmp(owner, "java/lang/", 10) != 0) return VFB_NONE;
     const char *o = owner + 10;
@@ -413,6 +438,48 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
                 }
             } else if (ro->kind == OBJ_CLASS) {
                 ch = intern_class_obj(vm, "java/lang/Class");
+            } else if (ro->kind == OBJ_STRING) {
+                ch = intern_class_obj(vm, "java/lang/String");
+            } else if (ro->kind == OBJ_METHOD) {
+                ch = intern_class_obj(vm, "java/lang/reflect/Method");
+            } else if (ro->kind == OBJ_CONSTRUCTOR) {
+                ch = intern_class_obj(vm, "java/lang/reflect/Constructor");
+            } else if (ro->kind == OBJ_FIELD) {
+                ch = intern_class_obj(vm, "java/lang/reflect/Field");
+            } else if (ro->kind == OBJ_PARAMETER) {
+                ch = intern_class_obj(vm, "java/lang/reflect/Parameter");
+            } else if (ro->kind == OBJ_ANNOTATED_TYPE) {
+                ch = intern_class_obj(vm, "java/lang/reflect/AnnotatedType");
+            } else if (ro->kind == OBJ_ANNOTATION) {
+                ch = intern_class_obj(vm, ro->elem_cls ? ro->elem_cls : "java/lang/annotation/Annotation");
+            } else if (ro->kind == OBJ_PROXY) {
+                ch = proxy_class_handle(vm, ro);
+            } else if (ro->kind == OBJ_SYS_PROPS) {
+                ch = intern_class_obj(vm, "java/util/Properties");
+            } else if (ro->kind == OBJ_ENV_MAP) {
+                ch = intern_class_obj(vm, "java/util/HashMap");
+            } else if (ro->kind == OBJ_EMPTY_SET) {
+                ch = intern_class_obj(vm, "java/util/Collections$EmptySet");
+            } else if (ro->kind == OBJ_EMPTY_ITERATOR) {
+                ch = intern_class_obj(vm, "java/util/Collections$EmptyIterator");
+            } else if (ro->kind == OBJ_EMPTY_ENUMERATION) {
+                ch = intern_class_obj(vm, "java/util/Collections$EmptyEnumeration");
+            } else if (ro->kind == OBJ_EMPTY_ITERABLE) {
+                ch = intern_class_obj(vm, "java/util/ServiceLoader");
+            } else if (ro->kind == OBJ_PATH) {
+                ch = intern_class_obj(vm, "sun/nio/fs/WindowsPath");
+            } else if (ro->kind == OBJ_DIR_STREAM) {
+                ch = intern_class_obj(vm, "sun/nio/fs/WindowsDirectoryStream");
+            } else if (ro->kind == OBJ_LOOKUP) {
+                ch = intern_class_obj(vm, "java/lang/invoke/MethodHandles$Lookup");
+            } else if (ro->kind == OBJ_METHOD_TYPE) {
+                ch = intern_class_obj(vm, "java/lang/invoke/MethodType");
+            } else if (ro->kind == OBJ_METHOD_HANDLE) {
+                ch = intern_class_obj(vm, "java/lang/invoke/MethodHandle");
+            } else if (ro->kind == OBJ_VAR_HANDLE) {
+                ch = intern_class_obj(vm, "java/lang/invoke/VarHandle");
+            } else if (ro->kind == OBJ_JLA) {
+                ch = intern_class_obj(vm, "jdk/internal/access/JavaLangAccess");
             } else if (obj_is_prim_array(ro->kind) || obj_is_ref_array(ro->kind)) {
                 char abuf[256];
                 const char *tname = obj_array_binary_name(ro, abuf, sizeof(abuf));
@@ -458,13 +525,19 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
         const char *raw = ro->text ? ro->text : "";
         switch (op) {
             case VFB_CLS_GETNAME: {
+                if (ro->native_handle > 0) {
+                    int sh = (int)ro->native_handle - 1;
+                    f->sp -= 1;
+                    return vfb_push(f, v_ref(sh));
+                }
                 char buf[512];
                 size_t oi = 0;
                 for (size_t i = 0; raw[i] && oi + 1 < sizeof(buf); i++)
                     buf[oi++] = raw[i] == '/' ? '.' : raw[i];
                 buf[oi] = 0;
-                int sh = string_alloc(vm, buf, oi);
+                int sh = intern_string_text(vm, buf);
                 if (sh < 0) return -1;
+                ro->native_handle = (intptr_t)sh + 1;
                 f->sp -= 1;
                 return vfb_push(f, v_ref(sh));
             }
@@ -473,6 +546,7 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
                 return vfb_push(f, v_int(raw[0] == '[' ? 1 : 0));
             case VFB_CLS_ISPRIMITIVE: {
                 int val = csg_prim_class_name(raw);
+                ro->elem_kind = (uint8_t)(val ? 2 : 1);
                 f->sp -= 1;
                 return vfb_push(f, v_int(val));
             }
@@ -519,9 +593,15 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
         if (ro->kind != OBJ_METHOD) return 0;
         switch (op) {
             case VFB_MTH_GETNAME: {
+                if (ro->slot_count > 0) {
+                    int sh = ro->slot_count - 1;
+                    f->sp -= 1;
+                    return vfb_push(f, v_ref(sh));
+                }
                 const char *fn = ro->text ? ro->text : "";
-                int sh = string_alloc(vm, fn, strlen(fn));
+                int sh = intern_string_text(vm, fn);
                 if (sh < 0) return -1;
+                ro->slot_count = sh + 1;
                 f->sp -= 1;
                 return vfb_push(f, v_ref(sh));
             }
@@ -529,8 +609,13 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
                 f->sp -= 1;
                 return vfb_push(f, v_int((int32_t)ro->cp_index));
             case VFB_MTH_GETDECLCLASS: {
-                int ch = intern_class_obj(vm, ro->elem_cls ? ro->elem_cls : "");
-                if (ch < 0) return -1;
+                int ch = -1;
+                if (ro->slots) ch = (int)(intptr_t)ro->slots - 1;
+                if (ch < 0) {
+                    ch = intern_class_obj(vm, ro->elem_cls ? ro->elem_cls : "");
+                    if (ch < 0) return -1;
+                    ro->slots = (ClValue *)(uintptr_t)(ch + 1);
+                }
                 f->sp -= 1;
                 return vfb_push(f, v_ref(ch));
             }
@@ -579,6 +664,8 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                 int argc = desc_arg_slots(desc);
                 if (f->sp < argc + 1) return exec_fail_dbg(vm, __LINE__);
                 Value recv0 = f->stack[f->sp - 1 - argc];
+                if (!vm->trace && _mres && _mres->slow_tag == VST_GENERIC_SAFE)
+                    goto virt_generic_resolve;
                 /* 已确认由通用链接解析处理的 state=2 站点：同一（非 fake）接收者类下，
                    上面的 owner/name/argc 特判链结果恒定，后续直接跳到链接解析。
                    pad1=6 为记忆哨兵；接收者类存 ic_recv 作守卫（state=2 不参与单态 IC）。 */
@@ -593,7 +680,8 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                    从这里到各自目标标签之间没有任何会命中的特判分支，直接跳过去与顺序执行等价，
                    省掉每次上千次 strcmp。新增前段特判时需同步核对这里的排除名单。 */
                 if (!vm->trace && owner[0] == 'j') {
-                    uint8_t _ct = (_mres && _mres->fast_tag == 0) ? _mres->pad1 : 0;
+                    uint8_t _ct = (_mres && (_mres->fast_tag == 0 || _mres->fast_tag == 1 ||
+                                             _mres->fast_tag == 7)) ? _mres->pad1 : 0;
                     if (_ct == 5 && recv0.kind == VAL_REF) {
                         Obj *_go = heap_get(vm, recv0.data);
                         if (_go && _go->kind == OBJ_GTYPE) {
@@ -647,7 +735,9 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                     if (_vr < 0) return exec_fail_dbg(vm, __LINE__);
                     if (_vr == 1) break;
                     if (_vr >= 2 && _vr <= 4) {
-                        if (_mres && _mres->fast_tag == 0) _mres->pad1 = (uint8_t)_vr;
+                        if (_mres && (_mres->fast_tag == 0 || _mres->fast_tag == 1 ||
+                                      _mres->fast_tag == 7) && _mres->pad1 == 0)
+                            _mres->pad1 = (uint8_t)_vr;
                         if (_vr == 2) goto object_method_dispatch;
                         if (_vr == 3) goto reflect_member_dispatch;
                         goto reflect_annot_dispatch;
@@ -789,9 +879,21 @@ reflect_annot_dispatch:
                          strcmp(owner, "java/lang/reflect/Parameter") == 0 ||
                          strcmp(owner, "java/lang/reflect/AnnotatedType") == 0 ||
                          strcmp(owner, "java/lang/reflect/Type") == 0);
+                    if (_mres && (_mres->slow_tag == VST_ANNOT_GETALL ||
+                                  _mres->slow_tag == VST_ANNOT_GETONE)) {
+                        if (rao && (rao->kind == OBJ_METHOD || rao->kind == OBJ_CONSTRUCTOR ||
+                                    rao->kind == OBJ_FIELD || rao->kind == OBJ_PARAMETER ||
+                                    rao->kind == OBJ_ANNOTATED_TYPE)) {
+                            if (_mres->slow_tag == VST_ANNOT_GETALL) goto annot_getall;
+                            goto annot_getone;
+                        }
+                        _mres->slow_tag = VST_NONE;
+                    }
+annot_getall:
                     if (reflect_owner && argc == 0 &&
                         (strcmp(name, "getDeclaredAnnotations") == 0 ||
                          strcmp(name, "getAnnotations") == 0)) {
+                        if (_mres) _mres->slow_tag = VST_ANNOT_GETALL;
                         f->sp--;
                         LoadedClass *rlc = (rao->elem_cls && vm->loader)
                             ? cl_load(vm->loader, rao->elem_cls) : NULL;
@@ -907,10 +1009,12 @@ reflect_annot_dispatch:
                         if (_mres && _mres->state == 1) _mres->state = 2;
                         break;
                     }
+annot_getone:
                     if (reflect_owner && argc == 1 &&
                         (strcmp(name, "getAnnotation") == 0 ||
                          strcmp(name, "getDeclaredAnnotation") == 0 ||
                          strcmp(name, "isAnnotationPresent") == 0)) {
+                        if (_mres) _mres->slow_tag = VST_ANNOT_GETONE;
                         Value cv = f->stack[--f->sp];
                         f->sp--; /* receiver */
                         LoadedClass *rlc = (rao->elem_cls && vm->loader)
@@ -1758,6 +1862,8 @@ reflect_annot_dispatch:
                 }
 object_method_dispatch: ;
                 Obj *recv_obj0 = recv0.kind == VAL_REF ? heap_get(vm, recv0.data) : NULL;
+                if (_mres && _mres->slow_tag == VST_OBJ_GETCLASS)
+                    goto obj_getclass;
                 if (strcmp(owner, "java/lang/Object") == 0 &&
                     (strcmp(name, "hashCode") == 0 || strcmp(name, "equals") == 0) &&
                     recv_obj0 && string_is_object(recv_obj0)) {
@@ -1798,6 +1904,8 @@ object_method_dispatch: ;
                         break;
                     }
                     if (strcmp(name, "getClass") == 0 && argc == 0) {
+obj_getclass:
+                        if (_mres) _mres->slow_tag = VST_OBJ_GETCLASS;
                         f->sp--;
                         Obj *o = recv0.kind == VAL_REF ? heap_get(vm, recv0.data) : NULL;
                         const char *tname = NULL;
@@ -1843,6 +1951,13 @@ object_method_dispatch: ;
                     strcmp(name, "toString") == 0 && argc == 0 &&
                     recv_obj0 && recv_obj0->kind != OBJ_INSTANCE) {
                         f->sp--;
+                        if (recv_obj0->kind == OBJ_STRING) {
+                            /* String.toString() 返回 this：保留字符串内容，不能被
+                               默认 Object.toString 的 类名@hash 形式代替 */
+                            if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
+                            f->stack[f->sp++] = recv0;
+                            break;
+                        }
                         char nmbuf[256];
                         const char *nm = NULL;
                         if (obj_is_prim_array(recv_obj0->kind) || obj_is_ref_array(recv_obj0->kind))
@@ -1882,6 +1997,7 @@ object_method_dispatch: ;
                             f->stack[f->sp++] = v_int(recv0.kind == VAL_REF ? (int32_t)(recv0.data + 1) : 0);
                             break;
                         }
+                        if (_ov) goto virt_generic_resolve;
                     }
                     if (strcmp(name, "equals") == 0 && argc == 1 &&
                         !(recv_obj0 && (recv_obj0->kind == OBJ_PARAMETER ||
@@ -1906,6 +2022,7 @@ object_method_dispatch: ;
                             f->stack[f->sp++] = v_int(eq);
                             break;
                         }
+                        if (_ov) goto virt_generic_resolve;
                     }
                     if (recv_obj0 &&
                         (recv_obj0->kind == OBJ_CLASS || recv_obj0->kind == OBJ_METHOD ||
@@ -2681,6 +2798,45 @@ object_method_dispatch: ;
 reflect_member_dispatch:
                 if (recv0.kind == VAL_REF) {
                     Obj *cro = heap_get(vm, recv0.data);
+                    if (_mres && _mres->slow_tag >= VST_CLS_FIRST &&
+                        _mres->slow_tag <= VST_CLS_LAST) {
+                        if (cro && cro->kind == OBJ_CLASS) goto class_only_dispatch;
+                        _mres->slow_tag = VST_NONE;
+                    } else if (_mres && _mres->slow_tag) {
+                        switch (_mres->slow_tag) {
+                        case VST_REFL_HASH:
+                            if (cro && (cro->kind == OBJ_FIELD || cro->kind == OBJ_METHOD ||
+                                        cro->kind == OBJ_CONSTRUCTOR)) goto refl_hash;
+                            _mres->slow_tag = VST_NONE;
+                            break;
+                        case VST_REFL_METHOD_EXCEPTIONS:
+                            if (cro && cro->kind == OBJ_METHOD) goto refl_method_exceptions;
+                            _mres->slow_tag = VST_NONE;
+                            break;
+                        case VST_REFL_METHOD_DEFAULT:
+                            if (cro && cro->kind == OBJ_METHOD) goto refl_method_default;
+                            _mres->slow_tag = VST_NONE;
+                            break;
+                        case VST_REFL_METHOD_INVOKE:
+                            if (cro && cro->kind == OBJ_METHOD) goto refl_method_invoke;
+                            _mres->slow_tag = VST_NONE;
+                            break;
+                        case VST_REFL_METHOD_MODS:
+                            if (cro && cro->kind == OBJ_METHOD) goto refl_method_mods;
+                            _mres->slow_tag = VST_NONE;
+                            break;
+                        case VST_REFL_METHOD_ANNOTBYTYPE:
+                            if (cro && cro->kind == OBJ_METHOD) goto refl_method_annotbytype;
+                            _mres->slow_tag = VST_NONE;
+                            break;
+                        case VST_REFL_CTOR_NEWINSTANCE:
+                            if (cro && cro->kind == OBJ_CONSTRUCTOR) goto refl_ctor_newinstance;
+                            _mres->slow_tag = VST_NONE;
+                            break;
+                        default:
+                            break;
+                        }
+                    }
                     if (cro && cro->kind == OBJ_CLASS && strcmp(owner, "java/lang/Class") == 0)
                         goto class_only_dispatch;
                     if (cro && cro->kind == OBJ_EMPTY_ITERABLE &&
@@ -2823,19 +2979,14 @@ reflect_member_dispatch:
                         f->stack[f->sp++] = res_ch >= 0 ? v_ref(res_ch) : v_null();
                         break;
                     }
+refl_hash:
                     if (cro && (cro->kind == OBJ_FIELD || cro->kind == OBJ_METHOD || cro->kind == OBJ_CONSTRUCTOR) &&
                         ((strcmp(name, "hashCode") == 0 || strcmp(name, "toString") == 0) && argc == 0)) {
+                        if (_mres) _mres->slow_tag = VST_REFL_HASH;
                         f->sp--;
                         if (strcmp(name, "hashCode") == 0) {
-                            unsigned mh = 5381u;
-                            const char *mps[3] = { cro->elem_cls ? cro->elem_cls : "",
-                                                   cro->text ? cro->text : "",
-                                                   cro->field_desc ? cro->field_desc : "" };
-                            for (int mpi = 0; mpi < 3; mpi++)
-                                for (const char *mq = mps[mpi]; mq && *mq; mq++) mh = mh * 33u + (unsigned char)*mq;
-                            mh ^= (unsigned)(cro->length + 1);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
-                            f->stack[f->sp++] = v_int((int32_t)(mh & 0x7fffffffu));
+                            f->stack[f->sp++] = v_int(reflect_exec_hash(cro));
                         } else {
                             char mtb[640];
                             snprintf(mtb, sizeof(mtb), "%s.%s", cro->elem_cls ? cro->elem_cls : "?",
@@ -2919,7 +3070,7 @@ reflect_member_dispatch:
                         if (strcmp(name, "getName") == 0 && argc == 0) {
                             f->sp--;
                             const char *fn = cro->text ? cro->text : "";
-                            int sh = string_alloc(vm, fn, strlen(fn));
+                            int sh = intern_string_text(vm, fn);
                             if (sh < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(sh);
@@ -3088,7 +3239,9 @@ reflect_member_dispatch:
                             f->stack[f->sp++] = v_ref(ah);
                             break;
                         }
+                        refl_method_exceptions:
                         if ((strcmp(name, "getExceptionTypes") == 0 || strcmp(name, "getSharedExceptionTypes") == 0) && argc == 0) {
+                            if (_mres) _mres->slow_tag = VST_REFL_METHOD_EXCEPTIONS;
                             f->sp--;
                             int ah = make_empty_ref_array(vm, "java/lang/Class");
                             if (ah < 0) return exec_fail_dbg(vm, __LINE__);
@@ -3096,7 +3249,9 @@ reflect_member_dispatch:
                             f->stack[f->sp++] = v_ref(ah);
                             break;
                         }
+refl_method_default:
                         if (strcmp(name, "getDefaultValue") == 0 && argc == 0) {
+                            if (_mres) _mres->slow_tag = VST_REFL_METHOD_DEFAULT;
                             f->sp--;
                             const char *d = cro->field_desc;
                             const char *rp = d ? strchr(d, ')') : NULL;
@@ -3126,7 +3281,9 @@ reflect_member_dispatch:
                             f->stack[f->sp++] = v_ref(sh);
                             break;
                         }
+refl_method_invoke:
                         if (strcmp(name, "invoke") == 0 && argc == 2) {
+                            if (_mres) _mres->slow_tag = VST_REFL_METHOD_INVOKE;
                             Value args[4]; int n = 0;
                             if (pop_method_args(f, desc, args, &n) != 0) return exec_fail_dbg(vm, __LINE__);
                             f->sp--; /* method receiver */
@@ -3367,15 +3524,17 @@ reflect_member_dispatch:
                         if (strcmp(name, "getName") == 0 && argc == 0) {
                             f->sp--;
                             const char *fn = cro->text ? cro->text : "";
-                            int sh = string_alloc(vm, fn, strlen(fn));
+                            int sh = intern_string_text(vm, fn);
                             if (sh < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(sh);
                             break;
                         }
+refl_method_mods:
                         if ((strcmp(name, "getModifiers") == 0 || strcmp(name, "isSynthetic") == 0 ||
                              strcmp(name, "isBridge") == 0 || strcmp(name, "isVarArgs") == 0 ||
                              strcmp(name, "isDefault") == 0) && argc == 0) {
+                            if (_mres) _mres->slow_tag = VST_REFL_METHOD_MODS;
                             f->sp--;
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             int val = 0;
@@ -3489,7 +3648,9 @@ reflect_member_dispatch:
                             f->stack[f->sp++] = v_ref(ah);
                             break;
                         }
+refl_method_annotbytype:
                         if (strcmp(name, "getAnnotationsByType") == 0 && argc == 1) {
+                            if (_mres) _mres->slow_tag = VST_REFL_METHOD_ANNOTBYTYPE;
                             Value cv = f->stack[--f->sp];
                             f->sp--; /* receiver */
                             const char *want = "";
@@ -3551,7 +3712,7 @@ reflect_member_dispatch:
                             for (const char *q = ec; *q && cni + 1 < sizeof(cnb); q++)
                                 cnb[cni++] = (*q == '/') ? '.' : *q;
                             cnb[cni] = 0;
-                            int sh = string_alloc(vm, cnb, cni);
+                            int sh = intern_string_text(vm, cnb);
                             if (sh < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(sh);
@@ -3665,7 +3826,9 @@ reflect_member_dispatch:
                             f->stack[f->sp++] = v_int((cro->cp_index & 0x0080) ? 1 : 0);
                             break;
                         }
+refl_ctor_newinstance:
                         if ((strcmp(name, "newInstance") == 0) && (argc == 1 || argc == 0)) {
+                            if (_mres) _mres->slow_tag = VST_REFL_CTOR_NEWINSTANCE;
                             int obj_argc = 0; int ah = -1;
                             if (argc == 1) {
                                 Value av = f->stack[--f->sp];
@@ -3901,7 +4064,26 @@ reflect_member_dispatch:
                         break;
                     }
 class_only_dispatch:
+                    if (_mres && _mres->slow_tag >= VST_CLS_FIRST &&
+                        _mres->slow_tag <= VST_CLS_LAST) {
+                        if (cro && cro->kind == OBJ_CLASS) {
+                            switch (_mres->slow_tag) {
+                            case VST_CLS_GETCLASSLOADER: goto cls_getclassloader;
+                            case VST_CLS_CONSTRUCTOR: goto cls_constructor;
+                            case VST_CLS_GETMETHOD: goto cls_getmethod;
+                            case VST_CLS_ANN: goto cls_annot;
+                            case VST_CLS_KIND: goto cls_kind;
+                            case VST_CLS_COMPONENT: goto cls_component;
+                            case VST_CLS_ISINSTANCE: goto cls_isinstance;
+                            default: break;
+                            }
+                        } else {
+                            _mres->slow_tag = VST_NONE;
+                        }
+                    }
+cls_getclassloader:
                     if (strcmp(owner, "java/lang/Class") == 0 && strcmp(name, "getClassLoader") == 0 && argc == 0) {
+                        if (_mres) _mres->slow_tag = VST_CLS_GETCLASSLOADER;
                         Value recv = f->stack[--f->sp];
                         int lh = class_obj_classloader_handle(vm, recv);
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -4078,7 +4260,7 @@ class_only_dispatch:
                                 f->stack[f->sp++] = v_ref(sh);
                                 break;
                             }
-                            int sh = string_alloc(vm, out, strlen(out));
+                            int sh = intern_string_text(vm, out);
                             if (sh < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(sh);
@@ -4134,7 +4316,9 @@ class_only_dispatch:
                             f->stack[f->sp++] = v_ref(obj_h);
                             break;
                         }
+cls_constructor:
                         if ((strcmp(name, "getDeclaredConstructor") == 0 || strcmp(name, "getConstructor") == 0) && argc == 1) {
+                            if (_mres) _mres->slow_tag = VST_CLS_CONSTRUCTOR;
                             Value pv = f->stack[--f->sp];
                             f->sp--; /* receiver */
                             const char *raw = cro->text ? cro->text : "";
@@ -4186,7 +4370,9 @@ class_only_dispatch:
                             f->stack[f->sp++] = v_ref(ah);
                             break;
                         }
+cls_getmethod:
                         if ((strcmp(name, "getDeclaredMethod") == 0 || strcmp(name, "getMethod") == 0) && argc == 2) {
+                            if (_mres) _mres->slow_tag = VST_CLS_GETMETHOD;
                             Value pv = f->stack[--f->sp];
                             Value nv = f->stack[--f->sp];
                             f->sp--;
@@ -4251,7 +4437,9 @@ class_only_dispatch:
                             }
                             break;
                         }
+cls_annot:
                         if (strcmp(name, "getDeclaredAnnotations") == 0 || strcmp(name, "getAnnotations") == 0) {
+                            if (_mres) _mres->slow_tag = VST_CLS_ANN;
                             if (argc > 0) f->sp -= argc;
                             f->sp--;
                             LoadedClass *self = class_obj_lc(vm, cro);
@@ -4263,6 +4451,7 @@ class_only_dispatch:
                         }
                         if ((strcmp(name, "getAnnotation") == 0 || strcmp(name, "getDeclaredAnnotation") == 0 ||
                              strcmp(name, "isAnnotationPresent") == 0) && argc == 1) {
+                            if (_mres) _mres->slow_tag = VST_CLS_ANN;
                             Value cv = f->stack[--f->sp];
                             f->sp--;
                             LoadedClass *self = class_obj_lc(vm, cro);
@@ -4350,8 +4539,10 @@ class_only_dispatch:
                             f->stack[f->sp++] = v_ref(ah);
                             break;
                         }
+cls_kind:
                         if ((strcmp(name, "isInterface") == 0 || strcmp(name, "isAnnotation") == 0 ||
                              strcmp(name, "isEnum") == 0 || strcmp(name, "getModifiers") == 0) && argc == 0) {
+                            if (_mres) _mres->slow_tag = VST_CLS_KIND;
                             f->sp--; /* receiver */
                             int val = 0;
                             LoadedClass *self = class_obj_lc(vm, cro);
@@ -4376,8 +4567,10 @@ class_only_dispatch:
                             f->stack[f->sp++] = v_int(val);
                             break;
                         }
+cls_component:
                         if ((strcmp(name, "getComponentType") == 0 ||
                              strcmp(name, "componentType") == 0) && argc == 0) {
+                            if (_mres) _mres->slow_tag = VST_CLS_COMPONENT;
                             f->sp--; /* receiver */
                             const char *raw = cro->text ? cro->text : "";
                             int ch = -1;
@@ -4490,7 +4683,9 @@ class_only_dispatch:
                             f->stack[f->sp++] = v_ref(ah);
                             break;
                         }
+cls_isinstance:
                         if (strcmp(name, "isInstance") == 0 && argc == 1) {
+                            if (_mres) _mres->slow_tag = VST_CLS_ISINSTANCE;
                             Value arg = f->stack[--f->sp];
                             f->sp--;
                             int r = cro->text ? value_instanceof(vm, &arg, cro->text) : 0;
@@ -4949,6 +5144,10 @@ class_only_dispatch:
                       state=2 的慢路径调用点仍可复用符号链接结果；接收者选择
                       （select_impl）不能跨接收者缓存，仍在下面执行。 */
 virt_generic_resolve:
+                if (_mres && _mres->slow_tag == VST_NONE && owner &&
+                    (strcmp(owner, "java/lang/Class") == 0 ||
+                     (strcmp(owner, "java/lang/String") == 0 && strcmp(name, "getBytes") == 0 && argc >= 4)))
+                    _mres->slow_tag = VST_GENERIC_SAFE;
                 int _virt_link_cached =
                     (_mres && _mres->state == 2 && _mres->kind == 0 &&
                      _mres->lc && _mres->decl && _mres->m);

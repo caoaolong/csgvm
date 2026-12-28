@@ -3,6 +3,7 @@
 #include "compiler.h"
 #include "loader.h"
 #include "classfile.h"
+#include "sym.h"
 #include <stdarg.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -62,6 +63,9 @@ static char **g_module_classes;
 static int g_module_class_count;
 static AstClass **g_module_decls;
 static int g_module_decl_count;
+/* 头部预解析全部完成后的标志：此后模块类名均为二进制名，
+   find_local_class_decl 的 O(1) 快路径语义成立。 */
+static int g_module_binary;
 
 void names_set_module_classes(char **binary_names, int count) {
     g_module_classes = binary_names;
@@ -73,31 +77,33 @@ void names_set_module_decls(AstClass **classes, int count) {
     g_module_decl_count = count;
 }
 
+void names_set_module_binary_phase(void) {
+    g_module_binary = 1;
+}
+
 void names_clear_module_classes(void) {
     g_module_classes = NULL;
     g_module_class_count = 0;
     g_module_decls = NULL;
     g_module_decl_count = 0;
+    g_module_binary = 0;
+    /* 模块条目的 AST 指针随合并失效：同步撤销 Symtab 模块符号。
+       外部类缓存与名池保留（sema 阶段继续用）。 */
+    symtab_clear_module();
 }
 
+/* 模块内是否声明了该类。探测名恒为二进制名（with_pkg 产物），
+   Symtab 键也是二进制名 → 与原线性 strcmp 扫描等价。 */
 static int module_has_class(const char *binary_name) {
     if (!binary_name) return 0;
-    for (int i = 0; i < g_module_class_count; i++) {
-        if (g_module_classes[i] && strcmp(g_module_classes[i], binary_name) == 0)
-            return 1;
-    }
-    return 0;
+    return symtab_lookup(binary_name) != NULL;
 }
 
+/* 模块里是否有名为 pkg 的包：Enter 时从每个类名的全部 '/' 前缀建立，
+   命中当且仅当存在类名以 "pkg/" 开头 —— 与原 strncmp 扫描条件一致。 */
 static int module_has_package(const char *pkg) {
     if (!pkg) return 0;
-    size_t n = strlen(pkg);
-    for (int i = 0; i < g_module_class_count; i++) {
-        const char *c = g_module_classes[i];
-        if (!c) continue;
-        if (strncmp(c, pkg, n) == 0 && c[n] == '/') return 1;
-    }
-    return 0;
+    return symtab_module_has_package(pkg);
 }
 
 static int file_exists(const char *classpath, const char *binary_name) {
@@ -364,6 +370,30 @@ static AstClass *find_local_class_decl(Names *n, const char *name) {
     if (n->prog)
         hit = find_class_decl_in(n->prog->classes, n->prog->class_count, name);
     if (!hit && g_module_decls) {
+        if (g_module_binary) {
+            /* O(1) 快路径（仅二进制名阶段）。等价性：模块类名唯一
+               （compiler.c 建表时查重），原线性扫描的两种命中——
+               精确名（branch1）与探测名的简单段（branch2，strrchr+1）——
+               在类名均为二进制名时至多各对应一个 Symtab 条目；原扫描返回
+               两者中下标较小者，这里取 ast_index 较小者，逐分支一致。
+               键查不到即不存在，与扫完整个表返回 NULL 一致。 */
+            SymClass *exact = symtab_lookup(name);
+            const char *slash = strrchr(name, '/');
+            SymClass *simp = slash ? symtab_lookup(slash + 1) : NULL;
+            SymClass *best;
+            if (exact && simp)
+                best = (exact->ast_index < simp->ast_index) ? exact : simp;
+            else
+                best = exact ? exact : simp;
+            if (best && best->ast && best->ast->name) {
+                const char *cn = best->ast->name;
+                if (strcmp(cn, name) == 0 ||
+                    (slash && strcmp(cn, slash + 1) == 0))
+                    return (AstClass *)best->ast;
+            }
+            return NULL;
+        }
+        /* 头部解析期（类名混合简单/二进制状态）：保留原线性扫描语义。 */
         for (int i = 0; i < g_module_decl_count; i++) {
             AstClass *c = g_module_decls[i];
             if (!c || !c->name) continue;

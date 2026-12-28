@@ -115,6 +115,7 @@ uint16_t csg_well_known_id(const char *name) {
         { "java/util/Set", WK_JAVA_UTIL_SET },
         { "java/util/Collection", WK_JAVA_UTIL_COLLECTION },
         { "java/util/Iterator", WK_JAVA_UTIL_ITERATOR },
+        { "java/util/Enumeration", WK_JAVA_UTIL_ENUMERATION },
         { "java/util/Properties", WK_JAVA_UTIL_PROPERTIES },
         { "java/util/Hashtable", WK_JAVA_UTIL_HASHTABLE },
         { "java/util/Dictionary", WK_JAVA_UTIL_DICTIONARY },

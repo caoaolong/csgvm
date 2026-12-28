@@ -2332,7 +2332,7 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                         }
                         if (strcmp(name, "getName") == 0 && n == 0) {
                             const char *fn = io->text ? io->text : "";
-                            int sh = string_alloc(vm, fn, strlen(fn));
+                            int sh = intern_string_text(vm, fn);
                             if (sh < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(sh);
@@ -2422,7 +2422,7 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                                 snprintf(nb, sizeof(nb), "arg%d", io->native_aux);
                                 pnm = nb;
                             }
-                            int sh = string_alloc(vm, pnm, strlen(pnm));
+                            int sh = intern_string_text(vm, pnm);
                             if (sh < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(sh);

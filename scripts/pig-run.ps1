@@ -21,17 +21,29 @@ if ($StopExisting) {
     }
 }
 
-$csdbListen = Get-NetTCPConnection -State Listen -LocalPort 18271 -ErrorAction SilentlyContinue
-if (-not $csdbListen) {
-    throw "csdbm is not listening on 127.0.0.1:18271. Start csdbm before running pig."
-}
+$dbOk = $false
+try {
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    try {
+        $ar = $tcp.BeginConnect('192.168.10.92', 3306, $null, $null)
+        if ($ar.AsyncWaitHandle.WaitOne(1000) -and $tcp.Connected) { $dbOk = $true }
+    } finally { $tcp.Close() }
+} catch {}
+if (-not $dbOk) { throw "MySQL 192.168.10.92:3306 is not reachable. Start DB before running pig." }
 
 Get-ChildItem Env: | Where-Object { $_.Name -like 'CSG_*' } | ForEach-Object {
     Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue
 }
 
-$env:CSG_JDK17 = 'C:\Program Files\Amazon Corretto\jdk17.0.20_10'
-$env:JAVA_HOME = 'C:\Program Files\Amazon Corretto\jdk17.0.20_10'
+$jdk17 = if ($env:CSG_JDK17 -and (Test-Path (Join-Path $env:CSG_JDK17 'bin\java.exe'))) {
+    $env:CSG_JDK17
+} elseif (Test-Path 'C:\Program Files\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
+    'C:\Program Files\Amazon Corretto\jdk17.0.20_10'
+} elseif (Test-Path 'D:\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
+    'D:\Amazon Corretto\jdk17.0.20_10'
+} else { throw 'JDK17 not found: set CSG_JDK17' }
+$env:CSG_JDK17 = $jdk17
+$env:JAVA_HOME = $jdk17
 $env:CSG_R3_LEGACY = if ($LegacyNio) { '1' } else { '0' }
 if ($Prof) {
     $env:CSG_PROF = '1'

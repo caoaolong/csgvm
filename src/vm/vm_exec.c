@@ -1729,6 +1729,10 @@ int exec_loop(Vm *vm, int min_frames) {
                         Value _rv = f->stack[f->sp - 1 - _ac];
                         LoadedClass *_td = NULL; const MethodInfo *_tm = NULL;
                         Obj *_ri = (_rv.kind == VAL_REF) ? heap_get(vm, _rv.data) : NULL;
+                        if (_ri && _ri->kind == OBJ_STRING && !_ri->is_fake &&
+                            _mres->ic_recv && _mres->ic_recv->is_string_class &&
+                            string_materialize_real(vm, _rv.data) == 0)
+                            _ri = heap_get(vm, _rv.data);
                         if (_ri && _ri->kind == OBJ_INSTANCE && !_ri->is_fake && _ri->inst_class &&
                             cp_pic_lookup(_mres, _ri->inst_class, &_td, &_tm) &&
                             !_ri->inst_class->is_inet_class) {
@@ -1876,6 +1880,10 @@ int exec_loop(Vm *vm, int min_frames) {
                     if (_rv.kind == VAL_REF) {
                         Obj *_ri = heap_get(vm, _rv.data);
                         LoadedClass *_td = NULL; const MethodInfo *_tm = NULL;
+                        if (_ri && _ri->kind == OBJ_STRING && !_ri->is_fake &&
+                            _mres->ic_recv && _mres->ic_recv->is_string_class &&
+                            string_materialize_real(vm, _rv.data) == 0)
+                            _ri = heap_get(vm, _rv.data);
                         if (_ri && _ri->kind == OBJ_INSTANCE && !_ri->is_fake && _ri->inst_class &&
                             cp_pic_lookup(_mres, _ri->inst_class, &_td, &_tm)) {
                             if (_tm->access_flags & ACC_NATIVE) {
