@@ -128,6 +128,8 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 本轮实测：pig4cloud 启动 run 961/962 为 **50.3s / 48.7s**（run 962：`tomcatInitializedMs=8684`、`tomcatStartedMs=47801`、`startedMs=48657`，Tomcat 阶段 39.1s；`[csit] native_kb≈68.8MB`、`compiled=11839`、`deopts=80969`），较上一轮 run 959 的 55.9s 缩短约 7.2s；同机早期 Java 基线 run 958 为 25.3s，比值约 1.9×。`tests/csit.ps1` 11/11、`tests/smoke.ps1` 71/71、`tests/test.ps1` 338/338 全部通过。
 
+**虚调用慢路径收敛与 String 接收者 Object 方法快路径**：`virt_fast_builtin` 补齐 `Object.hashCode()` / `Object.equals()` 对 String 接收者的快路径，直接复用 `string_virtual_builtin` 的 `String.hashCode()` / `String.equals(Object)` 内建；`equals` 身份比较仅覆盖 String、未覆写 `equals` 的普通实例、Class 与数组，GTYPE/Proxy/Inet 及其他轻量对象保留原慢路径的专门分派（调试确认 GTYPE 被身份快路径误判会放大 Spring `ResolvableType` 比较及后续调用量）。为 `state=2` / `fast_tag != 0` 调用点启用独立的 `ic_generic_recv/ic_generic_ready` 守卫，并前移到常量池字符串解码与 `desc_arg_slots` 之前，命中后直接进入通用链接解析；接口慢路径增加 `System$Logger`、management/MXBean 分支的预计算 tag 与 owner 负缓存位，避免每次慢路径重复 `strcmp/strncmp`。同机负载波动较大，run 989 为 **49.8s**（`tomcatInitializedMs=10268`、`tomcatStartedMs=49619`、`sv≈73.9M`、`si≈23.3M`）；profile 显示 `vm_invokeinterface_slow` 的 management `strncmp` 热点与 `strstr(owner, "objenesis")` 热点被消除。`tests/csit.ps1` 11/11、`tests/smoke.ps1` 71/71、`tests/test.ps1` 338/338 全部通过。
+
 ### 分层
 
 ```mermaid

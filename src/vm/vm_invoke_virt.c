@@ -295,6 +295,7 @@ enum {
     VFB_NONE = 0,
     VFB_OBJ_GETCLASS,
     VFB_OBJ_HASHCODE,
+    VFB_OBJ_EQUALS,
     VFB_BOOL_VALUE,
     VFB_REFQ_POLL,
     VFB_CLS_GETNAME,
@@ -353,6 +354,7 @@ static uint8_t virt_builtin_classify(const char *owner, const char *name, const 
     if (strcmp(o, "Object") == 0) {
         if (strcmp(name, "getClass") == 0 && strcmp(desc, "()Ljava/lang/Class;") == 0) return VFB_OBJ_GETCLASS;
         if (strcmp(name, "hashCode") == 0 && strcmp(desc, "()I") == 0) return VFB_OBJ_HASHCODE;
+        if (strcmp(name, "equals") == 0 && strcmp(desc, "(Ljava/lang/Object;)Z") == 0) return VFB_OBJ_EQUALS;
         return VFB_NONE;
     }
     if (strcmp(o, "Boolean") == 0) {
@@ -493,8 +495,18 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
             return vfb_push(f, v_ref(ch));
         }
         case VFB_OBJ_HASHCODE: {
+            /* Object 引用接收 String（HashMap/ConcurrentHashMap 的核心热路径）：
+               直接复用 String.hashCode 内建（紧凑串缓存 + 真实 String.hash 字段缓存），
+               避免 SlowPath 的 strcmp 链与 C 字节循环。 */
+            if (string_is_object(ro)) {
+                static uint16_t s_hash_tag;
+                if (!s_hash_tag)
+                    s_hash_tag = string_virtual_classify("java/lang/String", "hashCode", "()I");
+                return string_virtual_builtin(vm, f, "java/lang/String", "hashCode", "()I",
+                                              0, 0, s_hash_tag);
+            }
             /* 与 object_method_dispatch 的 hashCode 分支一致：未覆写的实例及
-               Class/Constructor/Field 用身份哈希；覆写者、字符串、Inet* 与 Method 回落原路径 */
+               Class/Constructor/Field 用身份哈希；覆写者、Inet* 与 Method 回落原路径 */
             if (ro->kind == OBJ_INSTANCE) {
                 LoadedClass *lc = ro->inst_class;
                 if (!lc || !lc->name) return 0;
@@ -511,6 +523,44 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
             }
             f->sp -= 1;
             return vfb_push(f, v_int((int32_t)(recv.data + 1)));
+        }
+        case VFB_OBJ_EQUALS: {
+            /* Object.equals 引用 String 接收者：语义等同 String.equals(Object)。 */
+            if (string_is_object(ro)) {
+                static uint16_t s_eq_tag;
+                if (!s_eq_tag)
+                    s_eq_tag = string_virtual_classify("java/lang/String", "equals",
+                                                       "(Ljava/lang/Object;)Z");
+                return string_virtual_builtin(vm, f, "java/lang/String", "equals",
+                                              "(Ljava/lang/Object;)Z", 1, 0, s_eq_tag);
+            }
+            /* 普通实例：未覆写 equals 的类按身份比较；覆写者/I-net 交回 PIC/慢路径真实分派。 */
+            if (ro->kind == OBJ_INSTANCE) {
+                LoadedClass *elc = ro->inst_class;
+                if (!elc || elc->is_inet_class) return 0;
+                if (elc->equals_impl == 0) {
+                    const MethodInfo *om = NULL;
+                    LoadedClass *od = find_concrete_method(vm, elc, "equals",
+                                                           "(Ljava/lang/Object;)Z", &om);
+                    if (!od || !od->name) return 0;
+                    elc->equals_impl = strcmp(od->name, "java/lang/Object") != 0 ? 2 : 1;
+                }
+                if (elc->equals_impl == 2) return 0;
+                Value arg = f->stack[f->sp - 1];
+                int eq = (recv.kind == arg.kind) &&
+                         (recv.kind == VAL_NULL || recv.data == arg.data);
+                f->sp -= 2;
+                return vfb_push(f, v_int(eq));
+            }
+            /* 仅 Class 与数组沿用慢路径的身份比较；GTYPE/PROXY/Path 等由原慢路径专门分派。 */
+            if (ro->kind == OBJ_CLASS || obj_is_prim_array(ro->kind) || obj_is_ref_array(ro->kind)) {
+                Value arg = f->stack[f->sp - 1];
+                int eq = (recv.kind == arg.kind) &&
+                         (recv.kind == VAL_NULL || recv.data == arg.data);
+                f->sp -= 2;
+                return vfb_push(f, v_int(eq));
+            }
+            return 0;
         }
         case VFB_BOOL_VALUE: {
             Value bv = obj_field_value_any(vm, ro, "value");
@@ -652,8 +702,40 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                 f->pc += 2;
                 PROF_COUNT("invokevirtual(slow path)");
                 const char *desc = NULL;
-                const char *name = ref_full(f->clazz, idx, &desc);
-                const char *owner = cf_ref_class_name(f->clazz, idx);
+                const char *name = NULL;
+                const char *owner = NULL;
+                int argc = -1;
+                Value recv0 = v_null();
+                /* 预计算 tag 直跳：state=2 的通用站点/已记录接收者类在读取常量池与
+                   desc_arg_slots 之前直接命中，避免每次重复 ref_full/owner/argc 与 strcmp 链。 */
+                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 0 &&
+                    _mres->name && _mres->desc && _mres->owner && _mres->argc >= 0) {
+                    int _cargc = _mres->argc;
+                    if (f->sp >= _cargc + 1) {
+                        Value _cr = f->stack[f->sp - 1 - _cargc];
+                        int _hit = 0;
+                        if (_mres->slow_tag == VST_GENERIC_SAFE) {
+                            _hit = 1;
+                        } else if (_mres->ic_generic_ready && _mres->ic_generic_recv &&
+                                   _cr.kind == VAL_REF) {
+                            Obj *_co = heap_get(vm, _cr.data);
+                            if (_co && _co->kind == OBJ_INSTANCE && !_co->is_fake &&
+                                _co->inst_class == _mres->ic_generic_recv)
+                                _hit = 1;
+                        }
+                        if (_hit) {
+                            argc = _cargc;
+                            desc = _mres->desc;
+                            name = _mres->name;
+                            owner = _mres->owner;
+                            recv0 = _cr;
+                            goto virt_generic_resolve;
+                        }
+                    }
+                }
+                desc = NULL;
+                name = ref_full(f->clazz, idx, &desc);
+                owner = cf_ref_class_name(f->clazz, idx);
                 if (!name) {
                     fprintf(stderr, "csgv: bad invokevirtual constant\n");
                     return exec_fail_dbg(vm, __LINE__);
@@ -661,19 +743,18 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                 if (!desc || !owner || !vm->loader) return exec_fail_dbg(vm, __LINE__);
                 if (vm->trace)
                     fprintf(stderr, "  invokevirtual %s.%s%s\n", owner, name, desc);
-                int argc = desc_arg_slots(desc);
+                argc = desc_arg_slots(desc);
                 if (f->sp < argc + 1) return exec_fail_dbg(vm, __LINE__);
-                Value recv0 = f->stack[f->sp - 1 - argc];
+                recv0 = f->stack[f->sp - 1 - argc];
                 if (!vm->trace && _mres && _mres->slow_tag == VST_GENERIC_SAFE)
                     goto virt_generic_resolve;
                 /* 已确认由通用链接解析处理的 state=2 站点：同一（非 fake）接收者类下，
-                   上面的 owner/name/argc 特判链结果恒定，后续直接跳到链接解析。
-                   pad1=6 为记忆哨兵；接收者类存 ic_recv 作守卫（state=2 不参与单态 IC）。 */
+                   直接跳到链接解析，不再受 fast_tag/pad1 早分派类别限制。 */
                 if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 0 &&
-                    _mres->fast_tag == 0 && _mres->pad1 == 6 && recv0.kind == VAL_REF) {
+                    _mres->ic_generic_ready && recv0.kind == VAL_REF) {
                     Obj *_grecv = heap_get(vm, recv0.data);
                     if (_grecv && _grecv->kind == OBJ_INSTANCE && !_grecv->is_fake &&
-                        _grecv->inst_class && _grecv->inst_class == _mres->ic_recv)
+                        _grecv->inst_class && _grecv->inst_class == _mres->ic_generic_recv)
                         goto virt_generic_resolve;
                 }
                 /* 高频 VM 轻量对象调用的早分派。下列 (owner, name, 接收者) 组合在本函数中
@@ -2860,7 +2941,7 @@ reflect_member_dispatch:
                         if (slr < 0) return exec_fail_dbg(vm, __LINE__);
                         if (slr > 0) break;
                     }
-                    if (cro && strstr(owner, "objenesis") != NULL &&
+                    if (cro && owner[0] == 'o' && strncmp(owner, "org/objenesis", 13) == 0 &&
                         strcmp(name, "newInstance") == 0 && argc >= 1) {
                         Value oa[4]; int on = 0;
                         if (pop_method_args(f, desc, oa, &on) != 0 || on < 1) return exec_fail_dbg(vm, __LINE__);
@@ -5148,12 +5229,18 @@ virt_generic_resolve:
                    未命中任何特例。为 state=2 的普通实例调用点记住接收者实际类，
                    下次直接跳回这里，避免重复上千次 strcmp；不同接收者类仍走完整链。 */
                 if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 0 &&
-                    _mres->fast_tag == 0 && _mres->pad1 == 0 && recv0.kind == VAL_REF) {
+                    recv0.kind == VAL_REF) {
                     Obj *_srecv = heap_get(vm, recv0.data);
-                    if (_srecv && _srecv->kind == OBJ_INSTANCE && !_srecv->is_fake &&
+                    int _gen_ok = (_mres->fast_tag != 0) ||
+                        (_mres->fast_tag == 0 && _mres->pad1 == 0) ||
+                        (owner && (strncmp(owner, "java/", 5) == 0 ||
+                                   strncmp(owner, "jdk/", 4) == 0 ||
+                                   strncmp(owner, "javax/", 6) == 0 ||
+                                   strncmp(owner, "sun/", 4) == 0));
+                    if (_gen_ok && _srecv && _srecv->kind == OBJ_INSTANCE && !_srecv->is_fake &&
                         _srecv->inst_class) {
-                        _mres->pad1 = 6;
-                        _mres->ic_recv = _srecv->inst_class;
+                        _mres->ic_generic_recv = _srecv->inst_class;
+                        _mres->ic_generic_ready = 1;
                     }
                 }
                 if (_mres && _mres->slow_tag == VST_NONE && owner &&
@@ -5247,10 +5334,17 @@ virt_generic_resolve:
                     }
                 }
                 if (_mres && _mres->state == 2 && _mres->kind == 0 &&
-                    _mres->fast_tag == 0 && _mres->pad1 == 0 && !inst->is_fake &&
-                    inst->inst_class) {
-                    _mres->pad1 = 6;
-                    _mres->ic_recv = inst->inst_class;
+                    !inst->is_fake && inst->inst_class) {
+                    int _gen_ok = (_mres->fast_tag != 0) ||
+                        (_mres->fast_tag == 0 && _mres->pad1 == 0) ||
+                        (owner && (strncmp(owner, "java/", 5) == 0 ||
+                                   strncmp(owner, "jdk/", 4) == 0 ||
+                                   strncmp(owner, "javax/", 6) == 0 ||
+                                   strncmp(owner, "sun/", 4) == 0));
+                    if (_gen_ok) {
+                        _mres->ic_generic_recv = inst->inst_class;
+                        _mres->ic_generic_ready = 1;
+                    }
                 }
                 /* native 方法没有 Code：交给原生注册表（JVMS 2.6） */
                 if (callee->access_flags & ACC_NATIVE) {

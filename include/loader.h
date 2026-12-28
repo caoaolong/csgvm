@@ -213,6 +213,12 @@ typedef struct CpMethodRes {
     const char *desc;
     const char *owner;
     CpMethodPic *pic;   /* 懒分配的多态扩展项；单态命中不触碰 */
+    /* state=2 慢路径通用链接快跳守卫：同一非 fake 接收者类下，整条 owner/name 特判链
+       未命中任何分支后，后续调用直接跳 generic_resolve。与 pad1 早分派类别互不冲突，
+       且不再受 fast_tag == 0 限制。 */
+    LoadedClass *ic_generic_recv;
+    uint8_t ic_generic_ready;
+    uint8_t ic_generic_pad[7];
 } CpMethodRes;
 
 typedef struct {

@@ -114,6 +114,15 @@ static int iface_special_call(const char *o) {
     }
 }
 
+/* invokeinterface 慢路径预计算 tag：按 (owner,name,desc,argc) 首次命中后直跳分支，
+   后续调用不再从链首逐条 strcmp/strncmp。 */
+#define IFST_MGMT_BEAN   41
+#define IFST_SYS_LOGGER  42
+/* slow_tag 高 16 位保存“该 owner 已确认不属于某分支”的负缓存位；低 16 位是命中分支号。 */
+#define IFST_BRANCH_MASK 0xFFFF
+#define IFST_NEG_LOGGER  0x10000
+#define IFST_NEG_MGMT    0x20000
+
 int vm_invokespecial_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uint32_t at) {
     do {
                 f->pc += 2;
@@ -1526,13 +1535,40 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                 f->pc += 4;
                 PROF_COUNT("invokeinterface(slow path)");
                 const char *desc = NULL;
-                const char *name = ref_full(f->clazz, idx, &desc);
-                const char *owner = cf_ref_class_name(f->clazz, idx);
+                const char *name = NULL;
+                const char *owner = NULL;
+                int argc = -1;
+                Value irecv = v_null();
+                /* 预计算 tag 直跳：state=2 通用接口站点已记录接收者类时，在读取常量池
+                   与 desc_arg_slots 之前直接进入链接解析。 */
+                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 3 &&
+                    _mres->name && _mres->desc && _mres->owner && _mres->argc >= 0 &&
+                    _mres->ic_generic_ready && _mres->ic_generic_recv) {
+                    int _icargc = _mres->argc;
+                    if (count == (uint8_t)(_icargc + 1) && f->sp > _icargc) {
+                        Value _icr = f->stack[f->sp - 1 - _icargc];
+                        if (_icr.kind == VAL_REF) {
+                            Obj *_ico = heap_get(vm, _icr.data);
+                            if (_ico && _ico->kind == OBJ_INSTANCE && !_ico->is_fake &&
+                                _ico->inst_class == _mres->ic_generic_recv) {
+                                argc = _icargc;
+                                desc = _mres->desc;
+                                name = _mres->name;
+                                owner = _mres->owner;
+                                irecv = _icr;
+                                goto iface_generic_resolve;
+                            }
+                        }
+                    }
+                }
+                desc = NULL;
+                name = ref_full(f->clazz, idx, &desc);
+                owner = cf_ref_class_name(f->clazz, idx);
                 if (!name || !desc || !owner) {
                     fprintf(stderr, "csgv: bad invokeinterface constant\n");
                     return exec_fail_dbg(vm, __LINE__);
                 }
-                int argc = desc_arg_slots(desc);
+                argc = desc_arg_slots(desc);
                 if (argc < 0 || count != argc + 1) {
                     fprintf(stderr,
                             "csgv: invokeinterface count %u does not match %s\n",
@@ -1541,19 +1577,32 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                 }
                 if (f->sp < argc + 1) return exec_fail_dbg(vm, __LINE__);
                 /* 已确认走通用链接解析的 state=2 接口调用点：同一非 fake 接收者类下
-                   跳过整条 owner/name 特判链（pad1=6 记忆哨兵，ic_recv 作接收者类守卫）。 */
+                   跳过整条 owner/name 特判链（独立守卫字段，不受 fast_tag/pad1 限制）。 */
                 if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 3 &&
-                    _mres->fast_tag == 0 && _mres->pad1 == 6 &&
-                    argc >= 0 && f->sp > argc) {
+                    _mres->ic_generic_ready && f->sp > argc) {
                     Value _irecv0 = f->stack[f->sp - 1 - argc];
                     if (_irecv0.kind == VAL_REF) {
                         Obj *_igo = heap_get(vm, _irecv0.data);
                         if (_igo && _igo->kind == OBJ_INSTANCE && !_igo->is_fake &&
-                            _igo->inst_class && _igo->inst_class == _mres->ic_recv)
+                            _igo->inst_class && _igo->inst_class == _mres->ic_generic_recv)
                             goto iface_generic_resolve;
                     }
                 }
-                if (strcmp(owner, "java/lang/System$Logger") == 0) {
+                if (!vm->trace && _mres &&
+                    (_mres->slow_tag & IFST_BRANCH_MASK) == IFST_SYS_LOGGER)
+                    goto iface_sys_logger_body;
+                int _ifst_sys_logger = 0;
+                if (!vm->trace && _mres && (_mres->slow_tag & IFST_NEG_LOGGER)) {
+                    _ifst_sys_logger = 0;
+                } else if (strcmp(owner, "java/lang/System$Logger") == 0) {
+                    _ifst_sys_logger = 1;
+                } else if (_mres) {
+                    _mres->slow_tag |= IFST_NEG_LOGGER;
+                }
+                if (_ifst_sys_logger) {
+                    if (_mres && (_mres->slow_tag & IFST_BRANCH_MASK) == 0)
+                        _mres->slow_tag |= IFST_SYS_LOGGER;
+iface_sys_logger_body: ;
                     f->sp -= argc + 1;
                     char rt = desc_ret_type(desc);
                     if (strcmp(name, "getName") == 0) {
@@ -1570,7 +1619,7 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                     else if (rt != 'V') { if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__); f->stack[f->sp++] = v_int(0); }
                     break;
                 }
-                Value irecv = f->stack[f->sp - 1 - argc];
+                irecv = f->stack[f->sp - 1 - argc];
                 if (irecv.kind == VAL_REF) {
                     Obj *ipo = heap_get(vm, irecv.data);
                     if (ipo && ipo->kind == OBJ_PROXY &&
@@ -1906,9 +1955,24 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                     f->stack[f->sp++] = v_ref(uh);
                     break;
                 }
+                if (!vm->trace && _mres &&
+                    (_mres->slow_tag & IFST_BRANCH_MASK) == IFST_MGMT_BEAN &&
+                    irecv.kind == VAL_REF)
+                    goto iface_mgmt_bean_body;
+                int _ifst_mgmt_owner = 0;
+                if (!vm->trace && _mres && (_mres->slow_tag & IFST_NEG_MGMT)) {
+                    _ifst_mgmt_owner = 0;
+                } else if (strncmp(owner, "java/lang/management/", 21) == 0) {
+                    _ifst_mgmt_owner = 1;
+                } else if (_mres) {
+                    _mres->slow_tag |= IFST_NEG_MGMT;
+                }
                 if (irecv.kind == VAL_REF && argc == 0 && desc && desc[0] == '(' &&
-                    desc[1] == ')' && strncmp(owner, "java/lang/management/", 21) == 0 &&
+                    desc[1] == ')' && _ifst_mgmt_owner &&
                     (strncmp(name, "get", 3) == 0 || strncmp(name, "is", 2) == 0)) {
+                    if (_mres && (_mres->slow_tag & IFST_BRANCH_MASK) == 0)
+                        _mres->slow_tag |= IFST_MGMT_BEAN;
+iface_mgmt_bean_body: ;
                     if (strstr(owner, "MXBean") != NULL) {
                         char rt = desc[2];
                         int handled = 1;
@@ -3046,12 +3110,18 @@ iface_generic_resolve:
                 /* 同 invokevirtual：完整特判链未命中后，记住该 state=2 接口调用点
                    的接收者实际类，后续直接进入通用链接解析。 */
                 if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 3 &&
-                    _mres->fast_tag == 0 && _mres->pad1 == 0 && irecv.kind == VAL_REF) {
+                    irecv.kind == VAL_REF) {
                     Obj *_isrecv = heap_get(vm, irecv.data);
-                    if (_isrecv && _isrecv->kind == OBJ_INSTANCE && !_isrecv->is_fake &&
+                    int _igen_ok = (_mres->fast_tag != 0) ||
+                        (_mres->fast_tag == 0 && _mres->pad1 == 0) ||
+                        (owner && (strncmp(owner, "java/", 5) == 0 ||
+                                   strncmp(owner, "jdk/", 4) == 0 ||
+                                   strncmp(owner, "javax/", 6) == 0 ||
+                                   strncmp(owner, "sun/", 4) == 0));
+                    if (_igen_ok && _isrecv && _isrecv->kind == OBJ_INSTANCE && !_isrecv->is_fake &&
                         _isrecv->inst_class) {
-                        _mres->pad1 = 6;
-                        _mres->ic_recv = _isrecv->inst_class;
+                        _mres->ic_generic_recv = _isrecv->inst_class;
+                        _mres->ic_generic_ready = 1;
                     }
                 }
                 int _iface_link_cached =
@@ -3250,10 +3320,17 @@ iface_generic_resolve:
                     }
                 }
                 if (_mres && _mres->state == 2 && _mres->kind == 3 &&
-                    _mres->fast_tag == 0 && _mres->pad1 == 0 && !inst->is_fake &&
-                    inst->inst_class) {
-                    _mres->pad1 = 6;
-                    _mres->ic_recv = inst->inst_class;
+                    !inst->is_fake && inst->inst_class) {
+                    int _igen_ok = (_mres->fast_tag != 0) ||
+                        (_mres->fast_tag == 0 && _mres->pad1 == 0) ||
+                        (owner && (strncmp(owner, "java/", 5) == 0 ||
+                                   strncmp(owner, "jdk/", 4) == 0 ||
+                                   strncmp(owner, "javax/", 6) == 0 ||
+                                   strncmp(owner, "sun/", 4) == 0));
+                    if (_igen_ok) {
+                        _mres->ic_generic_recv = inst->inst_class;
+                        _mres->ic_generic_ready = 1;
+                    }
                 }
                 /* 类的 native 实现经接口引用调用（I i = new C(); i.m()）：
                    接口方法本身不能是 native（JLS 9.4），但实现类的方法可以是，
