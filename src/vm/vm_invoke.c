@@ -3043,6 +3043,17 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                 }
                 /* 1) 链接期解析：从点名的接口出发（含父接口）。 */
 iface_generic_resolve:
+                /* 同 invokevirtual：完整特判链未命中后，记住该 state=2 接口调用点
+                   的接收者实际类，后续直接进入通用链接解析。 */
+                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 3 &&
+                    _mres->fast_tag == 0 && _mres->pad1 == 0 && irecv.kind == VAL_REF) {
+                    Obj *_isrecv = heap_get(vm, irecv.data);
+                    if (_isrecv && _isrecv->kind == OBJ_INSTANCE && !_isrecv->is_fake &&
+                        _isrecv->inst_class) {
+                        _mres->pad1 = 6;
+                        _mres->ic_recv = _isrecv->inst_class;
+                    }
+                }
                 int _iface_link_cached =
                     (_mres && _mres->state == 2 && _mres->kind == 3 &&
                      _mres->lc && _mres->decl && _mres->m);

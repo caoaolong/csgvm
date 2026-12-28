@@ -1689,6 +1689,34 @@ static void r3_collect_routes(Vm *vm, LoadedClass *lc) {
 
 static void r3_scan_dir(Vm *vm, const char *dir, int depth) {
     if (g_r3_route_count >= 64 || depth > 8) return;
+#if defined(_WIN32) || defined(__CYGWIN__)
+    char pat[1600];
+    int pn = snprintf(pat, sizeof(pat), "%s\\*", dir);
+    if (pn <= 0 || (size_t)pn >= sizeof(pat)) return;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileExA(pat, FindExInfoBasic, &fd, FindExSearchNameMatch,
+                                NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const char *nm = fd.cFileName;
+        if (nm[0] == '.' && (nm[1] == 0 || (nm[1] == '.' && nm[2] == 0))) continue;
+        if (g_r3_route_count >= 64) break;
+        char full[2048];
+        snprintf(full, sizeof(full), "%s/%s", dir, nm);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            r3_scan_dir(vm, full, depth + 1);
+        } else {
+            size_t n = strlen(nm);
+            if (n <= 6 || nm[n - 6] != '.' || nm[n - 5] != 'c' || nm[n - 4] != 'l' ||
+                nm[n - 3] != 'a' || nm[n - 2] != 's' || nm[n - 1] != 's') continue;
+            LoadedClass *lc = cl_load_file(vm->loader, full);
+            if (!lc) continue;
+            if (r3_class_is_controller(vm, lc)) r3_collect_routes(vm, lc);
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
     DIR *d = opendir(dir);
     if (!d) return;
     struct dirent *de;
@@ -1709,6 +1737,7 @@ static void r3_scan_dir(Vm *vm, const char *dir, int depth) {
         }
     }
     closedir(d);
+#endif
 }
 
 /* J4 过渡开关：默认保留 legacy 注解路由 + C HTTP 线程；CSG_R3_LEGACY=0 关闭过渡路径，

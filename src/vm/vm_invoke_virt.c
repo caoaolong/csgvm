@@ -227,15 +227,15 @@ static int class_assignable_from(Vm *vm, Obj *cro, Value arg) {
             LoadedClass *cl_sup = class_obj_lc(vm, cro);
             if (ao2->text == cro->text ||
                 (cl_sup ? cl_sup->wk == WK_JAVA_LANG_OBJECT
-                        : strcmp(cro->text, "java/lang/Object") == 0) ||
-                strcmp(ao2->text, cro->text) == 0) r = 1;
+                        : csg_streq(cro->text, "java/lang/Object")) ||
+                csg_streq(ao2->text, cro->text)) r = 1;
             else if (ao2->native_aux == 1 && ao2->refs) {
                 /* 合成代理类：只要实现（或继承自）任一接口即视为可赋值。 */
                 LoadedClass *sup = class_obj_lc(vm, cro);
                 for (int ii = 0; ii < ao2->length && !r; ii++) {
                     Obj *ico = ao2->refs[ii] >= 0 ? heap_get(vm, ao2->refs[ii]) : NULL;
                     if (!ico || ico->kind != OBJ_CLASS || !ico->text) continue;
-                    if (strcmp(ico->text, cro->text) == 0) { r = 1; break; }
+                    if (csg_streq(ico->text, cro->text)) { r = 1; break; }
                     LoadedClass *ilc = class_obj_lc(vm, ico);
                     if (ilc && sup && class_is_subtype(vm, ilc, sup)) r = 1;
                 }
@@ -5144,6 +5144,18 @@ cls_isinstance:
                       state=2 的慢路径调用点仍可复用符号链接结果；接收者选择
                       （select_impl）不能跨接收者缓存，仍在下面执行。 */
 virt_generic_resolve:
+                /* 走到这里说明上面的整条 owner/name/argc/接收者种类特判链对该调用点
+                   未命中任何特例。为 state=2 的普通实例调用点记住接收者实际类，
+                   下次直接跳回这里，避免重复上千次 strcmp；不同接收者类仍走完整链。 */
+                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 0 &&
+                    _mres->fast_tag == 0 && _mres->pad1 == 0 && recv0.kind == VAL_REF) {
+                    Obj *_srecv = heap_get(vm, recv0.data);
+                    if (_srecv && _srecv->kind == OBJ_INSTANCE && !_srecv->is_fake &&
+                        _srecv->inst_class) {
+                        _mres->pad1 = 6;
+                        _mres->ic_recv = _srecv->inst_class;
+                    }
+                }
                 if (_mres && _mres->slow_tag == VST_NONE && owner &&
                     (strcmp(owner, "java/lang/Class") == 0 ||
                      (strcmp(owner, "java/lang/String") == 0 && strcmp(name, "getBytes") == 0 && argc >= 4)))

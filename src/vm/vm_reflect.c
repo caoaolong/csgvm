@@ -773,8 +773,31 @@ typedef struct {
     int pub_methods_h;
     int methods_cap;
     int fields_cap;
+    int midx_nb;          /* 方法名哈希桶数（0=索引不可用） */
+    uint32_t midx_off;    /* 方法名索引数组相对本结构体的字节偏移 */
     ClassReflDef *mdefs; /* 每个方法的注解默认值缓存（避免高频重复解析字节码属性） */
 } ClassReflCache;
+
+static uint32_t refl_name_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    if (!s) return h;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint32_t)*p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* 取类的方法名哈希索引：next[methods] + buckets[midx_nb]，节点存方法下标，
+   桶链表按 name hash 分桶，find_method_in_single_lc 只遍历同名哈希候选。 */
+static int refl_midx_arrays(ClassReflCache *rc, int **next, int **buckets, int *nb) {
+    if (!rc || rc->midx_nb <= 0) return 0;
+    int32_t *base = (int32_t *)((uint8_t *)rc + rc->midx_off);
+    if (next) *next = base;
+    if (buckets) *buckets = base + rc->methods_cap;
+    if (nb) *nb = rc->midx_nb;
+    return 1;
+}
 
 static Vm *g_refl_empty_vm = NULL;
 static int g_empty_ann_arr_h = -1;
@@ -800,14 +823,30 @@ static ClassReflCache *refl_cache_get(Vm *vm, LoadedClass *lc,
     if (!rc || rc->methods_cap != mcap || rc->fields_cap != fcap) {
         free(rc);
         size_t int_bytes = (((size_t)mcap * 2u + (size_t)fcap) * sizeof(int) + 7u) & ~(size_t)7u;
-        size_t sz = sizeof(ClassReflCache) + int_bytes +
-                    (size_t)mcap * sizeof(ClassReflDef);
+        size_t midx_off = (sizeof(ClassReflCache) + int_bytes +
+                           (size_t)mcap * sizeof(ClassReflDef) + 7u) & ~(size_t)7u;
+        int nb = 16;
+        while (nb < mcap * 2 && nb < 1024) nb <<= 1;
+        size_t sz = midx_off + ((size_t)mcap + (size_t)nb) * sizeof(int32_t);
         rc = (ClassReflCache *)malloc(sz);
         if (!rc) { lc->refl_cache = NULL; return NULL; }
         rc->vm_owner = NULL;
         rc->methods_cap = mcap;
         rc->fields_cap = fcap;
+        rc->midx_nb = nb;
+        rc->midx_off = (uint32_t)midx_off;
         rc->mdefs = (ClassReflDef *)((uint8_t *)(rc + 1) + int_bytes);
+        int *midx_next = NULL, *midx_buckets = NULL;
+        refl_midx_arrays(rc, &midx_next, &midx_buckets, NULL);
+        for (int i = 0; i < mcap; i++) midx_next[i] = -1;
+        for (int b = 0; b < nb; b++) midx_buckets[b] = -1;
+        for (int i = 0; i < mcap; i++) {
+            const char *mn = cf_utf8(&lc->cf, lc->cf.methods[i].name_index);
+            if (!mn) continue;
+            int b = (int)(refl_name_hash(mn) & (uint32_t)(nb - 1));
+            midx_next[i] = midx_buckets[b];
+            midx_buckets[b] = i;
+        }
         lc->refl_cache = rc;
     }
     int *mobjs = (int *)(rc + 1);
@@ -1757,6 +1796,19 @@ static int find_method_in_single_lc(Vm *vm, LoadedClass *c, const char *mname,
                                     int want_n, Obj *pva, int pub) {
     int fallback_bridge = -1;
     if (!c) return -1;
+    if (mname && !c->refl_cache) refl_cache_get(vm, c, NULL, NULL, NULL);
+    int *midx_next = NULL, *midx_buckets = NULL, nb = 0;
+    if (mname && c->refl_cache &&
+        refl_midx_arrays((ClassReflCache *)c->refl_cache, &midx_next, &midx_buckets, &nb)) {
+        int b = (int)(refl_name_hash(mname) & (uint32_t)(nb - 1));
+        for (int i = midx_buckets[b]; i >= 0; i = midx_next[i]) {
+            if ((uint16_t)i >= c->cf.methods_count) continue;
+            if (!method_match_at(vm, c, (uint16_t)i, mname, want_n, pva, pub)) continue;
+            if (!(c->cf.methods[i].access_flags & 0x0040)) return i; /* 非 ACC_BRIDGE 优先 */
+            if (fallback_bridge < 0) fallback_bridge = i;
+        }
+        return fallback_bridge;
+    }
     for (uint16_t i = 0; i < c->cf.methods_count; i++) {
         if (!method_match_at(vm, c, i, mname, want_n, pva, pub)) continue;
         if (!(c->cf.methods[i].access_flags & 0x0040)) return (int)i; /* 非 ACC_BRIDGE 优先 */
@@ -1796,7 +1848,7 @@ static int collect_all_ifaces_bfs(Vm *vm, LoadedClass *root, LoadedClass **out, 
 /* Class.getMethod/getDeclaredMethod 查找结果缓存：同一 (类, 方法名, 参数类型列表,
    public-only) 在 Spring 反射扫描中会被重复查找成千上万次，原先每次都要线性扫
    方法表并逐个解析描述符（count_desc_params/param_desc_at）。 */
-#define REFL_MCACHE_SIZE 2048u
+#define REFL_MCACHE_SIZE 8192u
 #define REFL_MCACHE_NAME 96
 #define REFL_MCACHE_SIG  192
 typedef struct {
@@ -1863,7 +1915,7 @@ int find_reflect_method(Vm *vm, LoadedClass *self, const char *mname,
         ReflMethodCacheEnt *e = &g_refl_method_cache[ci];
         if (e->used && e->hash == h && e->vm == vm && e->self == self &&
             e->want_n == want_n && (e->pub != 0) == (pub != 0) &&
-            strcmp(e->name, mname) == 0 && strcmp(e->sig, sig) == 0) {
+            csg_streq(e->name, mname) && csg_streq(e->sig, sig)) {
             if (out_lc) *out_lc = e->out_lc;
             return (int)e->mi;
         }
@@ -1889,7 +1941,9 @@ int find_reflect_method(Vm *vm, LoadedClass *self, const char *mname,
             }
         }
     }
-    if (cacheable && res >= 0 && res_lc) {
+    /* 同时缓存成功与失败结果：反射扫描里大量“唯一组合”每次都 miss，
+       负缓存可避免对同一不存在的签名反复线性扫描整个类层次。 */
+    if (cacheable && ((res >= 0 && res_lc) || res < 0)) {
         ReflMethodCacheEnt *e = &g_refl_method_cache[ci];
         e->hash = h;
         e->vm = vm;
@@ -1899,8 +1953,12 @@ int find_reflect_method(Vm *vm, LoadedClass *self, const char *mname,
         e->want_n = want_n;
         e->pub = (uint8_t)(pub ? 1 : 0);
         e->used = 1;
-        snprintf(e->name, sizeof(e->name), "%s", mname);
-        snprintf(e->sig, sizeof(e->sig), "%s", sig);
+        size_t nl = strlen(mname);
+        if (nl >= sizeof(e->name)) nl = sizeof(e->name) - 1;
+        memcpy(e->name, mname, nl); e->name[nl] = 0;
+        size_t sl = strlen(sig);
+        if (sl >= sizeof(e->sig)) sl = sizeof(e->sig) - 1;
+        memcpy(e->sig, sig, sl); e->sig[sl] = 0;
     }
     if (res >= 0 && out_lc) *out_lc = res_lc;
     return res;
@@ -3327,7 +3385,46 @@ static int str_ends_with(const char *s, const char *suf) {
     size_t a = strlen(s), b = strlen(suf);
     return a >= b && strcmp(s + a - b, suf) == 0;
 }
+static int scan_name_is_class(const char *n) {
+    size_t len = 0;
+    while (n[len]) len++;
+    if (len <= 6) return 0;
+    return n[len - 6] == '.' && n[len - 5] == 'c' && n[len - 4] == 'l' &&
+           n[len - 3] == 'a' && n[len - 2] == 's' && n[len - 1] == 's';
+}
+
 static void scan_class_files(const char *full_dir, const char *rel_dir, char ***out, int *nout) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    /* 直接走 Win32 FindFirstFileEx：一次系统调用拿齐目录项与属性，避免 Cygwin
+       opendir/readdir + 每个条目一次 stat 的 POSIX 封装开销。 */
+    char pat[1600];
+    int pn = snprintf(pat, sizeof(pat), "%s\\*", full_dir);
+    if (pn <= 0 || (size_t)pn >= sizeof(pat)) return;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileExA(pat, FindExInfoBasic, &fd, FindExSearchNameMatch,
+                                NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const char *nm = fd.cFileName;
+        if (nm[0] == '.' && (nm[1] == 0 || (nm[1] == '.' && nm[2] == 0))) continue;
+        char fp[1536], rp[1536];
+        snprintf(fp, sizeof(fp), "%s/%s", full_dir, nm);
+        if (rel_dir && rel_dir[0]) snprintf(rp, sizeof(rp), "%s/%s", rel_dir, nm);
+        else snprintf(rp, sizeof(rp), "%s", nm);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            scan_class_files(fp, rp, out, nout);
+        } else if (scan_name_is_class(nm)) {
+            char **tmp = realloc(*out, (size_t)(*nout + 1) * sizeof(char *));
+            if (!tmp) continue;
+            *out = tmp;
+            size_t rl = strlen(rp) + 1;
+            char *cp = malloc(rl);
+            if (cp) { memcpy(cp, rp, rl); (*out)[*nout] = cp; (*nout)++; }
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
     DIR *d = opendir(full_dir);
     if (!d) return;
     struct dirent *e;
@@ -3341,7 +3438,7 @@ static void scan_class_files(const char *full_dir, const char *rel_dir, char ***
         if (stat(fp, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
             scan_class_files(fp, rp, out, nout);
-        } else if (str_ends_with(e->d_name, ".class")) {
+        } else if (scan_name_is_class(e->d_name)) {
             char **tmp = realloc(*out, (size_t)(*nout + 1) * sizeof(char *));
             if (!tmp) continue;
             *out = tmp;
@@ -3351,6 +3448,7 @@ static void scan_class_files(const char *full_dir, const char *rel_dir, char ***
         }
     }
     closedir(d);
+#endif
 }
 int make_classpath_resources(Vm *vm, const char *pattern, int *out_h) {
     const char *original = pattern ? pattern : "";

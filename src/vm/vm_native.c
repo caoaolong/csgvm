@@ -998,15 +998,19 @@ static int native_invoke_impl(Vm *vm, Frame *f, LoadedClass *decl, const MethodI
 
 static const char *desc_skip_type(const char *p) {
     if (!p) return NULL;
-    if (*p == '[') {
-        while (*p == '[') p++;
-    }
+    while (*p == '[') p++;
     if (*p == 'L') {
-        const char *e = strchr(p, ';');
-        return e ? e + 1 : NULL;
+        /* 手写扫描到 ';'：描述符通常很短，避免每次经 Cygwin 进 strchr。 */
+        p++;
+        while (*p && *p != ';') p++;
+        return *p == ';' ? p + 1 : NULL;
     }
-    if (*p && strchr("ZBCSIJFD", *p)) return p + 1;
-    return NULL;
+    switch (*p) {
+        case 'Z': case 'B': case 'C': case 'S': case 'I': case 'J': case 'F': case 'D':
+            return p + 1;
+        default:
+            return NULL;
+    }
 }
 
 /* 解析方法参数为单字符类型数组；引用类型统一记为 'L'。 */
@@ -1026,8 +1030,10 @@ int desc_arg_types(const char *desc, char *types, int max) {
 }
 
 char desc_ret_type(const char *desc) {
-    const char *p = desc ? strchr(desc, ')') : NULL;
-    if (!p || !p[1]) return 'V';
+    const char *p = desc;
+    if (!p) return 'V';
+    while (*p && *p != ')') p++;
+    if (*p != ')' || !p[1]) return 'V';
     return (p[1] == 'L' || p[1] == '[') ? 'L' : p[1];
 }
 

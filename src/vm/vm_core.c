@@ -363,24 +363,42 @@ static void exc_dispatch_note(int handler_idx) {
 
 /* 参数占用的局部/栈槽数：J 占 2 */
 int desc_arg_slots(const char *d) {
+    if (!d) return 0;
+    const char *p = d;
+    if (*p != '(') {
+        while (*p && *p != '(') p++;
+        if (*p != '(') return 0;
+    }
     int slots = 0;
-    const char *p = d ? strchr(d, '(') : NULL;
-    if (!p) return 0;
     p++;
     while (*p && *p != ')') {
-        if (*p == 'J' || *p == 'D') {
-            slots += 2;
-            p++;
-            continue;
-        }
-        while (*p == '[') p++;
-        if (*p == 'L') {
-            while (*p && *p != ';') p++;
-            if (*p == ';') p++;
-            slots += 1;
-        } else if (*p) {
-            p++;
-            slots += 1;
+        switch (*p) {
+            case 'J': case 'D':
+                slots += 2;
+                p++;
+                continue;
+            case '[':
+                while (*p == '[') p++;
+                if (*p == 'L') {
+                    while (*p && *p != ';') p++;
+                    if (*p == ';') p++;
+                } else if (*p) {
+                    p++;
+                }
+                slots += 1;
+                continue;
+            case 'L':
+                while (*p && *p != ';') p++;
+                if (*p == ';') p++;
+                slots += 1;
+                continue;
+            case 'V':
+                p++;
+                continue;
+            default:
+                p++;
+                slots += 1;
+                continue;
         }
     }
     return slots;

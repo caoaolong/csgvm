@@ -118,6 +118,16 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 本轮实测：pig4cloud 启动 `wallMs` 从步骤 1 后的约 58.1s 降到 **47.7s**（run 957：`tomcatInitializedMs=9541`、`tomcatStartedMs=47552`、`startedMs=47674`；run 956 为 60.9s，单次受系统负载影响有波动，但 Tomcat 初始化到启动阶段在 run 957 为 38.0s，较改前基线 48.8s 缩短约 10.8s，与 Java 15.8s 的差距从约 32.9s 收窄到约 22.2s）；`[csit]` 统计为 `native_kb≈67.9MB`、`compiled≈11831`、`deopts≈80975`，较旧基线 `native_kb≈80.3MB`、`deopts≈133759` 明显下降。`tests/csit.ps1` 11/11、`tests/smoke.ps1` 71/71 通过。
 
+
+**启动期 I/O、C 慢路径、JIT 内联与反射索引优化（五组方向）**：
+1. **文件 I/O 与打印刷新**：`scan_class_files`（Spring `classpath*:` 资源扫描）和 `r3_scan_dir`（注解路由扫描）改用 Win32 `FindFirstFileExA` 一次取齐目录项与属性，去掉 Cygwin `opendir/readdir` 加逐条 `stat`；`PrintStream` 的 `print`/`write` 不再每次强制 `fflush`，仅 `println` 与显式 `flush()` 刷出，避免一行日志多次 `NtWriteFile`，同时保留启动检测依赖的按行落盘。
+2. **C 慢路径字符串/描述符**：`desc_skip_type`/`desc_ret_type`/`desc_arg_slots` 改为内联扫描与 `switch`，去掉 `strchr`/`strlen` DLL 调用；`csg_well_known_id` 预存类名长度，先比长度与第 6 个字符再内联逐字节比较，去掉循环内 `strlen`/`memcmp`；`class_assignable_from` 的身份比较改用内联 `csg_streq`；`vm_invokevirtual_slow`/`vm_invokeinterface_slow` 在完整特判链未命中后记住 `state=2` 调用点的接收者实际类（`pad1=6` + `ic_recv` 守卫），后续同接收者类直接进入通用链接解析，跳过整条 owner/name `strcmp` 链，不同接收者类仍走完整链。
+3. **JIT 高频操作内联**：`checkcast`/`instanceof` 在机器码中内联单态 IC 快路径（`OBJ_INSTANCE` + `CpClassRes.sub_ready/sub_recv/sub_result`），`null` 的 `instanceof` 直接写 0、`checkcast` 直接通过，IC miss 或非普通实例才回到 `csit_rt_checkcast`/`csit_rt_instanceof`；保留既有 String 内建与直呼预算。`ConcurrentHashMap.get` 等热点方法因类型检查不再每次走 C 辅助函数而受益。
+4. **反射元数据索引**：`ClassReflCache` 追加每类方法名 FNV 哈希桶索引（`methods` 链式桶），`find_method_in_single_lc` 只遍历同名哈希候选；`find_reflect_method` 查找缓存扩到 8192 项并同时缓存失败结果（负缓存），避免 Spring 反射扫描中大量唯一组合 miss 反复线性遍历类层次。
+5. **解释器残留评估**：实测把 `CSG_CSIT_THRESHOLD` 默认值从 64 降到 24 会使编译方法数从约 11839 增至 15929、原生代码从约 68.8MB 增至约 87.4MB、deopt 从约 8.1 万增至 9.9 万，启动反而从 48.7s 变慢到 50.7s，因此保留阈值 64，不为 3.8% 的解释器时间付出更大的编译/指令缓存代价。
+
+本轮实测：pig4cloud 启动 run 961/962 为 **50.3s / 48.7s**（run 962：`tomcatInitializedMs=8684`、`tomcatStartedMs=47801`、`startedMs=48657`，Tomcat 阶段 39.1s；`[csit] native_kb≈68.8MB`、`compiled=11839`、`deopts=80969`），较上一轮 run 959 的 55.9s 缩短约 7.2s；同机早期 Java 基线 run 958 为 25.3s，比值约 1.9×。`tests/csit.ps1` 11/11、`tests/smoke.ps1` 71/71、`tests/test.ps1` 338/338 全部通过。
+
 ### 分层
 
 ```mermaid

@@ -65,6 +65,7 @@ _Static_assert(HEAP_BLOCK_SIZE == 65536, "HEAP_BLOCK_SIZE must be 65536 for >>16
 #define OFF_FR_SLOT         ((int32_t)offsetof(CpFieldRes, slot))
 #define OFF_FR_DECL         ((int32_t)offsetof(CpFieldRes, decl))
 
+#define OFF_CR_LC           ((int32_t)offsetof(CpClassRes, lc))
 #define OFF_CR_LDC_HANDLE   ((int32_t)offsetof(CpClassRes, ldc_handle))
 #define OFF_CR_LDC_READY    ((int32_t)offsetof(CpClassRes, ldc_ready))
 #define OFF_CR_SUB_RECV     ((int32_t)offsetof(CpClassRes, sub_recv))
@@ -5765,7 +5766,53 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                 uint64_t packed = ((uint64_t)pc << 16) | (uint64_t)idx;
                 const void *fn = op == 0xc0u ? (const void *)csit_rt_checkcast
                                              : (const void *)csit_rt_instanceof;
+                /* 单态 IC 快路径内联：普通 OBJ_INSTANCE 接收者 + 已缓存 (recv class → 结果)
+                   直接判定，不再每次 setjmp C 辅助函数；null / 非普通实例 / IC miss 走慢路径。 */
+                CsitSlowJmps tslow; memset(&tslow, 0, sizeof(tslow));
+                uint32_t tdone[6]; int ntd = 0;
+                emit_check_pop(&b, 1, pc);
+                emit_stack_slot_addr(&b, R_R8, -1);
+                emit_load_u8(&b, R_RAX, R_R8, 0);
+                emit_cmp_r_imm(&b, 0, R_RAX, VAL_NULL);
+                uint32_t j_null = emit_jcc_placeholder(&b, CC_E);
+                emit_cmp_r_imm(&b, 0, R_RAX, VAL_REF);
+                slow_jcc(&b, &tslow, CC_NE);
+                emit_load32(&b, R_RDX, R_R8, 8);
+                emit_inline_heap_get_slow(&b, &tslow);
+                emit_cmp_mem_u8(&b, R_RAX, OFF_OBJ_KIND, OBJ_INSTANCE);
+                slow_jcc(&b, &tslow, CC_NE);
+                emit_mov_ri64(&b, R_R10, (uint64_t)(uintptr_t)cr);
+                emit_cmp_mem_u8(&b, R_R10, OFF_CR_SUB_READY, 0);
+                slow_jcc(&b, &tslow, CC_E);
+                emit_load64(&b, R_RCX, R_RAX, OFF_OBJ_INST_CLASS);
+                emit_load64(&b, R_RDX, R_R10, OFF_CR_SUB_RECV);
+                emit_alu_rr(&b, 1, 0x3Bu, R_RCX, R_RDX);
+                slow_jcc(&b, &tslow, CC_NE);
+                emit_load_u8(&b, R_RCX, R_R10, OFF_CR_SUB_RESULT);
+                if (op == 0xc0u) {
+                    emit_cmp_r_imm(&b, 0, R_RCX, 0);
+                    slow_jcc(&b, &tslow, CC_E);
+                    tdone[ntd++] = emit_jmp_placeholder(&b);
+                } else {
+                    emit_store_u8_imm(&b, R_R8, 0, VAL_INT);
+                    emit_store32(&b, R_R8, 8, R_RCX);
+                    tdone[ntd++] = emit_jmp_placeholder(&b);
+                }
+                uint32_t null_off = b.len;
+                patch_i32(&b, j_null, (int32_t)((int64_t)null_off - ((int64_t)j_null + 4)));
+                if (op == 0xc1u) {
+                    emit_mov_ri32(&b, R_RCX, 0);
+                    emit_store_u8_imm(&b, R_R8, 0, VAL_INT);
+                    emit_store32(&b, R_R8, 8, R_RCX);
+                }
+                tdone[ntd++] = emit_jmp_placeholder(&b);
+                uint32_t tslow_off = b.len;
+                for (int si = 0; si < tslow.n; si++)
+                    patch_i32(&b, tslow.off[si], (int32_t)((int64_t)tslow_off - ((int64_t)tslow.off[si] + 4)));
                 emit_call_stay_helper(&b, fn, 1, (uint64_t)(uintptr_t)cr, 1, packed);
+                uint32_t tdone_off = b.len;
+                for (int di = 0; di < ntd; di++)
+                    patch_i32(&b, tdone[di], (int32_t)((int64_t)tdone_off - ((int64_t)tdone[di] + 4)));
                 break;
             }
 

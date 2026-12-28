@@ -857,8 +857,10 @@ int native_printstream(Vm *vm, Frame *f, LoadedClass *decl,
             if (!ao || ao->kind != OBJ_BYTE_ARRAY || !ao->ints) return 0;
             if (off < 0) off = 0;
             if (len < 0 || off + len > ao->length) len = ao->length - off;
+            /* write([BII) 不强制 flush：PrintStream 的缓冲交给 stdio，仅在 println/flush 时刷出，
+               避免日志一行多次 print/write 各触发一次 NtWriteFile。 */
             for (int bi = 0; bi < len; bi++) fputc(ao->ints[off + bi] & 0xff, out);
-            fflush(out);
+            if (len > 0 && ao->ints[off + len - 1] == '\n') fflush(out);
             return 0;
         }
         if (strcmp(desc, "(I)V") == 0 && f->sp >= 2) {
@@ -866,7 +868,7 @@ int native_printstream(Vm *vm, Frame *f, LoadedClass *decl,
             FILE *out = printstream_out(vm, f->stack[f->sp - 2]);
             f->sp -= 2;
             fputc(c & 0xff, out);
-            fflush(out);
+            if ((c & 0xff) == '\n') fflush(out);
             return 0;
         }
         return 0;
@@ -903,9 +905,8 @@ int native_printstream(Vm *vm, Frame *f, LoadedClass *decl,
             if (native_put_value(vm, out, v, type) != 0) return -1;
         }
     }
-    if (nl) fputc('\n', out);
+    if (nl) { fputc('\n', out); fflush(out); }
     f->sp--;   /* 接收者 */
-    fflush(out);
     return 0;
 }
 
