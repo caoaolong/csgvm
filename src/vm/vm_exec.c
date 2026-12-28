@@ -15,10 +15,12 @@ int exec_loop(Vm *vm, int min_frames) {
     static int g_sample = -1;
     static int s_dbg_nio = -1;
     static int s_dbg_is = -1;
+    static int s_no_typed = 0;
     static int s_prof_pc_only = 0;
     if (__builtin_expect(s_dbg_ts < 0, 0)) {
         /* 原生 PC 采样不需要逐条字节码的钩子；关掉钩子才能测到快速内循环的真实开销 */
         const char *pce = getenv("CSG_PROF_PC");
+        s_no_typed = getenv("CSG_NO_TYPED") ? 1 : 0;
         s_prof_pc_only = (pce && pce[0] && strcmp(pce, "0") != 0) ? 1 : 0;
         s_dbg_ts = getenv("CSG_DBG_TS") ? 1 : 0;
         s_trace_tom = getenv("CSG_TRACE_TOM") ? 1 : 0;
@@ -112,8 +114,19 @@ int exec_loop(Vm *vm, int min_frames) {
            循环头开销（帧重取、越界检查、cur_at、调试钩子判断与 switch 分派）。
            任一前置条件不满足时 pc/sp 原样写回，交给下面的通用 switch 按原语义执行或报错；
            向后跳转后回到循环头，保证循环每轮仍经过抢占检查。 */
+        int qtyped = 0;
+        if (__builtin_expect(!any_slow_hook && !s_no_typed, 1) && f->method && f->owner &&
+            &f->owner->cf == f->clazz) {
+            MethodInfo *qm_ = (MethodInfo *)f->method;
+            int8_t vs = qm_->verify_state;
+            if (__builtin_expect(vs == 0, 0))
+                vs = vm_verify_ensure(f->owner, qm_) ? 1 : -1;
+            qtyped = vs > 0 && f->locals_cap >= qm_->max_locals &&
+                     f->stack_cap >= qm_->max_stack;
+        }
         if (__builtin_expect(!any_slow_hook, 1)) {
             static void *s_qtab[256];
+            static void *s_qtab_t[256];
             if (__builtin_expect(!s_qtab[0], 0)) {
                 for (int qi = 0; qi < 256; qi++) s_qtab[qi] = &&q_out;
                 s_qtab[0x01] = &&q_aconst_null;
@@ -157,7 +170,25 @@ int exec_loop(Vm *vm, int min_frames) {
                 s_qtab[0xbe] = &&q_arraylength;
                 s_qtab[0xc6] = &&q_ifnull;
                 s_qtab[0xc7] = &&q_ifnull;
+                memcpy(s_qtab_t, s_qtab, sizeof(s_qtab_t));
+                s_qtab_t[0x57] = &&qt_pop;
+                s_qtab_t[0x59] = &&qt_dup;
+                s_qtab_t[0x60] = &&qt_iadd;
+                s_qtab_t[0x64] = &&qt_isub;
+                s_qtab_t[0x68] = &&qt_imul;
+                s_qtab_t[0x78] = &&qt_ishl;
+                s_qtab_t[0x7a] = &&qt_ishr;
+                s_qtab_t[0x7c] = &&qt_iushr;
+                s_qtab_t[0x7e] = &&qt_iand;
+                s_qtab_t[0x80] = &&qt_ior;
+                s_qtab_t[0x82] = &&qt_ixor;
+                s_qtab_t[0x84] = &&qt_iinc;
+                for (int qi = 0x99; qi <= 0x9e; qi++) s_qtab_t[qi] = &&qt_if;
+                for (int qi = 0x9f; qi <= 0xa4; qi++) s_qtab_t[qi] = &&qt_if_icmp;
+                s_qtab_t[0xc6] = &&qt_ifnull;
+                s_qtab_t[0xc7] = &&qt_ifnull;
             }
+            void *const *qtab = qtyped ? s_qtab_t : s_qtab;
             const uint8_t *qc = f->code;
             const uint32_t qlen = f->code_len;
             Value *qs = f->stack;
@@ -169,7 +200,7 @@ int exec_loop(Vm *vm, int min_frames) {
             uint32_t pc = f->pc;
             uint8_t qop;
             int16_t qoff;
-#define Q_NEXT() do { if (__builtin_expect(pc >= qlen, 0)) goto q_out; qop = qc[pc]; goto *s_qtab[qop]; } while (0)
+#define Q_NEXT() do { if (__builtin_expect(pc >= qlen, 0)) goto q_out; qop = qc[pc]; goto *qtab[qop]; } while (0)
             /* 条件跳转：目标越界时不改任何状态退回 switch 报错；向后跳转回循环头 */
 #define Q_BRANCH(cond, npop) do { \
                 if (pc + 3 > qlen) goto q_out; \
@@ -411,6 +442,79 @@ int exec_loop(Vm *vm, int min_frames) {
             qs[sp - 1] = v_int(o->length); pc++;
             Q_NEXT();
         }
+        /* ===== StackMapTable 类型检查通过后的免检查快路径 ===== */
+#define Q_BRANCH_FAST(cond, npop) do { \
+                qoff = (int16_t)vm_u2(qc + pc + 1); \
+                if (cond) { \
+                    sp -= (npop); \
+                    pc = (uint32_t)((int32_t)pc + qoff); \
+                    if (qoff <= 0) goto q_flush; \
+                } else { \
+                    sp -= (npop); \
+                    pc += 3; \
+                } \
+                Q_NEXT(); \
+            } while (0)
+#define QT_IBIN(expr) do { \
+                int32_t a = qs[sp - 2].data, b = qs[sp - 1].data; \
+                (void)a; (void)b; \
+                qs[sp - 2] = v_int((int32_t)(expr)); \
+                sp--; pc++; \
+                Q_NEXT(); \
+            } while (0)
+        qt_pop:
+            sp--; pc++;
+            Q_NEXT();
+        qt_dup:
+            qs[sp] = qs[sp - 1]; sp++; pc++;
+            Q_NEXT();
+        qt_iadd: QT_IBIN((uint32_t)a + (uint32_t)b);
+        qt_isub: QT_IBIN((uint32_t)a - (uint32_t)b);
+        qt_imul: QT_IBIN((uint32_t)a * (uint32_t)b);
+        qt_ishl: QT_IBIN((uint32_t)a << (b & 0x1f));
+        qt_ishr: QT_IBIN(a >> (b & 0x1f));
+        qt_iushr: QT_IBIN((uint32_t)a >> (b & 0x1f));
+        qt_iand: QT_IBIN(a & b);
+        qt_ior: QT_IBIN(a | b);
+        qt_ixor: QT_IBIN(a ^ b);
+        qt_iinc: {
+            unsigned ix = qc[pc + 1];
+            ql[ix] = v_int((int32_t)((uint32_t)ql[ix].data + (uint32_t)(int32_t)(int8_t)qc[pc + 2]));
+            pc += 3;
+            Q_NEXT();
+        }
+        qt_if: {
+            int32_t a = qs[sp - 1].data;
+            int c;
+            switch (qop) {
+                case 0x99: c = a == 0; break;
+                case 0x9a: c = a != 0; break;
+                case 0x9b: c = a < 0; break;
+                case 0x9c: c = a >= 0; break;
+                case 0x9d: c = a > 0; break;
+                default: c = a <= 0; break;
+            }
+            Q_BRANCH_FAST(c, 1);
+        }
+        qt_if_icmp: {
+            int32_t a = qs[sp - 2].data, b = qs[sp - 1].data;
+            int c;
+            switch (qop) {
+                case 0x9f: c = a == b; break;
+                case 0xa0: c = a != b; break;
+                case 0xa1: c = a < b; break;
+                case 0xa2: c = a >= b; break;
+                case 0xa3: c = a > b; break;
+                default: c = a <= b; break;
+            }
+            Q_BRANCH_FAST(c, 2);
+        }
+        qt_ifnull: {
+            int is_null = qs[sp - 1].kind == VAL_NULL;
+            Q_BRANCH_FAST(qop == 0xc6 ? is_null : !is_null, 1);
+        }
+#undef Q_BRANCH_FAST
+#undef QT_IBIN
 #undef Q_NEXT
 #undef Q_BRANCH
 #undef Q_IBIN

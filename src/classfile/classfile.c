@@ -2390,6 +2390,27 @@ static int parse_methods(const uint8_t *d, size_t len, size_t *pos, ClassFile *c
                     }
                     m->exception_count = etlen;
                 }
+                /* Code 的嵌套属性：只保留 StackMapTable 原始字节，VM 惰性解析。 */
+                if (q + 2 <= alen) {
+                    uint16_t natts = rd_u2(attr + q);
+                    q += 2;
+                    for (uint16_t na = 0; na < natts; na++) {
+                        if (q + 6 > alen) return -1;
+                        uint16_t aname = rd_u2(attr + q);
+                        uint32_t nlen = rd_u4(attr + q + 2);
+                        q += 6;
+                        if (nlen > alen - q) return -1;
+                        const char *an = cf_utf8(cf, aname);
+                        if (an && strcmp(an, "StackMapTable") == 0) {
+                            free(m->stackmap);
+                            m->stackmap = malloc(nlen ? nlen : 1);
+                            if (!m->stackmap) return -1;
+                            if (nlen) memcpy(m->stackmap, attr + q, nlen);
+                            m->stackmap_len = nlen;
+                        }
+                        q += nlen;
+                    }
+                }
             }
             p += alen;
         }
@@ -3078,6 +3099,7 @@ void cf_free(ClassFile *cf) {
             free(cf->methods[i].mp_name_indices);
             free(cf->methods[i].mp_flags);
             free(cf->methods[i].csit_meta);
+            free(cf->methods[i].stackmap);
         }
         free(cf->methods);
     }

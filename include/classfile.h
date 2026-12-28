@@ -62,6 +62,11 @@ typedef struct {
     int8_t trivial_kind;
     int32_t trivial_slot;
     void *csit_meta;
+    /* Code 属性内嵌 StackMapTable 的原始属性体（含 number_of_entries）；无则 NULL。
+       VM 用它做 StackMapTable 驱动的方法级类型检查，cf_free 释放。 */
+    uint8_t *stackmap;
+    uint32_t stackmap_len;
+    int8_t verify_state;      /* 0=未检查 1=StackMapTable 类型检查通过 -1=回退动态检查 */
 } MethodInfo;
 
 typedef struct {

@@ -118,6 +118,8 @@ HotSpot 级性能、完整 JDK、完整校验器、完整并发内存模型**不
 
 本轮实测：pig4cloud 启动 `wallMs` 从步骤 1 后的约 58.1s 降到 **47.7s**（run 957：`tomcatInitializedMs=9541`、`tomcatStartedMs=47552`、`startedMs=47674`；run 956 为 60.9s，单次受系统负载影响有波动，但 Tomcat 初始化到启动阶段在 run 957 为 38.0s，较改前基线 48.8s 缩短约 10.8s，与 Java 15.8s 的差距从约 32.9s 收窄到约 22.2s）；`[csit]` 统计为 `native_kb≈67.9MB`、`compiled≈11831`、`deopts≈80975`，较旧基线 `native_kb≈80.3MB`、`deopts≈133759` 明显下降。`tests/csit.ps1` 11/11、`tests/smoke.ps1` 71/71 通过。
 
+**StackMapTable 驱动的方法级类型化（类加载/首次执行期）**：`cf_read` 在 `Code` 属性中保留 `StackMapTable` 原始字节；新增 `src/vm/vm_verify.c` 实现轻量 Split Verifier：解析 same/same_locals_1_stack_item/chop/append/full_frame 等帧，按基本块入口帧做 kind/category（INT/FLOAT/LONG/DOUBLE/REF/NULL/TOP，long/double 占两槽）单遍线性传播，校验分支/switch/异常处理器目标帧与栈深度，拒绝 `jsr/ret`、旧版 class、缺帧分支、未覆盖字节码和非法帧并标记 `verify_state=-1`，调用方自动回退原有动态检查。验证结果按 `(pc, 槽)` 缓存为 `VmTypeMap`：CSIT 用其 `sdepth` 取代 `bc_depth_analyze`，并对静态类型已证明等于期望 kind 的槽删除 `emit_expect_kind` 运行期比较（`VAL_REF` 因可能为 null 仍保留守卫），本地/栈槽地址仍由 `emit_stack_slot_addr` 跟踪；解释器对验证通过的帧切换 `s_qtab_t` 免检查快路径（`pop/dup/iadd..ixor/iinc/if/if_icmp/ifnull` 去掉栈边界与 kind 守卫），未验证/回退方法继续使用原 `s_qtab`。同二进制 A/B：`CSG_CSIT_NO_VERIFY=1 CSG_NO_TYPED=1`（旧路径）run 1009 `wallMs=61406`、Tomcat 段 49.5s；启用类型化 run 1003/1004/1006 为 `49758/50104/47774ms`、Tomcat 段 39.0~40.3s（约 -18%~-22%）；同期 Java run 1005 为 `28244ms`、Tomcat 段 18.3s。`tests/csit.ps1` 11/11、`tests/smoke.ps1` 71/71、`tests/test.ps1` 338/338 通过。
+
 
 **启动期 I/O、C 慢路径、JIT 内联与反射索引优化（五组方向）**：
 1. **文件 I/O 与打印刷新**：`scan_class_files`（Spring `classpath*:` 资源扫描）和 `r3_scan_dir`（注解路由扫描）改用 Win32 `FindFirstFileExA` 一次取齐目录项与属性，去掉 Cygwin `opendir/readdir` 加逐条 `stat`；`PrintStream` 的 `print`/`write` 不再每次强制 `fflush`，仅 `println` 与显式 `flush()` 刷出，避免一行日志多次 `NtWriteFile`，同时保留启动检测依赖的按行落盘。

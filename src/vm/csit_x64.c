@@ -187,6 +187,13 @@ typedef struct {
     uint32_t  sdepth_len;
     uint32_t  cur_pc;
     int32_t   smax;
+    /* StackMapTable 验证得到的逐指令槽位类型；未验证方法为 NULL */
+    const uint8_t *ltypes;
+    const uint8_t *stypes;
+    uint16_t  vmax_locals;
+    uint16_t  vmax_stack;
+    int       last_slot_reg;
+    int32_t   last_stack_slot;
 } X64Buf;
 
 static void x64_init(X64Buf *b, uint32_t est_cap) {
@@ -580,11 +587,15 @@ static void emit_stack_slot_addr(X64Buf *b, int dst_reg, int32_t slot_delta) {
     if (b->sdepth && b->cur_pc < b->sdepth_len && b->sdepth[b->cur_pc] >= 0) {
         int32_t abs_slot = (int32_t)b->sdepth[b->cur_pc] + slot_delta;
         emit_lea64_disp(b, dst_reg, R_R14, abs_slot * 16);
+        b->last_slot_reg = dst_reg;
+        b->last_stack_slot = abs_slot;
         return;
     }
     /* r14 + r15*16 + delta*16：缩放只能到 8，所以用两条 LEA 拼出 16（原来是 mov+shl+add+add） */
     emit_lea64_sib(b, dst_reg, R_R14, R_R15, 3, 0);
     emit_lea64_sib(b, dst_reg, dst_reg, R_R15, 3, slot_delta * 16);
+    b->last_slot_reg = dst_reg;
+    b->last_stack_slot = -1;
 }
 
 /* 编译期栈深已知且合法时，栈下溢/上溢由字节码验证与 max_stack 保证，可省去运行期检查 */
@@ -852,9 +863,26 @@ static inline void emit_sse_cvt_width(X64Buf *b, uint8_t prefix, int xmm,
     emit_sse_mem(b, prefix, 0, 0x5Au, xmm, base, disp);
 }
 
-/* 栈槽 kind 必须等于 want，否则回退解释器 */
+/* 栈槽/本地槽 kind 必须等于 want，否则回退解释器。
+   若 StackMapTable 类型检查已证明该槽静态类型就等于 want（且不是可能为 null 的 REF），
+   运行期 kind 检查可删除。 */
 static inline void emit_expect_kind(X64Buf *b, int base, int32_t disp,
                                     uint8_t want, uint32_t pc) {
+    if (want != VAL_REF && b->sdepth && pc < b->sdepth_len && (disp & 15) == 0) {
+        int32_t off = disp / 16;
+        if (base == R_R13) {
+            if (b->ltypes && off >= 0 && off < (int32_t)b->vmax_locals) {
+                uint8_t t = b->ltypes[(size_t)pc * b->vmax_locals + (uint32_t)off];
+                if (t == want) return;
+            }
+        } else if (b->stypes && base == b->last_slot_reg && b->last_stack_slot >= 0) {
+            int32_t slot = b->last_stack_slot + off;
+            if (slot >= 0 && slot < (int32_t)b->vmax_stack) {
+                uint8_t t = b->stypes[(size_t)pc * b->vmax_stack + (uint32_t)slot];
+                if (t == want) return;
+            }
+        }
+    }
     emit_cmp_mem_u8(b, base, disp, want);
     emit_jcc_deopt(b, CC_NE, pc);
 }
@@ -4049,13 +4077,23 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
         valid_pc[pc] = 1;
         pc += ilen;
     }
-    int16_t *sdepth = getenv("CSG_CSIT_NO_SDEPTH") ? NULL
-                    : bc_depth_analyze(m, cf, code, bc_len, valid_pc);
+    VmTypeMap tmap;
+    memset(&tmap, 0, sizeof(tmap));
+    int16_t *sdepth = NULL;
+    if (!getenv("CSG_CSIT_NO_SDEPTH")) {
+        if (!getenv("CSG_CSIT_NO_VERIFY") && vm_verify_collect(owner, m, &tmap)) {
+            sdepth = tmap.sdepth;
+            tmap.sdepth = NULL; /* 所有权转交给 sdepth，沿用底部统一 free(sdepth) */
+        } else {
+            sdepth = bc_depth_analyze(m, cf, code, bc_len, valid_pc);
+        }
+    }
 
     CsitMethod *cm = (CsitMethod *)calloc(1, sizeof(CsitMethod) + bc_len * sizeof(uint32_t));
     if (!cm) {
         free(valid_pc);
         free(sdepth);
+        vm_typemap_free(&tmap);
         m->csit_state = -1;
         csit_stat_skipped();
         return -1;
@@ -4076,6 +4114,12 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
     b.sdepth = sdepth;
     b.sdepth_len = sdepth ? bc_len : 0;
     b.smax = (int32_t)m->max_stack;
+    b.ltypes = tmap.ltypes;
+    b.stypes = tmap.stypes;
+    b.vmax_locals = tmap.max_locals;
+    b.vmax_stack = tmap.max_stack;
+    b.last_slot_reg = -1;
+    b.last_stack_slot = -1;
     uint32_t method_expand = 0; /* 本方法已接受的调用点直呼展开字节数 */
 
     /* ===== 发射统一序言（Prologue） =====
@@ -4115,6 +4159,8 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
         cm->entry_off[pc] = b.len;
         uint8_t op = code[pc];
         b.cur_pc = pc;
+        b.last_slot_reg = -1;
+        b.last_stack_slot = -1;
 
         /* 先尝试把这个基本块整段融合成寄存器版机器码；不成立就逐条发射 */
         if (bstart && bstart[pc]) {
@@ -4226,8 +4272,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                 uint16_t slot = (op == 0x17u) ? (uint16_t)code[pc + 1u] : (uint16_t)(op - 0x22u);
                 if (slot >= m->max_locals) { emit_deopt_at(&b, pc); break; }
                 emit_check_push1(&b, pc);
-                emit_cmp_mem_u8(&b, R_R13, (int32_t)slot * 16, VAL_FLOAT);
-                emit_jcc_deopt(&b, CC_NE, pc);
+                emit_expect_kind(&b, R_R13, (int32_t)slot * 16, VAL_FLOAT, pc);
                 emit_load_v128(&b, 0, R_R13, (int32_t)slot * 16);
                 emit_stack_slot_addr(&b, R_RAX, 0);
                 emit_store_v128(&b, R_RAX, 0, 0);
@@ -4242,8 +4287,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                 uint8_t want_k = is_dbl ? VAL_DOUBLE : VAL_LONG;
                 if (slot + 1u >= m->max_locals) { emit_deopt_at(&b, pc); break; }
                 emit_check_push2(&b, pc);
-                emit_cmp_mem_u8(&b, R_R13, (int32_t)slot * 16, want_k);
-                emit_jcc_deopt(&b, CC_NE, pc);
+                emit_expect_kind(&b, R_R13, (int32_t)slot * 16, want_k, pc);
                 emit_load64(&b, R_RDX, R_R13, (int32_t)slot * 16 + 8);
                 emit_stack_slot_addr(&b, R_RAX, 0);
                 emit_store_u8_imm(&b, R_RAX, 0, want_k);
@@ -4271,8 +4315,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                 if (slot >= m->max_locals) { emit_deopt_at(&b, pc); break; }
                 emit_check_pop(&b, 1, pc);
                 emit_stack_slot_addr(&b, R_RAX, -1);
-                emit_cmp_mem_u8(&b, R_RAX, 0, VAL_FLOAT);
-                emit_jcc_deopt(&b, CC_NE, pc);
+                emit_expect_kind(&b, R_RAX, 0, VAL_FLOAT, pc);
                 emit_load_v128(&b, 0, R_RAX, 0);
                 emit_store_v128(&b, R_R13, (int32_t)slot * 16, 0);
                 emit_sub_imm(&b, 0, R_R15, 1);
@@ -4287,10 +4330,8 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                 if (slot + 1u >= m->max_locals) { emit_deopt_at(&b, pc); break; }
                 emit_check_pop(&b, 2, pc);
                 emit_stack_slot_addr(&b, R_RAX, -2);
-                emit_cmp_mem_u8(&b, R_RAX, 16, VAL_TOP);
-                emit_jcc_deopt(&b, CC_NE, pc);
-                emit_cmp_mem_u8(&b, R_RAX, 0, want_k);
-                emit_jcc_deopt(&b, CC_NE, pc);
+                emit_expect_kind(&b, R_RAX, 16, VAL_TOP, pc);
+                emit_expect_kind(&b, R_RAX, 0, want_k, pc);
                 emit_load64(&b, R_RDX, R_RAX, 8);
                 emit_store_u8_imm(&b, R_R13, (int32_t)slot * 16, want_k);
                 emit_store64(&b, R_R13, (int32_t)slot * 16 + 8, R_RDX);
@@ -5900,6 +5941,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
         free(bhard);
         free(valid_pc);
         free(sdepth);
+        vm_typemap_free(&tmap);
         m->csit_state = -1;
         csit_stat_skipped();
         return -1;
@@ -5913,6 +5955,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
         free(bhard);
         free(valid_pc);
         free(sdepth);
+        vm_typemap_free(&tmap);
         m->csit_state = -1;
         csit_stat_skipped();
         return -1;
@@ -5934,6 +5977,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
     free(bhard);
     free(valid_pc);
     free(sdepth);
+    vm_typemap_free(&tmap);
 
     cm->fn = (CsitEntryFn)exec;
     cm->code_base = (const uint8_t *)exec;

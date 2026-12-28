@@ -991,6 +991,21 @@ int reflect_exec_equal(Vm *vm, Obj *a, Obj *b);
 int reflect_exec_hash(Obj *p);
 int reflect_new_array(Vm *vm, const char *cls_name, int32_t len);
 int reflect_new_multi_array(Vm *vm, const char *cls_name, const int32_t *dims, int ndims);
+/* StackMapTable 驱动的类加载期类型化结果：无帧/检查失败的方法保持 verify_state=-1，
+   解释器与 CSIT 继续走原有动态 kind/栈检查；verify_state=1 的方法可省略可证明的检查。
+   每 pc 类型数组用 ValueKind 编码（VAL_*），0xFF 表示未知/未到达。 */
+typedef struct {
+    uint32_t len;
+    uint16_t max_locals;
+    uint16_t max_stack;
+    uint8_t *ltypes;   /* len * max_locals */
+    uint8_t *stypes;   /* len * max_stack */
+    int16_t *sdepth;   /* len，-1 表示未知 */
+} VmTypeMap;
+int vm_verify_ensure(LoadedClass *owner, MethodInfo *m);
+int vm_verify_collect(LoadedClass *owner, MethodInfo *m, VmTypeMap *out);
+void vm_typemap_free(VmTypeMap *tm);
+
 int select_impl(Vm *vm, LoadedClass *cls, const char *name, const char *desc, LoadedClass **owner_out, const MethodInfo **out);
 int select_impl_cached(Vm *vm, LoadedClass *cls, const char *name, const char *desc, LoadedClass **owner_out, const MethodInfo **out);
 int service_loader_try_invoke(Vm *vm, Frame *f, Obj *lo, const char *name, int argc);
