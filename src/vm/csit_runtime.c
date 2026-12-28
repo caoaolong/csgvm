@@ -56,6 +56,41 @@ static unsigned long g_stat_nt_bytes = 0;
 int g_csit_stats_on = 0;
 unsigned long g_csit_stat_enters = 0;
 unsigned long g_csit_stat_deopts = 0;
+static int csit_stats_env_on(void);
+#define CSIT_DEOPT_BUCKETS 512
+unsigned long g_csit_deopt_reason[CSIT_DEOPT_BUCKETS];
+int CSIT_MS_ABI csit_rt_note_deopt(Frame *f, uint32_t reason) {
+    if (__builtin_expect(g_csit_stats_on == 0, 1)) return 0;
+    uint32_t key = reason ? (uint32_t)(256u + reason)
+                          : (uint32_t)((f && f->method && f->method->code && f->pc < f->method->code_len)
+                                   ? f->method->code[f->pc] : 255u);
+    if (key < CSIT_DEOPT_BUCKETS) g_csit_deopt_reason[key]++;
+    return 0;
+}
+static void csit_deopt_reason_dump(void) {
+    if (!csit_stats_env_on()) return;
+    unsigned long total = 0;
+    for (int i = 0; i < CSIT_DEOPT_BUCKETS; i++) total += g_csit_deopt_reason[i];
+    if (!total) return;
+    FILE *fp = stderr;
+    const char *out = getenv("CSG_CSIT_STATS_OUT");
+    if (out && out[0]) { fp = fopen(out, "a"); if (!fp) fp = stderr; }
+    for (int rank = 0; rank < 12; rank++) {
+        int best = -1;
+        for (int i = 0; i < CSIT_DEOPT_BUCKETS; i++) {
+            if (!g_csit_deopt_reason[i]) continue;
+            if (best < 0 || g_csit_deopt_reason[i] > g_csit_deopt_reason[best]) best = i;
+        }
+        if (best < 0) break;
+        unsigned long n = g_csit_deopt_reason[best];
+        g_csit_deopt_reason[best] = 0;
+        fprintf(fp, "[csit-deopt] n=%lu (%.1f%%) %s=%u\n", n, 100.0 * (double)n / (double)total,
+                best >= 256 ? "guard" : "opcode", best >= 256 ? (unsigned)(best - 256) : (unsigned)best);
+    }
+    /* 输出后清零，避免周期统计重复累计（保留给下一次窗口） */
+    for (int i = 0; i < CSIT_DEOPT_BUCKETS; i++) g_csit_deopt_reason[i] = 0;
+    if (fp != stderr) fclose(fp); else fflush(fp);
+}
 unsigned long g_csit_stat_stub_virt = 0;   /* 走 stub 的 invokevirtual 次数 */
 unsigned long g_csit_stat_stub_stat = 0;   /* 走 stub 的 invokestatic 次数 */
 unsigned long g_csit_stat_stub_iface = 0;  /* 走 stub 的 invokeinterface 次数 */
@@ -186,6 +221,7 @@ static void csit_stats_write_line(const char *tag) {
     }
     InterlockedExchange(&g_stats_io_lock, 0);
     callstat_dump();
+    csit_deopt_reason_dump();
 }
 
 static DWORD WINAPI csit_stats_reporter_thread(LPVOID arg) {
@@ -238,6 +274,7 @@ static void csit_stats_write_line(const char *tag) {
             g_stat_compile_max_ms, wall, tag ? tag : "");
     fflush(fp);
     callstat_dump();
+    csit_deopt_reason_dump();
 }
 static void csit_stats_maybe_start_reporter(void) {}
 #endif

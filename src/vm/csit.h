@@ -116,6 +116,19 @@ int CSIT_MS_ABI csit_rt_anewarray(Vm *vm, Frame *f, uint64_t at_idx);
 int CSIT_MS_ABI csit_rt_checkcast(Vm *vm, Frame *f, CpClassRes *cr, uint64_t at_idx);
 int CSIT_MS_ABI csit_rt_instanceof(Vm *vm, Frame *f, CpClassRes *cr, uint64_t at_idx);
 int CSIT_MS_ABI csit_rt_aastore(Vm *vm, Frame *f, uint32_t at);
+/* 机器码 deopt 原因统计（理由桶；0=按当前字节码 opcode 归类） */
+int CSIT_MS_ABI csit_rt_note_deopt(Frame *f, uint32_t reason);
+
+enum {
+    CSIT_DEOPT_OPCODE = 0,   /* 默认：按 f->pc 处 opcode 统计 */
+    CSIT_DEOPT_STACK  = 1,   /* 栈深/容量检查 */
+    CSIT_DEOPT_KIND   = 2,   /* 槽 kind 检查 */
+    CSIT_DEOPT_HEAP   = 3,   /* 对象句柄/堆槽检查 */
+    CSIT_DEOPT_ARR    = 4,   /* 数组类型/边界检查 */
+    CSIT_DEOPT_INVOKE = 5,   /* 调用点守卫 */
+    CSIT_DEOPT_CAST   = 6,   /* checkcast/instanceof 守卫 */
+    CSIT_DEOPT_FIELD  = 7    /* 字段类型/槽位守卫 */
+};
 
 /* 调试：内联 return 快路径命中时打印帧状态（CSG_CSIT_DBG=1 时生效） */
 void CSIT_MS_ABI csit_dbg_ret(Vm *vm, Frame *f, uint64_t tag);

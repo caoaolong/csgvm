@@ -32,6 +32,12 @@ _Static_assert(HEAP_BLOCK_SIZE == 65536, "HEAP_BLOCK_SIZE must be 65536 for >>16
 #define OFF_VM_HEAP_BLOCKS      ((int32_t)offsetof(Vm, heap_blocks))
 #define OFF_VM_HEAP_BLOCK_COUNT ((int32_t)offsetof(Vm, heap_block_count))
 #define OFF_VM_HEAP_COUNT       ((int32_t)offsetof(Vm, heap_count))
+#define OFF_VM_HEAP_CUR_BLOCK   ((int32_t)offsetof(Vm, heap_cur_block))
+#define OFF_VM_HEAP_CUR_BASE    ((int32_t)offsetof(Vm, heap_cur_base))
+#define OFF_VM_ARENA_HEAD       ((int32_t)offsetof(Vm, arena_head))
+#define OFF_ARENA_USED          ((int32_t)offsetof(VmArenaChunk, used))
+#define OFF_ARENA_CAP           ((int32_t)offsetof(VmArenaChunk, cap))
+#define OFF_ARENA_DATA          ((int32_t)offsetof(VmArenaChunk, data))
 
 #define OFF_OBJ_KIND        ((int32_t)offsetof(Obj, kind))
 #define OFF_OBJ_IS_FAKE     ((int32_t)offsetof(Obj, is_fake))
@@ -123,6 +129,9 @@ _Static_assert(HEAP_BLOCK_SIZE == 65536, "HEAP_BLOCK_SIZE must be 65536 for >>16
 #define OFF_LC_CF             ((int32_t)offsetof(LoadedClass, cf))
 #define OFF_LC_IS_INET        ((int32_t)offsetof(LoadedClass, is_inet_class))
 #define OFF_LC_IS_STRING      ((int32_t)offsetof(LoadedClass, is_string_class))
+#define OFF_LC_INST_SLOT_READY ((int32_t)offsetof(LoadedClass, inst_slot_ready))
+#define OFF_LC_INST_SLOT_COUNT ((int32_t)offsetof(LoadedClass, inst_slot_count))
+#define OFF_LC_INST_SLOT_PROTO ((int32_t)offsetof(LoadedClass, inst_slot_proto))
 
 /* 机器码按 24B 步进 frame_depth、按 sizeof(Frame) 步进 frames，此处锁死布局假设 */
 _Static_assert(sizeof(FrameDepthSlots) == 24, "FrameDepthSlots size must be 24 bytes");
@@ -166,7 +175,8 @@ enum {
     FIX_BC_PC     = 0, /* 跳向字节码偏移 target_id 对应的原生入口 */
     FIX_EPILOGUE  = 1, /* 跳向函数统一尾声 */
     FIX_DEOPT     = 2, /* 跳向共享 deopt 出口（ecx = pc） */
-    FIX_CONT_PC   = 3  /* 跳向共享抢占让步出口（ecx = target_pc） */
+    FIX_CONT_PC   = 3, /* 跳向共享抢占让步出口（ecx = target_pc） */
+    FIX_STAY_STUB = 4  /* call 跳向方法级共享 stay-helper 调用桩 */
 };
 
 typedef struct {
@@ -546,6 +556,17 @@ static inline uint32_t emit_jmp_placeholder(X64Buf *b) {
     return p;
 }
 
+/* lea dst, [rip + disp32]；返回 disp32 字段偏移，发射表后回填 */
+static inline uint32_t emit_lea_rip_placeholder(X64Buf *b, int dst) {
+    uint8_t rex = (uint8_t)(0x48u | (dst >= 8 ? 0x04u : 0u));
+    emit_u8(b, rex);
+    emit_u8(b, 0x8Du);
+    emit_u8(b, (uint8_t)(0x05u | ((dst & 7) << 3)));
+    uint32_t p = b->len;
+    emit_u32(b, 0);
+    return p;
+}
+
 static inline void bind_here(X64Buf *b, uint32_t patch_off) {
     int32_t rel = (int32_t)(b->len - (patch_off + 4u));
     patch_i32(b, patch_off, rel);
@@ -561,17 +582,24 @@ static inline void emit_jmp_fix(X64Buf *b, uint8_t fix_kind, uint32_t target_id)
     add_fixup(b, fix_kind, p, target_id);
 }
 
-/* 跳转到当前指令 pc 的回退解释点：mov ecx, pc; jmp L_deopt */
-static void emit_deopt_at(X64Buf *b, uint32_t pc) {
+/* 跳转到当前指令 pc 的回退解释点：mov ecx, pc; mov edx, reason; jmp L_deopt */
+static void emit_deopt_at_r(X64Buf *b, uint32_t pc, uint32_t reason) {
     emit_mov_ri32(b, R_RCX, (int32_t)pc);
+    emit_mov_ri32(b, R_RDX, (int32_t)reason);
     emit_jmp_fix(b, FIX_DEOPT, 0);
+}
+static void emit_deopt_at(X64Buf *b, uint32_t pc) {
+    emit_deopt_at_r(b, pc, CSIT_DEOPT_OPCODE);
 }
 
 /* 当条件 cc 成立时跳去当前 pc 的解释器回退分支 */
-static void emit_jcc_deopt(X64Buf *b, uint8_t cc, uint32_t pc) {
+static void emit_jcc_deopt_r(X64Buf *b, uint8_t cc, uint32_t pc, uint32_t reason) {
     uint32_t skip = emit_jcc_placeholder(b, (uint8_t)(cc ^ 1u));
-    emit_deopt_at(b, pc);
+    emit_deopt_at_r(b, pc, reason);
     bind_here(b, skip);
+}
+static void emit_jcc_deopt(X64Buf *b, uint8_t cc, uint32_t pc) {
+    emit_jcc_deopt_r(b, cc, pc, CSIT_DEOPT_OPCODE);
 }
 
 /* 计算 &f->stack[sp] 到 rax（不改变 r15） */
@@ -613,7 +641,7 @@ static void emit_check_pop(X64Buf *b, int32_t need_pop, uint32_t pc) {
     emit_u8(b, 0x83u);
     emit_modrm_rr(b, 7, R_R15); /* cmp r15d, imm8 */
     emit_u8(b, (uint8_t)need_pop);
-    emit_jcc_deopt(b, CC_L, pc);
+    emit_jcc_deopt_r(b, CC_L, pc, CSIT_DEOPT_STACK);
 }
 
 /* 检查 sp + need_push <= stack_cap (edi) */
@@ -621,7 +649,7 @@ static void emit_check_push1(X64Buf *b, uint32_t pc) {
     int d = sdepth_at(b, pc);
     if (d >= 0 && (b->smax <= 0 || d + 1 <= b->smax)) return;
     emit_alu_rr(b, 0, 0x3Bu, R_R15, R_RDI); /* cmp r15d, edi */
-    emit_jcc_deopt(b, CC_GE, pc);
+    emit_jcc_deopt_r(b, CC_GE, pc, CSIT_DEOPT_STACK);
 }
 
 static void emit_check_push2(X64Buf *b, uint32_t pc) {
@@ -630,7 +658,7 @@ static void emit_check_push2(X64Buf *b, uint32_t pc) {
     emit_mov_rr32(b, R_RAX, R_R15);
     emit_add_imm(b, 0, R_RAX, 2);
     emit_alu_rr(b, 0, 0x3Bu, R_RAX, R_RDI); /* cmp eax, edi */
-    emit_jcc_deopt(b, CC_G, pc);
+    emit_jcc_deopt_r(b, CC_G, pc, CSIT_DEOPT_STACK);
 }
 
 /* 压入单槽常量 (kind, u32/u64 payload) */
@@ -684,7 +712,7 @@ static void emit_inline_heap_get(X64Buf *b, uint32_t pc) {
 
     emit_alu_rr(b, 1, 0x03u, R_RAX, R_RDX); /* add rax, rdx */
     emit_cmp_mem_u8(b, R_RAX, OFF_OBJ_KIND, OBJ_FREE);
-    emit_jcc_deopt(b, CC_E, pc);
+    emit_jcc_deopt_r(b, CC_E, pc, CSIT_DEOPT_HEAP);
 }
 
 /* ===== 扩展发射辅助：整数 ALU / 移位 / 符号扩展访存 / 标量 SSE ===== */
@@ -885,7 +913,7 @@ static inline void emit_expect_kind(X64Buf *b, int base, int32_t disp,
         }
     }
     emit_cmp_mem_u8(b, base, disp, want);
-    emit_jcc_deopt(b, CC_NE, pc);
+    emit_jcc_deopt_r(b, CC_NE, pc, CSIT_DEOPT_KIND);
 }
 
 /* 调用直接以返回值退出到调度层的辅助函数（return_*）：结果在 eax */
@@ -925,20 +953,19 @@ static void emit_bc_cond_jump(X64Buf *b, uint8_t cc, uint32_t at, uint32_t targe
     }
 }
 
-/* 同步 sp 并调用返回 CSIT_STAY(0) / 非0退出码 的 4 参数以内 MS ABI C 辅助函数 */
+/* 同步 sp 并调用返回 CSIT_STAY(0) / 非0退出码 的 4 参数以内 MS ABI C 辅助函数。
+   站点只准备 r8/r9 与函数指针（rax），调用序列、非零退出跳转和 sp 重载都由方法末尾
+   的共享 out-of-line 桩完成（FIX_STAY_STUB 回填）。 */
 static void emit_call_stay_helper(X64Buf *b, const void *fn_ptr,
                                   int has_r8, uint64_t r8_imm,
                                   int has_r9, uint64_t r9_imm) {
-    emit_store32(b, R_R12, OFF_FRAME_SP, R_R15);
-    emit_mov_rr64(b, R_RCX, R_RBX); /* vm */
-    emit_mov_rr64(b, R_RDX, R_R12); /* f */
     if (has_r8) emit_mov_ri64(b, R_R8, r8_imm);
     if (has_r9) emit_mov_ri64(b, R_R9, r9_imm);
     emit_mov_ri64(b, R_RAX, (uint64_t)(uintptr_t)fn_ptr);
-    emit_call_reg(b, R_RAX);
-    emit_test_rr(b, 0, R_RAX, R_RAX);
-    emit_jcc_fix(b, CC_NE, FIX_EPILOGUE, 0);
-    emit_load32_sxd(b, R_R15, R_R12, OFF_FRAME_SP);
+    emit_u8(b, 0xE8u);
+    uint32_t p = b->len;
+    emit_u32(b, 0);
+    add_fixup(b, FIX_STAY_STUB, p, 0);
 }
 
 /* ===== 直接调用序列（native call/ret 链接）=====
@@ -4129,6 +4156,210 @@ static void bc_mark_blocks(const uint8_t *code, uint32_t bc_len, uint8_t *bstart
     }
 }
 
+/* new/newarray 共享：在当前堆块内做一次线性 bump 分配并清零 Obj。
+   成功时 R10 = Obj*（handle 可由 vm->heap_count-1 还原），R11 仍为调用者保留值；
+   当前块缺失/跨块边界时跳 slow。 */
+static void emit_inline_bump_obj(X64Buf *b, int kind, CsitSlowJmps *slow) {
+    emit_load32(b, R_R8, R_RBX, OFF_VM_HEAP_COUNT);
+    emit_load64(b, R_RAX, R_RBX, OFF_VM_HEAP_CUR_BLOCK);
+    emit_test_rr(b, 1, R_RAX, R_RAX);
+    slow_jcc(b, slow, CC_E);
+    emit_load32(b, R_RDX, R_RBX, OFF_VM_HEAP_CUR_BASE);
+    emit_mov_rr32(b, R_R10, R_R8);
+    emit_alu_rr(b, 0, 0x2Bu, R_R10, R_RDX); /* off = handle - cur_base */
+    emit_cmp_r_imm(b, 0, R_R10, HEAP_BLOCK_SIZE);
+    slow_jcc(b, slow, CC_AE);               /* 跨块/越界交给 heap_alloc 换块 */
+    emit_add_mem_imm32(b, R_RBX, OFF_VM_HEAP_COUNT, 1);
+    emit_imul_ri32(b, R_R10, (int32_t)sizeof(Obj));
+    emit_alu_rr(b, 1, 0x03u, R_R10, R_RAX); /* r10 = &heap_cur_block[off] */
+    emit_mov_ri32(b, R_RAX, 0);
+    for (int off = 0; off + 8 <= (int)sizeof(Obj); off += 8)
+        emit_store64(b, R_R10, off, R_RAX);
+    emit_store_u8_imm(b, R_R10, OFF_OBJ_KIND, kind);
+}
+
+static void emit_inline_new_site(X64Buf *b, CpClassRes *cr, uint32_t pc) {
+    CsitSlowJmps slow;
+    slow.n = 0;
+    emit_mov_ri64(b, R_R9, (uint64_t)(uintptr_t)cr);
+    emit_load64(b, R_R9, R_R9, OFF_CR_LC);
+    emit_test_rr(b, 1, R_R9, R_R9);
+    slow_jcc(b, &slow, CC_E);
+    emit_cmp_mem_u8(b, R_R9, OFF_LC_INIT_STATE, CL_INIT_DONE);
+    slow_jcc(b, &slow, CC_NE);
+    emit_cmp_mem_u8(b, R_R9, OFF_LC_INST_SLOT_READY, 0);
+    slow_jcc(b, &slow, CC_E);
+    emit_check_push1(b, pc);
+    emit_inline_bump_obj(b, OBJ_INSTANCE, &slow);
+    emit_store64(b, R_R10, OFF_OBJ_INST_CLASS, R_R9);
+
+    emit_load32(b, R_R11, R_R9, OFF_LC_INST_SLOT_COUNT);
+    emit_store32(b, R_R10, OFF_OBJ_SLOT_COUNT, R_R11);
+    emit_test_rr(b, 0, R_R11, R_R11);
+    uint32_t jz_no_slots = emit_jcc_placeholder(b, CC_E);
+
+    /* 实例字段槽从 VM arena 线性分配并拷贝 proto */
+    emit_load64(b, R_RAX, R_RBX, OFF_VM_ARENA_HEAD);
+    emit_test_rr(b, 1, R_RAX, R_RAX);
+    slow_jcc(b, &slow, CC_E);
+    emit_load64(b, R_R8, R_RAX, OFF_ARENA_USED);
+    emit_load64(b, R_RDX, R_RAX, OFF_ARENA_CAP);
+    emit_mov_rr64(b, R_RCX, R_R11);
+    emit_shl_imm(b, 1, R_RCX, 4);           /* n * sizeof(ClValue)=16 */
+    emit_alu_rr(b, 1, 0x03u, R_R8, R_RCX);  /* new_used */
+    emit_alu_rr(b, 1, 0x3Bu, R_R8, R_RDX);
+    slow_jcc(b, &slow, CC_A);               /* 当前 arena 块不够：慢路径换块 */
+    emit_store64(b, R_RAX, OFF_ARENA_USED, R_R8);
+    emit_alu_rr(b, 1, 0x2Bu, R_R8, R_RCX);  /* old_used */
+    emit_alu_rr(b, 1, 0x03u, R_R8, R_RAX);  /* chunk + old_used */
+    emit_add_imm(b, 1, R_R8, OFF_ARENA_DATA);
+    emit_store64(b, R_R10, OFF_OBJ_SLOTS, R_R8);
+    emit_load64(b, R_R9, R_R9, OFF_LC_INST_SLOT_PROTO);
+    uint32_t copy_loop = b->len;
+    emit_load64(b, R_RDX, R_R9, 0);
+    emit_store64(b, R_R8, 0, R_RDX);
+    emit_load64(b, R_RDX, R_R9, 8);
+    emit_store64(b, R_R8, 8, R_RDX);
+    emit_add_imm(b, 1, R_R9, 16);
+    emit_add_imm(b, 1, R_R8, 16);
+    emit_sub_imm(b, 1, R_R11, 1);
+    uint32_t jne_copy = emit_jcc_placeholder(b, CC_NE);
+    patch_i32(b, jne_copy, (int32_t)((int64_t)copy_loop - ((int64_t)jne_copy + 4)));
+
+    uint32_t no_slots_off = b->len;
+    patch_i32(b, jz_no_slots, (int32_t)((int64_t)no_slots_off - ((int64_t)jz_no_slots + 4)));
+
+    /* 压入引用结果（handle = heap_count - 1） */
+    emit_load32(b, R_RAX, R_RBX, OFF_VM_HEAP_COUNT);
+    emit_sub_imm(b, 0, R_RAX, 1);
+    emit_stack_slot_addr(b, R_R8, 0);
+    emit_store_u8_imm(b, R_R8, 0, VAL_REF);
+    emit_store32(b, R_R8, 8, R_RAX);
+    emit_add_imm(b, 0, R_R15, 1);
+    uint32_t fast_done = emit_jmp_placeholder(b);
+
+    uint32_t slow_off = b->len;
+    for (int si = 0; si < slow.n; si++)
+        patch_i32(b, slow.off[si], (int32_t)((int64_t)slow_off - ((int64_t)slow.off[si] + 4)));
+    emit_call_stay_helper(b, (const void *)csit_rt_new, 1, (uint64_t)(uintptr_t)cr,
+                          1, (uint64_t)pc << 16);
+    uint32_t done_off = b->len;
+    patch_i32(b, fast_done, (int32_t)((int64_t)done_off - ((int64_t)fast_done + 4)));
+}
+
+static void emit_inline_newarray_site(X64Buf *b, uint8_t atype, uint32_t pc) {
+    int kind = -1, shift = 0;
+    switch (atype) {
+        /* VM 内所有 32 位及更窄的原始数组都按 int32_t 槽（4 字节）存储 */
+        case 4u: case 8u: kind = OBJ_BYTE_ARRAY; shift = 2; break;
+        case 5u: case 9u: kind = atype == 5u ? OBJ_CHAR_ARRAY : OBJ_SHORT_ARRAY; shift = 2; break;
+        case 6u: kind = OBJ_FLOAT_ARRAY; shift = 2; break;
+        case 10u: kind = OBJ_INT_ARRAY; shift = 2; break;
+        case 7u: kind = OBJ_DOUBLE_ARRAY; shift = 3; break;
+        case 11u: kind = OBJ_LONG_ARRAY; shift = 3; break;
+        default: break;
+    }
+    if (kind < 0) {
+        emit_call_stay_helper(b, (const void *)csit_rt_newarray, 1, (uint64_t)atype, 1, (uint64_t)pc);
+        return;
+    }
+    CsitSlowJmps slow;
+    slow.n = 0;
+    emit_check_pop(b, 1, pc);
+    emit_stack_slot_addr(b, R_R8, -1);
+    emit_cmp_mem_u8(b, R_R8, 0, VAL_INT);
+    slow_jcc(b, &slow, CC_NE);
+    emit_load32(b, R_R11, R_R8, 8);          /* len */
+    emit_test_rr(b, 0, R_R11, R_R11);
+    slow_jcc(b, &slow, CC_S);                /* 负数/非法长度交慢路径报错 */
+    emit_inline_bump_obj(b, kind, &slow);
+    emit_store32(b, R_R10, OFF_OBJ_LENGTH, R_R11);
+    emit_store_u8_imm(b, R_R10, OFF_OBJ_TEXT_OWNED, OBJ_FLAG_DATA_ARENA);
+
+    /* 元素缓冲：count=(len>0?len:1)，bytes 向上取整到 8 字节后从 arena bump，并清零 */
+    emit_mov_rr32(b, R_RCX, R_R11);
+    emit_test_rr(b, 0, R_RCX, R_RCX);
+    uint32_t nz_len = emit_jcc_placeholder(b, CC_NE);
+    emit_mov_ri32(b, R_RCX, 1);
+    bind_here(b, nz_len);
+    if (shift) emit_shl_imm(b, 1, R_RCX, (uint8_t)shift);
+    emit_add_imm(b, 1, R_RCX, 7);
+    emit_shr_imm32(b, R_RCX, 3);
+    emit_shl_imm(b, 1, R_RCX, 3);            /* aligned bytes */
+
+    emit_load64(b, R_RAX, R_RBX, OFF_VM_ARENA_HEAD);
+    emit_test_rr(b, 1, R_RAX, R_RAX);
+    slow_jcc(b, &slow, CC_E);
+    emit_load64(b, R_R8, R_RAX, OFF_ARENA_USED);
+    emit_load64(b, R_RDX, R_RAX, OFF_ARENA_CAP);
+    emit_mov_rr64(b, R_R9, R_R8);
+    emit_alu_rr(b, 1, 0x03u, R_R9, R_RCX);  /* new_used */
+    emit_alu_rr(b, 1, 0x3Bu, R_R9, R_RDX);
+    slow_jcc(b, &slow, CC_A);
+    emit_store64(b, R_RAX, OFF_ARENA_USED, R_R9);
+    emit_alu_rr(b, 1, 0x03u, R_R8, R_RAX);
+    emit_add_imm(b, 1, R_R8, OFF_ARENA_DATA); /* r8 = buf */
+    emit_store64(b, R_R10, OFF_OBJ_INTS, R_R8);
+    emit_mov_rr64(b, R_R9, R_R8);             /* zero cursor */
+    emit_shr_imm32(b, R_RCX, 3);              /* qword 数（r32 足够，len 为 int） */
+    emit_test_rr(b, 0, R_RCX, R_RCX);
+    uint32_t z_done = emit_jcc_placeholder(b, CC_E);
+    emit_mov_ri32(b, R_RAX, 0);
+    uint32_t zero_loop = b->len;
+    emit_store64(b, R_R9, 0, R_RAX);
+    emit_add_imm(b, 1, R_R9, 8);
+    emit_sub_imm(b, 1, R_RCX, 1);
+    uint32_t jne_z = emit_jcc_placeholder(b, CC_NE);
+    patch_i32(b, jne_z, (int32_t)((int64_t)zero_loop - ((int64_t)jne_z + 4)));
+    bind_here(b, z_done);
+
+    emit_load32(b, R_RAX, R_RBX, OFF_VM_HEAP_COUNT);
+    emit_sub_imm(b, 0, R_RAX, 1);
+    emit_stack_slot_addr(b, R_R8, -1);
+    emit_store_u8_imm(b, R_R8, 0, VAL_REF);
+    emit_store32(b, R_R8, 8, R_RAX);
+    uint32_t fast_done = emit_jmp_placeholder(b);
+
+    uint32_t slow_off = b->len;
+    for (int si = 0; si < slow.n; si++)
+        patch_i32(b, slow.off[si], (int32_t)((int64_t)slow_off - ((int64_t)slow.off[si] + 4)));
+    emit_call_stay_helper(b, (const void *)csit_rt_newarray, 1, (uint64_t)atype, 1, (uint64_t)pc);
+    uint32_t done_off = b->len;
+    patch_i32(b, fast_done, (int32_t)((int64_t)done_off - ((int64_t)fast_done + 4)));
+}
+
+typedef struct {
+    uint32_t table_off;
+    uint32_t slot_base;
+    uint32_t stride;
+    uint32_t count;
+    uint32_t *target_pcs;
+} CsitSwitchTab;
+
+static int csit_switch_tab_add(CsitSwitchTab **arr, int *n, int *cap,
+                               uint32_t table_off, uint32_t slot_base,
+                               uint32_t stride, uint32_t count,
+                               uint32_t *targets) {
+    if (*n >= *cap) {
+        int nc = *cap ? *cap * 2 : 4;
+        CsitSwitchTab *tmp = (CsitSwitchTab *)realloc(*arr, (size_t)nc * sizeof(*tmp));
+        if (!tmp) return -1;
+        *arr = tmp; *cap = nc;
+    }
+    (*arr)[*n].table_off = table_off;
+    (*arr)[*n].slot_base = slot_base;
+    (*arr)[*n].stride = stride;
+    (*arr)[*n].count = count;
+    (*arr)[*n].target_pcs = targets;
+    (*n)++;
+    return 0;
+}
+
+static void csit_switch_tab_free(CsitSwitchTab *tabs, int ntabs) {
+    for (int i = 0; i < ntabs; i++) free(tabs[i].target_pcs);
+    free(tabs);
+}
+
 static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
     if (!owner || !m) return -1;
     if (m->csit_state != 0) return (m->csit_state == 1) ? 0 : -1;
@@ -4142,6 +4373,8 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
     const uint8_t *code = m->code;
     uint32_t bc_len = m->code_len;
     ClassFile *cf = &owner->cf;
+    CsitSwitchTab *swtabs = NULL;
+    int nswtabs = 0, swtabs_cap = 0;
 
     /* 预扩容常量池解析缓存，确保其内部数组指针在该类后续生命周期内固定不变 */
     if (cf->cp_count > 0 && !cp_res_ensure(owner, cf->cp_count)) {
@@ -5160,20 +5393,140 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                 break;
             }
             case 0xaa: case 0xab: { /* tableswitch / lookupswitch */
-                emit_store32(&b, R_R12, OFF_FRAME_SP, R_R15);
-                emit_mov_rr64(&b, R_RCX, R_R12);
-                emit_mov_ri64(&b, R_RDX, (uint64_t)(uintptr_t)cm);
-                emit_mov_ri32(&b, R_R8, (int32_t)pc);
-                emit_mov_ri64(&b, R_RAX, (uint64_t)(uintptr_t)
-                              (op == 0xaau ? (const void *)csit_rt_tableswitch
-                                           : (const void *)csit_rt_lookupswitch));
-                emit_call_reg(&b, R_RAX);
-                emit_test_rr(&b, 1, R_RAX, R_RAX);
-                uint32_t sw_ok = emit_jcc_placeholder(&b, CC_NE);
-                emit_deopt_at(&b, pc); /* 非法键/入口缺失：单步解释器 */
-                bind_here(&b, sw_ok);
-                emit_load32_sxd(&b, R_R15, R_R12, OFF_FRAME_SP);
-                emit_jmp_reg(&b, R_RAX);
+                uint32_t sp = (pc + 4u) & ~3u;
+                int64_t def64 = (int64_t)(int32_t)pc + (int64_t)(int32_t)vm_u4(code + sp);
+                int fast_ok = def64 >= 0 && def64 < (int64_t)bc_len &&
+                              valid_pc[(uint32_t)def64] && sp + 8u <= bc_len;
+                uint32_t *targets = NULL;
+                uint32_t cnt = 0;
+                if (fast_ok && op == 0xaau) {
+                    int32_t low = (int32_t)vm_u4(code + sp + 4u);
+                    int32_t high = (int32_t)vm_u4(code + sp + 8u);
+                    int64_t c64 = (int64_t)high - (int64_t)low + 1;
+                    if (c64 <= 0 || c64 > 65536 || sp + 12u + (uint64_t)c64 * 4u > bc_len) {
+                        fast_ok = 0;
+                    } else {
+                        cnt = (uint32_t)c64;
+                        targets = (uint32_t *)malloc((size_t)cnt * sizeof(uint32_t));
+                        if (!targets) fast_ok = 0;
+                        for (uint32_t i = 0; fast_ok && i < cnt; i++) {
+                            int64_t t = (int64_t)(int32_t)pc +
+                                        (int64_t)(int32_t)vm_u4(code + sp + 12u + i * 4u);
+                            if (t < 0 || t >= (int64_t)bc_len || !valid_pc[(uint32_t)t])
+                                fast_ok = 0;
+                            else
+                                targets[i] = (uint32_t)t;
+                        }
+                        if (!fast_ok) { free(targets); targets = NULL; }
+                    }
+                } else if (fast_ok && op == 0xabu) {
+                    int32_t np = (int32_t)vm_u4(code + sp + 4u);
+                    if (np < 0 || np > 65536 || sp + 8u + (uint64_t)np * 8u > bc_len) {
+                        fast_ok = 0;
+                    } else {
+                        cnt = (uint32_t)np;
+                        targets = cnt ? (uint32_t *)malloc((size_t)cnt * sizeof(uint32_t)) : NULL;
+                        if (cnt && !targets) fast_ok = 0;
+                        int32_t prev = 0;
+                        for (uint32_t i = 0; fast_ok && i < cnt; i++) {
+                            int32_t match = (int32_t)vm_u4(code + sp + 8u + i * 8u);
+                            int64_t t = (int64_t)(int32_t)pc +
+                                        (int64_t)(int32_t)vm_u4(code + sp + 12u + i * 8u);
+                            if (i > 0 && match <= prev) fast_ok = 0;
+                            if (t < 0 || t >= (int64_t)bc_len || !valid_pc[(uint32_t)t])
+                                fast_ok = 0;
+                            prev = match;
+                            if (fast_ok) targets[i] = (uint32_t)t;
+                        }
+                        if (!fast_ok) { free(targets); targets = NULL; }
+                    }
+                }
+
+                if (!fast_ok) {
+                    /* 非法 switch 表：交解释器逐条校验/报错 */
+                    emit_store32(&b, R_R12, OFF_FRAME_SP, R_R15);
+                    emit_mov_rr64(&b, R_RCX, R_R12);
+                    emit_mov_ri64(&b, R_RDX, (uint64_t)(uintptr_t)cm);
+                    emit_mov_ri32(&b, R_R8, (int32_t)pc);
+                    emit_mov_ri64(&b, R_RAX, (uint64_t)(uintptr_t)
+                                  (op == 0xaau ? (const void *)csit_rt_tableswitch
+                                               : (const void *)csit_rt_lookupswitch));
+                    emit_call_reg(&b, R_RAX);
+                    emit_test_rr(&b, 1, R_RAX, R_RAX);
+                    uint32_t sw_ok = emit_jcc_placeholder(&b, CC_NE);
+                    emit_deopt_at(&b, pc);
+                    bind_here(&b, sw_ok);
+                    emit_load32_sxd(&b, R_R15, R_R12, OFF_FRAME_SP);
+                    emit_jmp_reg(&b, R_RAX);
+                    break;
+                }
+
+                emit_check_pop(&b, 1, pc);
+                emit_stack_slot_addr(&b, R_R8, -1);
+                emit_lea_r15_add(&b, -1);
+                emit_expect_kind(&b, R_R8, 0, VAL_INT, pc);
+                emit_load32(&b, R_RAX, R_R8, 8); /* key */
+                if (op == 0xaau) {
+                    int32_t low = (int32_t)vm_u4(code + sp + 4u);
+                    emit_sub_imm(&b, 0, R_RAX, low);
+                    emit_cmp_r_imm(&b, 0, R_RAX, (int32_t)cnt - 1);
+                    emit_bc_cond_jump(&b, CC_A, pc, (uint32_t)def64);
+                    uint32_t lea_disp = emit_lea_rip_placeholder(&b, R_RDX);
+                    emit_lea64_sib(&b, R_RCX, R_RDX, R_RAX, 2, 0);
+                    emit_load32_sxd(&b, R_RAX, R_RCX, 0);
+                    emit_alu_rr(&b, 1, 0x03u, R_RAX, R_RDX);
+                    emit_jmp_reg(&b, R_RAX);
+                    uint32_t table_off = b.len;
+                    patch_i32(&b, lea_disp, (int32_t)(table_off - (lea_disp + 4u)));
+                    for (uint32_t i = 0; i < cnt; i++) emit_u32(&b, 0);
+                    if (csit_switch_tab_add(&swtabs, &nswtabs, &swtabs_cap,
+                                            table_off, table_off, 4, cnt, targets) != 0) {
+                        free(targets); b.oom = 1;
+                    }
+                } else if (cnt == 0) {
+                    emit_bc_uncond_jump(&b, pc, (uint32_t)def64);
+                    free(targets);
+                } else {
+                    emit_mov_ri32(&b, R_RCX, 0);          /* lo */
+                    emit_mov_ri32(&b, R_RDX, (int32_t)cnt - 1); /* hi */
+                    uint32_t lea_disp = emit_lea_rip_placeholder(&b, R_R10);
+                    uint32_t loop_off = b.len;
+                    emit_alu_rr(&b, 0, 0x3Bu, R_RCX, R_RDX); /* cmp lo, hi */
+                    emit_bc_cond_jump(&b, CC_G, pc, (uint32_t)def64);
+                    emit_mov_rr32(&b, R_R8, R_RCX);
+                    emit_alu_rr(&b, 0, 0x03u, R_R8, R_RDX);
+                    emit_sar_imm32(&b, R_R8, 1);
+                    emit_lea64_sib(&b, R_R9, R_R10, R_R8, 3, 0); /* &pair[mid] */
+                    emit_load32(&b, R_R11, R_R9, 0);
+                    emit_alu_rr(&b, 0, 0x3Bu, R_RAX, R_R11); /* cmp key, match */
+                    uint32_t je_found = emit_jcc_placeholder(&b, CC_E);
+                    uint32_t jl_left = emit_jcc_placeholder(&b, CC_L);
+                    emit_mov_rr32(&b, R_RCX, R_R8);
+                    emit_add_imm(&b, 0, R_RCX, 1);
+                    uint32_t jmp_loop1 = emit_jmp_placeholder(&b);
+                    patch_i32(&b, jmp_loop1, (int32_t)((int64_t)loop_off - ((int64_t)jmp_loop1 + 4)));
+                    uint32_t left_off = b.len;
+                    patch_i32(&b, jl_left, (int32_t)((int64_t)left_off - ((int64_t)jl_left + 4)));
+                    emit_mov_rr32(&b, R_RDX, R_R8);
+                    emit_sub_imm(&b, 0, R_RDX, 1);
+                    uint32_t jmp_loop2 = emit_jmp_placeholder(&b);
+                    patch_i32(&b, jmp_loop2, (int32_t)((int64_t)loop_off - ((int64_t)jmp_loop2 + 4)));
+                    uint32_t found_off = b.len;
+                    patch_i32(&b, je_found, (int32_t)((int64_t)found_off - ((int64_t)je_found + 4)));
+                    emit_load32_sxd(&b, R_RAX, R_R9, 4);
+                    emit_alu_rr(&b, 1, 0x03u, R_RAX, R_R10);
+                    emit_jmp_reg(&b, R_RAX);
+                    uint32_t table_off = b.len;
+                    patch_i32(&b, lea_disp, (int32_t)(table_off - (lea_disp + 4u)));
+                    for (uint32_t i = 0; i < cnt; i++) {
+                        emit_u32(&b, (uint32_t)vm_u4(code + sp + 8u + i * 8u));
+                        emit_u32(&b, 0);
+                    }
+                    if (csit_switch_tab_add(&swtabs, &nswtabs, &swtabs_cap,
+                                            table_off, table_off + 4u, 8, cnt, targets) != 0) {
+                        free(targets); b.oom = 1;
+                    }
+                }
                 break;
             }
             case 0xc6: case 0xc7: { /* ifnull / ifnonnull */
@@ -5889,18 +6242,15 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
             }
 
             /* ===== 对象/数组创建 ===== */
-            case 0xbb: { /* new */
+            case 0xbb: { /* new：内联 bump-pointer + 实例槽 arena 分配，边界/未链接走 C 慢路径 */
                 uint16_t idx = vm_u2(code + pc + 1u);
                 CpClassRes *cr = cp_class_slot(owner, idx);
-                uint64_t packed = (uint64_t)pc << 16;
-                emit_call_stay_helper(&b, (const void *)csit_rt_new,
-                                      1, (uint64_t)(uintptr_t)cr, 1, packed);
+                emit_inline_new_site(&b, cr, pc);
                 break;
             }
-            case 0xbc: { /* newarray */
+            case 0xbc: { /* newarray：内联 bump-pointer 对象 + 元素缓冲分配/清零 */
                 uint8_t atype = code[pc + 1u];
-                emit_call_stay_helper(&b, (const void *)csit_rt_newarray,
-                                      1, (uint64_t)atype, 1, (uint64_t)pc);
+                emit_inline_newarray_site(&b, atype, pc);
                 break;
             }
             case 0xbd: { /* anewarray */
@@ -6014,6 +6364,40 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
 
     /* ===== 统一尾声、共享出口桩与回填 ===== */
     if (!b.oom) {
+        /* 回填 switch 跳转表：表项为相对表基址的 int32 原生代码偏移。 */
+        for (int ti = 0; ti < nswtabs && !b.oom; ti++) {
+            CsitSwitchTab *tab = &swtabs[ti];
+            for (uint32_t i = 0; i < tab->count; i++) {
+                uint32_t tpc = tab->target_pcs[i];
+                if (tpc >= bc_len || cm->entry_off[tpc] == 0) { b.oom = 1; break; }
+                int32_t rel = (int32_t)((int64_t)cm->entry_off[tpc] - (int64_t)tab->table_off);
+                patch_i32(&b, tab->slot_base + i * tab->stride, rel);
+            }
+        }
+    }
+    if (!b.oom) {
+        /* 方法级共享 stay-helper 调用桩：rax=fn, r8/r9 已由站点备好 */
+        uint32_t stay_stub_off = 0;
+        int need_stay_stub = 0;
+        for (uint32_t fi = 0; fi < b.fix_n; fi++)
+            if (b.fixups[fi].kind == FIX_STAY_STUB) { need_stay_stub = 1; break; }
+        if (need_stay_stub) {
+            stay_stub_off = b.len;
+            emit_store32(&b, R_R12, OFF_FRAME_SP, R_R15);
+            emit_mov_rr64(&b, R_RCX, R_RBX); /* vm */
+            emit_mov_rr64(&b, R_RDX, R_R12); /* f */
+            emit_sub_imm(&b, 1, R_RSP, 8); /* 对齐 C ABI 栈（站点 call 又压了 8 字节） */
+            emit_call_reg(&b, R_RAX);
+            emit_add_imm(&b, 1, R_RSP, 8);
+            emit_test_rr(&b, 0, R_RAX, R_RAX);
+            uint32_t stay_ok = emit_jcc_placeholder(&b, CC_E);
+            /* 非零退出：丢弃 call 压入的返回地址后跳统一尾声（返回码在 eax） */
+            emit_add_imm(&b, 1, R_RSP, 8);
+            emit_jmp_fix(&b, FIX_EPILOGUE, 0);
+            bind_here(&b, stay_ok);
+            emit_load32_sxd(&b, R_R15, R_R12, OFF_FRAME_SP);
+            emit_u8(&b, 0xC3u); /* ret */
+        }
         uint32_t epilogue_off = b.len;
         emit_add_imm(&b, 1, R_RSP, 40);
         emit_pop(&b, R_R15);
@@ -6029,6 +6413,10 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
         uint32_t deopt_off = b.len;
         emit_store32(&b, R_R12, OFF_FRAME_SP, R_R15);
         emit_store32(&b, R_R12, OFF_FRAME_PC, R_RCX);
+        /* 统计关闭时辅助函数立即返回；rdx=reason，rcx=f */
+        emit_mov_rr64(&b, R_RCX, R_R12);
+        emit_mov_ri64(&b, R_RAX, (uint64_t)(uintptr_t)csit_rt_note_deopt);
+        emit_call_reg(&b, R_RAX);
         emit_mov_ri32(&b, R_RAX, CSIT_RET_DEOPT);
         uint32_t d_jmp = emit_jmp_placeholder(&b);
         patch_i32(&b, d_jmp, (int32_t)((int64_t)epilogue_off - ((int64_t)d_jmp + 4)));
@@ -6051,6 +6439,8 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                 target_off = epilogue_off;
             } else if (fx->kind == FIX_DEOPT) {
                 target_off = deopt_off;
+            } else if (fx->kind == FIX_STAY_STUB) {
+                target_off = stay_stub_off;
             } else {
                 target_off = cont_off;
             }
@@ -6060,6 +6450,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
     }
 
     if (b.oom || !b.data || b.len == 0) {
+        csit_switch_tab_free(swtabs, nswtabs);
         x64_free(&b);
         free(cm);
         free(bstart);
@@ -6074,6 +6465,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
 
     void *exec = csit_alloc_exec(b.len);
     if (!exec) {
+        csit_switch_tab_free(swtabs, nswtabs);
         x64_free(&b);
         free(cm);
         free(bstart);
@@ -6097,6 +6489,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
         }
     }
     memcpy(exec, b.data, native_len);
+    csit_switch_tab_free(swtabs, nswtabs);
     x64_free(&b);
     free(bstart);
     free(bhard);
