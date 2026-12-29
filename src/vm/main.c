@@ -55,6 +55,7 @@ int main(int argc, char **argv) {
     ClManifest mf;
     memset(&mf, 0, sizeof(mf));
 
+    /* 处理jar文件路径 */
     if (jar_path) {
         FILE *jf = fopen(jar_path, "rb");
         if (!jf) {
@@ -62,10 +63,12 @@ int main(int argc, char **argv) {
             return 1;
         }
         fclose(jf);
+        /* 读取META-INF/MANIFEST.MF */
         if (cl_manifest_read(jar_path, &mf) != 0) {
             fprintf(stderr, "csgv: cannot read META-INF/MANIFEST.MF from jar: %s\n", jar_path);
             return 1;
         }
+        /* 识别主类 */
         const char *main_class = mf.main_class;
         if (mf.start_class && mf.start_class[0] &&
             (!main_class || !main_class[0] ||
@@ -78,6 +81,8 @@ int main(int argc, char **argv) {
             return 1;
         }
         int n;
+
+        /* 拼接classpath */
         if (classpath && classpath[0]) {
             n = snprintf(cp_buf, sizeof(cp_buf), "%s;%s", jar_path, classpath);
         } else {
@@ -100,6 +105,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (prof_enabled()) prof_mark("vm created (loader+bootstrap ready)");
+    /* 发现并缓存 Bootstrap 类库路径 */
     cl_bootstrap_ensure();
     int is_boot_jar = jar_path &&
         ((mf.start_class && mf.start_class[0]) ||

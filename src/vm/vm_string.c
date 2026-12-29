@@ -15,19 +15,7 @@ const char *value_as_string(Vm *vm, const Value *v) {
             return string_text_slow(vm, o);
         }
     }
-    { Obj *dbg = (v->kind == VAL_REF) ? heap_get(vm, v->data) : NULL;
-      fprintf(stderr, "csgv: invalid reference value kind=%d data=%d objkind=%d ret=%p cls=%s\n",
-              v->kind, v->data, dbg ? (int)dbg->kind : -1, __builtin_return_address(0),
-              (dbg && dbg->inst_class && dbg->inst_class->name) ? dbg->inst_class->name : "-");
-      if (vm && vm->frame_count > 0) {
-          int dn = vm->frame_count < 12 ? vm->frame_count : 12;
-          for (int di = vm->frame_count - 1; di >= vm->frame_count - dn; di--) {
-              Frame *df = &vm->frames[di];
-              const char *dcn = (df->owner && df->owner->name) ? df->owner->name : "?";
-              const char *dmn = (df->method && df->clazz) ? cf_utf8(df->clazz, df->method->name_index) : "?";
-              fprintf(stderr, "    #%s.%s pc=%u sp=%d\n", dcn, dmn ? dmn : "?", df->pc, df->sp);
-          }
-      } }
+    fprintf(stderr, "csgv: invalid reference value\n");
     return NULL;
 }
 
