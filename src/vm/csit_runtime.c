@@ -914,38 +914,6 @@ int CSIT_MS_ABI csit_rt_invokedynamic(Vm *vm, Frame *f, uint64_t at_idx) {
     return csit_finish_sync_call(vm, f, fc0, next_pc, seq0, cl0, ir);
 }
 
-void CSIT_MS_ABI csit_dbg_slow(Vm *vm, uint64_t tag, uint64_t sp, CpMethodRes *mr) {
-    static unsigned long n = 0;
-    n++;
-    if (!getenv("CSG_CSIT_DBG2")) return;
-    if (!(n <= 4 || (n % 5000000ul) == 0)) return;
-    int fc = vm->frame_count;
-    int lcap = (vm->frame_depth && fc >= 0) ? vm->frame_depth[fc].locals_cap : -1;
-    int scap = (vm->frame_depth && fc >= 0) ? vm->frame_depth[fc].stack_cap : -1;
-    fprintf(stderr, "[dbg-slow tag=%llu fc=%d sp=%llu state=%d kind=%d tag=%d argc=%d | "
-                    "mdl=%d msl=%d mstate=%d mmeta=%p lcap=%d scap=%d]\n",
-            (unsigned long long)tag, fc, (unsigned long long)sp,
-            mr ? mr->state : -1, mr ? mr->kind : -1, mr ? mr->fast_tag : -1, mr ? mr->argc : -1,
-            mr && mr->m ? (int)mr->m->max_locals : -1,
-            mr && mr->m ? (int)mr->m->max_stack : -1,
-            mr && mr->m ? (int)mr->m->csit_state : -1,
-            mr && mr->m ? mr->m->csit_meta : NULL, lcap, scap);
-}
-
-void CSIT_MS_ABI csit_dbg_ret(Vm *vm, Frame *f, uint64_t tag) {
-    static int n = 0;
-    if (!getenv("CSG_CSIT_DBG") || n > 400) return;
-    n++;
-    const Frame *caller = (vm->frame_count > 1) ? &vm->frames[vm->frame_count - 2] : NULL;
-    const char *mn = (f->method && f->clazz) ? cf_utf8((const ClassFile *)f->clazz,
-                                                       f->method->name_index)
-                                             : "?";
-    fprintf(stderr, "[dbg-ret tag=%llu fc=%d callee=%s code_len=%u sp=%d | caller_pc=%u caller_sp=%d caller_len=%u]\n",
-            (unsigned long long)tag, vm->frame_count, mn ? mn : "?", f->code_len, f->sp,
-            caller ? caller->pc : 0u, caller ? caller->sp : 0,
-            caller ? caller->code_len : 0u);
-}
-
 int CSIT_MS_ABI csit_rt_return_void(Vm *vm, Frame *f) {
     g_csit_stat_cret_void++;
     if (__builtin_expect(vm->frame_count > 1, 1)) {

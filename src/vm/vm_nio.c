@@ -640,7 +640,6 @@ int nio_socket_read_bb(Vm *vm, int ch_h, int buf_h) {
     if (!nio_obj_valid_fd(vm, ch_h, &s)) return -1;
     NioByteView bv;
     if (nio_bb_view(vm, buf_h, &bv) != 0) {
-        if (getenv("CSG_DEBUG_NIO")) { fprintf(stderr, "[nio-stage] read-bb-view-failed ch=%d buf=%d\n", ch_h, buf_h); fflush(stderr); }
         return 0;
     }
     int want = bv.lim - bv.pos;
@@ -671,16 +670,13 @@ int nio_socket_read_bb(Vm *vm, int ch_h, int buf_h) {
     }
     if (got > 0) {
         nio_bb_commit_pos(vm, buf_h, bv.pos + got);
-        if (getenv("CSG_DEBUG_NIO")) { fprintf(stderr, "[nio-stage] read ch=%d n=%d pos=%d/%d\n", ch_h, got, bv.pos + got, bv.lim); fflush(stderr); }
         return got;
     }
     if (got == 0) {
-        if (getenv("CSG_DEBUG_NIO")) { fprintf(stderr, "[nio-stage] read-eof ch=%d\n", ch_h); fflush(stderr); }
         return -1;
     }
     int err = WSAGetLastError();
     if (err == WSAEWOULDBLOCK) return 0;
-    if (getenv("CSG_DEBUG_NIO")) { fprintf(stderr, "[nio-stage] read-error ch=%d err=%d\n", ch_h, err); fflush(stderr); }
     return -1;
 }
 
@@ -689,16 +685,9 @@ int nio_socket_write_bb(Vm *vm, int ch_h, int buf_h) {
     if (!nio_obj_valid_fd(vm, ch_h, &s)) return -1;
     NioByteView bv;
     if (nio_bb_view(vm, buf_h, &bv) != 0) {
-        if (getenv("CSG_DEBUG_NIO")) {
-            Obj *_bo = heap_get(vm, buf_h);
-            fprintf(stderr, "[nio-stage] write-bb-view-failed ch=%d buf=%d cls=%s\n", ch_h, buf_h,
-                    (_bo && _bo->inst_class && _bo->inst_class->name) ? _bo->inst_class->name : "?");
-            fflush(stderr);
-        }
         return 0;
     }
     int n = bv.lim - bv.pos;
-    if (getenv("CSG_DEBUG_NIO")) { fprintf(stderr, "[nio-stage] write-enter ch=%d n=%d\n", ch_h, n); fflush(stderr); }
     if (n <= 0) return 0;
     if (n > 65536) n = 65536;
 
@@ -721,37 +710,12 @@ int nio_socket_write_bb(Vm *vm, int ch_h, int buf_h) {
         sent = send(s, bv.raw + bv.pos, n, 0);
     }
     if (sent > 0) {
-        if (getenv("CSG_DEBUG_NIO")) {
-            char _pre[97];
-            int _k = sent < 96 ? sent : 96;
-            int _arrid = bv.hb_handle;
-            int _nz = 0; int _firstix = -1;
-            if (bv.is_array && bv.arr && bv.arr->ints) {
-                for (int _q = 0; _q < bv.arr->length; _q++) {
-                    unsigned char _c = (unsigned char)(bv.arr->ints[_q] & 0xff);
-                    if (_c) { _nz++; if (_firstix < 0) _firstix = _q; }
-                }
-            }
-            if (bv.is_array) {
-                for (int i = 0; i < _k; i++) {
-                    int ix = bv.off + bv.pos + i;
-                    unsigned char c = (ix >= 0 && ix < bv.arr->length) ? (unsigned char)(bv.arr->ints[ix] & 0xff) : 0;
-                    _pre[i] = (c >= 32 && c < 127) ? (char)c : '.';
-                }
-            } else {
-                for (int i = 0; i < _k; i++) { unsigned char c = (unsigned char)bv.raw[bv.pos + i]; _pre[i] = (c >= 32 && c < 127) ? (char)c : '.'; }
-            }
-            _pre[_k] = 0;
-            fprintf(stderr, "[nio-stage] write ch=%d n=%d array=%d arrid=%d arrlen=%d nz=%d firstix=%d raw=%p pos=%d lim=%d off=%d preview=%s\n", ch_h, sent, bv.is_array, _arrid, bv.arr ? bv.arr->length : -1, _nz, _firstix, (void*)bv.raw, bv.pos, bv.lim, bv.off, _pre);
-            fflush(stderr);
-        }
         nio_bb_commit_pos(vm, buf_h, bv.pos + sent);
         return sent;
     }
     if (sent < 0) {
         int err = WSAGetLastError();
         if (err == WSAEWOULDBLOCK) return 0;
-        if (getenv("CSG_DEBUG_NIO")) { fprintf(stderr, "[nio-stage] write-error ch=%d err=%d\n", ch_h, err); fflush(stderr); }
         return -1;
     }
     return 0;
@@ -1489,7 +1453,6 @@ int csgv_thread_join_obj(Vm *vm, int thread_obj, long timeout_ms) {
 }
 int csgv_current_thread_obj(Vm *vm) {
     CsgvThreadState *ts = csgv_tls_get();
-    if (getenv("CSG_DEBUG_THREAD")) fprintf(stderr, "[curthr] tid=%lu ts=%p obj=%d heap=%d exists=%d\n", (unsigned long)GetCurrentThreadId(), (void*)ts, ts ? ts->thread_obj : -99, vm->heap_count, (ts && ts->thread_obj >= 0) ? (heap_get(vm, ts->thread_obj) != NULL) : -1);
     if (ts && ts->vm == vm && ts->thread_obj >= 0)
         return ts->thread_obj;
     return fake_main_thread_handle(vm);
@@ -1500,7 +1463,6 @@ static unsigned long __stdcall csgv_java_thread_entry(void *arg) {
     Vm *vm = ts->vm;
     csgv_tls_set(ts);
     vm_lock_acquire(vm);
-    if (getenv("CSG_DEBUG_NIO")) { Obj *_to=heap_get(vm,ts->target_obj); fprintf(stderr, "[nio-thread] enter obj=%d target=%d cls=%s\n", ts->thread_obj, ts->target_obj, (_to && _to->inst_class && _to->inst_class->name)?_to->inst_class->name:"?"); fflush(stderr); }
     vm->frame_count = 0;
     Obj *to = heap_get(vm, ts->target_obj);
     if (to) {
@@ -1525,14 +1487,12 @@ static unsigned long __stdcall csgv_java_thread_entry(void *arg) {
             }
         }
     }
-    if (getenv("CSG_DEBUG_NIO")) { fprintf(stderr, "[nio-thread] exit obj=%d\n", ts->thread_obj); fflush(stderr); }
     ts->alive = 0;
     vm->frame_count = 0;
     vm_lock_release(vm);
     return 0;
 }
 int csgv_spawn_java_thread(Vm *vm, int thread_obj) {
-    if (getenv("CSG_DEBUG_NIO")) { Obj *_to = heap_get(vm, thread_obj); fprintf(stderr, "[nio-thread] spawn obj=%d cls=%s\n", thread_obj, (_to && _to->inst_class && _to->inst_class->name)?_to->inst_class->name:"?"); fflush(stderr); }
     CsgvThreadState *cur = csgv_tls_get();
     if (!cur || cur->vm != vm) return -1;
     if (csgv_find_thread_state(thread_obj)) return 0; /* 已启动 */
@@ -1771,16 +1731,13 @@ void r3_ensure_routes(Vm *vm) {
     /* Boot fat jar：classpath 第一项是 jar 而非目录，改扫 BOOT-INF/classes 应用类。 */
     char **boot_classes = NULL; int boot_count = 0;
     if (cp_list_boot_app_classes(vm->classpath, &boot_classes, &boot_count) == 0) {
-        if (getenv("CSG_R3_ROUTES")) fprintf(stderr, "[routes] boot_classes=%d\n", boot_count);
         for (int i = 0; i < boot_count && g_r3_route_count < 64; i++) {
             LoadedClass *lc = cl_load(vm->loader, boot_classes[i]);
-            if (getenv("CSG_R3_ROUTES")) fprintf(stderr, "[routes] appcls=%s lc=%p ctrl=%d\n", boot_classes[i], (void*)lc, lc ? r3_class_is_controller(vm, lc) : -1);
             if (lc && r3_class_is_controller(vm, lc)) r3_collect_routes(vm, lc);
             free(boot_classes[i]);
         }
         free(boot_classes);
     }
-    if (getenv("CSG_R3_ROUTES")) fprintf(stderr, "[routes] count=%d\n", g_r3_route_count);
 }
 
 static int r3_dispatch_http(Vm *vm, const char *method, const char *path,

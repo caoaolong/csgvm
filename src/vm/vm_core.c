@@ -613,214 +613,7 @@ Value vm_alloc_exception(Vm *vm, const char *class_name)
 int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc)
 {
     uint32_t pc = throw_pc;
-    if (exc.kind == VAL_REF)
-    {
-        Obj *neo = heap_get(vm, exc.data);
-        if (getenv("CSG_NPE") && neo && neo->inst_class && (strstr(neo->inst_class->name, "NullPointerException") || strstr(neo->inst_class->name, "ClassCastException") || strstr(neo->inst_class->name, "IllegalArgumentException")))
-        {
-            fprintf(stderr, "[NPE] frames=%d\n", vm->frame_count);
-            for (int fi = vm->frame_count - 1, c = 0; fi >= 0 && c < 16; fi--, c++)
-            {
-                Frame *ff = &vm->frames[fi];
-                const char *cn = "?";
-                if (ff->clazz && ff->clazz->this_class < ff->clazz->cp_count)
-                {
-                    uint16_t ni = ff->clazz->cp[ff->clazz->this_class].u.class_ref.name_index;
-                    cn = cf_utf8(ff->clazz, ni);
-                }
-                const char *_mn = "?";
-                if (ff->clazz && ff->method)
-                {
-                    const char *_t = cf_utf8(ff->clazz, ff->method->name_index);
-                    if (_t)
-                        _mn = _t;
-                }
-                fprintf(stderr, "  #%s.%s pc=%d sp=%d\n", cn ? cn : "?", _mn, (int)ff->pc, ff->sp);
-            }
-        }
-    }
-    {
-        const char *key = getenv("CSG_THROW_KEY");
-        if (key && exc.kind == VAL_REF)
-        {
-            Obj *keo = heap_get(vm, exc.data);
-            const char *ken = (keo && keo->inst_class && keo->inst_class->name) ? keo->inst_class->name : "";
-            if (strstr(ken, key))
-            {
-                fprintf(stderr, "[throw-key] %s pc=%u frames=%d\n", ken, throw_pc, vm->frame_count);
-                Value mv = obj_field_value_any(vm, keo, "detailMessage");
-                if (mv.kind == VAL_REF)
-                {
-                    const char *ms = value_as_string(vm, &mv);
-                    if (ms)
-                        fprintf(stderr, "    msg=%s\n", ms);
-                }
-                for (int di = vm->frame_count - 1, c = 0; di >= 0 && c < 14; di--, c++)
-                {
-                    Frame *df = &vm->frames[di];
-                    const char *dcn = (df->owner && df->owner->name) ? df->owner->name : "?";
-                    const char *dmn = (df->method && df->clazz) ? cf_utf8(df->clazz, df->method->name_index) : "?";
-                    fprintf(stderr, "    #%s.%s pc=%u\n", dcn, dmn ? dmn : "?", df->pc);
-                }
-            }
-        }
-    }
-    if (getenv("CSG_THROW"))
-    {
-        const char *en0 = "?";
-        if (exc.kind == VAL_REF)
-        {
-            Obj *eo0 = heap_get(vm, exc.data);
-            if (eo0 && eo0->inst_class && eo0->inst_class->name)
-                en0 = eo0->inst_class->name;
-        }
-        fprintf(stderr, "[throw] %s pc=%u frames=%d\n", en0, throw_pc, vm->frame_count);
-        if (exc.kind == VAL_REF)
-        {
-            Obj *eo0 = heap_get(vm, exc.data);
-            if (eo0 && eo0->inst_class)
-            {
-                for (int si = 0; si < eo0->slot_count && si < 64; si++)
-                {
-                    if (inst_slot_kind(eo0, si) == VAL_REF)
-                    {
-                        int rh = inst_slot_ref(eo0, si);
-                        Obj *so = heap_get(vm, rh);
-                        if (so && string_is_object(so))
-                        {
-                            const char *ss = so->text ? so->text : string_text_slow(vm, so);
-                            fprintf(stderr, "    msg[%d]=%s\n", si, ss ? ss : "?");
-                        }
-                    }
-                }
-                if (strstr(en0, "ConverterNotFoundException"))
-                {
-                    Value stv = obj_field_value_any(vm, eo0, "sourceType");
-                    Value ttv = obj_field_value_any(vm, eo0, "targetType");
-                    const char *sn = "?", *tn = "?";
-                    if (stv.kind == VAL_REF)
-                    {
-                        Obj *sdo = heap_get(vm, stv.data);
-                        if (sdo && sdo->kind == OBJ_INSTANCE)
-                        {
-                            Value x = obj_field_value_any(vm, sdo, "type");
-                            if (x.kind == VAL_REF)
-                            {
-                                Obj *co = heap_get(vm, x.data);
-                                if (co && co->text)
-                                    sn = co->text;
-                            }
-                        }
-                    }
-                    if (ttv.kind == VAL_REF)
-                    {
-                        Obj *tdo = heap_get(vm, ttv.data);
-                        if (tdo && tdo->kind == OBJ_INSTANCE)
-                        {
-                            Value x = obj_field_value_any(vm, tdo, "type");
-                            if (x.kind == VAL_REF)
-                            {
-                                Obj *co = heap_get(vm, x.data);
-                                if (co && co->text)
-                                    tn = co->text;
-                            }
-                        }
-                    }
-                    fprintf(stderr, "    conv-dbg source=%s target=%s\n", sn, tn);
-                }
-            }
-        }
-        for (int di = vm->frame_count - 1; di >= 0 && di >= vm->frame_count - 12; di--)
-        {
-            Frame *df = &vm->frames[di];
-            const char *dcn = (df->owner && df->owner->name) ? df->owner->name : "?";
-            const char *dmn = (df->method && df->clazz) ? cf_utf8(df->clazz, df->method->name_index) : "?";
-            fprintf(stderr, "    #%s.%s pc=%u sp=%d op=%02x\n", dcn, dmn ? dmn : "?", df->pc, df->sp, (df->pc < df->code_len) ? df->code[df->pc] : 0);
-        }
-    }
-    if (getenv("CSG_DEBUG_TOMCAT_EXC") && exc.kind == VAL_REF && vm->frame_count > 0)
-    {
-        Obj *teo = heap_get(vm, exc.data);
-        const char *ten = (teo && teo->inst_class && teo->inst_class->name) ? teo->inst_class->name : "?";
-        Frame *ttf = &vm->frames[vm->frame_count - 1];
-        const char *tto = (ttf->owner && ttf->owner->name) ? ttf->owner->name : "?";
-        const char *ttm = (ttf->method && ttf->clazz) ? cf_utf8(ttf->clazz, ttf->method->name_index) : "?";
-        int _expected_lifecycle = (strcmp(tto, "org/apache/catalina/util/LifecycleBase") == 0 &&
-                                   strcmp(ttm, "invalidTransition") == 0);
-        if (!_expected_lifecycle &&
-            (strstr(tto, "catalina") || strstr(tto, "tomcat") || strstr(tto, "coyote") ||
-             strstr(tto, "FutureTask") || strstr(tto, "Feign") || strstr(tto, "feign") ||
-             strstr(ten, "LifecycleException") || strstr(ten, "WebServerException") ||
-             strstr(ten, "MultiThrowable") || strstr(ten, "FactoryBean") ||
-             strstr(ten, "Feign")))
-        {
-            Value tmv = teo ? obj_field_value_any(vm, teo, "detailMessage") : v_null();
-            const char *tms = (tmv.kind == VAL_REF) ? value_as_string(vm, &tmv) : NULL;
-            fprintf(stderr, "[tomcat-exc] %s: %s at %s.%s pc=%u fc=%d\n",
-                    ten, tms ? tms : "(null)", tto, ttm ? ttm : "?", throw_pc, vm->frame_count);
-            Value tcv = teo ? obj_field_value_any(vm, teo, "cause") : v_null();
-            for (int cdi = 0; cdi < 8 && tcv.kind == VAL_REF && tcv.data; cdi++)
-            {
-                Obj *tco = heap_get(vm, tcv.data);
-                if (!tco)
-                    break;
-                const char *tcn = (tco->inst_class && tco->inst_class->name)
-                                      ? tco->inst_class->name
-                                      : "?";
-                Value tcmv = obj_field_value_any(vm, tco, "detailMessage");
-                const char *tcms = (tcmv.kind == VAL_REF) ? value_as_string(vm, &tcmv) : NULL;
-                fprintf(stderr, "    caused-by %s: %s\n", tcn, tcms ? tcms : "(null)");
-                tcv = obj_field_value_any(vm, tco, "cause");
-            }
-            for (int di = vm->frame_count - 1; di >= 0 && di >= vm->frame_count - 16; di--)
-            {
-                Frame *df = &vm->frames[di];
-                const char *dcn = (df->owner && df->owner->name) ? df->owner->name : "?";
-                const char *dmn = (df->method && df->clazz) ? cf_utf8(df->clazz, df->method->name_index) : "?";
-                fprintf(stderr, "    #%s.%s pc=%u\n", dcn, dmn ? dmn : "?", df->pc);
-            }
-            fflush(stderr);
-        }
-    }
-    if (getenv("CSG_DEBUG_FATAL_EXC") && exc.kind == VAL_REF && vm->frame_count > 0)
-    {
-        Obj *feo = heap_get(vm, exc.data);
-        const char *fen = (feo && feo->inst_class && feo->inst_class->name) ? feo->inst_class->name : "?";
-        if (strstr(fen, "BeanCreationException") || strstr(fen, "BeanDefinitionStoreException") ||
-            strstr(fen, "WebServerException") || strstr(fen, "LifecycleException") ||
-            strstr(fen, "UnsatisfiedDependencyException") || strstr(fen, "BeanNotOfRequiredTypeException") ||
-            strstr(fen, "ConversionNotSupportedException") || strstr(fen, "TypeMismatchException") ||
-            strstr(fen, "ConversionFailedException") || strstr(fen, "NoClassDefFoundError") ||
-            strstr(fen, "ExceptionInInitializerError") || strstr(fen, "NoSuchMethodError") ||
-            strstr(fen, "AbstractMethodError") || strstr(fen, "StackOverflowError") ||
-            strstr(fen, "OutOfMemoryError") || strstr(fen, "BeanInstantiationException"))
-        {
-            Value fmv = feo ? obj_field_value_any(vm, feo, "detailMessage") : v_null();
-            const char *fms = (fmv.kind == VAL_REF) ? value_as_string(vm, &fmv) : NULL;
-            fprintf(stderr, "[fatal-exc] %s: %s fc=%d pc=%u\n", fen, fms ? fms : "(null)", vm->frame_count, throw_pc);
-            Value fcv = feo ? obj_field_value_any(vm, feo, "cause") : v_null();
-            for (int fci = 0; fci < 6 && fcv.kind == VAL_REF && fcv.data; fci++)
-            {
-                Obj *fco = heap_get(vm, fcv.data);
-                if (!fco)
-                    break;
-                const char *fcn = (fco->inst_class && fco->inst_class->name) ? fco->inst_class->name : "?";
-                Value fcmv = obj_field_value_any(vm, fco, "detailMessage");
-                const char *fcms = (fcmv.kind == VAL_REF) ? value_as_string(vm, &fcmv) : NULL;
-                fprintf(stderr, "    cause %s: %s\n", fcn, fcms ? fcms : "(null)");
-                fcv = obj_field_value_any(vm, fco, "cause");
-            }
-            for (int fdi = vm->frame_count - 1; fdi >= 0 && fdi >= vm->frame_count - 22; fdi--)
-            {
-                Frame *fdf = &vm->frames[fdi];
-                const char *fdcn = (fdf->owner && fdf->owner->name) ? fdf->owner->name : "?";
-                const char *fdmn = (fdf->method && fdf->clazz) ? cf_utf8(fdf->clazz, fdf->method->name_index) : "?";
-                fprintf(stderr, "    #%s.%s pc=%u\n", fdcn, fdmn ? fdmn : "?", fdf->pc);
-            }
-            fflush(stderr);
-        }
-    }
-    if ((vm->trace || getenv("CSG_TRACE_EXC")) && vm->frame_count > 0)
+    if (vm->trace && vm->frame_count > 0)
     {
         Frame *tf = &vm->frames[vm->frame_count - 1];
         const char *cn = (tf->owner && tf->owner->name) ? tf->owner->name : "?";
@@ -867,56 +660,9 @@ int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc)
                     fprintf(stderr, "csgv: max_stack=0 cannot deliver exception\n");
                     return -1;
                 }
-                if (getenv("CSG_DEBUG_REFRESH") && f->owner && f->owner->name &&
-                    strstr(f->owner->name, "AbstractApplicationContext") && f->method)
-                {
-                    const char *_rfn = cf_utf8(f->clazz, f->method->name_index);
-                    if (_rfn && strcmp(_rfn, "refresh") == 0)
-                    {
-                        Obj *_rex = exc.kind == VAL_REF ? heap_get(vm, exc.data) : NULL;
-                        const char *_ren = (_rex && _rex->inst_class && _rex->inst_class->name)
-                                               ? _rex->inst_class->name
-                                               : "?";
-                        Value _rmv = _rex ? obj_field_value_any(vm, _rex, "detailMessage") : v_null();
-                        const char *_rms = (_rmv.kind == VAL_REF) ? value_as_string(vm, &_rmv) : NULL;
-                        fprintf(stderr, "[refresh-catch] %s: %s handler_pc=%u throw_pc=%u fc=%d\n",
-                                _ren, _rms ? _rms : "(null)", e->handler_pc, pc, vm->frame_count);
-                        Value _rcv = _rex ? obj_field_value_any(vm, _rex, "cause") : v_null();
-                        for (int _rci = 0; _rci < 10 && _rcv.kind == VAL_REF && _rcv.data; _rci++)
-                        {
-                            Obj *_rco = heap_get(vm, _rcv.data);
-                            if (!_rco)
-                                break;
-                            const char *_rcn = (_rco->inst_class && _rco->inst_class->name)
-                                                   ? _rco->inst_class->name
-                                                   : "?";
-                            Value _rcmv = obj_field_value_any(vm, _rco, "detailMessage");
-                            const char *_rcms = (_rcmv.kind == VAL_REF) ? value_as_string(vm, &_rcmv) : NULL;
-                            fprintf(stderr, "    refresh-cause %s: %s\n", _rcn, _rcms ? _rcms : "(null)");
-                            _rcv = obj_field_value_any(vm, _rco, "cause");
-                        }
-                        for (int _rdi = vm->frame_count - 1; _rdi >= 0 && _rdi >= vm->frame_count - 24; _rdi--)
-                        {
-                            Frame *_rdf = &vm->frames[_rdi];
-                            const char *_rdcn = (_rdf->owner && _rdf->owner->name) ? _rdf->owner->name : "?";
-                            const char *_rdmn = (_rdf->method && _rdf->clazz)
-                                                    ? cf_utf8(_rdf->clazz, _rdf->method->name_index)
-                                                    : "?";
-                            fprintf(stderr, "    #%s.%s pc=%u\n", _rdcn, _rdmn ? _rdmn : "?", _rdf->pc);
-                        }
-                        fflush(stderr);
-                    }
-                }
                 f->sp = 0;
                 f->stack[f->sp++] = exc;
                 f->pc = e->handler_pc;
-                if (getenv("CSG_DEBUG_DELIVER"))
-                {
-                    const char *_dm = (f->method && f->clazz) ? cf_utf8(f->clazz, f->method->name_index) : "?";
-                    if (_dm && strstr(_dm, "instantiateWithFactoryMethod"))
-                        fprintf(stderr, "[deliver] %s pc=%u->%u fc=%d idx=%d sp=%d\n",
-                                _dm, pc, f->pc, vm->frame_count, (int)(f - vm->frames), f->sp);
-                }
                 exc_dispatch_note((int)(f - vm->frames));
                 return 0;
             }
@@ -953,35 +699,6 @@ int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc)
         }
     }
     fprintf(stderr, "%s\n", ename);
-    if (getenv("CSG_EXC") && exc.kind == VAL_REF)
-    {
-        Value cur = exc;
-        for (int depth = 0; depth < 32 && cur.kind == VAL_REF; depth++)
-        {
-            Obj *eo = heap_get(vm, cur.data);
-            if (!eo || !eo->inst_class)
-                break;
-            Value mv = obj_field_value_any(vm, eo, "detailMessage");
-            const char *ms = (mv.kind == VAL_REF) ? value_as_string(vm, &mv) : NULL;
-            fprintf(stderr, "[exc] %s: %s\n", eo->inst_class->name ? eo->inst_class->name : "?", ms ? ms : "(null)");
-            Value cv = obj_field_value_any(vm, eo, "cause");
-            if (cv.kind != VAL_REF || cv.data == cur.data)
-                break;
-            cur = cv;
-        }
-    }
-    if (getenv("CSG_STACK"))
-    {
-        for (int i = vm->frame_count - 1; i >= 0 && i >= vm->frame_count - 24; i--)
-        {
-            Frame *ff = &vm->frames[i];
-            const char *cn = (ff->owner && ff->owner->name) ? ff->owner->name : "?";
-            const char *mn = (ff->method && ff->clazz)
-                                 ? cf_utf8(ff->clazz, ff->method->name_index)
-                                 : "?";
-            fprintf(stderr, "  at %s.%s pc=%u\n", cn, mn ? mn : "?", ff->pc);
-        }
-    }
     return -1;
 }
 
@@ -3585,11 +3302,6 @@ int ensure_initialized(Vm *vm, LoadedClass *lc)
     const MethodInfo *clinit = cf_find_method_named(&lc->cf, "<clinit>");
     if (clinit && clinit->code)
     {
-        if (getenv("CSG_DEBUG_CLINIT"))
-        {
-            extern long g_cl_find_calls, g_cl_find_iters;
-            fprintf(stderr, "[clinit t=%.2f fc=%ld fi=%ld] %s\n", (double)clock() / CLOCKS_PER_SEC, g_cl_find_calls, g_cl_find_iters, cp_class_utf8(&lc->cf, lc->cf.this_class));
-        }
         if (vm->frame_count >= FRAME_CAP)
         {
             fprintf(stderr, "csgv: call stack overflow in <clinit>\n");
@@ -3630,8 +3342,6 @@ int ensure_initialized(Vm *vm, LoadedClass *lc)
             lc->init_owner = 0;
             return -1;
         }
-        if (getenv("CSG_TRACE_ONREF") && (vm->pending_clinit_exc || vm->frame_count < base))
-            fprintf(stderr, "[x-clinit] %s fc=%d base=%d pend=%d\n", cp_class_utf8(&lc->cf, lc->cf.this_class), vm->frame_count, base, vm->pending_clinit_exc);
         if (vm->pending_clinit_exc)
         {
             vm->pending_clinit_exc = 0;
@@ -3651,84 +3361,13 @@ int ensure_initialized(Vm *vm, LoadedClass *lc)
 }
 
 CsgvThreadState *g_threads;
-static Vm *g_watch_vm = NULL;
-#if defined(_WIN32) || defined(__CYGWIN__)
-static DWORD WINAPI csgv_watchdog_thread(LPVOID arg)
-{
-    (void)arg;
-    for (;;)
-    {
-        Sleep(15000);
-        Vm *vm = g_watch_vm;
-        if (!vm)
-            continue;
-        int fc = vm->frame_count;
-        if (getenv("CSG_WATCHDOG_THREADS"))
-        {
-            fprintf(stderr, "[watchdog-threads] vm_fc=%d\n", fc);
-            for (CsgvThreadState *ts = g_threads; ts; ts = ts->next)
-            {
-                fprintf(stderr, "  [thread] obj=%d main=%d alive=%d lock=%d saved_fc=%d os=%p\n",
-                        ts->thread_obj, ts->is_main, ts->alive, ts->holds_lock,
-                        ts->frame_count, (void *)ts->os_thread);
-                int sn = ts->frame_count < 20 ? ts->frame_count : 20;
-                for (int ti = ts->frame_count - 1; ti >= 0 && ti >= ts->frame_count - sn; ti--)
-                {
-                    Frame *tf = &ts->frames[ti];
-                    const char *tcn = (tf->owner && tf->owner->name) ? tf->owner->name : "?";
-                    const char *tmn = (tf->method && tf->clazz) ? cf_utf8(tf->clazz, tf->method->name_index) : "?";
-                    fprintf(stderr, "      #%s.%s pc=%u sp=%d\n", tcn, tmn ? tmn : "?", tf->pc, tf->sp);
-                }
-            }
-            fflush(stderr);
-        }
-        if (fc <= 0 || fc > FRAME_CAP)
-        {
-            fprintf(stderr, "[watchdog] fc=%d\n", fc);
-            fflush(stderr);
-            continue;
-        }
-        int n = fc < 30 ? fc : 30;
-        fprintf(stderr, "[watchdog] fc=%d top=%d heap=%d intern_str=%d\n",
-                fc, n, vm->heap_count, vm->intern_str_n);
-        fprintf(stderr, "  alloc kinds:");
-        for (int k = 0; k < 64; k++)
-            if (g_heap_alloc_by_kind[k])
-                fprintf(stderr, " %d=%ld", k, g_heap_alloc_by_kind[k]);
-        fprintf(stderr, "\n");
-        for (int di = fc - 1; di >= fc - n; di--)
-        {
-            Frame *df = &vm->frames[di];
-            const char *dcn = (df->owner && df->owner->name) ? df->owner->name : "?";
-            const char *dmn = (df->method && df->clazz) ? cf_utf8(df->clazz, df->method->name_index) : "?";
-            if (df->pc <= df->code_len)
-                fprintf(stderr, "    #%s.%s pc=%u op=%02x sp=%d\n", dcn, dmn ? dmn : "?", df->pc,
-                        (df->pc < df->code_len) ? df->code[df->pc] : 0, df->sp);
-        }
-        if (prof_enabled())
-            prof_dump();
-        fflush(stderr);
-    }
-    return 0;
-}
-#endif
 
 int execute(Vm *vm)
 {
-    if (getenv("CSG_WATCHDOG") && !g_watch_vm)
-    {
-        g_watch_vm = vm;
-#if defined(_WIN32) || defined(__CYGWIN__)
-        CreateThread(NULL, 0, csgv_watchdog_thread, NULL, 0, NULL);
-#endif
-    }
     int r = exec_loop(vm, 0);
     if (r != 0)
     {
         int dump_n = 12;
-        const char *denv = getenv("CSG_FATAL_FRAMES");
-        if (denv && denv[0])
-            dump_n = atoi(denv);
         fprintf(stderr, "[fatal] exec_loop returned %d frames=%d\n", r, vm->frame_count);
         for (int di = vm->frame_count - 1; di >= 0 && di >= vm->frame_count - dump_n; di--)
         {
@@ -3743,14 +3382,8 @@ int execute(Vm *vm)
 
 int exec_fail_dbg(Vm *vm, int line)
 {
-    if (getenv("CSG_EXEC_FAIL") && vm && vm->frame_count > 0)
-    {
-        Frame *f = &vm->frames[vm->frame_count - 1];
-        const char *cn = (f->owner && f->owner->name) ? f->owner->name : "?";
-        const char *mn = (f->method && f->clazz) ? cf_utf8(f->clazz, f->method->name_index) : "?";
-        fprintf(stderr, "[exec-fail] line=%d fc=%d top=%s.%s pc=%u code_len=%u sp=%d stack_cap=%d locals_cap=%d\n", line, vm->frame_count, cn, mn ? mn : "?", f->pc, f->code_len, f->sp, f->stack_cap, f->locals_cap);
-        fflush(stderr);
-    }
+    (void)vm;
+    (void)line;
     return -1;
 }
 
@@ -4051,8 +3684,6 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
         /* 仍有后台线程阻塞在原生等待中：此时释放共享堆会让它们随后访问
            已释放对象，强行 TerminateThread 又可能破坏 C 堆锁。直接让进程
            带着当前退出码结束，由 OS 回收全部线程与内存。 */
-        if (getenv("CSG_DEBUG_EXIT"))
-            fprintf(stderr, "[exit] %d background thread(s) still alive, skip heap release, rc=%d\n", _remain_threads, rc);
         csit_dump_stats_if_enabled();
         fflush(stdout);
         fflush(stderr);

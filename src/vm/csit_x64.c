@@ -3914,10 +3914,6 @@ static int emit_block_super(X64Buf *dst, const MethodInfo *m, ClassFile *cf,
         if (bk_splice(dst, &st, pc0)) {
             *out_end = pc;
             fused = 1;
-            if (getenv("CSG_CSIT_DBG2")) {
-                fprintf(stderr, "[block] pc=%u..%u ops=%d relpeak=%d guards=%d loop=%d bodyB=%u\n",
-                        pc0, pc, ops, relpeak, st.gjn, st.backn, (unsigned)st.bb.len);
-            }
         }
     }
     bk_state_free(&st);
@@ -6026,23 +6022,6 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                       mr->kind == (op == 0xb9u ? 3 : 0) &&
                       mr->ic_m && mr->ic_decl && mr->ic_recv))) {
                     int inl = emit_inline_body_site(&b, mr, op, pc, fn, packed);
-                    if (getenv("CSG_CSIT_DBG2")) {
-                        CsitInOp tmp[CSIT_INLINE_MAX_OPS];
-                        int md = 0;
-                        const int is_st = (op == 0xb8u) ? 1 : 0;
-                        const LoadedClass *fo = is_st ? mr->decl : mr->ic_decl;
-                        const MethodInfo *pm = is_st ? mr->m : mr->ic_m;
-                        int pn = (pm && fo)
-                                     ? csit_plan_inline_body(pm, mr->argc, is_st, fo, tmp,
-                                                             CSIT_INLINE_MAX_OPS, &md)
-                                     : -2;
-                        fprintf(stderr, "[inline-site] pc=%u op=%02x emitted=%d plan=%d maxdepth=%d mdl=%d argc=%d tk=%d exc=%d ic_m=%p m=%p ic_decl=%p decl=%p\n",
-                                pc, op, inl, pn, md, pm ? (int)pm->max_locals : -1, mr->argc,
-                                pm ? (int)pm->trivial_kind : -9,
-                                pm ? (int)pm->exception_count : -1,
-                                (void *)(mr->ic_m ? mr->ic_m : NULL), (void *)(mr->m ? mr->m : NULL),
-                                (void *)(mr->ic_decl ? mr->ic_decl : NULL), (void *)(mr->decl ? mr->decl : NULL));
-                    }
                     if (inl) {
                         const uint32_t used = b.len - site_start;
                         if ((site_budget && used > site_budget) ||
@@ -6055,16 +6034,6 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                         }
                         break;
                     }
-                }
-                if (getenv("CSG_CSIT_DBG2")) {
-                    fprintf(stderr, "[direct-site] op=%02x idx=%u pc=%u direct=%d state=%d kind=%d argc=%d "
-                                    "is_static=%d fast_tag=%d dinit=%d linit=%d m=%p decl=%p lc=%p\n",
-                            op, (unsigned)idx, pc, direct, mr ? mr->state : -1, mr ? mr->kind : -1,
-                            mr ? mr->argc : -1, mr ? mr->is_static : -1, mr ? mr->fast_tag : -1,
-                            mr && mr->decl ? (int)mr->decl->init_state : -1,
-                            mr && mr->lc ? (int)mr->lc->init_state : -1,
-                            (void *)(mr ? mr->m : NULL),
-                            (void *)(mr ? mr->decl : NULL), (void *)(mr ? mr->lc : NULL));
                 }
                 if (direct) {
                     /* 直接调用序列：机器码内建帧 + call 被调方入口 + 正常返回原地继续。

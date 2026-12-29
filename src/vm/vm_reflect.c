@@ -746,8 +746,6 @@ int gtype_invoke(Vm *vm, Frame *f, Obj *o, const char *owner, const char *name,
         f->stack[f->sp++] = v_ref(ah);
         return 1;
     }
-    if (getenv("CSG_DEBUG_GTYPE"))
-        fprintf(stderr, "[gtype-unknown] %s.%s%s aux=%d text=%s\n", owner ? owner : "?", name, desc, o->native_aux, o->text ? o->text : "?");
     /* 未实现的方法：弹栈并按返回类型压默认值，避免破坏调用方栈 */
     const char *rp = desc ? strchr(desc, ')') : NULL;
     char rt = (rp && rp[1]) ? rp[1] : 'V';
@@ -1112,7 +1110,6 @@ static int build_ann_obj(Vm *vm, LoadedClass *lc, AnnRd *ar, uint16_t ti, int *o
         if (!nm || !an || !an->keys) continue;
         int i = an->n++;
         an->keys[i] = vm_dup_str(nm);
-        if (getenv("CSG_DEBUG_ANN") && strstr(nb, "annotation/Import") != NULL) fprintf(stderr, "[ann-attr] %s.%s tag=%c ref=%d\n", nb, nm, av.tag, av.ref);
         an->tags[i] = av.tag;
         an->refs[i] = av.ref;
         an->ints[i] = av.iv;
@@ -1186,14 +1183,6 @@ static int parse_ann_elem(Vm *vm, LoadedClass *lc, AnnRd *r, AnnVal *out) {
             if (av.tag != '@') all_ann = 0;
         }
         if (r->err) return -1;
-        if (getenv("CSG_DEBUG_ANN")) {
-            fprintf(stderr, "[arr] n=%d all_int=%d all_str=%d all_cls=%d", n, all_int, all_str, all_cls);
-            for (int ii = 0; ii < n && ii < 4; ii++) {
-                Obj *eo = refs[ii] >= 0 ? heap_get(vm, refs[ii]) : NULL;
-                fprintf(stderr, " [%d]kind=%d text=%s", ii, eo?(int)eo->kind:-1, (eo && eo->text)?eo->text:"?");
-            }
-            fprintf(stderr, "\n");
-        }
         int ah = -1;
         if (n > 0 && all_int) {
             ah = heap_alloc(vm, OBJ_INT_ARRAY); if (ah < 0) return -1;
@@ -1372,7 +1361,6 @@ int build_annotation_array(Vm *vm, LoadedClass *lc, int is_method, int mi) {
     int hs[64]; int n = 0;
     size_t apos = 0; int ac = 0;
     int frc = ard_find_attrs(lc, is_method, mi, &apos, &ac);
-    if (getenv("CSG_DEBUG_ANN")) fprintf(stderr, "[ann-build] %s meth=%d mi=%d rc=%d ac=%d len=%zu\n", lc?lc->name:"null", is_method, mi, frc, ac, lc?lc->bytes_len:0);
     if (frc == 0) {
         AnnRd r = { lc->bytes, lc->bytes_len, apos + 2, 0 }; /* skip attr count */
         for (int ai = 0; ai < ac && !r.err; ai++) {
@@ -1386,8 +1374,6 @@ int build_annotation_array(Vm *vm, LoadedClass *lc, int is_method, int mi) {
                     uint16_t ti = ard_u2(&ar);
                     int ah = -1;
                     if (build_ann_obj(vm, lc, &ar, ti, &ah) != 0) return -1;
-                    Obj *ao = heap_at(vm, ah);
-                    if (getenv("CSG_DEBUG_ANN")) fprintf(stderr, "[ann] %s%s -> %s (%d attrs)\n", lc->name ? lc->name : "?", is_method ? "#method" : "", ao->elem_cls ? ao->elem_cls : "?", ao->anno ? ao->anno->n : 0);
                     hs[n++] = ah;
                 }
             }
@@ -2405,22 +2391,6 @@ int invoke_ctor_sync(Vm *vm, LoadedClass *lc, const MethodInfo *m, int obj_h,
     nf.sync_handle = -1; nf.caller_at = vm->cur_at;
     if (nf.locals_cap > 0) nf.locals[0] = v_ref(obj_h);
     const char *desc = cf_utf8(&lc->cf, m->desc_index);
-    if (getenv("CSG_DEBUG_APP") && lc->name && strstr(lc->name, "EventPublishingRunListener")) {
-        fprintf(stderr, "[ctor-app] %s nargs=%d", lc->name, nargs);
-        for (int _i = 0; _i < nargs && _i < 4; _i++) {
-            Obj *_ao = args[_i].kind == VAL_REF ? heap_get(vm, args[_i].data) : NULL;
-            fprintf(stderr, " a%d(k=%d h=%d ok=%d cls=%s)", _i, (int)args[_i].kind, args[_i].data,
-                    _ao ? (int)_ao->kind : -1, (_ao && _ao->inst_class && _ao->inst_class->name) ? _ao->inst_class->name : ((_ao&&_ao->kind==OBJ_CLASS&&_ao->text)?_ao->text:"?"));
-        }
-        fprintf(stderr, "\n");
-        fprintf(stderr, "[ctor-stack]");
-        for (int _fi = vm->frame_count - 1; _fi >= 0 && _fi >= vm->frame_count - 10; _fi--) {
-            Frame *_df = &vm->frames[_fi];
-            fprintf(stderr, " %s.%s(pc=%u)", (_df->owner && _df->owner->name) ? _df->owner->name : "?",
-                    (_df->method && _df->clazz) ? cf_utf8(_df->clazz, _df->method->name_index) : "?", _df->pc);
-        }
-        fprintf(stderr, "\n");
-    }
     const char *p = desc ? desc + 1 : NULL;
     int slot = 1, ai = 0;
     while (p && *p && *p != ')') {
@@ -2702,7 +2672,6 @@ int invoke_method_sync(Vm *vm, LoadedClass *lc, const MethodInfo *m, int obj_h,
     vm->frames[vm->frame_count++] = nf;
     int ir = exec_loop(vm, base);
     vm->cur_at = saved_at;
-    if (getenv("CSG_TRACE_ONREF") && (ir != 0 || vm->frame_count < base)) fprintf(stderr, "[x-method] %s fc=%d base=%d ir=%d\n", lc->name, vm->frame_count, base, ir);
     if (ir != 0) return ir;
     /* 异常已投递到调用者或更外层帧的处理器：目标帧已被弹出，不能按正常返回处理 */
     if (vm->frame_count < base) return 2;
@@ -2755,14 +2724,11 @@ const char *obj_string_field(Vm *vm, Obj *o, const char *clsname, const char *fl
     if (!lc) return NULL;
     LoadedClass *decl = NULL; int fi = -1;
     if (field_find_chain(vm, lc, fld, &decl, &fi) != 0) {
-        if (getenv("CSG_DEBUG_RES")) fprintf(stderr, "[objfld] no field %s in %s\n", fld, clsname);
         return NULL;
     }
     int si = instance_base(vm, decl) + instance_slot_index(&decl->cf, fi);
-    if (getenv("CSG_DEBUG_RES")) fprintf(stderr, "[objfld] %s.%s decl=%s fi=%d base=%d idx=%d si=%d cap=%d\n", clsname, fld, decl?decl->name:"?", fi, instance_base(vm,decl), instance_slot_index(&decl->cf,fi), si, o->slot_count);
     if (si < 0 || si >= o->slot_count || !o->slots) return NULL;
     Value sv = inst_slot_load(o, si);
-    if (getenv("CSG_DEBUG_RES")) fprintf(stderr, "[objfld] svkind=%d\n", (int)sv.kind);
     if (sv.kind == VAL_REF) {
         Obj *field_obj = heap_get(vm, sv.data);
         if (field_obj && string_is_object(field_obj)) {
@@ -2863,9 +2829,6 @@ const char *value_path_text(Vm *vm, const Value *v) {
             snprintf(wp_buf, sizeof(wp_buf), "%s%s", rs, use_p);
         else
             snprintf(wp_buf, sizeof(wp_buf), "%s", use_p);
-        if (getenv("CSG_DEBUG_PATH"))
-            fprintf(stderr, "[path] inst=%s rv.kind=%d pv.kind=%d rs=[%s] ps=[%s] -> [%s]\n",
-                    o->inst_class->name, (int)rv.kind, (int)pv.kind, rs ? rs : "(null)", ps ? ps : "(null)", wp_buf);
         return wp_buf;
     }
     return value_as_string(vm, v);
@@ -3057,11 +3020,10 @@ int try_bind_string_convert(Vm *vm, Value val, Value rt, Value *out_val) {
     if (!rto || rto->kind != OBJ_INSTANCE) return 0;
     Value rv = obj_field_value_any(vm, rto, "resolved");
     if (rv.kind != VAL_REF) rv = obj_field_value_any(vm, rto, "type");
-    if (rv.kind != VAL_REF) { if (getenv("CSG_DEBUG_BEANS")) fprintf(stderr, "[bindconv] no type field\n"); return 0; }
+    if (rv.kind != VAL_REF) return 0;
     Obj *co = heap_get(vm, rv.data);
-    if (!co || co->kind != OBJ_CLASS || !co->text) { if (getenv("CSG_DEBUG_BEANS")) fprintf(stderr, "[bindconv] not class kind=%d text=%s\n", co?co->kind:-1, (co&&co->text)?co->text:"?"); return 0; }
+    if (!co || co->kind != OBJ_CLASS || !co->text) return 0;
     const char *tn = co->text;
-    if (getenv("CSG_DEBUG_BEANS")) fprintf(stderr, "[bindconv] str=%s target=%s\n", str, tn);
     if (strcmp(tn, "java/lang/String") == 0) { *out_val = val; return 1; }
     const char *wrapper = NULL; int kind = 0; /* 1=int 2=long 3=double 4=boolean 5=char */
     if (strcmp(tn, "int") == 0 || strcmp(tn, "java/lang/Integer") == 0) { wrapper = "java/lang/Integer"; kind = 1; }
@@ -3534,7 +3496,6 @@ int make_classpath_resources(Vm *vm, const char *pattern, int *out_h) {
             char full[1536];
             if (base[0]) snprintf(full, sizeof(full), "%s/%s", ent, base);
             else snprintf(full, sizeof(full), "%s", ent);
-            if (getenv("CSG_DEBUG_RES")) fprintf(stderr, "[scan-res] pattern=%s root=%s\n", p, full);
             scan_class_files(full, base, &files, &n);
         }
         if (base[0]) {
@@ -3550,11 +3511,6 @@ int make_classpath_resources(Vm *vm, const char *pattern, int *out_h) {
             }
             free(jfiles);
         }
-    }
-    if (getenv("CSG_DEBUG_SCAN")) {
-        fprintf(stderr, "[scan-pattern] %s -> n=%d", pattern ? pattern : "?", n);
-        for (int _i = 0; _i < n && _i < 12; _i++) fprintf(stderr, " %s", files[_i]);
-        fprintf(stderr, "\n");
     }
     LoadedClass *cplc = cl_load(vm->loader, "org/springframework/core/io/ClassPathResource");
     if (!cplc) return -1;
@@ -3577,7 +3533,6 @@ int make_classpath_resources(Vm *vm, const char *pattern, int *out_h) {
         Value arg = v_ref(sh), rv;
         if (invoke_method_sync(vm, cplc, ctor, rh, &arg, 1, &rv) != 0) return -1;
         ao->refs[i] = rh;
-        if (getenv("CSG_DEBUG_RES")) fprintf(stderr, "[scan-res] file=%s h=%d\n", files[i], rh);
         free(files[i]);
     }
     free(files);

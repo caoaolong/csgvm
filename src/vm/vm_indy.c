@@ -565,7 +565,6 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
         if (!cl_find_any(vm->loader, cname)) break;
     }
 
-    if (getenv("CSG_DEBUG_LAMBDA")) fprintf(stderr, "[lambda] %s iface=%s sam=%s%s impl=%s.%s%s kind=%d bound=%s\n", cname, iface, sam_name, sam_desc, impl_owner, impl_name, impl_desc, (int)ref_kind, factory_desc);
     ClassFile cf;
     memset(&cf, 0, sizeof(cf));
     uint16_t this_cls = syn_cp_class(&cf, cname);

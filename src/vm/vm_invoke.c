@@ -141,12 +141,6 @@ int vm_invokespecial_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                         break;
                     }
                 }
-                if (getenv("CSG_DEBUG_TOMCAT") &&
-                    (strstr(owner, "org/apache/catalina") || strstr(owner, "org/springframework/boot/tomcat")) &&
-                    strcmp(name, "<init>") == 0) {
-                    fprintf(stderr, "[tomcat-i] %s.<init>%s\n", owner, desc);
-                    fflush(stderr);
-                }
                                 /* 曾为 /hello 文本响应跳过 Jackson 转换器构造，导致 getSupportedMediaTypes()
                    返回 null 并在 WebMvc getDefaultMediaTypes 中 NPE；现已移除，按真实构造执行。 */
                 if (strcmp(owner, "java/net/InetSocketAddress") == 0 &&
@@ -165,7 +159,6 @@ int vm_invokespecial_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                         }
                     }
                     Value _rv = f->stack[f->sp - 1 - _slots];
-                    if (getenv("CSG_DEBUG_ISA")) { Value _tv = f->stack[f->sp - _slots]; fprintf(stderr, "[isa-ctor] %s sp=%d slots=%d n=%d types=%.8s rv=(k%d,d%d) a0=(k%d,d%d)\\n", desc, f->sp, _slots, _n, _types, _rv.kind, _rv.data, _tv.kind, _tv.data); }
                     if (_rv.kind == VAL_REF) {
                         Obj *_ao = heap_get(vm, _rv.data);
                         if (_ao) {
@@ -378,10 +371,6 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                     int _sr = system_static_invoke(vm, f, name, desc, desc_arg_slots(desc), at, _mres ? &_mres->pad1 : NULL);
                     if (_sr != 0) return exec_fail_dbg(vm, __LINE__);
                     break;
-                }
-                if (getenv("CSG_DEBUG_TOMCAT") && (strstr(owner, "org/apache/catalina") || strstr(owner, "org/springframework/boot/tomcat"))) {
-                    fprintf(stderr, "[tomcat-s] %s.%s%s\n", owner, name, desc);
-                    fflush(stderr);
                 }
                 {
                     int _ii = inet_invoke_try(vm, f, owner, name, desc, desc_arg_slots(desc), 0);
@@ -653,8 +642,6 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                     } else if (strcmp(name, "getSystemResources") == 0) {
                         rh = heap_alloc(vm, OBJ_EMPTY_ENUMERATION);
                     }
-                    if (getenv("CSG_DEBUG_RES"))
-                        fprintf(stderr, "[sys-%s] name=%s -> %d\n", name, rname ? rname : "(null)", rh);
                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                     f->stack[f->sp++] = rh >= 0 ? v_ref(rh) : v_null();
                     break;
@@ -679,7 +666,6 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                     strcmp(name, "checkConfigurationClassCandidate") == 0) {
                     Value ca[2]; int cn = 0;
                     if (pop_method_args(f, desc, ca, &cn) != 0 || cn < 2) return exec_fail_dbg(vm, __LINE__);
-                    Value bdval = ca[0];
                     LoadedClass *cul = cl_load(vm->loader, "org/springframework/context/annotation/ConfigurationClassUtils");
                     const MethodInfo *ccm = cul ? cf_find_method(&cul->cf, "checkConfigurationClassCandidate",
                         "(Lorg/springframework/beans/factory/config/BeanDefinition;Lorg/springframework/core/type/classreading/MetadataReaderFactory;)Z") : NULL;
@@ -687,17 +673,6 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                     if (cul && ccm && invoke_method_sync(vm, cul, ccm, 0, ca, cn, &rr) != 0) {
                         fprintf(stderr, "[chkcfg] invoke failed\n");
                         return exec_fail_dbg(vm, __LINE__);
-                    }
-                    if (getenv("CSG_DEBUG_BEANS")) {
-                        const char *bc = "?";
-                        if (bdval.kind == VAL_REF) {
-                            Obj *bdo = heap_get(vm, bdval.data);
-                            if (bdo && bdo->kind == OBJ_INSTANCE) {
-                                Value bcv = obj_field_value_any(vm, bdo, "beanClassName");
-                                if (bcv.kind == VAL_REF) { const char *q = value_as_string(vm, &bcv); if (q) bc = q; }
-                            }
-                        }
-                        fprintf(stderr, "[chkcfg] %s -> %d\n", bc, rr.kind == VAL_INT ? rr.data : -9);
                     }
                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                     f->stack[f->sp++] = (rr.kind == VAL_INT) ? v_int(rr.data) : v_int(0);
@@ -731,7 +706,6 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                     Value sa[4]; int sn = 0;
                     if (pop_method_args(f, desc, sa, &sn) != 0 || sn < 2) return exec_fail_dbg(vm, __LINE__);
                     const char *res = (sa[1].kind == VAL_REF) ? value_as_string(vm, &sa[1]) : NULL;
-                    if (getenv("CSG_DEBUG_BEANS")) fprintf(stderr, "[factories] res=%s\n", res ? res : "?");
                     int fmh = -1;
                     if (make_factories_map(vm, res ? res : "META-INF/spring.factories", &fmh) != 0) return exec_fail_dbg(vm, __LINE__);
                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -865,16 +839,6 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                     if (args[1].kind == VAL_INT) {
                         Obj *co = (args[0].kind == VAL_REF) ? heap_get(vm, args[0].data) : NULL;
                         const char *cls = (co && co->kind == OBJ_CLASS) ? co->text : NULL;
-                        if (getenv("CSG_DEBUG_DISP") && cls && strcmp(cls, "java/lang/Object") == 0 && args[1].data == 1) {
-                            fprintf(stderr, "[arr1] Array.newInstance(Object,1) caller:");
-                            for (int _fi = vm->frame_count - 1; _fi >= 0 && _fi >= vm->frame_count - 3; _fi--) {
-                                Frame *_df = &vm->frames[_fi];
-                                fprintf(stderr, " %s.%s", (_df->owner && _df->owner->name) ? _df->owner->name : "?",
-                                        (_df->method && _df->clazz) ? cf_utf8(_df->clazz, _df->method->name_index) : "?");
-                            }
-                            fprintf(stderr, "\n");
-                            fflush(stderr);
-                        }
                         int ah = reflect_new_array(vm, cls, (int32_t)args[1].data);
                         if (ah < 0) return exec_fail_dbg(vm, __LINE__);
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -1032,9 +996,7 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                 }
                 if (strcmp(owner, "java/lang/ClassLoader") == 0 &&
                     strcmp(name, "getSystemClassLoader") == 0) {
-                    if (getenv("CSG_DEBUG_CL")) fprintf(stderr, "[getsyscl] hit\n");
                     int lh = vm_system_classloader_handle(vm);
-                    if (getenv("CSG_DEBUG_CL")) fprintf(stderr, "[getsyscl] lh=%d\n", lh);
                     if (lh < 0) return exec_fail_dbg(vm, __LINE__);
                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                     f->stack[f->sp++] = v_ref(lh);
@@ -1433,8 +1395,6 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                     if (vh < 0) return exec_fail_dbg(vm, __LINE__);
                     Obj *vho = heap_get(vm, vh);
                     if (vho) vho->native_aux = byte_order_is_big(vm, ordv) ? 1 : 0;
-                    if (getenv("CSG_DEBUG_VH"))
-                        fprintf(stderr, "[byteArrayViewVarHandle] view=%s big=%d\n", atn, (int)(vho ? vho->native_aux : -1));
                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                     f->stack[f->sp++] = v_ref(vh);
                     break;
@@ -1723,23 +1683,6 @@ iface_sys_logger_body: ;
                     f->stack[f->sp++] = v_ref(eh);
                     break;
                 }
-                if (getenv("CSG_DEBUG_DISP") && strcmp(owner, "org/apache/catalina/Wrapper") == 0 &&
-                    strcmp(name, "addMapping") == 0 && argc == 1) {
-                    Value _mv = f->stack[f->sp - 1];
-                    const char *_ms = (_mv.kind == VAL_REF) ? value_as_string(vm, &_mv) : NULL;
-                    fprintf(stderr, "[map-reg] Wrapper.addMapping(%s)\n", _ms ? _ms : "(null)");
-                    fflush(stderr);
-                }
-                if (getenv("CSG_DEBUG_DISP") &&
-                    (strstr(name, "onStartup") || strstr(name, "addServlet") || strstr(name, "addMapping") ||
-                     strstr(name, "map") || strstr(name, "service") || strstr(name, "setServlet") ||
-                     strstr(owner, "ServletContainerInitializer") || strstr(owner, "TomcatStarter") ||
-                     strstr(owner, "DispatcherServlet") || strstr(owner, "ServletContext"))) {
-                    Obj *_iro = (irecv.kind == VAL_REF) ? heap_get(vm, irecv.data) : NULL;
-                    const char *_rc = (_iro && _iro->inst_class) ? _iro->inst_class->name : "?";
-                    fprintf(stderr, "[disp-if] %s.%s%s argc=%d recv=%s\n", owner, name, desc, argc, _rc);
-                    fflush(stderr);
-                }
 #if defined(_WIN32) || defined(__CYGWIN__)
                 if (getenv("CSG_EXEC_HACK") && strcmp(owner, "java/util/concurrent/Executor") == 0 &&
                     strcmp(name, "execute") == 0 && argc == 1) {
@@ -1756,12 +1699,6 @@ iface_sys_logger_body: ;
                                 Obj *_to = heap_get(vm, th);
                                 if (_to) nio_set_ref_field(vm, _to, "target", _rv.data);
                                 csgv_spawn_java_thread(vm, th);
-                                if (getenv("CSG_DEBUG_NIO")) {
-                                    Obj *_ro = heap_get(vm, _rv.data);
-                                    fprintf(stderr, "[nio-exec] spawn task thread=%d runnable=%d cls=%s\n", th, _rv.data,
-                                            (_ro && _ro->inst_class && _ro->inst_class->name)?_ro->inst_class->name:"?");
-                                    fflush(stderr);
-                                }
                             }
                         }
                         break;
@@ -1781,7 +1718,6 @@ iface_sys_logger_body: ;
                     _ao->ints = calloc((size_t)(_n > 0 ? _n : 1), sizeof(int32_t));
                     if (!_ao->ints) return exec_fail_dbg(vm, __LINE__);
                     for (int _i = 0; _i < _n; _i++) _ao->ints[_i] = 1;
-                    if (getenv("CSG_DEBUG_DISP")) { fprintf(stderr, "[autoconf-filter] match n=%d -> all true\n", _n); fflush(stderr); }
                     f->sp -= argc + 1;
                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                     f->stack[f->sp++] = v_ref(_ah);
@@ -2025,12 +1961,6 @@ iface_mgmt_bean_body: ;
                         if (handled) break;
                     }
                 }
-                if (getenv("CSG_DEBUG_BEANS") && (strstr(name, "publishEvent") || strcmp(name, "isRunning") == 0 ||
-                    strstr(name, "onRefresh") || strstr(name, "EventListener") || strstr(name, "addApplicationListener") ||
-                    strstr(name, "ready") || strstr(name, "getApplicationListeners"))) {
-                    Obj *dr = irecv.kind == VAL_REF ? heap_get(vm, irecv.data) : NULL;
-                    fprintf(stderr, "[iface] owner=%s name=%s recv=%s\n", owner, name, (dr && dr->inst_class) ? dr->inst_class->name : "?");
-                }
                 if (strcmp(owner, "org/springframework/core/io/support/ResourcePatternResolver") == 0 &&
                     strcmp(name, "getResources") == 0 && argc == 1) {
                     Value rarg = f->stack[f->sp - 1];
@@ -2041,38 +1971,6 @@ iface_mgmt_bean_body: ;
                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                     f->stack[f->sp++] = v_ref(rah);
                     break;
-                }
-                if (getenv("CSG_DEBUG_MAP") && strcmp(name, "put") == 0 && irecv.kind == VAL_REF) {
-                    Obj *mro2 = heap_get(vm, irecv.data);
-                    if (mro2 && mro2->inst_class && strstr(mro2->inst_class->name, "AnnotationAttributes")) {
-                        Value kv2 = f->stack[f->sp - argc];
-                        const char *ks2 = kv2.kind == VAL_REF ? value_as_string(vm, &kv2) : "?";
-                        Value vv2 = f->stack[f->sp - 1];
-                        Obj *vo2 = vv2.kind == VAL_REF ? heap_get(vm, vv2.data) : NULL;
-                        fprintf(stderr, "[AA-put] key=%s vkind=%d vh=%d okind=%d el=%s len=%d\n", ks2?ks2:"?", (int)vv2.kind, (int)vv2.data, vo2?(int)vo2->kind:-1, (vo2&&vo2->elem_cls)?vo2->elem_cls:"-", vo2?vo2->length:-1);
-                    }
-                }
-                if (getenv("CSG_DEBUG_BEANS") && (strcmp(name, "registerBeanDefinitions") == 0 || strcmp(name, "processImports") == 0)) {
-                    Obj *iro = irecv.kind == VAL_REF ? heap_get(vm, irecv.data) : NULL;
-                    const char *icn = (iro && iro->inst_class) ? iro->inst_class->name : "?";
-                    fprintf(stderr, "[call-%s] recv=%s owner=%s\n", name, icn, owner);
-                }
-                if (getenv("CSG_DEBUG_BEANS") && strcmp(name, "registerBeanDefinition") == 0 && argc >= 1) {
-                    Value kv = f->stack[f->sp - argc];
-                    const char *ks = kv.kind == VAL_REF ? value_as_string(vm, &kv) : "?";
-                    fprintf(stderr, "[regbean] %s desc=%s\n", ks ? ks : "?", desc);
-                }
-                if (getenv("CSG_DEBUG_MAP") &&
-                    (strcmp(name, "put") == 0 || strcmp(name, "get") == 0) && f->sp >= argc + 1) {
-                    Obj *mro = irecv.kind == VAL_REF ? heap_get(vm, irecv.data) : NULL;
-                    const char *mn = (mro && mro->inst_class) ? mro->inst_class->name : "?";
-                    Value kv = f->stack[f->sp - argc];
-                    const char *ks = (kv.kind == VAL_REF) ? value_as_string(vm, &kv) : "?";
-                    if (ks && (strcmp(ks, "name") == 0 || strcmp(ks, "value") == 0)) {
-                        fprintf(stderr, "[map-%s] owner=%s recv=%s h=%d k=%s kh=%d", name, owner, mn, irecv.data, ks, kv.kind==VAL_REF?kv.data:-1);
-                        if (strcmp(name, "put") == 0) { Value vv = f->stack[f->sp - 1]; Obj *vo = vv.kind==VAL_REF?heap_get(vm,vv.data):NULL; fprintf(stderr, " vkind=%d vdata=%d okind=%d el=%s len=%d", (int)vv.kind, (int)vv.data, vo?(int)vo->kind:-1, (vo&&vo->elem_cls)?vo->elem_cls:"-", vo?vo->length:-1); }
-                        fprintf(stderr, "\n");
-                    }
                 }
                 if (irecv.kind == VAL_REF) {
                     Obj *io = heap_get(vm, irecv.data);
@@ -2316,7 +2214,6 @@ iface_mgmt_bean_body: ;
                          strcmp(owner, "org/springframework/core/io/InputStreamSource") == 0) &&
                         strcmp(name, "getInputStream") == 0 && argc == 0) {
                         const char *pth = obj_string_field(vm, io, "org/springframework/core/io/ClassPathResource", "path");
-                        if (getenv("CSG_DEBUG_RES")) fprintf(stderr, "[res-iface] owner=%s recv=%s pth=%s\n", owner, io->inst_class?io->inst_class->name:"?", pth?pth:"(null)");
                         if (pth) {
                             uint8_t *cdata = NULL; size_t clen = 0; int got = -1;
                             if (strstr(pth, ".class")) {
@@ -3167,23 +3064,6 @@ iface_generic_resolve:
                 }
                 Obj *inst = instance_of(vm, &recv, "invokeinterface");
                 if (!inst || !inst->inst_class) {
-                    if (getenv("CSG_DEBUG_STREAM") && strstr(owner, "stream/")) {
-                        Obj *dbg_recv = (recv.kind == VAL_REF) ? heap_get(vm, recv.data) : NULL;
-                        fprintf(stderr, "[stream-badrecv] %s.%s%s recv.kind=%d data=%lld obj=%p okind=%d elem=%s text=%s len=%d sp=%d argc=%d\n",
-                                owner, name, desc, (int)recv.kind, (long long)recv.data, (void*)dbg_recv,
-                                dbg_recv ? (int)dbg_recv->kind : -1,
-                                (dbg_recv && dbg_recv->elem_cls) ? dbg_recv->elem_cls : "-",
-                                (dbg_recv && dbg_recv->text) ? dbg_recv->text : "-",
-                                dbg_recv ? dbg_recv->length : -1, f->sp, argc);
-                        for (int si = f->sp - 1; si >= 0 && si >= f->sp - 6; si--) {
-                            Obj *so = (f->stack[si].kind == VAL_REF) ? heap_get(vm, f->stack[si].data) : NULL;
-                            fprintf(stderr, "  stack[%d] vk=%d data=%lld ok=%d elem=%s text=%s\n", si,
-                                    (int)f->stack[si].kind, (long long)f->stack[si].data,
-                                    so ? (int)so->kind : -1,
-                                    (so && so->elem_cls) ? so->elem_cls : "-",
-                                    (so && so->text) ? so->text : "-");
-                        }
-                    }
                     fprintf(stderr, "  invokeinterface %s.%s%s pc=%u\n", owner, name, desc, at);
                     for (int di = vm->frame_count - 1; di >= 0 && di >= vm->frame_count - 8; di--) {
                         Frame *df = &vm->frames[di];

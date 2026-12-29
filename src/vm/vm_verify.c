@@ -12,16 +12,6 @@
 
 #define VT_UNK 0xFFu
 
-static int g_vok, g_vfail, g_vstats_reg;
-static void verify_stats_dump(void) {
-    if (getenv("CSG_VERIFY_STATS"))
-        fprintf(stderr, "[verify] ok=%d fallback=%d\n", g_vok, g_vfail);
-}
-static void verify_stats_note(int ok) {
-    if (!g_vstats_reg) { g_vstats_reg = 1; atexit(verify_stats_dump); }
-    if (ok) g_vok++; else g_vfail++;
-}
-
 static uint16_t v_u2(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
 }
@@ -1065,16 +1055,6 @@ static int verify_internal(const ClassFile *cf, const MethodInfo *m, VmTypeMap *
     }
     ok = 1;
 done:
-    if (!ok && getenv("CSG_VERIFY_DBG")) {
-        static int s_prints = 0;
-        if (s_prints++ < 40) {
-            const char *mn = cf_utf8(cf, m->name_index);
-            const char *md = cf_utf8(cf, m->desc_index);
-            uint8_t fop = (g_vfail_pc < len) ? m->code[g_vfail_pc] : 0;
-            fprintf(stderr, "[verify-fail] %s%s line=%d pc=%u op=0x%02x tm=%d\n",
-                    mn ? mn : "?", md ? md : "?", g_vfail_line, g_vfail_pc, fop, tm ? 1 : 0);
-        }
-    }
     free(cur_locals);
     free(valid);
     free(covered);
@@ -1096,7 +1076,6 @@ int vm_verify_ensure(LoadedClass *owner, MethodInfo *m) {
     if (!owner || !m) return 0;
     if (m->verify_state) return m->verify_state > 0;
     int ok = verify_internal(&owner->cf, m, NULL);
-    verify_stats_note(ok);
     m->verify_state = ok ? 1 : -1;
     return ok;
 }
@@ -1106,7 +1085,6 @@ int vm_verify_collect(LoadedClass *owner, MethodInfo *m, VmTypeMap *out) {
     memset(out, 0, sizeof(*out));
     if (m->verify_state < 0) return 0;
     int ok = verify_internal(&owner->cf, m, out);
-    verify_stats_note(ok);
     if (ok) {
         m->verify_state = 1;
     } else if (m->verify_state == 0) {

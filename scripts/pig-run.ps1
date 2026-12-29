@@ -6,7 +6,6 @@
     [switch]$CsitStats,
     [int]$CsitStatsMs = 5000,
     [int]$PcSnapMs = 10000,
-    [switch]$DebugTrace,
     [switch]$StopExisting = $true
 )
 
@@ -47,7 +46,6 @@ $env:JAVA_HOME = $jdk17
 $env:CSG_R3_LEGACY = if ($LegacyNio) { '1' } else { '0' }
 if ($Prof) {
     $env:CSG_PROF = '1'
-    $env:CSG_WATCHDOG = '1'
 }
 if ($ProfPc) {
     # PC-only 采样：新 profiler 不要求 CSG_PROF=1；设置后也会自动关闭计数钩子。
@@ -60,17 +58,6 @@ if ($CsitStats) {
     $env:CSG_CSIT_STATS_MS = "$CsitStatsMs"
     $env:CSG_CSIT_STATS_OUT = "build\tmp\csit-run$RunId.log"
 }
-if ($DebugTrace) {
-    $env:CSG_FATAL_FRAMES = '100'
-    $env:CSG_EXC = '1'
-    $env:CSG_EXEC_FAIL = '1'
-    $env:CSG_WATCHDOG = '1'
-    $env:CSG_DEBUG_REFRESH = '1'
-    $env:CSG_DEBUG_CTX = '1'
-    $env:CSG_DEBUG_EXIT = '1'
-    $env:CSG_DEBUG_TOMCAT_EXC = '1'
-}
-
 $W = Join-Path $root 'build\pig-csgc'
 $J = Join-Path $root 'java\pig'
 $cp = @(

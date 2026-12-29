@@ -151,7 +151,6 @@ if ($Kind -eq 'java') {
     }
     if ($Prof) {
         $env:CSG_PROF = '1'
-        $env:CSG_WATCHDOG = '1'
     }
     $W = Join-Path $root 'build\pig-csgc'
     $J = Join-Path $root 'java\pig'

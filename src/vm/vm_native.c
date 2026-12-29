@@ -157,7 +157,6 @@ static int native_fis_open0(Vm *vm, Frame *f, LoadedClass *decl, const MethodInf
             if (pv.kind == VAL_REF) path = value_as_string(vm, &pv);
         }
     }
-    if (getenv("CSG_DEBUG_FIS")) fprintf(stderr, "[fis-open] h=%d path=%s\\n", (int)rv.data, path ? path : "(null)");
     FILE *fp = path ? fopen(path, "rb") : NULL;
     if (!fp) return 0;
     fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
@@ -280,9 +279,6 @@ static int native_classloader_defineclass1(Vm *vm, Frame *f, LoadedClass *decl,
             }
         }
     }
-    if (getenv("CSG_DEBUG_DEF"))
-        fprintf(stderr, "[def1] name=%s off=%d len=%d -> h=%d\n",
-                cname ? cname : "?", boff, blen, ch);
     if (f->sp >= f->stack_cap) return -1;
     f->stack[f->sp++] = (ch >= 0) ? v_ref(ch) : v_null();
     return 0;
@@ -1492,8 +1488,6 @@ int var_handle_invoke(Vm *vm, Frame *f, const char *name,
         return 0;
     }
     /* 未识别 VarHandle 操作：按返回类型默认值。 */
-    if (getenv("CSG_DEBUG_VH"))
-        fprintf(stderr, "csgv: unhandled VarHandle.%s%s\n", name, desc);
     Value z; memset(&z, 0, sizeof(z));
     return push_typed_result(f, ret, z);
 }
@@ -1916,9 +1910,6 @@ int unsafe_invoke(Vm *vm, Frame *f, const char *name,
         }
         const char *field = unsafe_token_field(offset);
         if (!field) {
-            if (getenv("CSG_DEBUG_UNSAFE"))
-                fprintf(stderr, "csgv: Unsafe.%s bad offset %lld\n", name,
-                        (long long)offset);
             Value z; memset(&z, 0, sizeof(z));
             return push_typed_result(f, ret, z);
         }
@@ -1971,8 +1962,6 @@ int unsafe_invoke(Vm *vm, Frame *f, const char *name,
             return 0;
         }
     }
-    if (getenv("CSG_DEBUG_UNSAFE"))
-        fprintf(stderr, "csgv: unhandled Unsafe.%s%s\n", name, desc);
     Value z; memset(&z, 0, sizeof(z));
     return push_typed_result(f, ret, z);
 }
@@ -2336,12 +2325,6 @@ int system_static_invoke(Vm *vm, Frame *f, const char *name,
                 fprintf(stderr, "csgv: System.arraycopy type mismatch\n");
                 return -1;
             }
-            if (getenv("CSG_DEBUG_NIO") && dst->kind == OBJ_BYTE_ARRAY && dst->length >= 2048 && len > 0) {
-            int _p0 = 0;
-            for (int _i = 0; _i < len && _i < 16; _i++) { unsigned char _c = (unsigned char)((int32_t*)src->ints)[sp + _i]; if (_c >= 32 && _c < 127) _p0 = (_p0 << 8) | _c; }
-            fprintf(stderr, "[nio-stage] arraycopy dst=%d len=%d sp=%d dp=%d first=%.16s\n", args[2].data, len, sp, dp, (char*)(src->ints + sp));
-            fflush(stderr);
-        }
         if (src->kind == OBJ_LONG_ARRAY && src->longs && dst->longs)
                 memmove(dst->longs + dp, src->longs + sp, (size_t)len * sizeof(int64_t));
             else if (src->kind == OBJ_FLOAT_ARRAY && src->floats && dst->floats)
@@ -2359,16 +2342,6 @@ int system_static_invoke(Vm *vm, Frame *f, const char *name,
         Value args[4]; int n = 0;
         pop_method_args(f, desc, args, &n);
         int exit_code = n >= 1 ? (int)args[0].data : 0;
-        if (getenv("CSG_DEBUG_EXIT")) {
-            fprintf(stderr, "[java-exit] code=%d fc=%d\n", exit_code, vm->frame_count);
-            for (int _xdi = vm->frame_count - 1; _xdi >= 0 && _xdi >= vm->frame_count - 18; _xdi--) {
-                Frame *_xf = &vm->frames[_xdi];
-                const char *_xcn = (_xf->owner && _xf->owner->name) ? _xf->owner->name : "?";
-                const char *_xmn = (_xf->method && _xf->clazz) ? cf_utf8(_xf->clazz, _xf->method->name_index) : "?";
-                fprintf(stderr, "    #%s.%s pc=%u\n", _xcn, _xmn ? _xmn : "?", _xf->pc);
-            }
-            fflush(stderr);
-        }
         exit(exit_code);
     }
     if (tag == SYSOP_GC) return 0;
@@ -2383,8 +2356,6 @@ int system_static_invoke(Vm *vm, Frame *f, const char *name,
         Value args[8]; int n = 0;
         if (pop_method_args(f, desc, args, &n) != 0) return -1;
     }
-    if (getenv("CSG_DEBUG_SYS"))
-        fprintf(stderr, "csgv: unhandled System.%s%s\n", name, desc);
     return push_typed_result(f, desc_ret_type(desc), v_null());
 }
 

@@ -914,8 +914,6 @@ static int boot_extract_jimage(const char *jdk_home, const char *cache)
     boot_mkdir_p(cache);
     char cmd[6144];
     snprintf(cmd, sizeof(cmd), "\"%s\" extract --dir \"%s\" \"%s\"", tmp, cache, modfile);
-    if (getenv("CSG_DEBUG_BOOTSTRAP"))
-        fprintf(stderr, "[bootstrap] extract: %s\n", cmd);
     int rc = system(cmd);
     return rc == 0 && boot_is_expanded_jdk(cache);
 }
@@ -983,16 +981,6 @@ static void boot_set_info(const char *path, const char *source, const char *mode
     g_boot_path = dup_str(path ? path : "");
     g_boot_source = dup_str(source ? source : "unknown");
     g_boot_mode = dup_str(mode ? mode : "unknown");
-    if (source && (strcmp(source, "CSG_BOOTSTRAP") == 0 || strcmp(source, "explicit argument") == 0) &&
-        getenv("CSG_DEBUG_BOOTSTRAP"))
-    {
-        fprintf(stderr, "csgv: bootstrap override source=%s mode=%s\n", g_boot_source, g_boot_mode);
-    }
-    if (getenv("CSG_DEBUG_BOOTSTRAP"))
-    {
-        fprintf(stderr, "[bootstrap] mode=%s source=%s path=%s\n",
-                g_boot_mode, g_boot_source, g_boot_path);
-    }
 }
 
 static char *boot_discover(const char *explicit_path, const char **out_source, const char **out_mode)
@@ -1286,15 +1274,11 @@ void cl_free(ClassLoader *cl)
         cl_free(parent);
 }
 
-long g_cl_find_calls = 0;
-long g_cl_find_iters = 0;
 LoadedClass *cl_find(ClassLoader *cl, const char *binary_name)
 {
     if (!cl || !binary_name)
         return NULL;
     double _pt0 = PROF_T0();
-    g_cl_find_calls++;
-    g_cl_find_iters += cl->class_count;
 
     /* 正常路径的哈希表包含所有已命名类；开放寻址遇到空槽即可确定不存在，
        不再为每次可选依赖缺失扫描整个 ClassLoader。 */
@@ -1543,20 +1527,10 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
     return lc;
 }
 
-static int loader_classload_debug(void)
-{
-    static int cached = -1;
-    if (cached < 0)
-    {
-        const char *env = getenv("CSG_DEBUG_CLASSLOAD");
-        cached = (env && strcmp(env, "1") == 0) ? 1 : 0;
-    }
-    return cached;
-}
-
 static LoadedClass *load_from_own_roots(ClassLoader *cl, const char *binary_name,
                                         int report_missing)
 {
+    (void)report_missing;
     LoadedClass *hit = cl_find(cl, binary_name);
     if (hit)
         return hit;
@@ -1568,10 +1542,6 @@ static LoadedClass *load_from_own_roots(ClassLoader *cl, const char *binary_name
         size_t cplen = 0;
         if (cp_read_class(cl->classpath, binary_name, &cpdata, &cplen) == 0 && cpdata)
             return define_class(cl, cpdata, cplen, binary_name);
-        if (report_missing && loader_classload_debug())
-        {
-            fprintf(stderr, "loader: class not found: %s\n", binary_name);
-        }
         return NULL;
     }
 
@@ -1602,10 +1572,6 @@ static LoadedClass *load_from_own_roots(ClassLoader *cl, const char *binary_name
         if (cp_read_class(cl->classpath, binary_name, &data, &len) == 0 && data)
             return define_class(cl, data, len, binary_name);
     }
-    if (report_missing && loader_classload_debug())
-    {
-        fprintf(stderr, "loader: class not found: %s\n", binary_name);
-    }
     return NULL;
 }
 
@@ -1627,8 +1593,6 @@ static LoadedClass *cl_load_bootstrap(ClassLoader *boot, const char *binary_name
     if (strcmp(binary_name, "java/lang/Object") == 0)
         return ensure_synthetic_object(boot);
     cl_miss_add(boot, binary_name);
-    if (loader_classload_debug())
-        fprintf(stderr, "loader: bootstrap class not found: %s\n", binary_name);
     return NULL;
 }
 

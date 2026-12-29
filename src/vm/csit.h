@@ -130,10 +130,6 @@ enum {
     CSIT_DEOPT_FIELD  = 7    /* 字段类型/槽位守卫 */
 };
 
-/* 调试：内联 return 快路径命中时打印帧状态（CSG_CSIT_DBG=1 时生效） */
-void CSIT_MS_ABI csit_dbg_ret(Vm *vm, Frame *f, uint64_t tag);
-void CSIT_MS_ABI csit_dbg_slow(Vm *vm, uint64_t tag, uint64_t sp, CpMethodRes *mr);
-
 /* switch 辅助：弹出栈顶 int key，返回目标字节码对应的原生恢复地址；异常/越界返回 NULL（回退解释器） */
 const void *CSIT_MS_ABI csit_rt_tableswitch(Frame *f, const CsitMethod *cm, uint32_t at);
 const void *CSIT_MS_ABI csit_rt_lookupswitch(Frame *f, const CsitMethod *cm, uint32_t at);

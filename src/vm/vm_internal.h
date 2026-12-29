@@ -1188,7 +1188,7 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
 
 #define ENSURE_INIT_OR_BREAK(vm_, lc_) { \
     int _eir = ensure_initialized((vm_), (lc_)); \
-    if (_eir != 0) { if (getenv("CSG_DEBUG_DELIVER")) fprintf(stderr, "[init-ret=%d] %s fc=%d\n", _eir, ((lc_) && (lc_)->name) ? (lc_)->name : "?", (vm_)->frame_count); if (_eir == 2) break; return -1; } \
+    if (_eir != 0) {  if (_eir == 2) break; return -1; } \
 }
 
 /* 剖析模式下的低开销计数：每 4096 次才加锁提交一次（计数会有至多 4095 的尾差）。 */

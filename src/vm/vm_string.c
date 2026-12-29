@@ -1049,8 +1049,6 @@ int native_string_get_bytes(Vm *vm, Frame *f, LoadedClass *decl,
     ao->text_owned |= OBJ_FLAG_DATA_ARENA;
     if (!ao->ints) return -1;
     for (size_t i = 0; i < n; i++) ao->ints[i] = (unsigned char)txt[i];
-    if (getenv("CSG_DEBUG_NIO"))
-        fprintf(stderr, "[nio-stage] String.getBytes argc=%d len=%zu text=%.*s\n", argc, n, (int)(n < 80 ? n : 80), txt);
     if (f->sp >= f->stack_cap) return -1;
     f->stack[f->sp++] = v_ref(ah);
     return 0;

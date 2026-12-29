@@ -146,8 +146,8 @@ static int virt_early_dispatch(Vm *vm, Frame *f, const char *owner, const char *
     Obj *ro = heap_get(vm, recv0.data);
     if (!ro) return 0;
     if (strcmp(o, "Class") == 0) {
-        /* 前段只有 equals（按名特判）与 CSG_DEBUG_BEANS 调试输出可能作用于 Class 接收者 */
-        if (ro->kind == OBJ_CLASS && strcmp(name, "equals") != 0 && !getenv("CSG_DEBUG_BEANS")) return 3;
+        /* 前段只有 equals（按名特判）可能作用于 Class 接收者 */
+        if (ro->kind == OBJ_CLASS && strcmp(name, "equals") != 0) return 3;
         return 0;
     }
     if (strncmp(o, "reflect/", 8) == 0) {
@@ -571,7 +571,7 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
             break;
     }
     if (op >= VFB_CLS_GETNAME && op <= VFB_CLS_GETINTERFACES) {
-        if (ro->kind != OBJ_CLASS || getenv("CSG_DEBUG_BEANS")) return 0;
+        if (ro->kind != OBJ_CLASS) return 0;
         const char *raw = ro->text ? ro->text : "";
         switch (op) {
             case VFB_CLS_GETNAME: {
@@ -900,29 +900,6 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                     else if (rt != 'V') { if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__); f->stack[f->sp++] = v_int(0); }
                     break;
                 }
-                if (getenv("CSG_DEBUG_RESOLVE") && strcmp(name, "resolveDependency") == 0 && argc == 4) {
-                    Value _rdv = f->stack[f->sp - argc];
-                    Obj *_rdo = _rdv.kind == VAL_REF ? heap_get(vm, _rdv.data) : NULL;
-                    Value _mpv = _rdo ? obj_field_value_any(vm, _rdo, "methodParameter") : v_null();
-                    Obj *_mpo = _mpv.kind == VAL_REF ? heap_get(vm, _mpv.data) : NULL;
-                    Value _ixv = _mpo ? obj_field_value_any(vm, _mpo, "parameterIndex") : v_null();
-                    Value _ptv = _mpo ? obj_field_value_any(vm, _mpo, "parameterType") : v_null();
-                    Obj *_pto = _ptv.kind == VAL_REF ? heap_get(vm, _ptv.data) : NULL;
-                    Value _exv = _mpo ? obj_field_value_any(vm, _mpo, "executable") : v_null();
-                    Obj *_exo = _exv.kind == VAL_REF ? heap_get(vm, _exv.data) : NULL;
-                    Value _rtv = _rdo ? obj_field_value_any(vm, _rdo, "resolvableType") : v_null();
-                    Obj *_rto = _rtv.kind == VAL_REF ? heap_get(vm, _rtv.data) : NULL;
-                    fprintf(stderr, "[resolve] desc=%s mp=%s idx=%d ptype=%s(k%d) exec=%s(k%d,%s) rtobj=%s(k%d) callerArgs=%d\n",
-                            (_rdo && _rdo->inst_class && _rdo->inst_class->name) ? _rdo->inst_class->name : "-",
-                            (_mpo && _mpo->inst_class && _mpo->inst_class->name) ? _mpo->inst_class->name : "-",
-                            _ixv.kind == VAL_INT ? _ixv.data : -999,
-                            (_pto && _pto->text) ? _pto->text : "-", _ptv.kind,
-                            (_exo && _exo->text) ? _exo->text : "-", _exv.kind,
-                            (_exo && _exo->field_desc) ? _exo->field_desc : "-",
-                            (_rto && _rto->inst_class && _rto->inst_class->name) ? _rto->inst_class->name : "-", _rtv.kind,
-                            f->sp);
-                    fflush(stderr);
-                }
                 if (recv0.kind == VAL_REF) {
                     Obj *po0 = heap_get(vm, recv0.data);
                     if (po0 && po0->kind == OBJ_PROXY &&
@@ -1128,28 +1105,6 @@ annot_getone:
                         break;
                     }
                 }
-                if (getenv("CSG_DEBUG_TOMCAT") && owner && name &&
-                    (strstr(owner, "org/apache/catalina") || strstr(owner, "org/springframework/boot/tomcat")) &&
-                    (strstr(name, "start") || strstr(name, "stop") || strstr(name, "init") ||
-                     strstr(name, "destroy") || strstr(name, "check") || strstr(name, "load") ||
-                     strstr(name, "Lifecycle"))) {
-                    fprintf(stderr, "[tomcat] %s.%s%s\n", owner, name, desc ? desc : "");
-                    fflush(stderr);
-                }
-                if (getenv("CSG_DEBUG_CTX") && owner && name &&
-                    strstr(owner, "org/springframework/context/") &&
-                    (strcmp(name, "close") == 0 || strcmp(name, "doClose") == 0 ||
-                     strcmp(name, "finishRefresh") == 0 || strcmp(name, "finishBeanFactoryInitialization") == 0)) {
-                    fprintf(stderr, "[ctx-call] %s.%s%s fc=%d pc=%u\n", owner, name, desc ? desc : "",
-                            vm->frame_count, f->pc);
-                    for (int _cdi = vm->frame_count - 1; _cdi >= 0 && _cdi >= vm->frame_count - 18; _cdi--) {
-                        Frame *_cf = &vm->frames[_cdi];
-                        const char *_ccn = (_cf->owner && _cf->owner->name) ? _cf->owner->name : "?";
-                        const char *_cmn = (_cf->method && _cf->clazz) ? cf_utf8(_cf->clazz, _cf->method->name_index) : "?";
-                        fprintf(stderr, "    #%s.%s pc=%u\n", _ccn, _cmn ? _cmn : "?", _cf->pc);
-                    }
-                    fflush(stderr);
-                }
                 {
                     int _ii = inet_invoke_try(vm, f, owner, name, desc, argc, 1);
                     if (_ii < 0) return exec_fail_dbg(vm, __LINE__);
@@ -1179,18 +1134,6 @@ annot_getone:
                         }
                         break;
                     }
-                }
-                                if (getenv("CSG_DEBUG_MVC") &&
-                    (strstr(name, "registerHandlerMethod") || strstr(name, "getMappingForMethod") ||
-                     strstr(name, "addMapping") || strstr(name, "addServlet"))) {
-                    Value _a0 = (argc >= 1) ? f->stack[f->sp - argc] : v_null();
-                    const char *_a0s = (_a0.kind == VAL_REF) ? value_as_string(vm, &_a0) : NULL;
-                    Obj *_a0o = (_a0.kind == VAL_REF) ? heap_get(vm, _a0.data) : NULL;
-                    fprintf(stderr, "[mvc-dbg] %s.%s argc=%d a0kind=%d a0=%s a0ok=%d a0cls=%s\n",
-                            owner, name, argc, (int)_a0.kind, _a0s ? _a0s : "?",
-                            _a0o ? (int)_a0o->kind : -1,
-                            (_a0o && _a0o->inst_class && _a0o->inst_class->name) ? _a0o->inst_class->name :
-                            ((_a0o && _a0o->kind == OBJ_METHOD && _a0o->elem_cls) ? _a0o->elem_cls : "-"));
                 }
                                 if (strcmp(owner, "java/util/ResourceBundle") == 0 &&
                     (strcmp(name, "getString") == 0 || strcmp(name, "getObject") == 0) && argc >= 1 &&
@@ -1242,12 +1185,6 @@ annot_getone:
                             }
                         }
                     }
-                    if (getenv("CSG_DEBUG_DISP")) {
-                        fprintf(stderr, "[cond-skip] metadata=%s class=%s\n",
-                                _mv.kind == VAL_REF && heap_get(vm, _mv.data) && heap_get(vm, _mv.data)->inst_class ? heap_get(vm, _mv.data)->inst_class->name : "?",
-                                _cn ? _cn : "?");
-                        fflush(stderr);
-                    }
                     if (_cn && strstr(_cn, "DispatcherServletAutoConfiguration") != NULL) {
                         /* J4-C：DispatcherServlet 自动配置条件求值异常，显式保证其内部配置进入解析。 */
                         f->sp -= argc + 1;
@@ -1274,97 +1211,9 @@ annot_getone:
                     f->stack[f->sp++] = v_null();
                     break;
                 }
-                if (getenv("CSG_DEBUG_BEANS") &&
-                    strcmp(owner, "org/springframework/beans/factory/support/ConstructorResolver") == 0 &&
-                    strcmp(name, "instantiateUsingFactoryMethod") == 0 && argc == 3) {
-                    Value _bn = f->stack[f->sp - 3];
-                    const char *_bns = (_bn.kind == VAL_REF) ? value_as_string(vm, &_bn) : "?";
-                    fprintf(stderr, "[bean-factory] %s\n", _bns ? _bns : "(null)");
-                    fflush(stderr);
-                }
                 if (strcmp(owner, "org/springframework/beans/factory/support/DefaultListableBeanFactory") == 0 &&
                     strcmp(name, "setAllowBeanDefinitionOverriding") == 0 && argc == 1) {
                     f->stack[f->sp - 1] = v_int(1);
-                }
-                if (getenv("CSG_DEBUG_TOM") &&
-                    (strstr(owner, "catalina") || strstr(owner, "coyote") ||
-                     strstr(owner, "jakarta/servlet") || strstr(owner, "web/servlet") ||
-                     strstr(owner, "EmbeddedContext")) &&
-                    (strstr(name, "addChild") || strstr(name, "addWebapp") || strstr(name, "addContext") ||
-                     strstr(name, "addServlet") || strstr(name, "addMapping") || strstr(name, "addWrapper") ||
-                     strstr(name, "map") || strstr(name, "load") || strstr(name, "start") ||
-                     strstr(name, "addFilter") || strstr(name, "setPath") || strstr(name, "setContextPath"))) {
-                    fprintf(stderr, "[tom-call] %s.%s%s argc=%d\n", owner, name, desc, argc);
-                    fflush(stderr);
-                }
-                if (getenv("CSG_DEBUG_DISP") &&
-                    strcmp(owner, "org/apache/catalina/mapper/Mapper") == 0 &&
-                    (strcmp(name, "addHost") == 0 || strcmp(name, "addWrapper") == 0 ||
-                     strcmp(name, "addContextVersion") == 0)) {
-                    fprintf(stderr, "[map-reg] Mapper.%s argc=%d\n", name, argc);
-                    if (strcmp(name, "addWrapper") == 0 && argc >= 2) {
-                        Value _mv = f->stack[f->sp - argc + 1];
-                        const char *_ms = (_mv.kind == VAL_REF) ? value_as_string(vm, &_mv) : NULL;
-                        fprintf(stderr, "[map-reg] addWrapper mapping=%s\n", _ms ? _ms : "(null)");
-                    }
-                    if (strcmp(name, "addContextVersion") == 0 && argc >= 3) {
-                        Value _cp = f->stack[f->sp - argc + 2];
-                        const char *_cs = (_cp.kind == VAL_REF) ? value_as_string(vm, &_cp) : NULL;
-                        fprintf(stderr, "[map-reg] addContextVersion path=%s\n", _cs ? _cs : "(null)");
-                    }
-                    fflush(stderr);
-                }
-                if (getenv("CSG_DEBUG_DISP") &&
-                    strcmp(owner, "org/apache/catalina/mapper/Mapper") == 0 &&
-                    strcmp(name, "map") == 0 && argc == 4) {
-                    Value _hs = f->stack[f->sp - 4];
-                    Value _us = f->stack[f->sp - 3];
-                    Value _vs = f->stack[f->sp - 2];
-                    fprintf(stderr, "[map-call] hostval=%d urival=%d ver=%.32s\n", (int)_hs.data, (int)_us.data,
-                            (_vs.kind == VAL_REF) ? value_as_string(vm, &_vs) : "?");
-                    if (_hs.kind == VAL_REF) {
-                        Obj *_ho = heap_get(vm, _hs.data);
-                        Value _ht = _ho ? obj_field_value_any(vm, _ho, "type") : v_int(-99);
-                        Value _hs2 = _ho ? obj_field_value_any(vm, _ho, "strValue") : v_null();
-                        const char *_hst = (_hs2.kind == VAL_REF) ? value_as_string(vm, &_hs2) : NULL;
-                        fprintf(stderr, "[map-call] host type=%d str=%s\n", (int)_ht.data, _hst ? _hst : "(null)");
-                    }
-                    if (_us.kind == VAL_REF) {
-                        Obj *_uo = heap_get(vm, _us.data);
-                        Value _t = _uo ? obj_field_value_any(vm, _uo, "type") : v_int(-99);
-                        Value _sv = _uo ? obj_field_value_any(vm, _uo, "strValue") : v_null();
-                        const char *_st = (_sv.kind == VAL_REF) ? value_as_string(vm, &_sv) : NULL;
-                        fprintf(stderr, "[map-call] uri type=%d str=%s\n", (int)_t.data, _st ? _st : "(null)");
-                        Value _cc = obj_field_value_any(vm, _uo, "charC");
-                        if (_cc.kind == VAL_REF) {
-                            Obj *_co = heap_get(vm, _cc.data);
-                            Value _stv = _co ? obj_field_value_any(vm, _co, "start") : v_int(-1);
-                            Value _env = _co ? obj_field_value_any(vm, _co, "end") : v_int(-1);
-                            Value _bf = _co ? obj_field_value_any(vm, _co, "buff") : v_null();
-                            int _stt = (int)_stv.data, _enn = (int)_env.data;
-                            fprintf(stderr, "[map-call] charC start=%d end=%d buffkind=%d\n", _stt, _enn, _bf.kind);
-                            if (_bf.kind == VAL_REF) {
-                                Obj *_ba = heap_get(vm, _bf.data);
-                                int _n = 0; char _tmp[64];
-                                if (_ba && _ba->ints && _enn <= _ba->length) {
-                                    if (_stt < 0) _stt = 0; if (_enn < _stt) _enn = _stt;
-                                    for (int _i = _stt; _i < _enn && _n < 60; _i++) _tmp[_n++] = (char)(_ba->ints[_i] & 0xff);
-                                }
-                                _tmp[_n] = 0;
-                                fprintf(stderr, "[map-call] charC text=%.*s len=%d\n", _n, _tmp, _ba ? _ba->length : -1);
-                            }
-                        }
-                    }
-                    fflush(stderr);
-                }
-                if (getenv("CSG_DEBUG_DISP") &&
-                    (strstr(owner, "web/servlet/DispatcherServlet") ||
-                     strstr(owner, "web/servlet/FrameworkServlet") ||
-                     strstr(owner, "RequestMappingHandlerMapping") ||
-                     strstr(owner, "HandlerMethod") ||
-                     strstr(owner, "ExceptionHandlerExceptionResolver"))) {
-                    fprintf(stderr, "[disp-call] %s.%s%s argc=%d\n", owner, name, desc, argc);
-                    fflush(stderr);
                 }
                 if ((strcmp(owner, "java/nio/ByteBuffer") == 0 ||
                      strcmp(owner, "java/nio/HeapByteBuffer") == 0) &&
@@ -1381,7 +1230,7 @@ annot_getone:
                         if (sn < n) n = sn;
                         if (n < 0) n = 0;
                         for (int i = 0; i < n; i++) {
-                            int di = dv.off + dv.pos + i, si = svv.off + svv.pos + i;
+                            int di = dv.off + dv.pos + i;
                             int32_t b = 0;
                             if (dv.is_array) { if (di >= 0 && di < dv.arr->length) b = dv.arr->ints[di] & 0xff; }
                             else b = (unsigned char)dv.raw[di];
@@ -1392,7 +1241,6 @@ annot_getone:
                         }
                         nio_bb_commit_pos(vm, dst_h, dv.pos + n);
                         nio_bb_commit_pos(vm, src_h, svv.pos + n);
-                        if (getenv("CSG_DEBUG_NIO")) { fprintf(stderr, "[nio-stage] bb-put-bb dst=%d src=%d n=%d\n", dst_h, src_h, n); fflush(stderr); }
                     }
                     f->stack[f->sp - 2] = recv0;
                     f->sp--;
@@ -1778,7 +1626,6 @@ annot_getone:
                 if (strcmp(owner, "java/nio/channels/SelectionKey") == 0) {
                     int key_h = (recv0.kind == VAL_REF) ? recv0.data : -1;
                     CsgvNioKeyState *ks = (key_h >= 0) ? nio_key_state(vm, key_h) : NULL;
-                    if (getenv("CSG_DEBUG_NIO")) { static int _kd=0; if (++_kd <= 80) { fprintf(stderr, "[nio-key] key=%d call=%s argc=%d valid=%d ops=%d ready=%d\n", key_h, name, argc, ks?ks->valid:-1, ks?ks->ops:-1, ks?ks->ready:-1); fflush(stderr); } }
                     if (strcmp(name, "attachment") == 0 && argc == 0) {
                         f->sp--;
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -1830,7 +1677,6 @@ annot_getone:
                 if (strcmp(owner, "org/apache/tomcat/util/net/SocketProperties") == 0 &&
                     strcmp(name, "getDirectBuffer") == 0 && argc == 0) {
                     /* J4-C：当前 VM 的 JDK17 Unsafe 内存读写尚未完整适配，Tomcat NIO 先用堆 ByteBuffer。 */
-                    if (getenv("CSG_DEBUG_NIO")) { fprintf(stderr, "[nio-stage] getDirectBuffer -> false\n"); fflush(stderr); }
                     f->sp--;
                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                     f->stack[f->sp++] = v_int(0);
@@ -1897,40 +1743,6 @@ annot_getone:
                         if (_rt == 'V') break;
                         if (push_typed_result(f, _rt, _ret) != 0) return exec_fail_dbg(vm, __LINE__);
                         break;
-                    }
-                }
-                if (getenv("CSG_DEBUG_MAP") && (strcmp(name, "put") == 0 || strcmp(name, "get") == 0) && recv0.kind == VAL_REF) {
-                    Obj *mro2 = heap_get(vm, recv0.data);
-                    if (mro2 && mro2->inst_class && strstr(mro2->inst_class->name, "AnnotationAttributes")) {
-                        Value kv2 = f->stack[f->sp - argc];
-                        const char *ks2 = kv2.kind == VAL_REF ? value_as_string(vm, &kv2) : "?";
-                        fprintf(stderr, "[vAA-%s] key=%s", name, ks2?ks2:"?");
-                        if (strcmp(name, "put") == 0 && argc >= 2) {
-                            Value vv2 = f->stack[f->sp - 1];
-                            Obj *vo2 = vv2.kind == VAL_REF ? heap_get(vm, vv2.data) : NULL;
-                            fprintf(stderr, " vkind=%d vh=%d okind=%d el=%s len=%d", (int)vv2.kind, (int)vv2.data, vo2?(int)vo2->kind:-1, (vo2&&vo2->elem_cls)?vo2->elem_cls:"-", vo2?vo2->length:-1);
-                        }
-                        fprintf(stderr, "\n");
-                    }
-                }
-                if (getenv("CSG_DEBUG_BEANS") && (strcmp(name, "processImports") == 0 || strcmp(name, "getImports") == 0 || strcmp(name, "registerBeanDefinitions") == 0 || strstr(owner, "ConfigurationClassParser") != NULL)) {
-                    fprintf(stderr, "[vcall-%s] owner=%s argc=%d\n", name, owner, argc);
-                }
-                if (getenv("CSG_DEBUG_BEANS") && strcmp(name, "isAssignableFrom") == 0 && argc == 1 && strstr(owner, "Class") != NULL) {
-                    Value av = f->stack[f->sp - 1];
-                    Obj *ao = av.kind == VAL_REF ? heap_get(vm, av.data) : NULL;
-                    fprintf(stderr, "[isAssign] target=%s arg=%s\n", owner, (ao && ao->text) ? ao->text : "?");
-                }
-                if (getenv("CSG_DEBUG_MAP") &&
-                    (strcmp(name, "put") == 0 || strcmp(name, "get") == 0) && argc >= 1) {
-                    Value kv = f->stack[f->sp - argc];
-                    const char *ks = (kv.kind == VAL_REF) ? value_as_string(vm, &kv) : "?";
-                    if (ks && (strcmp(ks, "name") == 0 || strcmp(ks, "value") == 0)) {
-                        Obj *mro = recv0.kind == VAL_REF ? heap_get(vm, recv0.data) : NULL;
-                        const char *mn = (mro && mro->inst_class) ? mro->inst_class->name : "?";
-                        fprintf(stderr, "[vmap-%s] owner=%s recv=%s h=%d k=%s kh=%d", name, owner, mn, recv0.data, ks, kv.kind==VAL_REF?kv.data:-1);
-                        if (strcmp(name, "put") == 0 && argc >= 2) { Value vv = f->stack[f->sp-1]; Obj *vo = vv.kind==VAL_REF?heap_get(vm,vv.data):NULL; fprintf(stderr, " vkind=%d vdata=%d okind=%d el=%s len=%d", (int)vv.kind, (int)vv.data, vo?(int)vo->kind:-1, (vo&&vo->elem_cls)?vo->elem_cls:"-", vo?vo->length:-1); }
-                        fprintf(stderr, "\n");
                     }
                 }
                 if (owner[0] == '[' && strcmp(name, "clone") == 0 && argc == 0) {
@@ -2116,7 +1928,6 @@ obj_getclass:
                 }
                 if (strcmp(owner, "org/springframework/boot/context/properties/bind/BindConverter") == 0 &&
                     strcmp(name, "convert") == 0) {
-                    if (getenv("CSG_DEBUG_BEANS")) fprintf(stderr, "[bindconv] argc=%d desc=%s\n", argc, desc);
                 }
                 if (strcmp(owner, "org/springframework/boot/context/properties/bind/BindConverter") == 0 &&
                     strcmp(name, "convert") == 0 && argc == 3 &&
@@ -2210,12 +2021,6 @@ obj_getclass:
                             "org.springframework.boot.autoconfigure.web.servlet.WebMvcAutoConfiguration"
                         };
                         if (make_string_arraylist(vm, web_items, (int)(sizeof(web_items)/sizeof(web_items[0])), &lh) != 0) return exec_fail_dbg(vm, __LINE__);
-                        if (getenv("CSG_DEBUG_DISP")) {
-                            fprintf(stderr, "[autoconf] candidates=%d:", (int)(sizeof(web_items)/sizeof(web_items[0])));
-                            for (size_t _wi = 0; _wi < sizeof(web_items)/sizeof(web_items[0]); _wi++) fprintf(stderr, " %s", web_items[_wi]);
-                            fprintf(stderr, "\n");
-                            fflush(stderr);
-                        }
                     } else {
                         const char *dummy[1] = { "org.springframework.boot.autoconfigure.groovy.template.GroovyTemplateAutoConfiguration" };
                         if (make_string_arraylist(vm, dummy, 1, &lh) != 0) return exec_fail_dbg(vm, __LINE__);
@@ -2250,8 +2055,6 @@ obj_getclass:
                         }
                     }
                     int compatible = (n1 && n2 && strcmp(n1, n2) == 0);
-                    if (getenv("CSG_DEBUG_BEANS"))
-                        fprintf(stderr, "[bd-compat] %s vs %s => %d\n", n1 ? n1 : "?", n2 ? n2 : "?", compatible);
                     f->sp -= 3;
                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                     f->stack[f->sp++] = v_int(compatible);
@@ -2281,7 +2084,6 @@ obj_getclass:
                     strcmp(name, "getInputStream") == 0 && argc == 0 && recv0.kind == VAL_REF) {
                     Obj *res = heap_get(vm, recv0.data);
                     const char *pth = obj_string_field(vm, res, "org/springframework/core/io/ClassPathResource", "path");
-                    if (getenv("CSG_DEBUG_RES")) fprintf(stderr, "[res-virt] pth=%s\n", pth?pth:"(null)");
                     if (pth) {
                         uint8_t *cdata = NULL; size_t clen = 0; int got = -1;
                         if (strstr(pth, ".class")) {
@@ -2325,23 +2127,6 @@ obj_getclass:
                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                     f->stack[f->sp++] = v_null();
                     break;
-                }
-                if (getenv("CSG_DEBUG_COLLECT") && strcmp(name, "collectImports") == 0 &&
-                    strstr(owner, "ConfigurationClassParser") != NULL) {
-                    Value _ca0 = f->stack[f->sp - argc];
-                    Obj *_csc = (_ca0.kind == VAL_REF) ? heap_get(vm, _ca0.data) : NULL;
-                    const char *_ccn = "?";
-                    if (_csc) {
-                        Value _cmv = obj_field_value_any(vm, _csc, "metadata");
-                        if (_cmv.kind == VAL_REF) {
-                            Obj *_cmo = heap_get(vm, _cmv.data);
-                            Value _ccv = obj_field_value_any(vm, _cmo, "className");
-                            const char *_cs = (_ccv.kind == VAL_REF) ? value_as_string(vm, &_ccv) : NULL;
-                            if (_cs) _ccn = _cs;
-                        }
-                    }
-                    fprintf(stderr, "[collect] depth=%d sc=%d cls=%s\n", vm->frame_count, (int)_ca0.data, _ccn);
-                    fflush(stderr);
                 }
                 if (strcmp(owner, "java/net/URL") == 0 && recv0.kind == VAL_REF) {
                     Obj *uo = heap_get(vm, recv0.data);
@@ -2509,8 +2294,6 @@ obj_getclass:
                     } else if (strcmp(name, "getResources") == 0) {
                         rh = heap_alloc(vm, OBJ_EMPTY_ENUMERATION);
                     }
-                    if (getenv("CSG_DEBUG_RES"))
-                        fprintf(stderr, "[cl-%s] name=%s -> %d\n", name, rname ? rname : "(null)", rh);
                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                     f->stack[f->sp++] = rh >= 0 ? v_ref(rh) : v_null();
                     break;
@@ -3347,7 +3130,6 @@ refl_method_default:
                             LoadedClass *dlc = (cro->elem_cls && vm->loader) ? cl_load(vm->loader, cro->elem_cls) : NULL;
                             AnnVal dav; int have = 0;
                             if (dlc) { int lr = load_method_annotation_default(vm, dlc, cro->length, &dav); if (lr < 0) return exec_fail_dbg(vm, __LINE__); if (lr == 0) have = 1; }
-                            if (getenv("CSG_DEBUG_ANN")) fprintf(stderr, "[def] %s.%s have=%d rp=%s ref=%d iv=%lld\n", cro->elem_cls?cro->elem_cls:"?", cro->text?cro->text:"?", have, rp, have?dav.ref:-2, (long long)(have?dav.iv:0));
                             if (have) {
                                 if (rp && strchr("ZBCSIJFD", rp[0])) {
                                     int bh = box_primitive_value(vm, rp[0], dav.iv, dav.dv);
@@ -3378,14 +3160,12 @@ refl_method_invoke:
                             Value target = args[0];
                             Obj *to = target.kind == VAL_REF ? heap_get(vm, target.data) : NULL;
                             if (to && to->kind == OBJ_ANNOTATION) {
-                                if (getenv("CSG_DEBUG_ANN")) fprintf(stderr, "[ann-invoke] %s.%s target=%s\n", cro->elem_cls?cro->elem_cls:"?", cro->text?cro->text:"?", to->elem_cls?to->elem_cls:"?");
                                 const char *d = cro->field_desc;
                                 const char *rp = d ? strchr(d, ')') : NULL;
                                 rp = rp ? rp + 1 : "V";
                                 LoadedClass *dlc = (cro->elem_cls && vm->loader) ? cl_load(vm->loader, cro->elem_cls) : NULL;
                                 int used = cro->text ? push_annotation_result(vm, f, to, cro->text, rp, dlc, cro->length, 1) : 1;
                                 if (used == 0) {
-                                    if (getenv("CSG_DEBUG_ANN") && f->sp > 0) fprintf(stderr, "[ann-res] %s.%s kind=%d data=%d\n", to->elem_cls?to->elem_cls:"?", cro->text?cro->text:"?", (int)f->stack[f->sp-1].kind, (int)f->stack[f->sp-1].data);
                                     break;
                                 }
                                 if (used < 0) return exec_fail_dbg(vm, __LINE__);
@@ -3441,17 +3221,7 @@ refl_method_invoke:
                                         call_args[ca++] = uv;
                                     }
                                 }
-                                if (getenv("CSG_DEBUG_BEANS") && cro->text &&
-                                    (strstr(cro->text, "setName") || strstr(cro->text, "setMode") || strstr(cro->text, "setCount"))) {
-                                    for (int di = 0; di < ca; di++) {
-                                        const char *ss = NULL;
-                                        if (call_args[di].kind == VAL_REF) ss = value_as_string(vm, &call_args[di]);
-                                        fprintf(stderr, " arg%d kind=%d h=%d str=%s", di, (int)call_args[di].kind, (int)call_args[di].data, ss?ss:"(nonstr)");
-                                    }
-                                    fprintf(stderr, "\n");
-                                }
                                 /* 反射调用 ClassLoader.defineClass(...)：CGLIB 等运行期生成类需要真正定义进类表。 */
-                                if (getenv("CSG_DEBUG_DEF")) fprintf(stderr, "[def] owner=%s text=%s elem_cls=%s md=%s argc=%d\n", mlc->name?mlc->name:"?", cro->text?cro->text:"?", cro->elem_cls?cro->elem_cls:"?", md, n);
                                 if (cro->elem_cls && strcmp(cro->elem_cls, "java/lang/ClassLoader") == 0 &&
                                     cro->text && strcmp(cro->text, "defineClass") == 0) {
                                     const char *cname = NULL;
@@ -3931,8 +3701,6 @@ refl_ctor_newinstance:
                             int eir_c = ensure_initialized(vm, alloc_lc);
                             if (eir_c == 2) break;
                             if (eir_c != 0) return exec_fail_dbg(vm, __LINE__);
-                            if (getenv("CSG_DEBUG_BEANS") && alloc_lc->name && strstr(alloc_lc->name, "R2Listener"))
-                                fprintf(stderr, "[ctor] %s\n", alloc_lc->name);
                             int obj_h = heap_alloc(vm, OBJ_INSTANCE);
                             if (obj_h < 0) return exec_fail_dbg(vm, __LINE__);
                             Obj *oo = heap_at(vm, obj_h);
@@ -3948,9 +3716,7 @@ refl_ctor_newinstance:
                                 }
                             }
                             (void)obj_argc;
-                            if (getenv("CSG_DEBUG_CTOR")) fprintf(stderr, "[ctor-in] %s argc=%d fc=%d\n", (lcx && lcx->name)?lcx->name:"?", n, vm->frame_count);
                             int ir = invoke_ctor_sync(vm, lcx, &lcx->cf.methods[mi], obj_h, cargs, n);
-                            if (getenv("CSG_DEBUG_CTOR")) fprintf(stderr, "[ctor-out] %s ir=%d fc=%d cur=%s\n", (lcx && lcx->name)?lcx->name:"?", ir, vm->frame_count, (vm->frame_count>0 && vm->frames[vm->frame_count-1].owner && vm->frames[vm->frame_count-1].owner->name)?vm->frames[vm->frame_count-1].owner->name:"?");
                             if (ir == 2) break;
                             if (ir != 0) return ir;
                             if (vm->frame_count == 0 || f != &vm->frames[vm->frame_count - 1]) break;
@@ -4198,7 +3964,6 @@ cls_getclassloader:
                             rh = make_byte_array_input_stream(vm, buf, len);
                             free(buf);
                         }
-                        if (getenv("CSG_DEBUG_RES")) fprintf(stderr, "[cres] %s -> %s (%d)\n", rname ? rname : "?", rel[0] ? rel : "?", rh);
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                         f->stack[f->sp++] = (rh >= 0) ? v_ref(rh) : v_null();
                         break;
@@ -4224,7 +3989,6 @@ cls_getclassloader:
                         break;
                     }
                     if (strcmp(owner, "org/apache/coyote/AbstractProtocol") == 0 || strcmp(owner, "org/apache/tomcat/util/net/AbstractEndpoint") == 0) {
-                        if (getenv("CSG_DEBUG_EP")) fprintf(stderr, "[epcall] %s.%s%s argc=%d recvkind=%d\n", owner, name, desc, argc, recv0.kind);
                     }
                     if (strcmp(owner, "org/springframework/boot/web/embedded/tomcat/TomcatEmbeddedContext") == 0 &&
                         strcmp(name, "load") == 0 && strcmp(desc, "(Lorg/apache/catalina/Wrapper;)V") == 0) {
@@ -4279,7 +4043,6 @@ cls_getclassloader:
                                 uh = make_url_obj(vm, roots[0], rel);
                             free(roots);
                         }
-                        if (getenv("CSG_DEBUG_RES")) fprintf(stderr, "[cgetres] %s -> %s (%d)\n", rname ? rname : "?", rel[0] ? rel : "?", uh);
                         f->sp -= 2;
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                         f->stack[f->sp++] = uh >= 0 ? v_ref(uh) : v_null();
@@ -4288,7 +4051,6 @@ cls_getclassloader:
                     if (strcmp(owner, "java/lang/Class") == 0 && strcmp(name, "getModule") == 0 && argc == 0) {
                         f->sp--; /* receiver */
                         int mh = alloc_fake_instance(vm, "java/lang/Module");
-                        if (getenv("CSG_DEBUG_MOD")) fprintf(stderr, "[getModule] mh=%d\n", mh);
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                         f->stack[f->sp++] = (mh >= 0) ? v_ref(mh) : v_null();
                         break;
@@ -4576,7 +4338,6 @@ cls_annot:
                                 if (self && self->cf.signature_index)
                                     sig = cf_utf8(&self->cf, self->cf.signature_index);
                             }
-                            if (getenv("CSG_DEBUG_GEN")) fprintf(stderr, "[gen] %s sig=%s\n", raw, sig ? sig : "(null)");
                             if (sig && sig[0]) {
                                 int sh = string_alloc(vm, sig, strlen(sig));
                                 if (sh < 0) return exec_fail_dbg(vm, __LINE__);
@@ -4777,18 +4538,6 @@ cls_isinstance:
                             Value arg = f->stack[--f->sp];
                             f->sp--;
                             int r = cro->text ? value_instanceof(vm, &arg, cro->text) : 0;
-                            if (!r && getenv("CSG_DEBUG_DISP") && arg.kind == VAL_REF) {
-                                Obj *_ao = heap_get(vm, arg.data);
-                                if (_ao && (obj_is_ref_array(_ao->kind) || obj_is_prim_array(_ao->kind))) {
-                                    char _b1[256], _b2[256];
-                                    fprintf(stderr, "[isinst] target=%s actual=%s kind=%d elem_cls=%s elem_kind=%d len=%d\n",
-                                            cro->text ? cro->text : "?",
-                                            obj_array_binary_name(_ao, _b1, sizeof(_b1)) ? _b1 : "?",
-                                            (int)_ao->kind, _ao->elem_cls ? _ao->elem_cls : "-", (int)_ao->elem_kind, _ao->length);
-                                    fflush(stderr);
-                                    (void)_b2;
-                                }
-                            }
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_int(r);
                             break;
@@ -4838,9 +4587,6 @@ cls_isinstance:
                                     }
                                 }
                             }
-                            if (getenv("CSG_DEBUG_DEF"))
-                                fprintf(stderr, "[lookup-def] target=%s -> h=%d\n",
-                                        ro->elem_cls ? ro->elem_cls : "?", ch);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = (ch >= 0) ? v_ref(ch) : v_null();
                             break;
@@ -4921,8 +4667,6 @@ cls_isinstance:
                             ho->field_desc = vm_dup_str(cdesc);
                             ho->text = vm_dup_str("constructor-handle");
                             ho->text_owned = 1;
-                            if (getenv("CSG_DEBUG_MH"))
-                                fprintf(stderr, "[lookup-ctor] %s%s mi=%d\n", lcx->name, cdesc, mi);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(hh);
                             break;
@@ -5055,8 +4799,6 @@ cls_isinstance:
                         if ((strcmp(name, "findVirtual") == 0 ||
                              strcmp(name, "findSpecial") == 0 ||
                              strcmp(name, "unreflectSpecial") == 0) && argc >= 1) {
-                            if (getenv("CSG_DEBUG_MH") && argc >= 3)
-                                fprintf(stderr, "[lookup-mh] unsupported %s argc=%d\n", name, argc);
                             f->sp -= argc + 1;
                             if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NoSuchMethodException"), at) != 0)
                                 return exec_fail_dbg(vm, __LINE__);

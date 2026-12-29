@@ -10,25 +10,19 @@ int exec_loop(Vm *vm, int min_frames) {
             prof_mark("exec_loop enter");
         }
     }
-    static int s_dbg_ts = -1;
-    static int s_trace_tom = -1;
+    static int s_hooks_ready = -1;
     static int g_sample = -1;
-    static int s_dbg_nio = -1;
-    static int s_dbg_is = -1;
     static int s_no_typed = 0;
     static int s_prof_pc_only = 0;
-    if (__builtin_expect(s_dbg_ts < 0, 0)) {
+    if (__builtin_expect(s_hooks_ready < 0, 0)) {
         /* 原生 PC 采样不需要逐条字节码的钩子；关掉钩子才能测到快速内循环的真实开销 */
         const char *pce = getenv("CSG_PROF_PC");
         s_no_typed = getenv("CSG_NO_TYPED") ? 1 : 0;
         s_prof_pc_only = (pce && pce[0] && strcmp(pce, "0") != 0) ? 1 : 0;
-        s_dbg_ts = getenv("CSG_DBG_TS") ? 1 : 0;
-        s_trace_tom = getenv("CSG_TRACE_TOM") ? 1 : 0;
         g_sample = getenv("CSG_SAMPLE") ? 1 : 0;
-        s_dbg_nio = getenv("CSG_DEBUG_NIO") ? 1 : 0;
-        s_dbg_is = getenv("CSG_DEBUG_IS") ? 1 : 0;
+        s_hooks_ready = 1;
     }
-    const int any_slow_hook = (g_prof_on && !s_prof_pc_only) | s_dbg_ts | s_trace_tom | g_sample | vm->trace;
+    const int any_slow_hook = (g_prof_on && !s_prof_pc_only) | g_sample | vm->trace;
 #if CSIT_ARCH_X64
     /* CSIT 只在无逐条字节码钩子的普通执行下启用（--trace/逐指令采样需解释器可见） */
     const int csit_on = !any_slow_hook && csit_enabled();
@@ -78,12 +72,6 @@ int exec_loop(Vm *vm, int min_frames) {
                                  ? cf_utf8(f->clazz, f->method->name_index) : NULL;
             fprintf(stderr, "csgv: operand stack overflow (sp=%d cap=%d method=%s pc=%u)\n",
                     f->sp, f->stack_cap, mn ? mn : "?", f->pc);
-            if (getenv("CSG_STACK")) {
-                for (int si = 0; si < f->sp && si < f->stack_cap + 4; si++)
-                    fprintf(stderr, "  slot[%d] kind=%d data=%d ldata=%lld\n", si,
-                            (int)f->stack[si].kind, (int)f->stack[si].data,
-                            (long long)f->stack[si].ldata);
-            }
             return exec_fail_dbg(vm, __LINE__);
         }
         if (__builtin_expect(f->pc >= f->code_len, 0)) {
@@ -527,17 +515,6 @@ int exec_loop(Vm *vm, int min_frames) {
         vm->cur_at = at;
         uint8_t op = f->code[f->pc++];
         if (__builtin_expect(any_slow_hook, 0)) {
-            if (s_dbg_ts && f->method && f->clazz) {
-                const char *dn = cf_utf8(f->clazz, f->method->name_index);
-                if (dn && strcmp(dn, "nextSecondarySeed") == 0) {
-                    const char *cm="?", *ccn="?"; uint32_t cpc=0;
-                    if (vm->frame_count >= 2) { Frame *cfr=&vm->frames[vm->frame_count-2]; ccn=(cfr->owner&&cfr->owner->name)?cfr->owner->name:"?"; cm=(cfr->method&&cfr->clazz)?cf_utf8(cfr->clazz,cfr->method->name_index):"?"; cpc=cfr->pc; }
-                    fprintf(stderr, "[ts] pc=%u op=0x%02x sp=%d caller=%s.%s@%u fcount=%d", at, op, f->sp, ccn, cm?cm:"?", cpc, vm->frame_count);
-                    if (at == 0) { for (int fi=vm->frame_count-1; fi>=0 && fi>=vm->frame_count-6; fi--) { Frame *tf=&vm->frames[fi]; const char *tn=(tf->owner&&tf->owner->name)?tf->owner->name:"?"; const char *tm=(tf->method&&tf->clazz)?cf_utf8(tf->clazz,tf->method->name_index):"?"; fprintf(stderr, "\n    frame#%d %s.%s pc=%u sp=%d cat=%u", fi, tn, tm?tm:"?", tf->pc, tf->sp, tf->caller_at); } }
-                    for (int di = 0; di < f->sp; di++) fprintf(stderr, " k%d", (int)f->stack[di].kind);
-                    fprintf(stderr, "\n");
-                }
-            }
             if (g_prof_on) {
                 static unsigned long long s_ops = 0;
                 s_ops++;
@@ -1032,8 +1009,6 @@ int exec_loop(Vm *vm, int min_frames) {
                     if (op == 0x54) x = (int32_t)(int8_t)x;
                     else if (op == 0x55) x = (int32_t)(uint16_t)x;
                     else if (op == 0x56) x = (int32_t)(int16_t)x;
-                    if (__builtin_expect(s_dbg_nio, 0) && op == 0x54 && o->length >= 2048 && index < 100 && x != 0)
-                        fprintf(stderr, "[nio-stage] bastore arr=%d ix=%d ch=%c\n", av.data, index, (x >= 32 && x < 127) ? x : '.');
                     o->ints[index] = x;
                 }
                 break;
@@ -1650,13 +1625,6 @@ int exec_loop(Vm *vm, int min_frames) {
                 } else if (sv.kind == VAL_INT) {
                     f->stack[f->sp++] = v_int(sv.data);
                 } else if (sv.kind == VAL_REF) {
-                    if (getenv("CSG_DEBUG_APP") && name && strcmp(name, "application") == 0) {
-                        Obj *_vo = heap_get(vm, sv.data);
-                        fprintf(stderr, "[gf-app] inst=%d class=%s slot=%d si=%d valh=%d valkind=%d valcls=%s\n",
-                                recv.data, inst->inst_class&&inst->inst_class->name?inst->inst_class->name:"?",
-                                (int)sv.kind, si, sv.data, _vo? (int)_vo->kind : -1,
-                                (_vo&&_vo->kind==OBJ_CLASS&&_vo->text)?_vo->text:"?");
-                    }
                     f->stack[f->sp++] = v_ref(sv.data);
                 } else {
                     f->stack[f->sp++] = v_null();
@@ -1901,15 +1869,6 @@ int exec_loop(Vm *vm, int min_frames) {
                 uint16_t idx = vm_u2(f->code + f->pc);
                 CpMethodRes *_mres = (f->owner && &f->owner->cf == f->clazz)
                                          ? cp_method_slot(f->owner, idx) : NULL;
-                if (__builtin_expect(s_dbg_is, 0) && f->owner && f->owner->name &&
-                    strstr(f->owner->name, "ImportCandidates")) {
-                    const char *_dn = ref_full(f->clazz, idx, NULL);
-                    fprintf(stderr, "[is] %s pc=%u sp=%d idx=%u name=%s mres=%p st=%d argc=%d code=%p\n",
-                            f->owner->name, f->pc, f->sp, (unsigned)idx, _dn ? _dn : "?",
-                            (void *)_mres, _mres ? _mres->state : -1, _mres ? _mres->argc : -1,
-                            (_mres && _mres->m) ? (void *)_mres->m->code : NULL);
-                    fflush(stderr);
-                }
                 if (_mres) {
                     if (_mres->state == 1 && _mres->kind == 2 && _mres->is_static &&
                         !(_mres->decl && _mres->decl->is_inet_class) &&
@@ -2597,12 +2556,6 @@ int exec_loop(Vm *vm, int min_frames) {
                     else if (_tcr) _tcr->lc_miss = 1;
                 }
                 if (!value_instanceof_ic(vm, top, target, _tcl, _tcr)) {
-                    if (getenv("CSG_DEBUG_CAST")) {
-                        Obj *co = top->kind == VAL_REF ? heap_get(vm, top->data) : NULL;
-                        fprintf(stderr, "[cast] to=%s actual_kind=%d actual_cls=%s\n", target,
-                                co ? co->kind : -1,
-                                (co && co->inst_class && co->inst_class->name) ? co->inst_class->name : "?");
-                    }
                     if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ClassCastException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                     break;
                 }
@@ -2612,23 +2565,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 if (f->sp < 1) return exec_fail_dbg(vm, __LINE__);
                 Value exc = f->stack[--f->sp];
                 if (exc.kind != VAL_REF && exc.kind != VAL_NULL) return exec_fail_dbg(vm, __LINE__);
-                if (getenv("CSG_NPE") && exc.kind == VAL_REF) {
-                    Obj *eo = heap_get(vm, exc.data);
-                    if (eo && eo->inst_class && strstr(eo->inst_class->name, "NullPointerException")) {
-                        fprintf(stderr, "[NPE] frames=%d\n", vm->frame_count);
-                        for (int fi = vm->frame_count - 1, c = 0; fi >= 0 && c < 14; fi--, c++) {
-                            Frame *ff = &vm->frames[fi];
-                            const char *cn = "?";
-                            if (ff->clazz && ff->clazz->this_class < ff->clazz->cp_count) {
-                                uint16_t ni = ff->clazz->cp[ff->clazz->this_class].u.class_ref.name_index;
-                                cn = cf_utf8(ff->clazz, ni);
-                            }
-                            fprintf(stderr, "  #%s pc=%d\n", cn ? cn : "?", (int)ff->pc);
-                        }
-                    }
-                }
                 { int _tr = throw_exception_at(vm, exc, at);
-                  if (getenv("CSG_TRACE_ONREF")) { Frame *_tf = &vm->frames[vm->frame_count-1]; fprintf(stderr, "[athrow-ret] tr=%d fc=%d top_pc=%u sp=%d\n", _tr, vm->frame_count, _tf->pc, _tf->sp); }
                   if (_tr != 0) return exec_fail_dbg(vm, __LINE__); }
                 break;
             }
