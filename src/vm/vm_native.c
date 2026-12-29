@@ -2107,9 +2107,7 @@ const char *vm_sysprop(const char *key) {
     if (strcmp(key, "java.class.version") == 0) return "61.0";
     if (strcmp(key, "jdk.debug") == 0) return "release";
     if (strcmp(key, "java.home") == 0) {
-        const char *h = getenv("CSG_JDK17");
-        if (h && h[0]) return h;
-        h = getenv("JAVA_HOME");
+        const char *h = getenv("JAVA_HOME");
         if (h && h[0]) return h;
         return "C:\\Program Files\\Amazon Corretto\\jdk17.0.20_10";
     }

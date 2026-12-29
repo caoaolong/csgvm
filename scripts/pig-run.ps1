@@ -1,6 +1,5 @@
 ﻿param(
     [int]$RunId = 123,
-    [switch]$LegacyNio,
     [switch]$Prof,
     [switch]$ProfPc,
     [switch]$CsitStats,
@@ -34,16 +33,14 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'CSG_*' } | ForEach-Object {
     Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue
 }
 
-$jdk17 = if ($env:CSG_JDK17 -and (Test-Path (Join-Path $env:CSG_JDK17 'bin\java.exe'))) {
-    $env:CSG_JDK17
+$jdk17 = if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
+    $env:JAVA_HOME
 } elseif (Test-Path 'C:\Program Files\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
     'C:\Program Files\Amazon Corretto\jdk17.0.20_10'
 } elseif (Test-Path 'D:\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
     'D:\Amazon Corretto\jdk17.0.20_10'
-} else { throw 'JDK17 not found: set CSG_JDK17' }
-$env:CSG_JDK17 = $jdk17
+} else { throw 'JDK17 not found: set JAVA_HOME' }
 $env:JAVA_HOME = $jdk17
-$env:CSG_R3_LEGACY = if ($LegacyNio) { '1' } else { '0' }
 if ($Prof) {
     $env:CSG_PROF = '1'
 }

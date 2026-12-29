@@ -18,7 +18,7 @@ int compile_module(const char *src_root, const char *out_dir,
                    const char *classpath, int parse_only, int parameters);
 
 /* 平台类库模式：
-   --platform jdk17  → 使用 CSG_JDK17/JAVA_HOME 下的 jmods
+   --platform jdk17  → 使用 JAVA_HOME 下的 jmods
    --platform <路径> → 使用指定平台类目录 / jmods 目录
    未设置时沿用既有教学 rt（CSG_BOOTSTRAP 或 build/rt/bootstrap）。 */
 int compiler_set_platform(const char *spec);

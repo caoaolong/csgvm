@@ -32,10 +32,9 @@ int compiler_set_platform(const char *spec) {
         return 0;
     char buf[1024];
     if (strcmp(spec, "jdk17") == 0) {
-        const char *home = getenv("CSG_JDK17");
-        if (!home || !home[0]) home = getenv("JAVA_HOME");
+        const char *home = getenv("JAVA_HOME");
         if (!home || !home[0]) {
-            fprintf(stderr, "csgc: --platform jdk17 requires CSG_JDK17 or JAVA_HOME\n");
+            fprintf(stderr, "csgc: --platform jdk17 requires JAVA_HOME\n");
             return -1;
         }
         snprintf(buf, sizeof(buf), "%s%c", home, '/');

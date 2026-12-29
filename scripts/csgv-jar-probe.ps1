@@ -70,8 +70,6 @@ foreach ($lvl in $levels) {
     $ErrorActionPreference = 'Continue'
     if ($lvl -eq 'R3') {
         # R3 验收强制走真实 Tomcat NIO 链路（legacy 过渡路径不再作为默认验收目标）
-        $oldLegacy = $env:CSG_R3_LEGACY
-        $env:CSG_R3_LEGACY = '0'
         $proc = Start-Process -FilePath $csgv -ArgumentList $argsList `
             -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
             -PassThru -WindowStyle Hidden
@@ -109,8 +107,6 @@ foreach ($lvl in $levels) {
             try { $proc.WaitForExit(3000) | Out-Null } catch {}
         }
         Start-Sleep -Milliseconds 300
-        if ($null -eq $oldLegacy) { Remove-Item Env:\CSG_R3_LEGACY -ErrorAction SilentlyContinue }
-        else { $env:CSG_R3_LEGACY = $oldLegacy }
         $proc.Refresh()
         $exit = if ($webOk) { 0 } elseif ($proc.HasExited -and $null -ne $proc.ExitCode) { [int]$proc.ExitCode } else { 1 }
         $r3Ok = $webOk

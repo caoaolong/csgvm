@@ -7,7 +7,7 @@
 - 互通 smoke：`make smoke`（`tests/smoke/`；缺 JDK 时跳过对应轨）。
 - Spring Boot 3 基座（P0）与 P1 语法全覆盖，详见 [`docs/springboot3-plan.md`](docs/springboot3-plan.md)：
   - 依赖缓存（不入库）：`powershell -File scripts\p0-deps.ps1` → `build/deps/jars`（493 个 jar）与各模块 `.cp`；
-  - 裁剪 JDK17 编译视图：`$env:CSG_JDK17='C:\Program Files\Amazon Corretto\jdk17.0.20_10'; python scripts\p0-jdk-scan.py --jdk $env:CSG_JDK17` → `build/deps/jdk17-used`（4648 个闭包类，仅作编译期平台元数据，不进教学 `rt`/产物）；
+  - 裁剪 JDK17 编译视图：`$env:JAVA_HOME='C:\Program Files\Amazon Corretto\jdk17.0.20_10'; python scripts\p0-jdk-scan.py --jdk $env:JAVA_HOME` → `build/deps/jdk17-used`（4648 个闭包类，仅作编译期平台元数据，不进教学 `rt`/产物）；
   - 真实 JDK17 平台与外部分析：`csgc --platform jdk17 <src>`（或 `--platform build\deps\jdk17-used`、`--platform <jmods目录>`）；`-cp`/`--classpath` 支持目录、`.jar`/`.zip`、`.jmod`；
   - 模块批编译：`csgc --module <srcroot> -d <out> --platform ... -cp ... [--parameters]`（UTF-8、跨包循环引用、按包目录输出、`--parse-only` 探测语法）；
   - P1 语法全覆盖（只到 AST）：支持 `import static`、注解声明/使用、嵌套/局部/匿名/限定内部类、真实 enum 语法、`instanceof` 模式绑定、switch 表达式/箭头 case/`yield`、record/紧凑构造器、sealed/`permits`、文本块、数组初始化器、内嵌赋值表达式等 Java 17 语法；`--parse-only --ast -o <json>` 可导出新结构 AST；

@@ -3,7 +3,6 @@ param(
     [int]$RunId = 1,
     [int]$TimeoutSec = 180,
     [switch]$CsitOff,
-    [switch]$LegacyNio,
     [switch]$CsitStats,
     [switch]$CallStats,
     [int]$CsitStatsMs = 5000,
@@ -116,16 +115,14 @@ Remove-Item -LiteralPath "$pcProfOut.tmp" -Force -ErrorAction SilentlyContinue
 $logFile = Join-Path $root 'logs\pig-boot\debug.log'
 $startLogLen = if (Test-Path $logFile) { (Get-Item $logFile).Length } else { 0 }
 
-$jdk17 = if ($env:CSG_JDK17 -and (Test-Path (Join-Path $env:CSG_JDK17 'bin\java.exe'))) {
-    $env:CSG_JDK17
+$jdk17 = if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
+    $env:JAVA_HOME
 } elseif (Test-Path 'C:\Program Files\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
     'C:\Program Files\Amazon Corretto\jdk17.0.20_10'
 } elseif (Test-Path 'D:\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
     'D:\Amazon Corretto\jdk17.0.20_10'
-} else { throw 'JDK17 not found: set CSG_JDK17' }
-$env:CSG_JDK17 = $jdk17
+} else { throw 'JDK17 not found: set JAVA_HOME' }
 $env:JAVA_HOME = $jdk17
-$env:CSG_R3_LEGACY = if ($LegacyNio) { '1' } else { '0' }
 if ($CsitOff) { $env:CSG_CSIT = '0' } else { $env:CSG_CSIT = $null }
 
 if ($Kind -eq 'java') {
@@ -290,7 +287,6 @@ $result = [ordered]@{
     csit = if ($Kind -eq 'java') { 'java' } elseif ($CsitOff) { 'off' } else { 'default' }
     switches = [ordered]@{
         csitOff = [bool]$CsitOff
-        legacyNio = [bool]$LegacyNio
         csitStats = [bool]$CsitStats
         profPc = [bool]$ProfPc
         prof = [bool]$Prof

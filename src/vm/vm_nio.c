@@ -199,11 +199,9 @@ static void nio_wsa_init(void) {
     }
 }
 
-/* J4-B 约定：默认 legacy 模式保持旧的假 NIO 行为（与 C HTTP 线程共用 8080 端口约束兼容）；
-   CSG_R3_LEGACY=0 时启用真实 ServerSocketChannel/Selector/SocketChannel 适配。 */
+/* J4-B 约定：启用真实 ServerSocketChannel/Selector/SocketChannel 适配。 */
 int nio_real_enabled(void) {
-    const char *v = getenv("CSG_R3_LEGACY");
-    return v && strcmp(v, "0") == 0;
+    return 1;
 }
 
 int nio_obj_valid_fd(Vm *vm, int h, SOCKET *out) {
@@ -1695,12 +1693,10 @@ static void r3_scan_dir(Vm *vm, const char *dir, int depth) {
 #endif
 }
 
-/* J4 过渡开关：默认保留 legacy 注解路由 + C HTTP 线程；CSG_R3_LEGACY=0 关闭过渡路径，
-   用于验证/推进真实 Tomcat NIO Connector → Spring MVC DispatcherServlet 链路。 */
+/* J4 过渡开关：关闭 legacy 注解路由 + C HTTP 线程，
+   走真实 Tomcat NIO Connector → Spring MVC DispatcherServlet 链路。 */
 int r3_legacy_enabled(void) {
-    const char *v = getenv("CSG_R3_LEGACY");
-    if (v && strcmp(v, "0") == 0) return 0;
-    return 1;
+    return 0;
 }
 
 void csgv_tomcat_temp_path(char *out, size_t cap, const char *prefix) {

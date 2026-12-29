@@ -653,8 +653,8 @@ static ClassLoader *cl_alloc_empty(void)
 }
 
 /* ===== J3: JDK17 平台类库自动发现 =====
-   发现顺序：显式参数 > CSG_BOOTSTRAP > CSG_RUNTIME(rt/jdk17) > CSG_JDK17
-             > JAVA_HOME > 项目默认 build/deps/jdk17-full > 教学 rt。
+   发现顺序：显式参数 > CSG_BOOTSTRAP > CSG_RUNTIME(rt/jdk17) > JAVA_HOME
+             > 项目默认 build/deps/jdk17-full > 教学 rt。
    JDK17 模式可来自已展开模块目录、jmods 目录，或从 JDK 的 lib/modules 用 jimage 自动解包。 */
 static char *g_boot_path = NULL;
 static char *g_boot_source = NULL;
@@ -1012,17 +1012,6 @@ static char *boot_discover(const char *explicit_path, const char **out_source, c
     }
     int force_jdk = runtime && strcmp(runtime, "jdk17") == 0;
 
-    const char *env_jdk = getenv("CSG_JDK17");
-    if (env_jdk && env_jdk[0])
-    {
-        char *resolved = boot_resolve_jdk_value(env_jdk, cache, 1);
-        if (resolved)
-        {
-            *out_source = "CSG_JDK17";
-            *out_mode = "jdk17";
-            return resolved;
-        }
-    }
     const char *java_home = getenv("JAVA_HOME");
     if (java_home && java_home[0])
     {
@@ -1047,7 +1036,7 @@ static char *boot_discover(const char *explicit_path, const char **out_source, c
     if (force_jdk)
     {
         fprintf(stderr, "csgv: CSG_RUNTIME=jdk17 but no JDK17 platform libraries found "
-                        "(checked CSG_JDK17, JAVA_HOME, build\\deps\\jdk17-full)\\n");
+                        "(checked JAVA_HOME, build\\deps\\jdk17-full)\\n");
         *out_source = "CSG_RUNTIME=jdk17";
         *out_mode = "jdk17-missing";
         return NULL;
