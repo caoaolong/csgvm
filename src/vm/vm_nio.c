@@ -268,13 +268,13 @@ int nio_socket_connect(Vm *vm, int ch_h, int addr_h, uint32_t call_pc) {
     Obj *co = heap_get(vm, ch_h);
     Obj *ao = heap_get(vm, addr_h);
     if (!co || !ao)
-        return throw_exception_at(vm, vm_alloc_exception(vm, "java/net/SocketException"), call_pc);
+        return vm->throw_exception(vm, vm->alloc_exception(vm, "java/net/SocketException"), call_pc);
     nio_wsa_init();
     SOCKET s = (co->native_handle != -1) ? (SOCKET)co->native_handle : INVALID_SOCKET;
     if (s == INVALID_SOCKET) {
         s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET)
-            return throw_exception_at(vm, vm_alloc_exception(vm, "java/net/SocketException"), call_pc);
+            return vm->throw_exception(vm, vm->alloc_exception(vm, "java/net/SocketException"), call_pc);
         co->native_handle = (intptr_t)s;
     }
     int port = (ao->native_fd > 0) ? ao->native_fd : ao->native_aux;
@@ -287,7 +287,7 @@ int nio_socket_connect(Vm *vm, int ch_h, int addr_h, uint32_t call_pc) {
     if (ip == INADDR_NONE && strcmp(host, "255.255.255.255") != 0) {
         struct hostent *he = gethostbyname(host);
         if (!he || !he->h_addr_list || !he->h_addr_list[0])
-            return throw_exception_at(vm, vm_alloc_exception(vm, "java/net/UnknownHostException"), call_pc);
+            return vm->throw_exception(vm, vm->alloc_exception(vm, "java/net/UnknownHostException"), call_pc);
         memcpy(&sin.sin_addr, he->h_addr_list[0], 4);
     } else {
         sin.sin_addr.s_addr = ip;
@@ -298,7 +298,7 @@ int nio_socket_connect(Vm *vm, int ch_h, int addr_h, uint32_t call_pc) {
     vm_block_end(vm, tk);
     if (rr != 0) {
         const char *cls = (werr == WSAETIMEDOUT) ? "java/net/SocketTimeoutException" : "java/net/ConnectException";
-        return throw_exception_at(vm, vm_alloc_exception(vm, cls), call_pc);
+        return vm->throw_exception(vm, vm->alloc_exception(vm, cls), call_pc);
     }
     co->native_aux = 1;
     fprintf(stderr, "[nio-stage] client-connect channel=%d host=%s port=%d\n", ch_h, host, port);
@@ -525,7 +525,7 @@ int nio_make_key_set(Vm *vm, int sel_h, int selected_only) {
             n++;
         }
     }
-    int h = heap_alloc(vm, OBJ_NIO_KEY_SET);
+    int h = vm->heap_alloc(vm, OBJ_NIO_KEY_SET);
     if (h < 0) return -1;
     Obj *o = heap_get(vm, h);
     o->length = n;
@@ -546,7 +546,7 @@ int nio_make_key_set(Vm *vm, int sel_h, int selected_only) {
 int nio_make_key_iter(Vm *vm, int set_h) {
     Obj *so = heap_get(vm, set_h);
     int n = (so && so->kind == OBJ_NIO_KEY_SET) ? so->length : 0;
-    int h = heap_alloc(vm, OBJ_NIO_ITER);
+    int h = vm->heap_alloc(vm, OBJ_NIO_ITER);
     if (h < 0) return -1;
     Obj *o = heap_get(vm, h);
     o->length = n;
@@ -873,7 +873,7 @@ static int csg_inet_fill_sin(Vm *vm, Value av, int port, struct sockaddr_in *sin
     return 0;
 }
 static int csg_throw_io(Vm *vm, const char *cls, uint32_t call_pc) {
-    return throw_exception_at(vm, vm_alloc_exception(vm, cls), call_pc);
+    return vm->throw_exception(vm, vm->alloc_exception(vm, cls), call_pc);
 }
 
 /* PlainSocketImpl / SocketInputStream / SocketOutputStream / sun.nio.ch.Net 原生适配 */
@@ -1249,7 +1249,7 @@ int inet_invoke_try(Vm *vm, Frame *f, const char *owner, const char *name,
         }
         if ((strcmp(name, "getHostString") == 0 || strcmp(name, "getHostName") == 0) && argc == 0) {
             const char *hs = (ro->text && ro->text[0]) ? ro->text : "localhost";
-            int sh = heap_new_string(vm, hs, strlen(hs));
+            int sh = vm->heap_new_string(vm, hs, strlen(hs));
             f->sp -= 1;
             if (f->sp >= f->stack_cap) return -1;
             f->stack[f->sp++] = (sh >= 0) ? v_ref(sh) : v_null();
@@ -1283,7 +1283,7 @@ int inet_invoke_try(Vm *vm, Frame *f, const char *owner, const char *name,
             const char *hs = (ro->text && ro->text[0]) ? ro->text : "0.0.0.0";
             char tb[160];
             snprintf(tb, sizeof(tb), "%s:%d", hs, ro->native_aux);
-            int sh = heap_new_string(vm, tb, strlen(tb));
+            int sh = vm->heap_new_string(vm, tb, strlen(tb));
             f->sp -= 1;
             if (f->sp >= f->stack_cap) return -1;
             f->stack[f->sp++] = (sh >= 0) ? v_ref(sh) : v_null();
@@ -1313,7 +1313,7 @@ int inet_invoke_try(Vm *vm, Frame *f, const char *owner, const char *name,
     }
     if (strcmp(name, "getHostAddress") == 0 && argc == 0) {
         const char *hs = (ro->text && ro->text[0]) ? ro->text : "127.0.0.1";
-        int sh = heap_new_string(vm, hs, strlen(hs));
+        int sh = vm->heap_new_string(vm, hs, strlen(hs));
         f->sp -= 1;
         if (f->sp >= f->stack_cap) return -1;
         f->stack[f->sp++] = (sh >= 0) ? v_ref(sh) : v_null();
@@ -1321,7 +1321,7 @@ int inet_invoke_try(Vm *vm, Frame *f, const char *owner, const char *name,
     }
     if ((strcmp(name, "getHostName") == 0 || strcmp(name, "getCanonicalHostName") == 0) && argc == 0) {
         const char *hs = "localhost";
-        int sh = heap_new_string(vm, hs, strlen(hs));
+        int sh = vm->heap_new_string(vm, hs, strlen(hs));
         f->sp -= 1;
         if (f->sp >= f->stack_cap) return -1;
         f->stack[f->sp++] = (sh >= 0) ? v_ref(sh) : v_null();
@@ -1331,7 +1331,7 @@ int inet_invoke_try(Vm *vm, Frame *f, const char *owner, const char *name,
         const char *hs = (ro->text && ro->text[0]) ? ro->text : "127.0.0.1";
         char tb[128];
         snprintf(tb, sizeof(tb), "localhost/%s", hs);
-        int sh = heap_new_string(vm, tb, strlen(tb));
+        int sh = vm->heap_new_string(vm, tb, strlen(tb));
         f->sp -= 1;
         if (f->sp >= f->stack_cap) return -1;
         f->stack[f->sp++] = (sh >= 0) ? v_ref(sh) : v_null();
@@ -1456,7 +1456,7 @@ static DWORD WINAPI csgv_java_thread_entry(LPVOID arg) {
     Obj *to = heap_get(vm, ts->target_obj);
     if (to) {
         LoadedClass *lc = to->inst_class;
-        if (lc && ensure_initialized(vm, lc) == 0) {
+        if (lc && vm->ensure_initialized(vm, lc) == 0) {
             const MethodInfo *m = NULL;
             LoadedClass *decl = method_owner_cached(vm, lc, "run", "()V", &m);
             if (decl && m && !(m->access_flags & ACC_ABSTRACT)) {
@@ -1746,14 +1746,14 @@ static int r3_dispatch_http(Vm *vm, const char *method, const char *path,
             method, path, hit->cls, hit->mname);
     fflush(stderr);
     LoadedClass *lc = vm->loader->load(vm->loader, hit->cls);
-    if (!lc || ensure_initialized(vm, lc) != 0) {
+    if (!lc || vm->ensure_initialized(vm, lc) != 0) {
         *status = 500; snprintf(body, body_cap, "controller load failed"); return 0;
     }
     const MethodInfo *m = lc->cf.find_method(&lc->cf, hit->mname, hit->mdesc);
     if (!m || !m->code) {
         *status = 500; snprintf(body, body_cap, "handler not found"); return 0;
     }
-    int oh = heap_alloc(vm, OBJ_INSTANCE);
+    int oh = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (oh < 0) { *status = 500; snprintf(body, body_cap, "out of memory"); return 0; }
     Obj *oo = heap_at(vm, oh);
     oo->inst_class = lc;

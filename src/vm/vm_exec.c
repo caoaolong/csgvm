@@ -710,7 +710,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 int32_t index;
                 if (value_as_int(&iv, &index)) return exec_fail_dbg(vm, __LINE__);
                 if (av.kind == VAL_NULL) {
-                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                    if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                     break;
                 }
                 Obj *o = heap_get(vm, av.data);
@@ -736,7 +736,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     if (!o) return exec_fail_dbg(vm, __LINE__);
                 }
                 if (index < 0 || index >= o->length) {
-                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayIndexOutOfBoundsException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                    if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ArrayIndexOutOfBoundsException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                     break;
                 }
                 if (op == 0x32) {
@@ -931,7 +931,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 int32_t index;
                 if (value_as_int(&iv, &index)) return exec_fail_dbg(vm, __LINE__);
                 if (av.kind == VAL_NULL) {
-                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                    if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                     break;
                 }
                 Obj *o = heap_get(vm, av.data);
@@ -957,7 +957,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     if (!o) return exec_fail_dbg(vm, __LINE__);
                 }
                 if (index < 0 || index >= o->length) {
-                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayIndexOutOfBoundsException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                    if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ArrayIndexOutOfBoundsException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                     break;
                 }
                 if (op == 0x53) {
@@ -971,7 +971,7 @@ int exec_loop(Vm *vm, int min_frames) {
                         }
                         if (o->kind == OBJ_STRING_ARRAY) {
                             if (!string_is_object(so)) {
-                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayStoreException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                                if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ArrayStoreException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                                 break;
                             }
                         } else if (o->kind == OBJ_REF_ARRAY) {
@@ -984,11 +984,11 @@ int exec_loop(Vm *vm, int min_frames) {
                                 else
                                     snprintf(want, sizeof(want), "%s", o->elem_cls);
                                 if (!value_instanceof(vm, &val, want)) {
-                                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayStoreException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                                    if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ArrayStoreException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                                     break;
                                 }
                             } else if (so->kind != o->elem_kind) {
-                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayStoreException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                                if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ArrayStoreException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                                 break;
                             }
                         }
@@ -1042,7 +1042,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 else if (op == 0x69) r = a * b;
                 else if (op == 0x6d || op == 0x71) {
                     if (b == 0) {
-                        if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArithmeticException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                        if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ArithmeticException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                         break;
                     }
                     /* LONG_MIN / -1 按 JVM 规则保持 LONG_MIN；% 为 0 */
@@ -1434,7 +1434,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     else if (strcmp(owner, "java/lang/Short") == 0) bin = "short";
                     else if (strcmp(owner, "java/lang/Void") == 0) bin = "void";
                     if (bin) {
-                        int h = intern_class_obj(vm, bin);
+                        int h = vm->intern_class_obj(vm, bin);
                         if (h < 0) return exec_fail_dbg(vm, __LINE__);
                         f->stack[f->sp++] = v_ref(h);
                         break;
@@ -1590,7 +1590,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 }
                 Value recv = f->stack[--f->sp];
                 if (recv.kind == VAL_NULL) {
-                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                    if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                     break;
                 }
                 Obj *inst = instance_of(vm, &recv, "getfield");
@@ -1703,7 +1703,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 }
                 Value recv = f->stack[--f->sp];
                 if (recv.kind == VAL_NULL) {
-                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                    if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                     break;
                 }
                 Obj *inst = instance_of(vm, &recv, "putfield");
@@ -2098,7 +2098,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     CpClassRes *_cr = cp_class_slot(f->owner, cls_idx);
                     if (_cr && _cr->lc && _cr->lc->init_state == CL_INIT_DONE) {
                         LoadedClass *_lc = _cr->lc;
-                        int _h = heap_alloc(vm, OBJ_INSTANCE);
+                        int _h = vm->heap_alloc(vm, OBJ_INSTANCE);
                         if (_h < 0) return exec_fail_dbg(vm, __LINE__);
                         (*heap_at(vm, _h)).inst_class = _lc;
                         if (init_instance_slots(vm, &(*heap_at(vm, _h)), _lc) != 0) return exec_fail_dbg(vm, __LINE__);
@@ -2125,7 +2125,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     CpClassRes *_cr = cp_class_slot(f->owner, cls_idx);
                     if (_cr && !_cr->lc) _cr->lc = lc;
                 }
-                int h = heap_alloc(vm, OBJ_INSTANCE);
+                int h = vm->heap_alloc(vm, OBJ_INSTANCE);
                 if (h < 0) return exec_fail_dbg(vm, __LINE__);
                 (*heap_at(vm, h)).inst_class = lc;
                 if (init_instance_slots(vm, &(*heap_at(vm, h)), lc) != 0) return exec_fail_dbg(vm, __LINE__);
@@ -2153,7 +2153,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: negative array size: %d\n", len);
                     return exec_fail_dbg(vm, __LINE__);
                 }
-                int h = heap_alloc(vm, kind);
+                int h = vm->heap_alloc(vm, kind);
                 if (h < 0) return exec_fail_dbg(vm, __LINE__);
                 (*heap_at(vm, h)).length = len;
                 if (kind == OBJ_LONG_ARRAY) {
@@ -2253,7 +2253,7 @@ int exec_loop(Vm *vm, int min_frames) {
                         return exec_fail_dbg(vm, __LINE__);
                     }
                 }
-                int outer_h = heap_alloc(vm, OBJ_REF_ARRAY);
+                int outer_h = vm->heap_alloc(vm, OBJ_REF_ARRAY);
                 if (outer_h < 0) {
                     free(leaf_cls);
                     return exec_fail_dbg(vm, __LINE__);
@@ -2279,7 +2279,7 @@ int exec_loop(Vm *vm, int min_frames) {
                         break;
                     }
                     for (int32_t i = 0; i < sz[0]; i++) {
-                        int ih = heap_alloc(vm, leaf_kind);
+                        int ih = vm->heap_alloc(vm, leaf_kind);
                         if (ih < 0) return exec_fail_dbg(vm, __LINE__);
                         (*heap_at(vm, ih)).length = sz[1];
                         if (leaf_kind == OBJ_STRING_ARRAY || leaf_kind == OBJ_REF_ARRAY) {
@@ -2352,7 +2352,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     break;
                 }
                 for (int32_t i = 0; i < sz[0]; i++) {
-                    int mh = heap_alloc(vm, OBJ_REF_ARRAY);
+                    int mh = vm->heap_alloc(vm, OBJ_REF_ARRAY);
                     if (mh < 0) {
                         free(leaf_cls);
                         return exec_fail_dbg(vm, __LINE__);
@@ -2379,7 +2379,7 @@ int exec_loop(Vm *vm, int min_frames) {
                             (*heap_at(vm, mh)).refs[j] = -1;
                     } else {
                         for (int32_t j = 0; j < sz[1]; j++) {
-                            int ih = heap_alloc(vm, leaf_kind);
+                            int ih = vm->heap_alloc(vm, leaf_kind);
                             if (ih < 0) {
                                 free(leaf_cls);
                                 return exec_fail_dbg(vm, __LINE__);
@@ -2473,7 +2473,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     return exec_fail_dbg(vm, __LINE__);
                 }
                 int is_string = strcmp(cls_name, "java/lang/String") == 0;
-                int h = heap_alloc(vm, is_string ? OBJ_STRING_ARRAY : OBJ_REF_ARRAY);
+                int h = vm->heap_alloc(vm, is_string ? OBJ_STRING_ARRAY : OBJ_REF_ARRAY);
                 if (h < 0) return exec_fail_dbg(vm, __LINE__);
                 (*heap_at(vm, h)).length = len;
                 if (!is_string) {
@@ -2498,7 +2498,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 if (f->sp < 1) return exec_fail_dbg(vm, __LINE__);
                 Value av = f->stack[f->sp - 1];
                 if (av.kind == VAL_NULL) {
-                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                    if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                     break;
                 }
                 Obj *o = heap_get(vm, av.data);
@@ -2556,7 +2556,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     else if (_tcr) _tcr->lc_miss = 1;
                 }
                 if (!value_instanceof_ic(vm, top, target, _tcl, _tcr)) {
-                    if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ClassCastException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                    if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ClassCastException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                     break;
                 }
                 break;
@@ -2565,7 +2565,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 if (f->sp < 1) return exec_fail_dbg(vm, __LINE__);
                 Value exc = f->stack[--f->sp];
                 if (exc.kind != VAL_REF && exc.kind != VAL_NULL) return exec_fail_dbg(vm, __LINE__);
-                { int _tr = throw_exception_at(vm, exc, at);
+                { int _tr = vm->throw_exception(vm, exc, at);
                   if (_tr != 0) return exec_fail_dbg(vm, __LINE__); }
                 break;
             }

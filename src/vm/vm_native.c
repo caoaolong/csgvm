@@ -44,7 +44,7 @@ int class_obj_classloader_handle(Vm *vm, Value recv) {
             if (lc && lc->classloader_handle >= 0) return lc->classloader_handle;
         }
     }
-    return vm_system_classloader_handle(vm);
+    return vm->system_classloader_handle(vm);
 }
 
 static int native_class_get_classloader0(Vm *vm, Frame *f, LoadedClass *decl,
@@ -91,7 +91,7 @@ static int native_object_getclass(Vm *vm, Frame *f, LoadedClass *decl,
     else if (obj_is_prim_array(o->kind) || obj_is_ref_array(o->kind))
         name = obj_array_binary_name(o, abuf, sizeof(abuf));
     if (!name) return -1;
-    int ch = intern_class_obj(vm, name);
+    int ch = vm->intern_class_obj(vm, name);
     if (ch < 0) return -1;
     if (f->sp >= f->stack_cap) return -1;
     f->stack[f->sp++] = v_ref(ch);
@@ -139,7 +139,7 @@ static FisEntry *fis_slot(int h) {
 static int native_vmm_get_version0(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m, int argc, uint32_t pc) {
     (void)decl; (void)m; (void)argc; (void)pc;
     if (f->sp >= f->stack_cap) return -1;
-    int h = heap_new_string(vm, "17.0.20", 7);
+    int h = vm->heap_new_string(vm, "17.0.20", 7);
     f->stack[f->sp++] = (h >= 0) ? v_ref(h) : v_null();
     return 0;
 }
@@ -274,7 +274,7 @@ static int native_classloader_defineclass1(Vm *vm, Frame *f, LoadedClass *decl,
                 LoadedClass *nlc = vm->loader->define_synthetic(vm->loader, &ncf, nbuf);
                 if (!nlc) return -1;
                 nlc->classloader_handle = (a[0].kind == VAL_REF) ? a[0].data : -1;
-                ch = intern_class_obj(vm, nbuf);
+                ch = vm->intern_class_obj(vm, nbuf);
             } else {
                 ncf.free(&ncf);
             }
@@ -621,7 +621,7 @@ int native_bignum(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m,
 
 bad:
     f->sp -= total;
-    return throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayIndexOutOfBoundsException"), call_pc);
+    return vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ArrayIndexOutOfBoundsException"), call_pc);
 }
 
 /* sun/security/provider/NativeSeedGenerator.nativeGenerateSeed([B)Z：Windows JDK 走 CryptoAPI。
@@ -1082,7 +1082,7 @@ int push_typed_result(Frame *f, char t, Value v) {
 int alloc_fake_instance(Vm *vm, const char *class_name) {
     LoadedClass *lc = vm->loader->load(vm->loader, class_name);
     if (!lc) return -1;
-    int h = heap_alloc(vm, OBJ_INSTANCE);
+    int h = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
     Obj *o = &(*heap_at(vm, h));
     o->is_fake = 1;
@@ -1095,7 +1095,7 @@ int alloc_fake_instance(Vm *vm, const char *class_name) {
 }
 
 int alloc_lookup_obj(Vm *vm, const char *lookup_class) {
-    int h = heap_alloc(vm, OBJ_LOOKUP);
+    int h = vm->heap_alloc(vm, OBJ_LOOKUP);
     if (h < 0) return -1;
     Obj *o = &(*heap_at(vm, h));
     if (lookup_class) {
@@ -1106,7 +1106,7 @@ int alloc_lookup_obj(Vm *vm, const char *lookup_class) {
 
 int alloc_var_handle(Vm *vm, const char *owner, const char *field,
                             int is_static) {
-    int h = heap_alloc(vm, OBJ_VAR_HANDLE);
+    int h = vm->heap_alloc(vm, OBJ_VAR_HANDLE);
     if (h < 0) return -1;
     Obj *o = &(*heap_at(vm, h));
     o->elem_cls = vm_dup_str(owner ? owner : "");
@@ -1632,7 +1632,7 @@ int unsafe_invoke(Vm *vm, Frame *f, const char *name,
             if (fo0 && fo0->kind == OBJ_FIELD && fo0->elem_cls &&
                 strcmp(fo0->elem_cls, "java/nio/Buffer") == 0 &&
                 fo0->text && strcmp(fo0->text, "address") == 0) {
-                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NoSuchFieldException"), vm->cur_at) != 0) return -1;
+                if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NoSuchFieldException"), vm->cur_at) != 0) return -1;
                 return 0;
             }
         }
@@ -1675,7 +1675,7 @@ int unsafe_invoke(Vm *vm, Frame *f, const char *name,
             Obj *co = heap_get(vm, args[0].data);
             if (co && co->kind == OBJ_CLASS && co->text && vm->loader) {
                 LoadedClass *lc = vm->loader->load(vm->loader, co->text);
-                if (lc) ensure_initialized(vm, lc);
+                if (lc) vm->ensure_initialized(vm, lc);
             }
         }
         return push_typed_result(f, ret, v_int(0));
@@ -2317,7 +2317,7 @@ int system_static_invoke(Vm *vm, Frame *f, const char *name,
         int32_t sp = (int32_t)args[1].data, dp = (int32_t)args[3].data,
                 len = (int32_t)args[4].data;
         if (sp < 0 || dp < 0 || len < 0 || sp + len > src->length || dp + len > dst->length)
-            return throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/IndexOutOfBoundsException"), at);
+            return vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/IndexOutOfBoundsException"), at);
         if (obj_is_prim_array(src->kind) || obj_is_ref_array(src->kind)) {
             if (src->kind != dst->kind && !(obj_is_ref_array(src->kind) && obj_is_ref_array(dst->kind))) {
                 fprintf(stderr, "csgv: System.arraycopy type mismatch\n");

@@ -6405,7 +6405,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                             else if (strcmp(on, "java/lang/Void") == 0) bin = "void";
                         }
                         if (bin) {
-                            int h = intern_class_obj(vm, bin);
+                            int h = vm->intern_class_obj(vm, bin);
                             if (h >= 0) {
                                 emit_push_const1(&b, VAL_REF, h, pc);
                                 break;

@@ -256,7 +256,7 @@ static int class_get_interfaces(Vm *vm, Obj *cro) {
     LoadedClass *self = NULL;
     if (cro->kind == OBJ_CLASS && cro->native_aux == 1 && cro->refs) {
         count = cro->length;
-        int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+        int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
         if (ah < 0) return -1;
         Obj *ao = &(*heap_at(vm, ah));
         ao->length = count;
@@ -271,7 +271,7 @@ static int class_get_interfaces(Vm *vm, Obj *cro) {
     self = class_obj_lc(vm, cro);
     if (self) count = self->cf.interfaces_count;
     if (count == 0) return make_param_types_array(vm, "()V");
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = &(*heap_at(vm, ah));
     ao->length = count;
@@ -282,7 +282,7 @@ static int class_get_interfaces(Vm *vm, Obj *cro) {
     if (!ao->refs) return -1;
     for (int i = 0; i < count; i++) {
         const char *iname = cp_class_utf8(&self->cf, self->cf.interfaces[i]);
-        int ih = iname ? intern_class_obj(vm, iname) : -1;
+        int ih = iname ? vm->intern_class_obj(vm, iname) : -1;
         ao->refs[i] = ih >= 0 ? ih : -1;
     }
     return ah;
@@ -434,59 +434,59 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
                     ch = lc->class_obj_h1 - 1;
                 } else {
                     if (lc->is_inet_class || string_is_object(ro)) return 0;
-                    ch = intern_class_obj(vm, lc->name);
+                    ch = vm->intern_class_obj(vm, lc->name);
                     if (ch < 0) return 0;
                     lc->class_obj_h1 = ch + 1;
                 }
             } else if (ro->kind == OBJ_CLASS) {
-                ch = intern_class_obj(vm, "java/lang/Class");
+                ch = vm->intern_class_obj(vm, "java/lang/Class");
             } else if (ro->kind == OBJ_STRING) {
-                ch = intern_class_obj(vm, "java/lang/String");
+                ch = vm->intern_class_obj(vm, "java/lang/String");
             } else if (ro->kind == OBJ_METHOD) {
-                ch = intern_class_obj(vm, "java/lang/reflect/Method");
+                ch = vm->intern_class_obj(vm, "java/lang/reflect/Method");
             } else if (ro->kind == OBJ_CONSTRUCTOR) {
-                ch = intern_class_obj(vm, "java/lang/reflect/Constructor");
+                ch = vm->intern_class_obj(vm, "java/lang/reflect/Constructor");
             } else if (ro->kind == OBJ_FIELD) {
-                ch = intern_class_obj(vm, "java/lang/reflect/Field");
+                ch = vm->intern_class_obj(vm, "java/lang/reflect/Field");
             } else if (ro->kind == OBJ_PARAMETER) {
-                ch = intern_class_obj(vm, "java/lang/reflect/Parameter");
+                ch = vm->intern_class_obj(vm, "java/lang/reflect/Parameter");
             } else if (ro->kind == OBJ_ANNOTATED_TYPE) {
-                ch = intern_class_obj(vm, "java/lang/reflect/AnnotatedType");
+                ch = vm->intern_class_obj(vm, "java/lang/reflect/AnnotatedType");
             } else if (ro->kind == OBJ_ANNOTATION) {
-                ch = intern_class_obj(vm, ro->elem_cls ? ro->elem_cls : "java/lang/annotation/Annotation");
+                ch = vm->intern_class_obj(vm, ro->elem_cls ? ro->elem_cls : "java/lang/annotation/Annotation");
             } else if (ro->kind == OBJ_PROXY) {
                 ch = proxy_class_handle(vm, ro);
             } else if (ro->kind == OBJ_SYS_PROPS) {
-                ch = intern_class_obj(vm, "java/util/Properties");
+                ch = vm->intern_class_obj(vm, "java/util/Properties");
             } else if (ro->kind == OBJ_ENV_MAP) {
-                ch = intern_class_obj(vm, "java/util/HashMap");
+                ch = vm->intern_class_obj(vm, "java/util/HashMap");
             } else if (ro->kind == OBJ_EMPTY_SET) {
-                ch = intern_class_obj(vm, "java/util/Collections$EmptySet");
+                ch = vm->intern_class_obj(vm, "java/util/Collections$EmptySet");
             } else if (ro->kind == OBJ_EMPTY_ITERATOR) {
-                ch = intern_class_obj(vm, "java/util/Collections$EmptyIterator");
+                ch = vm->intern_class_obj(vm, "java/util/Collections$EmptyIterator");
             } else if (ro->kind == OBJ_EMPTY_ENUMERATION) {
-                ch = intern_class_obj(vm, "java/util/Collections$EmptyEnumeration");
+                ch = vm->intern_class_obj(vm, "java/util/Collections$EmptyEnumeration");
             } else if (ro->kind == OBJ_EMPTY_ITERABLE) {
-                ch = intern_class_obj(vm, "java/util/ServiceLoader");
+                ch = vm->intern_class_obj(vm, "java/util/ServiceLoader");
             } else if (ro->kind == OBJ_PATH) {
-                ch = intern_class_obj(vm, "sun/nio/fs/WindowsPath");
+                ch = vm->intern_class_obj(vm, "sun/nio/fs/WindowsPath");
             } else if (ro->kind == OBJ_DIR_STREAM) {
-                ch = intern_class_obj(vm, "sun/nio/fs/WindowsDirectoryStream");
+                ch = vm->intern_class_obj(vm, "sun/nio/fs/WindowsDirectoryStream");
             } else if (ro->kind == OBJ_LOOKUP) {
-                ch = intern_class_obj(vm, "java/lang/invoke/MethodHandles$Lookup");
+                ch = vm->intern_class_obj(vm, "java/lang/invoke/MethodHandles$Lookup");
             } else if (ro->kind == OBJ_METHOD_TYPE) {
-                ch = intern_class_obj(vm, "java/lang/invoke/MethodType");
+                ch = vm->intern_class_obj(vm, "java/lang/invoke/MethodType");
             } else if (ro->kind == OBJ_METHOD_HANDLE) {
-                ch = intern_class_obj(vm, "java/lang/invoke/MethodHandle");
+                ch = vm->intern_class_obj(vm, "java/lang/invoke/MethodHandle");
             } else if (ro->kind == OBJ_VAR_HANDLE) {
-                ch = intern_class_obj(vm, "java/lang/invoke/VarHandle");
+                ch = vm->intern_class_obj(vm, "java/lang/invoke/VarHandle");
             } else if (ro->kind == OBJ_JLA) {
-                ch = intern_class_obj(vm, "jdk/internal/access/JavaLangAccess");
+                ch = vm->intern_class_obj(vm, "jdk/internal/access/JavaLangAccess");
             } else if (obj_is_prim_array(ro->kind) || obj_is_ref_array(ro->kind)) {
                 char abuf[256];
                 const char *tname = obj_array_binary_name(ro, abuf, sizeof(abuf));
                 if (!tname) return 0;
-                ch = intern_class_obj(vm, tname);
+                ch = vm->intern_class_obj(vm, tname);
             } else {
                 return 0;
             }
@@ -614,12 +614,12 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
             case VFB_CLS_GETSUPERCLASS: {
                 int sh = -1;
                 if (ro->native_aux == 1)
-                    sh = intern_class_obj(vm, "java/lang/Object");
+                    sh = vm->intern_class_obj(vm, "java/lang/Object");
                 else {
                     LoadedClass *self = class_obj_lc(vm, ro);
                     LoadedClass *sup = self ? ensure_super(vm, self) : NULL;
                     if (sup && sup->name) {
-                        sh = intern_class_obj(vm, sup->name);
+                        sh = vm->intern_class_obj(vm, sup->name);
                         if (sh >= 0) sup->class_obj_h1 = sh + 1; /* 供 CSIT getSuperclass 快路径复用 */
                     }
                 }
@@ -665,7 +665,7 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
                 int ch = -1;
                 if (ro->slots) ch = (int)(intptr_t)ro->slots - 1;
                 if (ch < 0) {
-                    ch = intern_class_obj(vm, ro->elem_cls ? ro->elem_cls : "");
+                    ch = vm->intern_class_obj(vm, ro->elem_cls ? ro->elem_cls : "");
                     if (ch < 0) return -1;
                     ro->slots = (uint64_t *)(uintptr_t)(ch + 1);
                 }
@@ -689,7 +689,7 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
                 char cb[256];
                 int ch = -1;
                 if (desc_return_to_class_name(ro->field_desc, cb, sizeof(cb)) == 0)
-                    ch = intern_class_obj(vm, cb);
+                    ch = vm->intern_class_obj(vm, cb);
                 f->sp -= 1;
                 return vfb_push(f, ch < 0 ? v_null() : v_ref(ch));
             }
@@ -980,7 +980,7 @@ annot_getall:
                     if (reflect_owner && argc == 0 && rao->kind == OBJ_ANNOTATED_TYPE &&
                         (strcmp(name, "getType") == 0 || strcmp(name, "getGenericType") == 0)) {
                         f->sp--;
-                        int th = intern_class_obj(vm, (rao->elem_cls && rao->elem_cls[0])
+                        int th = vm->intern_class_obj(vm, (rao->elem_cls && rao->elem_cls[0])
                                                          ? rao->elem_cls : "java/lang/Object");
                         if (th < 0) return exec_fail_dbg(vm, __LINE__);
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -1034,7 +1034,7 @@ annot_getall:
                         else if (strcmp(name, "getGenericType") == 0)
                             rh = make_generic_field_type(vm, rao->elem_cls, (int)rao->length, rao->field_desc);
                         else
-                            rh = intern_class_obj(vm, cb);
+                            rh = vm->intern_class_obj(vm, cb);
                         if (rh < 0) return exec_fail_dbg(vm, __LINE__);
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                         f->stack[f->sp++] = v_ref(rh);
@@ -1160,7 +1160,7 @@ annot_getone:
                     strcmp(heap_get(vm, recv0.data)->inst_class->name, "java/util/ResourceBundle") == 0) {
                     Value _kv = f->stack[f->sp - 1];
                     f->sp -= 2;
-                    int _ah = heap_alloc(vm, OBJ_STRING_ARRAY);
+                    int _ah = vm->heap_alloc(vm, OBJ_STRING_ARRAY);
                     if (_ah < 0) return exec_fail_dbg(vm, __LINE__);
                     Obj *_ao = heap_at(vm, _ah);
                     _ao->length = 32;
@@ -1293,7 +1293,7 @@ annot_getone:
                         char _buf[64];
                         snprintf(_buf, sizeof(_buf), "0.0.0.0/0.0.0.0:%d", port);
                         f->sp--;
-                        int _sh = heap_new_string(vm, _buf, strlen(_buf));
+                        int _sh = vm->heap_new_string(vm, _buf, strlen(_buf));
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                         f->stack[f->sp++] = (_sh >= 0) ? v_ref(_sh) : v_null();
                         break;
@@ -1592,7 +1592,7 @@ annot_getone:
                             _h = nio_make_key_set(vm, (recv0.kind == VAL_REF) ? recv0.data : -1,
                                                   strcmp(name, "selectedKeys") == 0);
                         else
-                            _h = heap_alloc(vm, OBJ_EMPTY_SET);
+                            _h = vm->heap_alloc(vm, OBJ_EMPTY_SET);
                         f->sp--;
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                         f->stack[f->sp++] = (_h >= 0) ? v_ref(_h) : v_null();
@@ -1807,7 +1807,7 @@ obj_getclass:
                         const char *tname = NULL;
                         char abuf[256];
                         if (!o) {
-                            if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                            if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NullPointerException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                             break;
                         }
                         if (o->kind == OBJ_INSTANCE && o->inst_class) tname = o->inst_class->name;
@@ -1837,7 +1837,7 @@ obj_getclass:
                             tname = obj_array_binary_name(o, abuf, sizeof(abuf));
                         if (!tname) { fprintf(stderr, "csgv: getClass unknown type kind=%d\n", o->kind); return exec_fail_dbg(vm, __LINE__); }
                         int ch = (o->kind == OBJ_PROXY) ? proxy_class_handle(vm, o)
-                                                         : intern_class_obj(vm, tname);
+                                                         : vm->intern_class_obj(vm, tname);
                         if (ch < 0) return exec_fail_dbg(vm, __LINE__);
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                         f->stack[f->sp++] = v_ref(ch);
@@ -2271,7 +2271,7 @@ obj_getclass:
                             }
                         }
                     } else if (strcmp(name, "getResources") == 0) {
-                        rh = heap_alloc(vm, OBJ_EMPTY_ENUMERATION);
+                        rh = vm->heap_alloc(vm, OBJ_EMPTY_ENUMERATION);
                     }
                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                     f->stack[f->sp++] = rh >= 0 ? v_ref(rh) : v_null();
@@ -2403,7 +2403,7 @@ obj_getclass:
                             for (const char *q = nm; *q && bi + 1 < sizeof(bin); q++) bin[bi++] = (*q == '.') ? '/' : *q;
                             bin[bi] = 0;
                             vm->loader->load(vm->loader, bin);
-                            int ch = intern_class_obj(vm, bin);
+                            int ch = vm->intern_class_obj(vm, bin);
                             f->sp -= 2;
                             if (ch >= 0) { if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__); f->stack[f->sp++] = v_ref(ch); }
                             else { if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__); f->stack[f->sp++] = v_null(); }
@@ -2476,7 +2476,7 @@ obj_getclass:
                     if (outv.kind == VAL_NULL) {
                         char tmpdir[1024];
                         csgv_tomcat_temp_path(tmpdir, sizeof(tmpdir), "tomcat");
-                        int sid = heap_new_string(vm, tmpdir, strlen(tmpdir));
+                        int sid = vm->heap_new_string(vm, tmpdir, strlen(tmpdir));
                         outv = sid >= 0 ? v_ref(sid) : v_null();
                     }
                     if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -2686,7 +2686,7 @@ reflect_member_dispatch:
                         strcmp(owner, "java/util/ServiceLoader") == 0 &&
                         strcmp(name, "iterator") == 0 && argc == 0) {
                         f->sp--;
-                        int ih = heap_alloc(vm, OBJ_EMPTY_ITERATOR);
+                        int ih = vm->heap_alloc(vm, OBJ_EMPTY_ITERATOR);
                         if (ih < 0) return exec_fail_dbg(vm, __LINE__);
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                         f->stack[f->sp++] = v_ref(ih);
@@ -2715,8 +2715,8 @@ reflect_member_dispatch:
                             f->stack[f->sp++] = v_null();
                             break;
                         }
-                        if (plc->init_state == 0) { int ir = ensure_initialized(vm, plc); if (ir != 0) return exec_fail_dbg(vm, __LINE__); }
-                        int ih = heap_alloc(vm, OBJ_INSTANCE);
+                        if (plc->init_state == 0) { int ir = vm->ensure_initialized(vm, plc); if (ir != 0) return exec_fail_dbg(vm, __LINE__); }
+                        int ih = vm->heap_alloc(vm, OBJ_INSTANCE);
                         if (ih < 0) return exec_fail_dbg(vm, __LINE__);
                         Obj *io = heap_at(vm, ih);
                         io->inst_class = plc;
@@ -2929,7 +2929,7 @@ refl_hash:
                         }
                         if (strcmp(name, "getDeclaringClass") == 0 && argc == 0) {
                             f->sp--;
-                            int ch = intern_class_obj(vm, cro->elem_cls ? cro->elem_cls : "");
+                            int ch = vm->intern_class_obj(vm, cro->elem_cls ? cro->elem_cls : "");
                             if (ch < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(ch);
@@ -2947,7 +2947,7 @@ refl_hash:
                             } else if (strcmp(name, "getGenericType") == 0) {
                                 ch = make_generic_field_type(vm, cro->elem_cls, (int)cro->length, cro->field_desc);
                             } else {
-                                ch = intern_class_obj(vm, cb);
+                                ch = vm->intern_class_obj(vm, cb);
                             }
                             if (ch < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -2968,7 +2968,7 @@ refl_hash:
                             Obj *to = NULL;
                             int si = -1;
                             if (af & ACC_STATIC) {
-                                if (lcx->init_state == 0) { int ir = ensure_initialized(vm, lcx); if (ir != 0) return exec_fail_dbg(vm, __LINE__); }
+                                if (lcx->init_state == 0) { int ir = vm->ensure_initialized(vm, lcx); if (ir != 0) return exec_fail_dbg(vm, __LINE__); }
                                 int ss = static_slot_index(&lcx->cf, fi);
                                 cv = (ss >= 0 && lcx->statics) ? &lcx->statics[ss] : NULL;
                             } else {
@@ -3019,7 +3019,7 @@ refl_hash:
                             Obj *ito = NULL;
                             int isi = -1;
                             if (af & ACC_STATIC) {
-                                if (lcx->init_state == 0) { int ir = ensure_initialized(vm, lcx); if (ir != 0) return exec_fail_dbg(vm, __LINE__); }
+                                if (lcx->init_state == 0) { int ir = vm->ensure_initialized(vm, lcx); if (ir != 0) return exec_fail_dbg(vm, __LINE__); }
                                 int ss = static_slot_index(&lcx->cf, fi);
                                 if (ss >= 0 && lcx->statics) cv = &lcx->statics[ss];
                                 if (!cv) return exec_fail_dbg(vm, __LINE__);
@@ -3227,7 +3227,7 @@ refl_method_invoke:
                                         int crr = ncf.read(&ncf, bydata, (size_t)blen);
                                         free(bydata);
                                         if (crr != 0) {
-                                            if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ClassFormatError"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                                            if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ClassFormatError"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                                             break;
                                         }
                                         char nbuf[1024]; nbuf[0] = 0;
@@ -3245,7 +3245,7 @@ refl_method_invoke:
                                         LoadedClass *nlc = vm->loader->define_synthetic(vm->loader, &ncf, nbuf);
                                         if (!nlc) return exec_fail_dbg(vm, __LINE__);
                                         nlc->classloader_handle = (args[0].kind == VAL_REF) ? args[0].data : -1;
-                                        int nch = intern_class_obj(vm, nbuf);
+                                        int nch = vm->intern_class_obj(vm, nbuf);
                                         if (nch < 0) return exec_fail_dbg(vm, __LINE__);
                                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                                         f->stack[f->sp++] = v_ref(nch);
@@ -3385,7 +3385,7 @@ refl_method_mods:
                         }
                         if (strcmp(name, "getDeclaringClass") == 0 && argc == 0) {
                             f->sp--;
-                            int ch = intern_class_obj(vm, cro->elem_cls ? cro->elem_cls : "");
+                            int ch = vm->intern_class_obj(vm, cro->elem_cls ? cro->elem_cls : "");
                             if (ch < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(ch);
@@ -3462,7 +3462,7 @@ refl_method_mods:
                             f->sp--;
                             char cb[256]; int ch = -1;
                             if (desc_return_to_class_name(cro->field_desc, cb, sizeof(cb)) == 0)
-                                ch = intern_class_obj(vm, cb);
+                                ch = vm->intern_class_obj(vm, cb);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = ch < 0 ? v_null() : v_ref(ch);
                             break;
@@ -3624,7 +3624,7 @@ refl_method_annotbytype:
                         }
                         if (strcmp(name, "getDeclaringClass") == 0 && argc == 0) {
                             f->sp--;
-                            int ch = intern_class_obj(vm, cro->elem_cls ? cro->elem_cls : "");
+                            int ch = vm->intern_class_obj(vm, cro->elem_cls ? cro->elem_cls : "");
                             if (ch < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(ch);
@@ -3678,10 +3678,10 @@ refl_ctor_newinstance:
                             LoadedClass *alloc_lc = cro->inst_class ? cro->inst_class : lcx;
                             int mi = cro->length;
                             if (!lcx || !alloc_lc || mi < 0 || mi >= (int)lcx->cf.methods_count) return exec_fail_dbg(vm, __LINE__);
-                            int eir_c = ensure_initialized(vm, alloc_lc);
+                            int eir_c = vm->ensure_initialized(vm, alloc_lc);
                             if (eir_c == 2) break;
                             if (eir_c != 0) return exec_fail_dbg(vm, __LINE__);
-                            int obj_h = heap_alloc(vm, OBJ_INSTANCE);
+                            int obj_h = vm->heap_alloc(vm, OBJ_INSTANCE);
                             if (obj_h < 0) return exec_fail_dbg(vm, __LINE__);
                             Obj *oo = heap_at(vm, obj_h);
                             oo->inst_class = alloc_lc;
@@ -3720,7 +3720,7 @@ refl_ctor_newinstance:
                             break;
                         }
                         if (strcmp(name, "getDeclaringClass") == 0 && pn == 0) {
-                            int ch = intern_class_obj(vm, cro->elem_cls ? cro->elem_cls : "");
+                            int ch = vm->intern_class_obj(vm, cro->elem_cls ? cro->elem_cls : "");
                             if (ch < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(ch);
@@ -3757,7 +3757,7 @@ refl_ctor_newinstance:
                             if (!cb[0]) strcpy(cb, "java/lang/Object");
                             int vh = -1;
                             if (strcmp(name, "getAnnotatedType") == 0) {
-                                vh = heap_alloc(vm, OBJ_ANNOTATED_TYPE);
+                                vh = vm->heap_alloc(vm, OBJ_ANNOTATED_TYPE);
                                 if (vh < 0) return exec_fail_dbg(vm, __LINE__);
                                 Obj *at = heap_at(vm, vh);
                                 at->elem_cls = vm_dup_str(cb);
@@ -3768,10 +3768,10 @@ refl_ctor_newinstance:
                                        strcmp(name, "getGenericType") == 0) {
                                 LoadedClass *plc = (cro->elem_cls && vm->loader) ? vm->loader->load(vm->loader, cro->elem_cls) : NULL;
                                 vh = make_generic_param_type(vm, plc, cro->length, cro->field_desc, cro->native_aux);
-                                if (vh < 0) vh = intern_class_obj(vm, cb);
+                                if (vh < 0) vh = vm->intern_class_obj(vm, cb);
                                 if (vh < 0) return exec_fail_dbg(vm, __LINE__);
                             } else {
-                                vh = intern_class_obj(vm, cb);
+                                vh = vm->intern_class_obj(vm, cb);
                                 if (vh < 0) return exec_fail_dbg(vm, __LINE__);
                             }
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -3850,7 +3850,7 @@ refl_ctor_newinstance:
                         f->sp--; /* AnnotatedType receiver */
                         char rt = desc_ret_type(desc);
                         if ((strcmp(name, "getType") == 0 || strcmp(name, "getGenericType") == 0) && an == 0) {
-                            int ch = intern_class_obj(vm, (cro->elem_cls && cro->elem_cls[0]) ? cro->elem_cls : "java/lang/Object");
+                            int ch = vm->intern_class_obj(vm, (cro->elem_cls && cro->elem_cls[0]) ? cro->elem_cls : "java/lang/Object");
                             if (ch < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_ref(ch);
@@ -3997,7 +3997,7 @@ cls_getclassloader:
                     }
                     if (strcmp(owner, "java/lang/module/Configuration") == 0 && strcmp(name, "modules") == 0 && argc == 0) {
                         f->sp--;
-                        int sh = heap_alloc(vm, OBJ_EMPTY_SET);
+                        int sh = vm->heap_alloc(vm, OBJ_EMPTY_SET);
                         if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                         f->stack[f->sp++] = (sh >= 0) ? v_ref(sh) : v_null();
                         break;
@@ -4124,16 +4124,16 @@ cls_getclassloader:
                                 if (ci < 0) ci = fallback_ci;
                             }
                             if (!self || ci < 0) {
-                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/InstantiationException"), at) != 0)
+                                if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/InstantiationException"), at) != 0)
                                     return exec_fail_dbg(vm, __LINE__);
                                 break;
                             }
                             if (self->init_state == 0) {
-                                int ir0 = ensure_initialized(vm, self);
+                                int ir0 = vm->ensure_initialized(vm, self);
                                 if (ir0 == 2) break;
                                 if (ir0 != 0) return exec_fail_dbg(vm, __LINE__);
                             }
-                            int obj_h = heap_alloc(vm, OBJ_INSTANCE);
+                            int obj_h = vm->heap_alloc(vm, OBJ_INSTANCE);
                             if (obj_h < 0) return exec_fail_dbg(vm, __LINE__);
                             Obj *oo = heap_at(vm, obj_h);
                             oo->inst_class = self;
@@ -4184,7 +4184,7 @@ cls_constructor:
                                 if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                                 f->stack[f->sp++] = v_ref(ch);
                             } else {
-                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NoSuchMethodException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                                if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NoSuchMethodException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                             }
                             break;
                         }
@@ -4220,7 +4220,7 @@ cls_getmethod:
                                 if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                                 f->stack[f->sp++] = v_ref(mh);
                             } else {
-                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NoSuchMethodException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                                if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NoSuchMethodException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                             }
                             break;
                         }
@@ -4263,7 +4263,7 @@ cls_getmethod:
                                 if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                                 f->stack[f->sp++] = v_ref(fh);
                             } else {
-                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NoSuchFieldException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
+                                if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NoSuchFieldException"), at) != 0) return exec_fail_dbg(vm, __LINE__);
                             }
                             break;
                         }
@@ -4343,7 +4343,7 @@ cls_annot:
                                     if ((af & ACC_STATIC) && (af & 0x4000)) count++;
                                 }
                             }
-                            int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+                            int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
                             if (ah < 0) return exec_fail_dbg(vm, __LINE__);
                             Obj *ao = &(*heap_at(vm, ah));
                             ao->length = count;
@@ -4354,7 +4354,7 @@ cls_annot:
                             if (!ao->refs) return exec_fail_dbg(vm, __LINE__);
                             int outi = 0;
                             if (self && count > 0) {
-                                ensure_prepared(vm, self);
+                                vm->ensure_prepared(vm, self);
                                 for (uint16_t i = 0; i < self->cf.fields_count && outi < count; i++) {
                                     uint16_t af = self->cf.fields[i].access_flags;
                                     if (!((af & ACC_STATIC) && (af & 0x4000))) continue;
@@ -4428,7 +4428,7 @@ cls_component:
                                         default: break;
                                     }
                                 }
-                                if (cbuf[0]) ch = intern_class_obj(vm, cbuf);
+                                if (cbuf[0]) ch = vm->intern_class_obj(vm, cbuf);
                             }
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = ch >= 0 ? v_ref(ch) : v_null();
@@ -4470,11 +4470,11 @@ cls_component:
                             f->sp--;
                             int sh = -1;
                             if (cro->kind == OBJ_CLASS && cro->native_aux == 1)
-                                sh = intern_class_obj(vm, "java/lang/Object");
+                                sh = vm->intern_class_obj(vm, "java/lang/Object");
                             else {
                                 LoadedClass *self = class_obj_lc(vm, cro);
                                 LoadedClass *sup = self ? ensure_super(vm, self) : NULL;
-                                if (sup && sup->name) sh = intern_class_obj(vm, sup->name);
+                                if (sup && sup->name) sh = vm->intern_class_obj(vm, sup->name);
                             }
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = sh < 0 ? v_null() : v_ref(sh);
@@ -4485,9 +4485,9 @@ cls_component:
                             int th = -1;
                             const char *raw = cro->text ? cro->text : "";
                             if (cro->kind == OBJ_CLASS && cro->native_aux == 1)
-                                th = intern_class_obj(vm, "java/lang/Object");
+                                th = vm->intern_class_obj(vm, "java/lang/Object");
                             else if (raw[0] == '[')
-                                th = intern_class_obj(vm, "java/lang/Object");
+                                th = vm->intern_class_obj(vm, "java/lang/Object");
                             else if (raw[0] != '[' && vm->loader) {
                                 LoadedClass *self = vm->loader->load(vm->loader, raw);
                                 if (self) th = make_generic_superclass(vm, self);
@@ -4560,9 +4560,9 @@ cls_isinstance:
                                             if (tlc && tlc->classloader_handle >= 0)
                                                 lh = tlc->classloader_handle;
                                         }
-                                        if (lh < 0) lh = vm_system_classloader_handle(vm);
+                                        if (lh < 0) lh = vm->system_classloader_handle(vm);
                                         nlc->classloader_handle = lh;
-                                        ch = intern_class_obj(vm, nbuf);
+                                        ch = vm->intern_class_obj(vm, nbuf);
                                     } else {
                                         ncf.free(&ncf);
                                     }
@@ -4591,15 +4591,15 @@ cls_isinstance:
                                     slash[k++] = sname[i] == '.' ? '/' : sname[i];
                                 slash[k] = 0;
                                 if (slash[0] == '[' || primitive_class_binary_name(slash)) {
-                                    ch = intern_class_obj(vm, slash);
+                                    ch = vm->intern_class_obj(vm, slash);
                                 } else {
                                     LoadedClass *lc = vm->loader->load(vm->loader, slash);
-                                    if (lc) ch = intern_class_obj(vm, slash);
+                                    if (lc) ch = vm->intern_class_obj(vm, slash);
                                     else missing = 1;
                                 }
                             }
                             if (missing || ch < 0) {
-                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ClassNotFoundException"), at) != 0)
+                                if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ClassNotFoundException"), at) != 0)
                                     return exec_fail_dbg(vm, __LINE__);
                                 break;
                             }
@@ -4634,11 +4634,11 @@ cls_isinstance:
                                 }
                             }
                             if (!lcx || mi < 0) {
-                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NoSuchMethodException"), at) != 0)
+                                if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NoSuchMethodException"), at) != 0)
                                     return exec_fail_dbg(vm, __LINE__);
                                 break;
                             }
-                            int hh = heap_alloc(vm, OBJ_METHOD_HANDLE);
+                            int hh = vm->heap_alloc(vm, OBJ_METHOD_HANDLE);
                             if (hh < 0) return exec_fail_dbg(vm, __LINE__);
                             Obj *ho = heap_at(vm, hh);
                             ho->native_aux = 1; /* 1=构造器句柄 */
@@ -4668,11 +4668,11 @@ cls_isinstance:
                             if (lcx && fname)
                                 field_find_chain(vm, lcx, fname, &decl, &fi);
                             if (!decl || fi < 0 || !field_is_static(&decl->cf, fi)) {
-                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NoSuchFieldException"), at) != 0)
+                                if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NoSuchFieldException"), at) != 0)
                                     return exec_fail_dbg(vm, __LINE__);
                                 break;
                             }
-                            int hh = heap_alloc(vm, OBJ_METHOD_HANDLE);
+                            int hh = vm->heap_alloc(vm, OBJ_METHOD_HANDLE);
                             if (hh < 0) return exec_fail_dbg(vm, __LINE__);
                             Obj *ho = heap_at(vm, hh);
                             ho->native_aux = 2; /* 2=static field getter */
@@ -4698,7 +4698,7 @@ cls_isinstance:
                                 (strcmp(mname, "acquireFence") == 0 || strcmp(mname, "releaseFence") == 0 ||
                                  strcmp(mname, "fullFence") == 0 || strcmp(mname, "loadLoadFence") == 0 ||
                                  strcmp(mname, "storeStoreFence") == 0)) {
-                                int hh = heap_alloc(vm, OBJ_METHOD_HANDLE);
+                                int hh = vm->heap_alloc(vm, OBJ_METHOD_HANDLE);
                                 if (hh < 0) return exec_fail_dbg(vm, __LINE__);
                                 Obj *ho = heap_at(vm, hh);
                                 ho->native_aux = 4; /* 4=noop fence handle */
@@ -4731,11 +4731,11 @@ cls_isinstance:
                                 }
                             }
                             if (!decl || mi < 0) {
-                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NoSuchMethodException"), at) != 0)
+                                if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NoSuchMethodException"), at) != 0)
                                     return exec_fail_dbg(vm, __LINE__);
                                 break;
                             }
-                            int hh = heap_alloc(vm, OBJ_METHOD_HANDLE);
+                            int hh = vm->heap_alloc(vm, OBJ_METHOD_HANDLE);
                             if (hh < 0) return exec_fail_dbg(vm, __LINE__);
                             Obj *ho = heap_at(vm, hh);
                             ho->native_aux = 3; /* 3=static method handle */
@@ -4754,13 +4754,13 @@ cls_isinstance:
                             f->sp--; /* lookup receiver */
                             Obj *mo = (mv.kind == VAL_REF) ? heap_get(vm, mv.data) : NULL;
                             if (!mo || mo->kind != OBJ_METHOD) {
-                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/IllegalAccessException"), at) != 0)
+                                if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/IllegalAccessException"), at) != 0)
                                     return exec_fail_dbg(vm, __LINE__);
                                 break;
                             }
                             LoadedClass *mlc = mo->owner_lc ? mo->owner_lc :
                                 ((mo->elem_cls && vm->loader) ? vm->loader->load(vm->loader, mo->elem_cls) : NULL);
-                            int hh = heap_alloc(vm, OBJ_METHOD_HANDLE);
+                            int hh = vm->heap_alloc(vm, OBJ_METHOD_HANDLE);
                             if (hh < 0 || !mlc) return exec_fail_dbg(vm, __LINE__);
                             Obj *ho = heap_at(vm, hh);
                             ho->native_aux = (mo->cp_index & ACC_STATIC) ? 3 : 5;
@@ -4781,7 +4781,7 @@ cls_isinstance:
                              strcmp(name, "findSpecial") == 0 ||
                              strcmp(name, "unreflectSpecial") == 0) && argc >= 1) {
                             f->sp -= argc + 1;
-                            if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NoSuchMethodException"), at) != 0)
+                            if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NoSuchMethodException"), at) != 0)
                                 return exec_fail_dbg(vm, __LINE__);
                             break;
                         }
@@ -4804,7 +4804,7 @@ cls_isinstance:
                         }
                         if (strcmp(name, "lookupClass") == 0 && argc == 0) {
                             f->sp--;
-                            int ch = ro->elem_cls ? intern_class_obj(vm, ro->elem_cls) : -1;
+                            int ch = ro->elem_cls ? vm->intern_class_obj(vm, ro->elem_cls) : -1;
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = ch < 0 ? v_null() : v_ref(ch);
                             break;
@@ -4818,7 +4818,7 @@ cls_isinstance:
                                     co->text[0] != '[' && vm->loader) {
                                     LoadedClass *lcx = vm->loader->load(vm->loader, co->text);
                                     if (lcx) {
-                                        int ir = ensure_initialized(vm, lcx);
+                                        int ir = vm->ensure_initialized(vm, lcx);
                                         if (ir != 0) return exec_fail_dbg(vm, __LINE__);
                                     }
                                 }
@@ -4850,7 +4850,7 @@ cls_isinstance:
                             LoadedClass *flc = ro->owner_lc;
                             if (!flc || ro->length < 0 || mh_n < 1) return exec_fail_dbg(vm, __LINE__);
                             if (mh_args[0].kind != VAL_REF || mh_args[0].data < 0) {
-                                if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at) != 0)
+                                if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NullPointerException"), at) != 0)
                                     return exec_fail_dbg(vm, __LINE__);
                                 break;
                             }
@@ -4875,7 +4875,7 @@ cls_isinstance:
                         }
                         if (ro->native_aux == 3) {
                             LoadedClass *flc = ro->owner_lc;
-                            int eir = flc ? ensure_initialized(vm, flc) : -1;
+                            int eir = flc ? vm->ensure_initialized(vm, flc) : -1;
                             if (eir == 2) break;
                             if (eir != 0 || !flc || ro->length < 0) return exec_fail_dbg(vm, __LINE__);
                             Value retv; memset(&retv, 0, sizeof(retv));
@@ -4891,7 +4891,7 @@ cls_isinstance:
 
                         if (ro->native_aux == 2) {
                             LoadedClass *flc = ro->owner_lc;
-                            int eir = flc ? ensure_initialized(vm, flc) : -1;
+                            int eir = flc ? vm->ensure_initialized(vm, flc) : -1;
                             if (eir == 2) break;
                             if (eir != 0 || !flc || ro->length < 0) return exec_fail_dbg(vm, __LINE__);
                             int ss = static_slot_index(&flc->cf, ro->length);
@@ -4937,7 +4937,7 @@ cls_isinstance:
                     f->sp -= argc + 1;
                     if (strcmp(name, "walk") == 0) {
                         LoadedClass *opt_cls = vm->loader->load(vm->loader, "java/util/Optional");
-                        int opt_h = opt_cls ? heap_alloc(vm, OBJ_INSTANCE) : -1;
+                        int opt_h = opt_cls ? vm->heap_alloc(vm, OBJ_INSTANCE) : -1;
                         if (opt_h >= 0) {
                             Obj *opt_obj = heap_at(vm, opt_h);
                             opt_obj->inst_class = opt_cls;
@@ -5010,7 +5010,7 @@ virt_generic_resolve:
                       （JVMS 5.4.6 的方法选择，等价于 vtable 查表） */
                 Value recv = f->stack[f->sp - 1 - argc];
                 if (recv.kind == VAL_NULL) {
-                    if (throw_null_pointer(vm, at) != 0) return exec_fail_dbg(vm, __LINE__);
+                    if (vm->throw_null_pointer(vm, at) != 0) return exec_fail_dbg(vm, __LINE__);
                     break;
                 }
                 Obj *inst = instance_of(vm, &recv, "invokevirtual");

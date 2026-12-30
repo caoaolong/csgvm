@@ -969,10 +969,10 @@ static int lambda_invoke(Vm *vm, Frame *f, struct CsgCallSite *cs) {
     LoadedClass *lc = cs->lambda_class;
     if (!lc) return -1;
     if (cs->lambda_bound_receiver && n > 0 && caps[0].kind == VAL_NULL) {
-        return throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"),
+        return vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NullPointerException"),
                                   f->pc);
     }
-    int h = heap_alloc(vm, OBJ_INSTANCE);
+    int h = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
     Obj *o = &(*heap_at(vm, h));
     o->inst_class = lc;
@@ -1157,7 +1157,7 @@ int indy_invoke(Vm *vm, Frame *f, struct CsgCallSite *cs) {
         }
     }
 
-    int h = heap_new_string(vm, out.data ? (const char *)out.data : "", out.len);
+    int h = vm->heap_new_string(vm, out.data ? (const char *)out.data : "", out.len);
     buf_free(&out);
     if (h < 0) return -1;
     if (f->sp >= f->stack_cap) return -1;
@@ -1377,7 +1377,7 @@ static int record_invoke(Vm *vm, Frame *f, struct CsgCallSite *cs) {
             p = semi + 1;
         }
         buf_u1(&out, ']');
-        int h = heap_new_string(vm, out.data ? (const char *)out.data : "", out.len);
+        int h = vm->heap_new_string(vm, out.data ? (const char *)out.data : "", out.len);
         buf_free(&out);
         if (h < 0) return -1;
         if (f->sp >= f->stack_cap) return -1;

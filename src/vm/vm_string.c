@@ -389,7 +389,7 @@ static LoadedClass *string_class(Vm *vm) {
     }
     LoadedClass *lc = vm->loader->load(vm->loader, "java/lang/String");
     if (!lc) return NULL;
-    if (ensure_initialized(vm, lc) != 0) return NULL;
+    if (vm->ensure_initialized(vm, lc) != 0) return NULL;
     (void)string_ensure_layout(vm, lc);
     return lc;
 }
@@ -458,11 +458,11 @@ static int string_store_units(Vm *vm, Obj *so, LoadedClass *lc,
             if (((uint32_t)units[i] & 0xFFFFu) > 0xFFu) { wide = 1; break; }
         }
         int32_t nbytes = wide ? count * 2 : count;
-        int ah = heap_alloc(vm, OBJ_BYTE_ARRAY);
+        int ah = vm->heap_alloc(vm, OBJ_BYTE_ARRAY);
         if (ah < 0) return -1;
         Obj *ao = &(*heap_at(vm, ah));
         ao->length = nbytes;
-        ao->ints = (int32_t *)vm_arena_alloc(vm, (size_t)(nbytes > 0 ? nbytes : 1) * sizeof(int32_t));
+        ao->ints = (int32_t *)vm->arena_alloc(vm, (size_t)(nbytes > 0 ? nbytes : 1) * sizeof(int32_t));
         ao->text_owned |= OBJ_FLAG_DATA_ARENA;
         if (!ao->ints) {
             fprintf(stderr, "csgv: out of memory for String.value\n");
@@ -486,11 +486,11 @@ static int string_store_units(Vm *vm, Obj *so, LoadedClass *lc,
         return 0;
     }
 
-    int ah = heap_alloc(vm, OBJ_CHAR_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_CHAR_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = &(*heap_at(vm, ah));
     ao->length = count;
-    ao->ints = (int32_t *)vm_arena_alloc(vm, (size_t)(count > 0 ? count : 1) * sizeof(int32_t));
+    ao->ints = (int32_t *)vm->arena_alloc(vm, (size_t)(count > 0 ? count : 1) * sizeof(int32_t));
     ao->text_owned |= OBJ_FLAG_DATA_ARENA;
     if (!ao->ints) {
         fprintf(stderr, "csgv: out of memory for String.value\n");
@@ -562,10 +562,10 @@ int string_alloc(Vm *vm, const char *text, size_t len) {
        byte[] value/槽位；真正访问 String 字段的代码路径由
        string_materialize_real 原地升级为完整实例。rt 模式保留真实实例。 */
     if (g_str_compact) {
-        int h = heap_alloc(vm, OBJ_STRING);
+        int h = vm->heap_alloc(vm, OBJ_STRING);
         if (h < 0) return -1;
         Obj *so = &(*heap_at(vm, h));
-        char *copy = (char *)vm_arena_alloc(vm, len + 1);
+        char *copy = (char *)vm->arena_alloc(vm, len + 1);
         if (!copy) {
             fprintf(stderr, "csgv: out of memory for String text cache\n");
             return -1;
@@ -578,7 +578,7 @@ int string_alloc(Vm *vm, const char *text, size_t len) {
         return h;
     }
 
-    int h = heap_alloc(vm, OBJ_INSTANCE);
+    int h = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
     Obj *so = &(*heap_at(vm, h));
     so->inst_class = lc;
@@ -601,12 +601,12 @@ int string_alloc(Vm *vm, const char *text, size_t len) {
     }
     if (all_ascii && string_ensure_layout(vm, lc) == 0 && g_str_compact &&
         g_str_value_si >= 0 && g_str_value_si < so->slot_count) {
-        int ah = heap_alloc(vm, OBJ_BYTE_ARRAY);
+        int ah = vm->heap_alloc(vm, OBJ_BYTE_ARRAY);
         if (ah < 0) return -1;
         so = heap_at(vm, h);
         Obj *ao = heap_at(vm, ah);
         ao->length = (int32_t)len;
-        ao->ints = (int32_t *)vm_arena_alloc(vm, (len > 0 ? len : 1u) * sizeof(int32_t));
+        ao->ints = (int32_t *)vm->arena_alloc(vm, (len > 0 ? len : 1u) * sizeof(int32_t));
         ao->text_owned |= OBJ_FLAG_DATA_ARENA;
         if (!ao->ints) return -1;
         {
@@ -645,7 +645,7 @@ int string_alloc(Vm *vm, const char *text, size_t len) {
         so = heap_at(vm, h);
     }
 
-    char *copy = (char *)vm_arena_alloc(vm, len + 1);
+    char *copy = (char *)vm->arena_alloc(vm, len + 1);
     if (!copy) {
         fprintf(stderr, "csgv: out of memory for String text cache\n");
         return -1;
@@ -720,7 +720,7 @@ static int string_alloc_from_units(Vm *vm, const int32_t *units, int32_t count) 
             fprintf(stderr, "csgv: out of memory for String text cache\n");
             return -1;
         }
-        int h = heap_alloc(vm, OBJ_STRING);
+        int h = vm->heap_alloc(vm, OBJ_STRING);
         if (h < 0) { free(text); return -1; }
         Obj *so = &(*heap_at(vm, h));
         so->text = text;
@@ -729,7 +729,7 @@ static int string_alloc_from_units(Vm *vm, const int32_t *units, int32_t count) 
         return h;
     }
 
-    int h = heap_alloc(vm, OBJ_INSTANCE);
+    int h = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
     Obj *so = &(*heap_at(vm, h));
     so->inst_class = lc;
@@ -1041,11 +1041,11 @@ int native_string_get_bytes(Vm *vm, Frame *f, LoadedClass *decl,
     if (!txt) txt = string_text_slow(vm, so);
     if (!txt) txt = "";
     size_t n = strlen(txt);
-    int ah = heap_alloc(vm, OBJ_BYTE_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_BYTE_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = &(*heap_at(vm, ah));
     ao->length = (int32_t)n;
-    ao->ints = (int32_t *)vm_arena_alloc(vm, (size_t)(n > 0 ? n : 1) * sizeof(int32_t));
+    ao->ints = (int32_t *)vm->arena_alloc(vm, (size_t)(n > 0 ? n : 1) * sizeof(int32_t));
     ao->text_owned |= OBJ_FLAG_DATA_ARENA;
     if (!ao->ints) return -1;
     for (size_t i = 0; i < n; i++) ao->ints[i] = (unsigned char)txt[i];
@@ -1069,9 +1069,8 @@ int native_string_char_at(Vm *vm, Frame *f, LoadedClass *decl,
     Obj *value = string_value_array(vm, self);
     if (!value || !value->ints) return -1;
     if (index < 0 || index >= value->length) {
-        return throw_exception_at(
-            vm,
-            vm_alloc_exception(vm, "java/lang/StringIndexOutOfBoundsException"),
+        return vm->throw_exception(vm,
+            vm->alloc_exception(vm, "java/lang/StringIndexOutOfBoundsException"),
             call_pc);
     }
 
@@ -1099,9 +1098,8 @@ int native_string_substring(Vm *vm, Frame *f, LoadedClass *decl,
 
     int32_t length = value->length;
     if (begin < 0 || begin > length) {
-        return throw_exception_at(
-            vm,
-            vm_alloc_exception(vm, "java/lang/StringIndexOutOfBoundsException"),
+        return vm->throw_exception(vm,
+            vm->alloc_exception(vm, "java/lang/StringIndexOutOfBoundsException"),
             call_pc);
     }
 
@@ -1135,9 +1133,8 @@ int native_string_substring_range(Vm *vm, Frame *f, LoadedClass *decl,
 
     int32_t length = value->length;
     if (begin < 0 || end > length || begin > end) {
-        return throw_exception_at(
-            vm,
-            vm_alloc_exception(vm, "java/lang/StringIndexOutOfBoundsException"),
+        return vm->throw_exception(vm,
+            vm->alloc_exception(vm, "java/lang/StringIndexOutOfBoundsException"),
             call_pc);
     }
 
@@ -1239,7 +1236,7 @@ int native_string_concat(Vm *vm, Frame *f, LoadedClass *decl,
     Value recv = f->stack[--f->sp];
 
     if (arg.kind == VAL_NULL) {
-        return throw_null_pointer(vm, call_pc);
+        return vm->throw_null_pointer(vm, call_pc);
     }
 
     Obj *self = heap_get(vm, recv.data);
@@ -1476,7 +1473,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
 
     if (argc == 0 && SV_NAME_IS(SVO_LENGTH, "length") && SV_DESC_IS(SVO_LENGTH, "()I") == 0) {
         Value recv = f->stack[f->sp - 1];
-        if (recv.kind == VAL_NULL) return owner_is_str ? (throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
+        if (recv.kind == VAL_NULL) return owner_is_str ? (vm->throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
         if (recv.kind != VAL_REF) return 0;
         Obj *so = heap_get(vm, recv.data);
         if (so && so->kind == OBJ_STRING && so->length >= 0) {
@@ -1502,7 +1499,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
 
     if (argc == 0 && SV_NAME_IS(SVO_ISEMPTY, "isEmpty") && SV_DESC_IS(SVO_ISEMPTY, "()Z") == 0) {
         Value recv = f->stack[f->sp - 1];
-        if (recv.kind == VAL_NULL) return owner_is_str ? (throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
+        if (recv.kind == VAL_NULL) return owner_is_str ? (vm->throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
         if (recv.kind != VAL_REF) return 0;
         Obj *so = heap_get(vm, recv.data);
         if (so && so->kind == OBJ_STRING && so->length >= 0) {
@@ -1524,7 +1521,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
     if (owner_is_str && argc == 0 &&
         (SV_NAME_IS(SVO_CODER, "coder") || SV_NAME_IS(SVO_ISLATIN1, "isLatin1"))) {
         Value recv = f->stack[f->sp - 1];
-        if (recv.kind == VAL_NULL) return throw_null_pointer(vm, call_pc) == 0 ? 1 : -1;
+        if (recv.kind == VAL_NULL) return vm->throw_null_pointer(vm, call_pc) == 0 ? 1 : -1;
         if (recv.kind != VAL_REF) return 0;
         Obj *so = heap_get(vm, recv.data);
         if (so && so->kind == OBJ_STRING) {
@@ -1542,7 +1539,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
 
     if (argc == 0 && SV_NAME_IS(SVO_HASHCODE, "hashCode") && SV_DESC_IS(SVO_HASHCODE, "()I") == 0) {
         Value recv = f->stack[f->sp - 1];
-        if (recv.kind == VAL_NULL) return owner_is_str ? (throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
+        if (recv.kind == VAL_NULL) return owner_is_str ? (vm->throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
         if (recv.kind != VAL_REF) return 0;
         Obj *so = heap_get(vm, recv.data);
         if (so && so->kind == OBJ_STRING) {
@@ -1569,7 +1566,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
     if (argc == 1 && SV_NAME_IS(SVO_CHARAT, "charAt") && SV_DESC_IS(SVO_CHARAT, "(I)C") == 0) {
         Value idxv = f->stack[f->sp - 1];
         Value recv = f->stack[f->sp - 2];
-        if (recv.kind == VAL_NULL) return owner_is_str ? (throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
+        if (recv.kind == VAL_NULL) return owner_is_str ? (vm->throw_null_pointer(vm, call_pc) == 0 ? 1 : -1) : 0;
         if (recv.kind != VAL_REF) return 0;
         int32_t idx = 0;
         if (value_as_int(&idxv, &idx) != 0 || idx < 0) return 0;
@@ -1611,7 +1608,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         if (is_case && case_desc_ok) {
         int to_upper = (svop == SVO_TOUPPER);
         Value recv = f->stack[f->sp - 1 - argc];
-        if (recv.kind == VAL_NULL) return throw_null_pointer(vm, call_pc) == 0 ? 1 : -1;
+        if (recv.kind == VAL_NULL) return vm->throw_null_pointer(vm, call_pc) == 0 ? 1 : -1;
         if (argc == 1 && !locale_is_standard_ascii(vm, f->stack[f->sp - 1])) return 0;
         const char *s = value_as_string(vm, &recv);
         if (!s) return 0;
@@ -1653,7 +1650,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         Value recv = f->stack[f->sp - 2];
         if (recv.kind == VAL_NULL) {
             if (!owner_is_str) return 0;
-            int rc = throw_null_pointer(vm, call_pc);
+            int rc = vm->throw_null_pointer(vm, call_pc);
             return rc == 0 ? 1 : -1;
         }
         if (recv.kind != VAL_REF) return 0;
@@ -1693,7 +1690,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         Value suf = f->stack[f->sp - 1];
         Value recv = f->stack[f->sp - 2];
         if (recv.kind == VAL_NULL || suf.kind == VAL_NULL) {
-            int rc = throw_null_pointer(vm, call_pc);
+            int rc = vm->throw_null_pointer(vm, call_pc);
             return rc == 0 ? 1 : -1;
         }
         Obj *so = (recv.kind == VAL_REF) ? heap_get(vm, recv.data) : NULL;
@@ -1722,7 +1719,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         Value strv = f->stack[f->sp - 1 - (has_from ? 1 : 0)];
         Value recv = f->stack[f->sp - 1 - argc];
         if (recv.kind == VAL_NULL || strv.kind == VAL_NULL) {
-            int rc = throw_null_pointer(vm, call_pc);
+            int rc = vm->throw_null_pointer(vm, call_pc);
             return rc == 0 ? 1 : -1;
         }
         int32_t from = 0;
@@ -1777,11 +1774,11 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
             offv = v_int(0);
         }
         if (recv.kind == VAL_NULL) {
-            int rc = throw_null_pointer(vm, call_pc);
+            int rc = vm->throw_null_pointer(vm, call_pc);
             return rc == 0 ? 1 : -1;
         }
         if (pref.kind == VAL_NULL) {
-            int rc = throw_null_pointer(vm, call_pc);
+            int rc = vm->throw_null_pointer(vm, call_pc);
             return rc == 0 ? 1 : -1;
         }
         int32_t off = 0;
@@ -1842,7 +1839,7 @@ int string_virtual_builtin(Vm *vm, Frame *f, const char *owner,
         Value recv = f->stack[f->sp - 1 - argc];
         Value fromv = from_arg ? f->stack[f->sp - 1] : v_int(0);
         if (recv.kind == VAL_NULL) {
-            int rc = throw_null_pointer(vm, call_pc);
+            int rc = vm->throw_null_pointer(vm, call_pc);
             return rc == 0 ? 1 : -1;
         }
         int32_t ch = 0, from = 0;
@@ -2021,11 +2018,11 @@ int string_static_builtin(Vm *vm, Frame *f, const char *owner,
                 return 0;
         }
 
-        int out_h = heap_alloc(vm, OBJ_BYTE_ARRAY);
+        int out_h = vm->heap_alloc(vm, OBJ_BYTE_ARRAY);
         if (out_h < 0) return -1;
         Obj *out = &(*heap_at(vm, out_h));
         out->length = len;
-        out->ints = (int32_t *)vm_arena_alloc(vm, (size_t)(len > 0 ? len : 1) * sizeof(int32_t));
+        out->ints = (int32_t *)vm->arena_alloc(vm, (size_t)(len > 0 ? len : 1) * sizeof(int32_t));
         out->text_owned |= OBJ_FLAG_DATA_ARENA;
         if (!out->ints) return -1;
         for (int32_t i = 0; i < len; i++)

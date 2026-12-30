@@ -25,7 +25,7 @@ int reflect_new_array(Vm *vm, const char *cls_name, int32_t len) {
             case 'D': k = OBJ_DOUBLE_ARRAY; break;
             default: return -1;
         }
-        int h = heap_alloc(vm, k);
+        int h = vm->heap_alloc(vm, k);
         if (h < 0) return -1;
         Obj *o = &(*heap_at(vm, h));
         o->length = len;
@@ -38,7 +38,7 @@ int reflect_new_array(Vm *vm, const char *cls_name, int32_t len) {
         return h;
     }
     int is_string = strcmp(cls_name, "java/lang/String") == 0;
-    int h = heap_alloc(vm, is_string ? OBJ_STRING_ARRAY : OBJ_REF_ARRAY);
+    int h = vm->heap_alloc(vm, is_string ? OBJ_STRING_ARRAY : OBJ_REF_ARRAY);
     if (h < 0) return -1;
     Obj *o = &(*heap_at(vm, h));
     o->length = len;
@@ -111,7 +111,7 @@ int object_clone(Vm *vm, Value recv) {
     if (recv.kind != VAL_REF) return -1;
     Obj *o = heap_get(vm, recv.data);
     if (!o) return -1;
-    int h = heap_alloc(vm, (ObjKind)o->kind);
+    int h = vm->heap_alloc(vm, (ObjKind)o->kind);
     if (h < 0) return -1;
     Obj *c = &(*heap_at(vm, h));
     c->kind = o->kind;
@@ -127,7 +127,7 @@ int object_clone(Vm *vm, Value recv) {
     if (o->kind == OBJ_INSTANCE && o->slots && o->slot_count > 0) {
         size_t bsz = (size_t)o->slot_count * sizeof(uint64_t);
         if (o->slot_count <= 4) c->slots = c->inline_slots;
-        else c->slots = (uint64_t *)vm_arena_alloc(vm, bsz);
+        else c->slots = (uint64_t *)vm->arena_alloc(vm, bsz);
         if (!c->slots) return -1;
         memcpy(c->slots, o->slots, bsz);
     }
@@ -150,7 +150,7 @@ int vm_find_main_class_obj(Vm *vm) {
         if (!fr->method || !fr->clazz || !fr->owner) continue;
         const char *mn = cf_utf8(fr->clazz, fr->method->name_index);
         if (mn && strcmp(mn, "main") == 0 && fr->owner->name)
-            return intern_class_obj(vm, fr->owner->name);
+            return vm->intern_class_obj(vm, fr->owner->name);
     }
     return -1;
 }
@@ -215,7 +215,7 @@ static int gtype_type_string(Vm *vm, int h, char *buf, size_t cap) {
 }
 
 static int gtype_new_simple(Vm *vm, int subtype, const char *text) {
-    int h = heap_alloc(vm, OBJ_GTYPE);
+    int h = vm->heap_alloc(vm, OBJ_GTYPE);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h);
     o->native_aux = subtype;
@@ -440,7 +440,7 @@ static int gtype_skip_type_params(GSig *g) {
 }
 
 int gtype_make_type_array(Vm *vm, const int *hs, int n) {
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = n;
@@ -490,7 +490,7 @@ int make_generic_param_type(Vm *vm, LoadedClass *owner_lc, int mi, const char *d
     if (param_desc_at(desc, idx, pd, sizeof(pd)) == 0)
         desc_to_class_name(pd, cb, sizeof(cb));
     if (!cb[0]) strcpy(cb, "java/lang/Object");
-    return intern_class_obj(vm, cb);
+    return vm->intern_class_obj(vm, cb);
 }
 
 int make_generic_return_type(Vm *vm, LoadedClass *owner_lc, int mi, const char *desc) {
@@ -519,7 +519,7 @@ int make_generic_return_type(Vm *vm, LoadedClass *owner_lc, int mi, const char *
     char cb[256]; cb[0] = 0;
     if (desc_return_to_class_name(desc, cb, sizeof(cb)) != 0 || !cb[0])
         snprintf(cb, sizeof(cb), "java/lang/Object");
-    return intern_class_obj(vm, cb);
+    return vm->intern_class_obj(vm, cb);
 }
 
 int make_generic_field_type(Vm *vm, const char *cls_name, int fi, const char *desc) {
@@ -538,7 +538,7 @@ int make_generic_field_type(Vm *vm, const char *cls_name, int fi, const char *de
     char cb[256]; cb[0] = 0;
     if (desc_to_class_name(desc, cb, sizeof(cb)) != 0 || !cb[0])
         snprintf(cb, sizeof(cb), "java/lang/Object");
-    return intern_class_obj(vm, cb);
+    return vm->intern_class_obj(vm, cb);
 }
 
 static int gtype_skip_class_header(GSig *g) {
@@ -566,7 +566,7 @@ int make_generic_superclass(Vm *vm, LoadedClass *self) {
         }
     }
     LoadedClass *sup = ensure_super(vm, self);
-    if (sup && sup->name) return intern_class_obj(vm, sup->name);
+    if (sup && sup->name) return vm->intern_class_obj(vm, sup->name);
     return -1;
 }
 
@@ -594,7 +594,7 @@ int make_generic_interfaces_array(Vm *vm, LoadedClass *self) {
         n = 0;
         for (uint16_t i = 0; i < self->cf.interfaces_count && n < 64; i++) {
             const char *iname = cp_class_utf8(&self->cf, self->cf.interfaces[i]);
-            int ih = iname ? intern_class_obj(vm, iname) : -1;
+            int ih = iname ? vm->intern_class_obj(vm, iname) : -1;
             if (ih >= 0) hs[n++] = ih;
         }
     }
@@ -604,11 +604,11 @@ int make_generic_interfaces_array(Vm *vm, LoadedClass *self) {
 static int gtype_get_class_handle(Vm *vm, Obj *o) {
     if (!vm || !o || o->kind != OBJ_GTYPE) return -1;
     switch (o->native_aux) {
-        case GT_PARAM: return intern_class_obj(vm, "java/lang/reflect/ParameterizedType");
-        case GT_ARRAY: return intern_class_obj(vm, "java/lang/reflect/GenericArrayType");
-        case GT_WILDCARD: return intern_class_obj(vm, "java/lang/reflect/WildcardType");
-        case GT_VAR: return intern_class_obj(vm, "java/lang/reflect/TypeVariable");
-        default: return intern_class_obj(vm, "java/lang/reflect/Type");
+        case GT_PARAM: return vm->intern_class_obj(vm, "java/lang/reflect/ParameterizedType");
+        case GT_ARRAY: return vm->intern_class_obj(vm, "java/lang/reflect/GenericArrayType");
+        case GT_WILDCARD: return vm->intern_class_obj(vm, "java/lang/reflect/WildcardType");
+        case GT_VAR: return vm->intern_class_obj(vm, "java/lang/reflect/TypeVariable");
+        default: return vm->intern_class_obj(vm, "java/lang/reflect/Type");
     }
 }
 
@@ -734,7 +734,7 @@ int gtype_invoke(Vm *vm, Frame *f, Obj *o, const char *owner, const char *name,
         }
     }
     if ((strcmp(name, "getAnnotatedBounds") == 0 || strcmp(name, "getAnnotatedActualTypeArguments") == 0) && argc == 0) {
-        int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+        int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
         if (ah < 0) return -1;
         Obj *ao = heap_at(vm, ah);
         ao->length = 0;
@@ -879,7 +879,7 @@ static int shallow_clone_ref_array(Vm *vm, int proto_h) {
     if (n == 0) return proto_h;
     uint8_t k = src->kind;
     uint8_t ek = src->elem_kind;
-    int ah = heap_alloc(vm, (ObjKind)k);
+    int ah = vm->heap_alloc(vm, (ObjKind)k);
     if (ah < 0) return -1;
     src = heap_get(vm, proto_h);
     Obj *dst = heap_at(vm, ah);
@@ -890,7 +890,7 @@ static int shallow_clone_ref_array(Vm *vm, int proto_h) {
        显著降低 AOP 注解扫描阶段的高频元数据克隆开销（heap_release 会按标志位跳过）。 */
     dst->elem_cls = src->elem_cls;
     dst->text_owned |= OBJ_FLAG_ELEM_ARENA;
-    int32_t *refs = (int32_t *)vm_arena_alloc(vm, (size_t)n * sizeof(int32_t));
+    int32_t *refs = (int32_t *)vm->arena_alloc(vm, (size_t)n * sizeof(int32_t));
     if (!refs) return -1;
     dst->refs = refs;
     dst->text_owned |= OBJ_FLAG_DATA_ARENA;
@@ -906,7 +906,7 @@ int make_param_types_array(Vm *vm, const char *desc) {
     if (desc && desc[0] == '(' && desc[1] == ')') {
         refl_ensure_empty_vm(vm);
         if (g_empty_cls_arr_h >= 0) return g_empty_cls_arr_h;
-        int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+        int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
         if (ah < 0) return -1;
         Obj *ao = heap_at(vm, ah);
         ao->length = 0;
@@ -932,11 +932,11 @@ int make_param_types_array(Vm *vm, const char *desc) {
         if (len >= sizeof(tmp)) return -1;
         memcpy(tmp, start, len); tmp[len] = 0;
         if (desc_to_class_name(tmp, cb, sizeof(cb)) != 0) continue;
-        int ch = intern_class_obj(vm, cb);
+        int ch = vm->intern_class_obj(vm, cb);
         if (ch < 0) return -1;
         hs[n++] = ch;
     }
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = n;
@@ -1086,7 +1086,7 @@ static int build_ann_obj(Vm *vm, LoadedClass *lc, AnnRd *ar, uint16_t ti, int *o
     char nb[256];
     if (tl >= sizeof(nb)) return -1;
     memcpy(nb, td, tl); nb[tl] = 0;
-    int ah = heap_alloc(vm, OBJ_ANNOTATION);
+    int ah = vm->heap_alloc(vm, OBJ_ANNOTATION);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->elem_cls = vm_dup_str(nb);
@@ -1147,7 +1147,7 @@ static int parse_ann_elem(Vm *vm, LoadedClass *lc, AnnRd *r, AnnVal *out) {
         uint16_t ci = ard_u2(r); char desc[512], cb[600];
         if (ard_cp_class_desc(lc, ci, desc, sizeof(desc)) != 0) return -1;
         if (desc_to_class_name(desc, cb, sizeof(cb)) != 0) return -1;
-        int h = intern_class_obj(vm, cb); if (h < 0) return -1;
+        int h = vm->intern_class_obj(vm, cb); if (h < 0) return -1;
         out->ref = h; return 0;
     }
     case 'e': {
@@ -1185,18 +1185,18 @@ static int parse_ann_elem(Vm *vm, LoadedClass *lc, AnnRd *r, AnnVal *out) {
         if (r->err) return -1;
         int ah = -1;
         if (n > 0 && all_int) {
-            ah = heap_alloc(vm, OBJ_INT_ARRAY); if (ah < 0) return -1;
+            ah = vm->heap_alloc(vm, OBJ_INT_ARRAY); if (ah < 0) return -1;
             Obj *ao = heap_at(vm, ah); ao->length = n;
             ao->ints = malloc((size_t)n * sizeof(int32_t));
             for (int i = 0; i < n; i++) ao->ints[i] = (int32_t)ints[i];
         } else if (n == 0 || all_str) {
-            ah = heap_alloc(vm, OBJ_STRING_ARRAY); if (ah < 0) return -1;
+            ah = vm->heap_alloc(vm, OBJ_STRING_ARRAY); if (ah < 0) return -1;
             Obj *ao = heap_at(vm, ah); ao->length = n;
             ao->elem_kind = OBJ_STRING; ao->elem_cls = vm_dup_str("java/lang/String");
             ao->refs = malloc((size_t)(n?n:1) * sizeof(int32_t));
             for (int i = 0; i < n; i++) ao->refs[i] = refs[i];
         } else {
-            ah = heap_alloc(vm, OBJ_REF_ARRAY); if (ah < 0) return -1;
+            ah = vm->heap_alloc(vm, OBJ_REF_ARRAY); if (ah < 0) return -1;
             Obj *ao = heap_at(vm, ah); ao->length = n;
             if (all_cls) { ao->elem_kind = OBJ_CLASS; ao->elem_cls = vm_dup_str("java/lang/Class"); }
             else if (all_ann) { ao->elem_kind = OBJ_ANNOTATION; ao->elem_cls = vm_dup_str("java/lang/annotation/Annotation"); }
@@ -1299,7 +1299,7 @@ int box_primitive_value(Vm *vm, char t, int64_t iv, double dv) {
     if (!wn || !vm->loader) return -1;
     LoadedClass *wl = vm->loader->load(vm->loader, wn);
     if (!wl) return -1;
-    int h = heap_alloc(vm, OBJ_INSTANCE);
+    int h = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h);
     o->inst_class = wl;
@@ -1389,7 +1389,7 @@ int build_annotation_array(Vm *vm, LoadedClass *lc, int is_method, int mi) {
         ah = make_empty_annotation_array(vm);
         if (ah < 0) return -1;
     } else {
-        ah = heap_alloc(vm, OBJ_REF_ARRAY);
+        ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
         if (ah < 0) return -1;
         Obj *ao = heap_at(vm, ah);
         ao->length = n;
@@ -1420,7 +1420,7 @@ static int parse_param_ann_list(Vm *vm, LoadedClass *lc, AnnRd *r, int *out_h) {
         hs[n++] = ah;
     }
     if (r->err) return -1;
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = n;
@@ -1466,7 +1466,7 @@ int build_parameter_annotations_matrix(Vm *vm, LoadedClass *lc, int is_method,
             r.pos = end;
         }
     }
-    int oh = heap_alloc(vm, OBJ_REF_ARRAY);
+    int oh = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (oh < 0) { free(rows); return -1; }
     Obj *oo = heap_at(vm, oh);
     oo->length = count;
@@ -1568,7 +1568,7 @@ static int build_method_param_type_annotations(Vm *vm, LoadedClass *lc, int mi, 
             r.pos = end;
         }
     }
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = n;
@@ -1597,7 +1597,7 @@ int find_annotation_in_array(Vm *vm, int arr_h, const char *want) {
 }
 
 int make_empty_ref_array(Vm *vm, const char *elem_cls) {
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = 0;
@@ -1629,7 +1629,7 @@ int make_declared_classes_array(Vm *vm, LoadedClass *lc) {
                         if (!outer || strcmp(outer, lc->name) != 0) continue;
                         const char *inner = cp_class_utf8(&lc->cf, inner_i);
                         if (!inner) continue;
-                        int ch = intern_class_obj(vm, inner);
+                        int ch = vm->intern_class_obj(vm, inner);
                         if (ch < 0) return -1;
                         hs[n++] = ch;
                     }
@@ -1638,7 +1638,7 @@ int make_declared_classes_array(Vm *vm, LoadedClass *lc) {
             }
         }
     }
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = n;
@@ -1653,7 +1653,7 @@ int static_ref_field_value(Vm *vm, const char *cls, const char *fld) {
     if (!vm->loader || !cls || !fld) return -1;
     LoadedClass *lc = vm->loader->load(vm->loader, cls);
     if (!lc) return -1;
-    if (ensure_initialized(vm, lc) != 0) return -1;
+    if (vm->ensure_initialized(vm, lc) != 0) return -1;
     for (uint16_t i = 0; i < lc->cf.fields_count; i++) {
         const char *fn = cf_utf8(&lc->cf, lc->cf.fields[i].name_index);
         if (fn && strcmp(fn, fld) == 0) {
@@ -1695,7 +1695,7 @@ int push_default_for_desc(Vm *vm, Frame *f, const char *rp) {
                 char nb[256]; size_t n = (size_t)(e - comp - 1);
                 if (n < sizeof(nb)) {
                     memcpy(nb, comp + 1, n); nb[n] = 0;
-                    ah = heap_alloc(vm, OBJ_REF_ARRAY);
+                    ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
                     if (ah < 0) return -1;
                     Obj *ao = heap_at(vm, ah);
                     ao->length = 0; ao->elem_kind = OBJ_INSTANCE; ao->elem_cls = vm_dup_str(nb);
@@ -1703,10 +1703,10 @@ int push_default_for_desc(Vm *vm, Frame *f, const char *rp) {
                 }
             }
         } else if (*comp == 'I' && !comp[1]) {
-            ah = heap_alloc(vm, OBJ_INT_ARRAY);
+            ah = vm->heap_alloc(vm, OBJ_INT_ARRAY);
             if (ah >= 0) { Obj *ao = heap_at(vm, ah); ao->length = 0; ao->ints = malloc(sizeof(int32_t)); }
         } else {
-            ah = heap_alloc(vm, OBJ_REF_ARRAY);
+            ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
             if (ah >= 0) { Obj *ao = heap_at(vm, ah); ao->length = 0; ao->elem_kind = OBJ_INSTANCE; ao->elem_cls = vm_dup_str(comp); ao->refs = malloc(sizeof(int32_t)); }
         }
         if (ah < 0) return -1;
@@ -1719,7 +1719,7 @@ int push_default_for_desc(Vm *vm, Frame *f, const char *rp) {
         const char *e = strchr(rp, ';');
         size_t n = e ? (size_t)(e - rp - 1) : 0;
         if (n == 16 && strncmp(rp + 1, "java/lang/Class", 15) == 0) {
-            int ch = intern_class_obj(vm, "java/lang/annotation/Annotation");
+            int ch = vm->intern_class_obj(vm, "java/lang/annotation/Annotation");
             if (ch < 0) return -1;
             if (f->sp >= f->stack_cap) return -1;
             f->stack[f->sp++] = v_ref(ch);
@@ -1743,7 +1743,7 @@ int make_method_obj(Vm *vm, LoadedClass *lc, int mi) {
     int *mobjs = NULL;
     ClassReflCache *rc = refl_cache_get(vm, lc, &mobjs, NULL, NULL);
     if (rc && mobjs[mi] >= 0) return mobjs[mi];
-    int h = heap_alloc(vm, OBJ_METHOD);
+    int h = vm->heap_alloc(vm, OBJ_METHOD);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h);
     o->elem_cls = vm_dup_str(lc->name);
@@ -1960,7 +1960,7 @@ int make_method_array(Vm *vm, LoadedClass *lc, int public_only, int include_supe
     if (!lc) {
         refl_ensure_empty_vm(vm);
         if (g_empty_meth_arr_h >= 0) return g_empty_meth_arr_h;
-        int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+        int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
         if (ah < 0) return -1;
         Obj *ao = heap_at(vm, ah);
         ao->length = 0;
@@ -2025,7 +2025,7 @@ int make_method_array(Vm *vm, LoadedClass *lc, int public_only, int include_supe
     if (n == 0) {
         refl_ensure_empty_vm(vm);
         if (g_empty_meth_arr_h < 0) {
-            int eh = heap_alloc(vm, OBJ_REF_ARRAY);
+            int eh = vm->heap_alloc(vm, OBJ_REF_ARRAY);
             if (eh < 0) return -1;
             Obj *eo = heap_at(vm, eh);
             eo->length = 0;
@@ -2037,7 +2037,7 @@ int make_method_array(Vm *vm, LoadedClass *lc, int public_only, int include_supe
         }
         ah = g_empty_meth_arr_h;
     } else {
-        ah = heap_alloc(vm, OBJ_REF_ARRAY);
+        ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
         if (ah < 0) return -1;
         Obj *ao = heap_at(vm, ah);
         ao->length = n;
@@ -2068,7 +2068,7 @@ int desc_return_to_class_name(const char *desc, char *buf, size_t cap) {
 int make_empty_annotation_array(Vm *vm) {
     refl_ensure_empty_vm(vm);
     if (g_empty_ann_arr_h >= 0) return g_empty_ann_arr_h;
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = 0;
@@ -2090,7 +2090,7 @@ int filter_annotation_array_by_type(Vm *vm, int src_h, const char *want) {
                 hs[n++] = src->refs[i];
         }
     }
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = n;
@@ -2117,7 +2117,7 @@ int make_ctor_obj(Vm *vm, LoadedClass *lc, int mi) {
                                 (CTOR_OBJ_CACHE_SIZE - 1u));
     CtorObjCacheEnt *ce = &g_ctor_obj_cache[slot];
     if (ce->vm == vm && ce->lc == lc && ce->mi == mi && ce->h >= 0) return ce->h;
-    int h = heap_alloc(vm, OBJ_CONSTRUCTOR);
+    int h = vm->heap_alloc(vm, OBJ_CONSTRUCTOR);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h);
     o->elem_cls = vm_dup_str(lc->name);
@@ -2217,7 +2217,7 @@ int make_parameter_array(Vm *vm, int parent_h) {
     if (n < 0) n = 0;
     int hs[64]; int m = 0;
     for (int i = 0; i < n && m < 64; i++) {
-        int ph = heap_alloc(vm, OBJ_PARAMETER);
+        int ph = vm->heap_alloc(vm, OBJ_PARAMETER);
         if (ph < 0) return -1;
         Obj *po = heap_at(vm, ph);
         po->elem_cls = vm_dup_str(ex->elem_cls ? ex->elem_cls : "");
@@ -2229,7 +2229,7 @@ int make_parameter_array(Vm *vm, int parent_h) {
         po->native_aux = i;
         hs[m++] = ph;
     }
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = m;
@@ -2316,7 +2316,7 @@ const char *parameter_reflect_name(Vm *vm, Obj *po, int *present) {
 }
 
 int make_annotated_type_obj(Vm *vm, const char *class_name) {
-    int h = heap_alloc(vm, OBJ_ANNOTATED_TYPE);
+    int h = vm->heap_alloc(vm, OBJ_ANNOTATED_TYPE);
     if (h < 0) return -1;
     heap_at(vm, h)->elem_cls = vm_dup_str((class_name && class_name[0]) ? class_name : "java/lang/Object");
     return h;
@@ -2347,7 +2347,7 @@ int make_annotated_param_types_array(Vm *vm, LoadedClass *lc, int mi, const char
         heap_at(vm, th)->native_aux = tah;
         hs[n++] = th;
     }
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = n;
@@ -2371,7 +2371,7 @@ int make_ctor_array(Vm *vm, LoadedClass *lc, int public_only) {
             hs[n++] = h;
         }
     }
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = n;
@@ -2570,9 +2570,9 @@ int create_and_invoke_ctor(Vm *vm, LoadedClass *lc, int mi,
                                   Value *args, int nargs, int *obj_h) {
     if (obj_h) *obj_h = -1;
     if (!lc || mi < 0 || mi >= (int)lc->cf.methods_count) return -1;
-    int eir = ensure_initialized(vm, lc);
+    int eir = vm->ensure_initialized(vm, lc);
     if (eir != 0) return eir;
-    int h = heap_alloc(vm, OBJ_INSTANCE);
+    int h = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
     Obj *oo = heap_at(vm, h);
     oo->inst_class = lc;
@@ -2701,8 +2701,8 @@ int invoke_method_sync(Vm *vm, LoadedClass *lc, const MethodInfo *m, int obj_h,
 int make_string_arraylist(Vm *vm, const char **items, int n, int *out_h) {
     LoadedClass *alc = vm->loader->load(vm->loader, "java/util/ArrayList");
     if (!alc) return -1;
-    if (ensure_initialized(vm, alc) != 0) return -1;
-    int h = heap_alloc(vm, OBJ_INSTANCE);
+    if (vm->ensure_initialized(vm, alc) != 0) return -1;
+    int h = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h);
     o->inst_class = alc;
@@ -2768,7 +2768,7 @@ Value obj_field_value_any(Vm *vm, Obj *o, const char *fld) {
 static int make_boxed_instance(Vm *vm, const char *wrapper_cls, Value v, int *out_h) {
     LoadedClass *wc = vm->loader->load(vm->loader, wrapper_cls);
     if (!wc) return -1;
-    int h = heap_alloc(vm, OBJ_INSTANCE);
+    int h = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h);
     o->inst_class = wc;
@@ -2786,7 +2786,7 @@ int get_static_ref_field(Vm *vm, const char *cls, const char *fld, Value *out) {
     if (!lc) return -1;
     LoadedClass *decl = NULL; int fi = -1;
     if (field_find_chain(vm, lc, fld, &decl, &fi) != 0 || !field_is_static(&decl->cf, fi)) return -1;
-    if (ensure_initialized(vm, decl) != 0) return -1;
+    if (vm->ensure_initialized(vm, decl) != 0) return -1;
     if (!decl->statics) return -1;
     int ss = static_slot_index(&decl->cf, fi);
     if (ss < 0) return -1;
@@ -2797,7 +2797,7 @@ int get_static_ref_field(Vm *vm, const char *cls, const char *fld, Value *out) {
     return 0;
 }
 int make_path_obj(Vm *vm, const char *path) {
-    int h = heap_alloc(vm, OBJ_PATH);
+    int h = vm->heap_alloc(vm, OBJ_PATH);
     if (h < 0) return -1;
     size_t n = strlen(path ? path : "");
     char *cp = (char *)malloc(n + 1);
@@ -2841,10 +2841,10 @@ const char *value_path_text(Vm *vm, const Value *v) {
 int make_file_instance(Vm *vm, const char *path, int *out_h) {
     LoadedClass *lc = vm->loader->load(vm->loader, "java/io/File");
     if (!lc) return -1;
-    if (ensure_initialized(vm, lc) != 0) return -1;
+    if (vm->ensure_initialized(vm, lc) != 0) return -1;
     const MethodInfo *ctor = lc->cf.find_method(&lc->cf, "<init>", "(Ljava/lang/String;)V");
     if (!ctor) return -1;
-    int h = heap_alloc(vm, OBJ_INSTANCE);
+    int h = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h); o->inst_class = lc;
     if (init_instance_slots(vm, o, lc) != 0) return -1;
@@ -2891,11 +2891,11 @@ LoadedClass *find_concrete_method(Vm *vm, LoadedClass *lc, const char *name, con
 int make_instance_noarg(Vm *vm, const char *cls, int *out_h) {
     LoadedClass *lc = vm->loader->load(vm->loader, cls);
     if (!lc) return -1;
-    if (ensure_initialized(vm, lc) != 0) return -1;
+    if (vm->ensure_initialized(vm, lc) != 0) return -1;
     const MethodInfo *ctor = NULL;
     LoadedClass *decl = find_concrete_method(vm, lc, "<init>", "()V", &ctor);
     if (!decl || !ctor) return -1;
-    int h = heap_alloc(vm, OBJ_INSTANCE);
+    int h = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h);
     o->inst_class = lc;
@@ -2961,7 +2961,7 @@ int make_service_loader(Vm *vm, const char *iface_name, int *out_h) {
         }
         free(outs); free(lens);
     }
-    int h = heap_alloc(vm, OBJ_SERVICE_LOADER);
+    int h = vm->heap_alloc(vm, OBJ_SERVICE_LOADER);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h);
     o->length = n;
@@ -2975,7 +2975,7 @@ int make_service_loader(Vm *vm, const char *iface_name, int *out_h) {
 int service_loader_try_invoke(Vm *vm, Frame *f, Obj *lo, const char *name, int argc) {
     if (!lo || lo->kind != OBJ_SERVICE_LOADER) return 0;
     if (strcmp(name, "iterator") == 0 && argc == 0) {
-        int h = heap_alloc(vm, OBJ_SERVICE_LOADER);
+        int h = vm->heap_alloc(vm, OBJ_SERVICE_LOADER);
         if (h < 0) return -1;
         Obj *o = heap_at(vm, h);
         o->length = lo->length;
@@ -2996,7 +2996,7 @@ int service_loader_try_invoke(Vm *vm, Frame *f, Obj *lo, const char *name, int a
     }
     if (strcmp(name, "next") == 0 && argc == 0) {
         if (lo->native_aux >= lo->length) {
-            if (throw_exception_at(vm, vm_alloc_exception(vm, "java/util/NoSuchElementException"), vm->cur_at) != 0) return -1;
+            if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/util/NoSuchElementException"), vm->cur_at) != 0) return -1;
             return 1;
         }
         int32_t sh = (lo->refs && lo->refs[lo->native_aux] >= 0) ? lo->refs[lo->native_aux] : -1;
@@ -3117,7 +3117,7 @@ int make_synthesized_annotation(Vm *vm, Value handler_v, int *out_h) {
     LoadedClass *decl = find_concrete_method(vm, ano->inst_class, "getAttributeValue",
         "(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;", &am);
     if (!decl || !am) { fprintf(stderr, "[synth] no getAttributeValue on %s\n", ano->inst_class->name); return -1; }
-    int ah = heap_alloc(vm, OBJ_ANNOTATION);
+    int ah = vm->heap_alloc(vm, OBJ_ANNOTATION);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->elem_cls = vm_dup_str(ancls);
@@ -3150,7 +3150,7 @@ int make_synthesized_annotation(Vm *vm, Value handler_v, int *out_h) {
         else if (rd[0] == 'J') strcpy(cb, "java/lang/Long");
         else if (rd[0] == 'F') strcpy(cb, "java/lang/Float");
         else if (rd[0] == 'D') strcpy(cb, "java/lang/Double");
-        int ch = intern_class_obj(vm, cb);
+        int ch = vm->intern_class_obj(vm, cb);
         if (ch < 0) return -1;
         int nh = string_alloc(vm, mn, strlen(mn));
         if (nh < 0) return -1;
@@ -3176,7 +3176,7 @@ int make_synthesized_annotation(Vm *vm, Value handler_v, int *out_h) {
 static void map_put_java(Vm *vm, int map_h, int key_h, int val_h) {
     LoadedClass *hm = vm->loader->load(vm->loader, "java/util/HashMap");
     if (!hm) return;
-    if (ensure_initialized(vm, hm) != 0) return;
+    if (vm->ensure_initialized(vm, hm) != 0) return;
     const MethodInfo *pm = hm->cf.find_method(&hm->cf, "put",
         "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
     if (!pm) return;
@@ -3186,7 +3186,7 @@ static void map_put_java(Vm *vm, int map_h, int key_h, int val_h) {
 static int map_get_java(Vm *vm, int map_h, int key_h) {
     LoadedClass *hm = vm->loader->load(vm->loader, "java/util/HashMap");
     if (!hm) return -1;
-    if (ensure_initialized(vm, hm) != 0) return -1;
+    if (vm->ensure_initialized(vm, hm) != 0) return -1;
     const MethodInfo *gm = hm->cf.find_method(&hm->cf, "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
     if (!gm) return -1;
     Value a[1]; a[0] = v_ref(key_h); Value rv; memset(&rv, 0, sizeof(rv));
@@ -3196,7 +3196,7 @@ static int map_get_java(Vm *vm, int map_h, int key_h) {
 static void list_addall_java(Vm *vm, int list_h, int add_h) {
     LoadedClass *al = vm->loader->load(vm->loader, "java/util/ArrayList");
     if (!al) return;
-    if (ensure_initialized(vm, al) != 0) return;
+    if (vm->ensure_initialized(vm, al) != 0) return;
     const MethodInfo *am = al->cf.find_method(&al->cf, "addAll", "(Ljava/util/Collection;)Z");
     if (!am) return;
     Value a[1]; a[0] = v_ref(add_h); Value rv;
@@ -3205,10 +3205,10 @@ static void list_addall_java(Vm *vm, int list_h, int add_h) {
 static int make_simple_hashmap(Vm *vm, int *out_h) {
     LoadedClass *hm = vm->loader->load(vm->loader, "java/util/HashMap");
     if (!hm) return -1;
-    if (ensure_initialized(vm, hm) != 0) return -1;
+    if (vm->ensure_initialized(vm, hm) != 0) return -1;
     const MethodInfo *ci = hm->cf.find_method(&hm->cf, "<init>", "()V");
     if (!ci) return -1;
-    int h = heap_alloc(vm, OBJ_INSTANCE);
+    int h = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h); o->inst_class = hm;
     if (init_instance_slots(vm, o, hm) != 0) return -1;
@@ -3446,7 +3446,7 @@ int make_classpath_resources(Vm *vm, const char *pattern, int *out_h) {
         LoadedClass *cplc = vm->loader->load(vm->loader, "org/springframework/core/io/ClassPathResource");
         const MethodInfo *ctor = cplc ? cplc->cf.find_method(&cplc->cf, "<init>",
                                                        "(Ljava/lang/String;)V") : NULL;
-        int ah = ctor ? heap_alloc(vm, OBJ_REF_ARRAY) : -1;
+        int ah = ctor ? vm->heap_alloc(vm, OBJ_REF_ARRAY) : -1;
         if (ah >= 0) {
             Obj *ao = heap_at(vm, ah);
             ao->length = found;
@@ -3460,7 +3460,7 @@ int make_classpath_resources(Vm *vm, const char *pattern, int *out_h) {
             int made = 0;
             for (int i = 0; i < found; i++) {
                 int sh = string_alloc(vm, p, strlen(p));
-                int rh = heap_alloc(vm, OBJ_INSTANCE);
+                int rh = vm->heap_alloc(vm, OBJ_INSTANCE);
                 if (sh < 0 || rh < 0) break;
                 Obj *ro = heap_at(vm, rh);
                 ro->inst_class = cplc;
@@ -3520,7 +3520,7 @@ int make_classpath_resources(Vm *vm, const char *pattern, int *out_h) {
     if (!cplc) return -1;
     const MethodInfo *ctor = cplc->cf.find_method(&cplc->cf, "<init>", "(Ljava/lang/String;)V");
     if (!ctor) { fprintf(stderr, "[scan-res] no ClassPathResource(String) ctor\n"); return -1; }
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = n;
@@ -3529,7 +3529,7 @@ int make_classpath_resources(Vm *vm, const char *pattern, int *out_h) {
     ao->refs = malloc((size_t)(n > 0 ? n : 1) * sizeof(int32_t));
     for (int i = 0; i < n; i++) {
         int sh = string_alloc(vm, files[i], strlen(files[i]));
-        int rh = heap_alloc(vm, OBJ_INSTANCE);
+        int rh = vm->heap_alloc(vm, OBJ_INSTANCE);
         if (sh < 0 || rh < 0) return -1;
         Obj *ro = heap_at(vm, rh);
         ro->inst_class = cplc;
@@ -3544,7 +3544,7 @@ int make_classpath_resources(Vm *vm, const char *pattern, int *out_h) {
     return 0;
 }
 int make_byte_array_input_stream(Vm *vm, const uint8_t *data, size_t len) {
-    int ah = heap_alloc(vm, OBJ_BYTE_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_BYTE_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = (int32_t)len;
@@ -3553,8 +3553,8 @@ int make_byte_array_input_stream(Vm *vm, const uint8_t *data, size_t len) {
     for (size_t i = 0; i < len; i++) ao->ints[i] = data[i];
     LoadedClass *blc = vm->loader->load(vm->loader, "java/io/ByteArrayInputStream");
     if (!blc) return -1;
-    if (ensure_initialized(vm, blc) != 0) return -1;
-    int h = heap_alloc(vm, OBJ_INSTANCE);
+    if (vm->ensure_initialized(vm, blc) != 0) return -1;
+    int h = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h);
     o->inst_class = blc;
@@ -3645,7 +3645,7 @@ int make_dir_stream(Vm *vm, const char *dir, const char *glob, int *out_h) {
         handles[cnt++] = ph;
     } while (FindNextFileA(fh, &fd));
     FindClose(fh);
-    int sh = heap_alloc(vm, OBJ_DIR_STREAM);
+    int sh = vm->heap_alloc(vm, OBJ_DIR_STREAM);
     if (sh < 0) { free(handles); return -1; }
     Obj *so = heap_at(vm, sh);
     so->refs = handles;
@@ -3742,13 +3742,13 @@ int make_url_enum(Vm *vm, const char *name, int single_root, int *out_h) {
         cp_find_resource_hits(vm->classpath, name, &roots, &occs, &n);
         if (n <= 0) {
             free(roots); free(occs);
-            int eh = heap_alloc(vm, OBJ_EMPTY_ENUMERATION);
+            int eh = vm->heap_alloc(vm, OBJ_EMPTY_ENUMERATION);
             if (eh < 0) return -1;
             *out_h = eh;
             return 0;
         }
     }
-    int eh = heap_alloc(vm, OBJ_URL_ENUM);
+    int eh = vm->heap_alloc(vm, OBJ_URL_ENUM);
     if (eh < 0) { if (roots != &stack_root) { free(roots); free(occs); } return -1; }
     Obj *eo = heap_get(vm, eh);
     if (!eo) { if (roots != &stack_root) { free(roots); free(occs); } return -1; }
@@ -3834,7 +3834,7 @@ int proxy_class_handle(Vm *vm, Obj *po) {
     }
     char name[96];
     snprintf(name, sizeof(name), "jdk/proxy1/$Proxy$%08x", h);
-    int ch = intern_class_obj(vm, name);
+    int ch = vm->intern_class_obj(vm, name);
     if (ch < 0) return -1;
     Obj *co = heap_at(vm, ch);
     if (co->kind == OBJ_CLASS && !co->refs && po->length > 0 && po->refs) {
@@ -3908,7 +3908,7 @@ int proxy_invoke_reflect(Vm *vm, int proxy_h, const char *owner,
     char atypes[64]; int atn = desc_arg_types(desc, atypes, 64);
     int an = (args && nargs > 0) ? nargs : 0;
     if (an > 64) an = 64;
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
     Obj *ao = heap_at(vm, ah);
     ao->length = an;

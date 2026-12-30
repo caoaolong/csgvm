@@ -239,7 +239,7 @@ void *vm_arena_alloc(Vm *vm, size_t bytes)
 
 void *vm_arena_calloc(Vm *vm, size_t bytes)
 {
-    void *p = vm_arena_alloc(vm, bytes);
+    void *p = vm->arena_alloc(vm, bytes);
     if (p)
         memset(p, 0, bytes);
     return p;
@@ -250,7 +250,7 @@ char *vm_arena_dup_str(Vm *vm, const char *s)
     if (!s)
         return NULL;
     size_t n = strlen(s) + 1u;
-    char *p = (char *)vm_arena_alloc(vm, n);
+    char *p = (char *)vm->arena_alloc(vm, n);
     if (p)
         memcpy(p, s, n);
     return p;
@@ -604,7 +604,7 @@ Value vm_alloc_exception(Vm *vm, const char *class_name)
     LoadedClass *lc = vm->loader->load(vm->loader, class_name);
     if (!lc)
         return v_null();
-    int h = heap_alloc(vm, OBJ_INSTANCE);
+    int h = vm->heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0)
         return v_null();
     (*heap_at(vm, h)).inst_class = lc;
@@ -731,8 +731,7 @@ int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc)
 /* 方法调用/字段访问等字节码在 null 接收者上抛出的 JVM 异常。 */
 int throw_null_pointer(Vm *vm, uint32_t at)
 {
-    return throw_exception_at(
-        vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at);
+    return vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NullPointerException"), at);
 }
 
 /* 单线程可重入：仅维护持有计数，无等待队列 */
@@ -740,7 +739,7 @@ int monitor_enter_ref(Vm *vm, Value v, uint32_t at)
 {
     if (v.kind == VAL_NULL)
     {
-        return throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at);
+        return vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NullPointerException"), at);
     }
     if (v.kind != VAL_REF)
     {
@@ -765,7 +764,7 @@ int monitor_exit_ref(Vm *vm, Value v, uint32_t at)
 {
     if (v.kind == VAL_NULL)
     {
-        return throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/NullPointerException"), at);
+        return vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/NullPointerException"), at);
     }
     if (v.kind != VAL_REF)
     {
@@ -898,7 +897,7 @@ int binary_int(Vm *vm, Frame *f, uint8_t op, uint32_t at)
         if (b == 0)
         {
             /* 抛出后不压结果：栈上只留 handler 需要的异常对象 */
-            if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArithmeticException"), at) != 0)
+            if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ArithmeticException"), at) != 0)
                 return -1;
             return 0;
         }
@@ -907,7 +906,7 @@ int binary_int(Vm *vm, Frame *f, uint8_t op, uint32_t at)
     case 0x70:
         if (b == 0)
         {
-            if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArithmeticException"), at) != 0)
+            if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ArithmeticException"), at) != 0)
                 return -1;
             return 0;
         }
@@ -1081,7 +1080,7 @@ int field_find_chain(Vm *vm, LoadedClass *lc, const char *name,
                      LoadedClass **owner, int *index)
 {
     if (lc && lc->link_state != 2 && lc->link_state != 3)
-        class_link(vm, lc);
+        vm->class_link(vm, lc);
     return field_find_resolve(vm, lc, name, owner, index, 0);
 }
 
@@ -1104,7 +1103,7 @@ int instance_base(Vm *vm, LoadedClass *lc)
     if (lc->inst_base_ready)
         return lc->inst_base;
     if (lc->link_state != 2 && lc->link_state != 3)
-        class_link(vm, lc);
+        vm->class_link(vm, lc);
     if (lc->inst_base_ready)
         return lc->inst_base;
     int total = 0;
@@ -1125,7 +1124,7 @@ int field_instance_slot(Vm *vm, LoadedClass *decl, int fi)
     if (!decl || fi < 0 || fi >= (int)decl->cf.fields_count)
         return -1;
     if (decl->link_state != 2 && decl->link_state != 3)
-        class_link(vm, decl);
+        vm->class_link(vm, decl);
     if (decl->link_state == 2 && decl->inst_field_slot)
         return decl->inst_field_slot[fi];
     int rel = instance_slot_index(&decl->cf, fi);
@@ -1189,7 +1188,7 @@ static int init_own_slots_buf(Vm *vm, uint64_t *slots, uint8_t *kinds,
 int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc)
 {
     if (lc->link_state != 2 && lc->link_state != 3)
-        class_link(vm, lc);
+        vm->class_link(vm, lc);
     if (!lc->inst_slot_ready)
     {
         int n = lc->link_state == 2 ? lc->inst_total_slots
@@ -1245,7 +1244,7 @@ int init_instance_slots(Vm *vm, Obj *o, LoadedClass *lc)
     }
     else
     {
-        o->slots = (uint64_t *)vm_arena_alloc(vm, (size_t)n * sizeof(uint64_t));
+        o->slots = (uint64_t *)vm->arena_alloc(vm, (size_t)n * sizeof(uint64_t));
         if (!o->slots)
             return -1;
     }
@@ -1716,7 +1715,7 @@ static int class_link_slow(Vm *vm, LoadedClass *lc)
     int sup_vcount = 0;
     if (sup)
     {
-        if (class_link(vm, sup) != 0)
+        if (vm->class_link(vm, sup) != 0)
             return -1;
         sup_vcount = sup->vtable_count;
     }
@@ -1914,7 +1913,7 @@ int select_impl(Vm *vm, LoadedClass *cls, const char *name,
     if (!cls || !name || !desc)
         return 0;
     if (cls->link_state != 2 && cls->link_state != 3)
-        class_link(vm, cls);
+        vm->class_link(vm, cls);
     if (cls->link_state == 2)
     {
         VmDispatchSlot *s = class_dispatch_find(cls, name, desc, NULL);
@@ -2628,7 +2627,7 @@ int intern_class_obj(Vm *vm, const char *binary_name)
     {
         return found;
     }
-    int handle = heap_alloc(vm, OBJ_CLASS);
+    int handle = vm->heap_alloc(vm, OBJ_CLASS);
     if (handle < 0)
         return -1;
     char *copy = vm_dup_str(binary_name);
@@ -2657,7 +2656,7 @@ static int intern_method_type(Vm *vm, const char *desc)
             return (int)i;
         }
     }
-    int handle = heap_alloc(vm, OBJ_METHOD_TYPE);
+    int handle = vm->heap_alloc(vm, OBJ_METHOD_TYPE);
     if (handle < 0)
         return -1;
     char *copy = vm_dup_str(desc);
@@ -2704,7 +2703,7 @@ static int make_method_handle(Vm *vm, ClassFile *cf, uint16_t idx)
         return -1;
     char buf[512];
     snprintf(buf, sizeof(buf), "kind=%u %s.%s:%s", (unsigned)kind, owner, name, desc);
-    int handle = heap_alloc(vm, OBJ_METHOD_HANDLE);
+    int handle = vm->heap_alloc(vm, OBJ_METHOD_HANDLE);
     if (handle < 0)
         return -1;
     char *copy = vm_dup_str(buf);
@@ -2937,7 +2936,7 @@ int push_ldc(Vm *vm, Frame *f, uint16_t idx)
             fprintf(stderr, "csgv: bad Class constant\n");
             return -1;
         }
-        int handle = intern_class_obj(vm, name);
+        int handle = vm->intern_class_obj(vm, name);
         if (handle < 0)
             return -1;
         if (cr)
@@ -2987,7 +2986,7 @@ int make_enum_constants_array(Vm *vm, const char *raw)
     int count = 0;
     if (self && (self->cf.access_flags & ACC_ENUM))
     {
-        if (ensure_initialized(vm, self) != 0)
+        if (vm->ensure_initialized(vm, self) != 0)
             count = 0;
         else
         {
@@ -2999,7 +2998,7 @@ int make_enum_constants_array(Vm *vm, const char *raw)
             }
         }
     }
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0)
         return -1;
     Obj *ao = &(*heap_at(vm, ah));
@@ -3048,7 +3047,7 @@ int make_field_obj(Vm *vm, LoadedClass *lc, int fi)
     FieldObjCacheEnt *ce = &g_field_obj_cache[slot];
     if (ce->vm == vm && ce->lc == lc && ce->fi == fi && ce->h >= 0)
         return ce->h;
-    int h = heap_alloc(vm, OBJ_FIELD);
+    int h = vm->heap_alloc(vm, OBJ_FIELD);
     if (h < 0)
         return -1;
     Obj *o = heap_at(vm, h);
@@ -3082,7 +3081,7 @@ int make_field_array(Vm *vm, LoadedClass *lc, int public_only, int include_super
             hs[n++] = fh;
         }
     }
-    int ah = heap_alloc(vm, OBJ_REF_ARRAY);
+    int ah = vm->heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0)
         return -1;
     Obj *ao = heap_at(vm, ah);
@@ -3298,7 +3297,7 @@ int ensure_initialized(Vm *vm, LoadedClass *lc)
             return -1;
     }
 
-    if (ensure_prepared(vm, lc) != 0)
+    if (vm->ensure_prepared(vm, lc) != 0)
         return -1;
 
     /* JLS 12.4：先初始化直接超类（java/lang/Object 无超类） */
@@ -3314,7 +3313,7 @@ int ensure_initialized(Vm *vm, LoadedClass *lc)
             LoadedClass *sup = vm->loader->load(vm->loader, sname);
             if (!sup)
                 return -1;
-            int sr = ensure_initialized(vm, sup);
+            int sr = vm->ensure_initialized(vm, sup);
             if (sr == 2)
                 return 2;
             if (sr != 0)
@@ -3374,7 +3373,7 @@ int ensure_initialized(Vm *vm, LoadedClass *lc)
             lc->init_state = 2;
             lc->init_owner = 0;
             Value exc = vm->pending_exc;
-            int rr = throw_exception_at(vm, exc, nf.caller_at);
+            int rr = vm->throw_exception(vm, exc, nf.caller_at);
             if (rr == 0)
                 return 2;
             return -1;
@@ -3464,7 +3463,7 @@ static void init_root_params(Vm *vm, Frame *f, const MethodInfo *m, ClassFile *c
                 kind = OBJ_FLOAT_ARRAY;
             else if (elem == 'D')
                 kind = OBJ_DOUBLE_ARRAY;
-            int h = heap_alloc(vm, kind);
+            int h = vm->heap_alloc(vm, kind);
             if (h < 0)
             {
                 f->locals[slot++] = v_null();
@@ -3591,17 +3590,16 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
     }
 
     Vm vm;
-    memset(&vm, 0, sizeof(vm));
-    vm.system_classloader_h = -1;
+    vm_object_init(&vm);
     vm.loader = loader;
     vm.classpath = cp;
     load_app_properties(cp);
     vm.trace = trace;
     csit_reset_run();
 
-    if (ensure_initialized(&vm, main_lc) != 0)
+    if (vm.ensure_initialized(&vm, main_lc) != 0)
     {
-        heap_release(&vm);
+        vm.heap_release(&vm);
         loader->destroy(loader);
         return -1;
     }
@@ -3610,7 +3608,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
     memset(root, 0, sizeof(*root));
     if (frame_alloc_slots(root, m) != 0)
     {
-        heap_release(&vm);
+        vm.heap_release(&vm);
         loader->destroy(loader);
         return -1;
     }
@@ -3629,7 +3627,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
     {
         frame_release(root);
         vm.frame_count = 0;
-        heap_release(&vm);
+        vm.heap_release(&vm);
         loader->destroy(loader);
         return -1;
     }
@@ -3637,7 +3635,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
 #if defined(_WIN32) || defined(__CYGWIN__)
     csgv_sched_begin_main(&vm);
 #endif
-    int rc = execute(&vm);
+    int rc = vm.execute(&vm);
     csit_dump_stats_if_enabled();
     if (prof_enabled())
         prof_dump();
@@ -3706,7 +3704,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
 #endif
     }
 #endif
-    heap_release(&vm);
+    vm.heap_release(&vm);
     loader->destroy(loader);
     return rc;
 }

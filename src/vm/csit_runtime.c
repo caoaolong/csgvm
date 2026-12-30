@@ -985,7 +985,7 @@ int CSIT_MS_ABI csit_rt_new(Vm *vm, Frame *f, CpClassRes *cr, uint64_t at_idx) {
     if (cr && cr->lc && cr->lc->init_state == CL_INIT_DONE) {
         if (f->sp >= f->stack_cap) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
         LoadedClass *lc = cr->lc;
-        int h = heap_alloc(vm, OBJ_INSTANCE);
+        int h = vm->heap_alloc(vm, OBJ_INSTANCE);
         if (h < 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
         (*heap_at(vm, h)).inst_class = lc;
         if (init_instance_slots(vm, heap_at(vm, h), lc) != 0) {
@@ -1024,17 +1024,17 @@ int CSIT_MS_ABI csit_rt_newarray(Vm *vm, Frame *f, uint32_t atype, uint32_t at) 
         return CSIT_RET_DEOPT;
     }
 
-    int h = heap_alloc(vm, kind);
+    int h = vm->heap_alloc(vm, kind);
     if (h < 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
     Obj *ao = heap_at(vm, h);
     ao->length = len;
     ao->text_owned |= OBJ_FLAG_DATA_ARENA;
     size_t cnt = (size_t)(len > 0 ? len : 1);
     void *buf = NULL;
-    if (kind == OBJ_LONG_ARRAY) buf = ao->longs = vm_arena_calloc(vm, cnt * sizeof(int64_t));
-    else if (kind == OBJ_FLOAT_ARRAY) buf = ao->floats = vm_arena_calloc(vm, cnt * sizeof(float));
-    else if (kind == OBJ_DOUBLE_ARRAY) buf = ao->doubles = vm_arena_calloc(vm, cnt * sizeof(double));
-    else buf = ao->ints = vm_arena_calloc(vm, cnt * sizeof(int32_t));
+    if (kind == OBJ_LONG_ARRAY) buf = ao->longs = vm->arena_calloc(vm, cnt * sizeof(int64_t));
+    else if (kind == OBJ_FLOAT_ARRAY) buf = ao->floats = vm->arena_calloc(vm, cnt * sizeof(float));
+    else if (kind == OBJ_DOUBLE_ARRAY) buf = ao->doubles = vm->arena_calloc(vm, cnt * sizeof(double));
+    else buf = ao->ints = vm->arena_calloc(vm, cnt * sizeof(int32_t));
     if (!buf) {
         fprintf(stderr, "csgv: out of memory\n");
         exec_fail_dbg(vm, __LINE__);
@@ -1065,17 +1065,17 @@ int CSIT_MS_ABI csit_rt_anewarray(Vm *vm, Frame *f, uint64_t at_idx) {
     }
 
     int is_string = cls_name[0] == 'j' && strcmp(cls_name, "java/lang/String") == 0;
-    int h = heap_alloc(vm, is_string ? OBJ_STRING_ARRAY : OBJ_REF_ARRAY);
+    int h = vm->heap_alloc(vm, is_string ? OBJ_STRING_ARRAY : OBJ_REF_ARRAY);
     if (h < 0) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
     Obj *ao = heap_at(vm, h);
     ao->length = len;
     if (!is_string) {
         ao->elem_kind = cls_name[0] == '[' ? OBJ_REF_ARRAY : OBJ_INSTANCE;
-        ao->elem_cls = vm_arena_dup_str(vm, cls_name);
+        ao->elem_cls = vm->arena_dup_str(vm, cls_name);
         if (!ao->elem_cls) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
         ao->text_owned |= OBJ_FLAG_ELEM_ARENA;
     }
-    int32_t *refs = (int32_t *)vm_arena_alloc(vm, (size_t)(len > 0 ? len : 1) * sizeof(int32_t));
+    int32_t *refs = (int32_t *)vm->arena_alloc(vm, (size_t)(len > 0 ? len : 1) * sizeof(int32_t));
     if (!refs) { exec_fail_dbg(vm, __LINE__); return CSIT_RET_ERR; }
     ao->text_owned |= OBJ_FLAG_DATA_ARENA;
     for (int32_t i = 0; i < len; i++) refs[i] = -1;
@@ -1175,7 +1175,7 @@ int CSIT_MS_ABI csit_rt_aastore(Vm *vm, Frame *f, uint32_t at) {
     f->sp = old_sp - 3;
     f->pc = at + 1u;
     if (index < 0 || index >= o->length) {
-        if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayIndexOutOfBoundsException"), at) != 0) {
+        if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ArrayIndexOutOfBoundsException"), at) != 0) {
             exec_fail_dbg(vm, __LINE__);
             return CSIT_RET_ERR;
         }
@@ -1207,7 +1207,7 @@ int CSIT_MS_ABI csit_rt_aastore(Vm *vm, Frame *f, uint32_t at) {
         bad = 1;
     }
     if (bad) {
-        if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ArrayStoreException"), at) != 0) {
+        if (vm->throw_exception(vm, vm->alloc_exception(vm, "java/lang/ArrayStoreException"), at) != 0) {
             exec_fail_dbg(vm, __LINE__);
             return CSIT_RET_ERR;
         }
