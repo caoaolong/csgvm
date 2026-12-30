@@ -3572,7 +3572,6 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
         main_lc = cl_load_file(loader, entry);
     if (!main_lc && !strchr(entry, '/') && !strchr(entry, '\\'))
     {
-        /* CLI dotted form: demo.R1Application -> demo/R1Application */
         char binary[1024];
         size_t n = strlen(entry);
         if (n > 0 && n < sizeof(binary))

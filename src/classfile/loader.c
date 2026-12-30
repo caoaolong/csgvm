@@ -571,10 +571,9 @@ static LoadedClass *loader_new_class(ClassLoader *cl)
         cl->classes = tmp;
         cl->class_cap = cap;
     }
-    LoadedClass *lc = calloc(1, sizeof(*lc));
+    LoadedClass *lc = loaded_class_create();
     if (!lc)
         return NULL;
-    lc->classloader_handle = -1;
     cl->classes[cl->class_count++] = lc;
     return lc;
 }
@@ -601,19 +600,14 @@ LoadedClass *cl_define_synthetic(ClassLoader *cl, ClassFile *cf, const char *nam
         cf_free(cf);
         return NULL;
     }
-    lc->name = dup_str(name);
-    if (!lc->name)
+    if (lc->init(lc, name) != 0)
     {
         cl->class_count--;
-        free(lc);
+        lc->destroy(lc);
         cf_free(cf);
         fprintf(stderr, "loader: out of memory\n");
         return NULL;
     }
-    lc->is_string_class = (strcmp(lc->name, "java/lang/String") == 0);
-    lc->is_inet_class = (strncmp(lc->name, "java/net/Inet", 13) == 0);
-    lc->is_object_class = (lc->name[0] == 'j' && strcmp(lc->name, "java/lang/Object") == 0);
-    lc->wk = csg_well_known_id(lc->name);
     lc->cf = *cf;
     cf->cp = NULL;
     cf->cp_count = 0;
@@ -652,32 +646,11 @@ static ClassLoader *cl_alloc_empty(void)
     return cl;
 }
 
-/* ===== J3: JDK17 平台类库自动发现 =====
-   发现顺序：显式参数 > CSG_BOOTSTRAP > CSG_RUNTIME(rt/jdk17) > JAVA_HOME
-             > 项目默认 build/deps/jdk17-full > 教学 rt。
-   JDK17 模式可来自已展开模块目录、jmods 目录，或从 JDK 的 lib/modules 用 jimage 自动解包。
-   项目 rt/ 现存放 pig 运行所需的 JDK17 类与资源；存在 java/lang/Object.class 时优先作为引导根。
-   JAVA_HOME 不再参与引导发现。 */
+/* 引导类库唯一发现方式：读取当前目录的 rt/。 */
 static char *g_boot_path = NULL;
 static char *g_boot_source = NULL;
 static char *g_boot_mode = NULL;
 static char *g_boot_auto_path = NULL;
-
-static int boot_path_is_dir(const char *p)
-{
-    if (!p || !p[0])
-        return 0;
-    struct stat st;
-    return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-static int boot_path_is_file(const char *p)
-{
-    if (!p || !p[0])
-        return 0;
-    struct stat st;
-    return stat(p, &st) == 0 && S_ISREG(st.st_mode);
-}
 
 static int boot_join(char *out, size_t cap, const char *a, const char *b)
 {
@@ -685,212 +658,19 @@ static int boot_join(char *out, size_t cap, const char *a, const char *b)
     return n > 0 && (size_t)n < cap;
 }
 
-static int boot_is_expanded_jdk(const char *root)
+static int boot_rt_ready(void)
 {
-    char p[2048];
-    if (!root || !root[0])
+    struct stat st;
+    if (stat("rt", &st) != 0 || !S_ISDIR(st.st_mode))
         return 0;
-    if (!boot_join(p, sizeof(p), root, "java.base"))
+    char dir[64], lang[64], file[64];
+    if (!boot_join(dir, sizeof(dir), "rt", "java") ||
+        !boot_join(lang, sizeof(lang), dir, "lang") ||
+        !boot_join(file, sizeof(file), lang, "Object.class"))
         return 0;
-    char q[2048];
-    if (!boot_join(q, sizeof(q), p, "java"))
+    if (stat(file, &st) != 0 || !S_ISREG(st.st_mode))
         return 0;
-    if (!boot_join(p, sizeof(p), q, "lang"))
-        return 0;
-    if (!boot_join(q, sizeof(q), p, "Object.class"))
-        return 0;
-    return boot_path_is_file(q);
-}
-
-static char *boot_list_expanded_dirs(const char *root)
-{
-    size_t cap = 16384;
-    char *out = malloc(cap);
-    if (!out)
-        return NULL;
-    out[0] = 0;
-    size_t used = 0;
-    int count = 0;
-#if defined(_WIN32) && !defined(__CYGWIN__)
-    char pat[2048];
-    if (!boot_join(pat, sizeof(pat), root, "*"))
-    {
-        free(out);
-        return NULL;
-    }
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE)
-    {
-        free(out);
-        return NULL;
-    }
-    do
-    {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-            continue;
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0)
-            continue;
-        char full[2048];
-        if (!boot_join(full, sizeof(full), root, fd.cFileName))
-            continue;
-        int n = snprintf(out + used, cap - used, "%s%s", count ? ";" : "", full);
-        if (n <= 0 || used + (size_t)n >= cap)
-            break;
-        used += (size_t)n;
-        count++;
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-#else
-    DIR *d = opendir(root);
-    if (!d)
-    {
-        free(out);
-        return NULL;
-    }
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL)
-    {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-            continue;
-        char full[2048];
-        if (!boot_join(full, sizeof(full), root, de->d_name))
-            continue;
-        if (!boot_path_is_dir(full))
-            continue;
-        int n = snprintf(out + used, cap - used, "%s%s", count ? ";" : "", full);
-        if (n <= 0 || used + (size_t)n >= cap)
-            break;
-        used += (size_t)n;
-        count++;
-    }
-    closedir(d);
-#endif
-    if (count == 0)
-    {
-        free(out);
-        return NULL;
-    }
-    return out;
-}
-
-static void boot_get_exe_dir(char *out, size_t cap)
-{
-    out[0] = 0;
-    char exe[2048];
-    exe[0] = 0;
-#if defined(_WIN32) || defined(__CYGWIN__)
-    DWORD n = GetModuleFileNameA(NULL, exe, (DWORD)sizeof(exe));
-    if (n == 0 || n >= sizeof(exe))
-    {
-        exe[0] = 0;
-    }
-#else
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n > 0)
-        exe[n] = 0;
-    else
-        exe[0] = 0;
-#endif
-    if (!exe[0])
-        return;
-    char *s1 = strrchr(exe, '/');
-    char *s2 = strrchr(exe, '\\');
-    char *sep = NULL;
-    if (s1 && s2)
-        sep = s1 > s2 ? s1 : s2;
-    else
-        sep = s1 ? s1 : s2;
-    if (!sep)
-    {
-        snprintf(out, cap, ".");
-        return;
-    }
-    size_t len = (size_t)(sep - exe);
-    if (len == 0)
-        len = 1;
-    if (len >= cap)
-        len = cap - 1;
-    memcpy(out, exe, len);
-    out[len] = 0;
-}
-
-static void boot_default_cache_dir(char *out, size_t cap)
-{
-    const char *env = getenv("CSG_JDK17_CACHE");
-    if (env && env[0])
-    {
-        snprintf(out, cap, "%s", env);
-        return;
-    }
-    if (boot_path_is_dir("build"))
-    {
-        snprintf(out, cap, "build%cdeps%cjdk17-full", PATH_SEP, PATH_SEP);
-        return;
-    }
-    char exedir[1536];
-    boot_get_exe_dir(exedir, sizeof(exedir));
-    if (exedir[0])
-    {
-        snprintf(out, cap, "%s%cdeps%cjdk17-full", exedir, PATH_SEP, PATH_SEP);
-        return;
-    }
-    snprintf(out, cap, "build%cdeps%cjdk17-full", PATH_SEP, PATH_SEP);
-}
-
-static void boot_default_rt_dir(char *out, size_t cap)
-{
-    if (boot_path_is_dir("build/rt/bootstrap"))
-    {
-        snprintf(out, cap, "build/rt/bootstrap");
-        return;
-    }
-    char exedir[1536];
-    boot_get_exe_dir(exedir, sizeof(exedir));
-    if (exedir[0])
-    {
-        snprintf(out, cap, "%s%crt%cbootstrap", exedir, PATH_SEP, PATH_SEP);
-        if (boot_path_is_dir(out))
-            return;
-    }
-    snprintf(out, cap, "build/rt/bootstrap");
-}
-
-/* 项目 rt/ 若已放入 JDK 类文件，则作为产品引导根。 */
-static int boot_project_rt_ready(char *out, size_t cap)
-{
-    const char *cands[2] = {"rt", NULL};
-    char exedir[1536];
-    char beside[1600];
-    beside[0] = 0;
-    boot_get_exe_dir(exedir, sizeof(exedir));
-    if (exedir[0])
-    {
-        snprintf(beside, sizeof(beside), "%s%crt", exedir, PATH_SEP);
-        cands[1] = beside;
-    }
-    for (int i = 0; i < 2; i++)
-    {
-        if (!cands[i] || !cands[i][0])
-            continue;
-        char obj[1700];
-        if (!boot_path_is_dir(cands[i]))
-            continue;
-        if (!boot_join(obj, sizeof(obj), cands[i], "java"))
-            continue;
-        char lang[1800];
-        if (!boot_join(lang, sizeof(lang), obj, "lang"))
-            continue;
-        char file[1900];
-        if (!boot_join(file, sizeof(file), lang, "Object.class"))
-            continue;
-        if (boot_path_is_file(file))
-        {
-            snprintf(out, cap, "%s", cands[i]);
-            return 1;
-        }
-    }
-    return 0;
+    return 1;
 }
 
 static void boot_set_info(const char *path, const char *source, const char *mode)
@@ -903,81 +683,19 @@ static void boot_set_info(const char *path, const char *source, const char *mode
     g_boot_mode = dup_str(mode ? mode : "unknown");
 }
 
-static char *boot_discover(const char *explicit_path, const char **out_source, const char **out_mode)
-{
-    const char *runtime = getenv("CSG_RUNTIME");
-    char cache[2048];
-    boot_default_cache_dir(cache, sizeof(cache));
-
-    if (explicit_path && explicit_path[0])
-    {
-        *out_source = "explicit argument";
-        *out_mode = "jdk17";
-        return dup_str(explicit_path);
-    }
-    const char *env_boot = getenv("CSG_BOOTSTRAP");
-    if (env_boot && env_boot[0])
-    {
-        *out_source = "CSG_BOOTSTRAP";
-        *out_mode = "override";
-        return dup_str(env_boot);
-    }
-    if (runtime && strcmp(runtime, "rt") == 0)
-    {
-        char rt[2048];
-        boot_default_rt_dir(rt, sizeof(rt));
-        *out_source = "CSG_RUNTIME=rt";
-        *out_mode = "rt";
-        return dup_str(rt);
-    }
-    int force_jdk = runtime && strcmp(runtime, "jdk17") == 0;
-
-    char project_rt[2048];
-    if (boot_project_rt_ready(project_rt, sizeof(project_rt)))
-    {
-        *out_source = "project rt";
-        *out_mode = "jdk17";
-        return dup_str(project_rt);
-    }
-
-    if (boot_is_expanded_jdk(cache))
-    {
-        char *list = boot_list_expanded_dirs(cache);
-        if (list)
-        {
-            *out_source = "default build/deps/jdk17-full";
-            *out_mode = "jdk17";
-            return list;
-        }
-    }
-    if (force_jdk)
-    {
-        fprintf(stderr, "csgv: CSG_RUNTIME=jdk17 but no JDK17 platform libraries found "
-                        "(checked rt, build\\deps\\jdk17-full)\\n");
-        *out_source = "CSG_RUNTIME=jdk17";
-        *out_mode = "jdk17-missing";
-        return NULL;
-    }
-    char rt[2048];
-    boot_default_rt_dir(rt, sizeof(rt));
-    *out_source = "teaching rt fallback";
-    *out_mode = "rt";
-    return dup_str(rt);
-}
-
 int cl_bootstrap_ensure()
 {
-    if (g_boot_path)
+    if (g_boot_auto_path)
         return 1;
-    const char *source = NULL, *mode = NULL;
-    char *resolved = boot_discover(NULL, &source, &mode);
-    boot_set_info(resolved ? resolved : "(not found)", source, mode);
-    if (!resolved)
+    if (!boot_rt_ready())
+    {
+        boot_set_info("(not found)", "rt", "missing");
         return 0;
-    g_boot_auto_path = resolved;
-    return 1;
+    }
+    boot_set_info("rt", "rt", "jdk17");
+    g_boot_auto_path = dup_str("rt");
+    return g_boot_auto_path != NULL;
 }
-
 const char *cl_bootstrap_path() { return g_boot_path ? g_boot_path : ""; }
 const char *cl_bootstrap_source() { return g_boot_source ? g_boot_source : "unknown"; }
 const char *cl_bootstrap_mode() { return g_boot_mode ? g_boot_mode : "unknown"; }
@@ -1028,9 +746,8 @@ static ClassLoader *cl_create_bootstrap(const char *bootstrap_path)
     char *resolved = NULL;
     if (bootstrap_path && bootstrap_path[0])
     {
-        const char *source = NULL, *mode = NULL;
-        resolved = boot_discover(bootstrap_path, &source, &mode);
-        boot_set_info(resolved ? resolved : "(not found)", source, mode);
+        resolved = dup_str(bootstrap_path);
+        boot_set_info(resolved ? resolved : "(not found)", "explicit argument", "jdk17");
     }
     else if (g_boot_auto_path)
     {
@@ -1143,23 +860,7 @@ void cl_free(ClassLoader *cl)
         LoadedClass *lc = cl->classes[i];
         if (!lc)
             continue;
-        free(lc->name);
-        cf_free(&lc->cf);
-        free(lc->bytes);
-        free(lc->statics);
-        free(lc->call_sites); /* 调用点数据都指向常量池，只需释放数组 */
-        free(lc->cp_field_res);
-        cp_method_res_dispose(lc->cp_method_res, lc->cp_res_cap);
-        free(lc->cp_class_res);
-        free(lc->iface_cache);
-        free(lc->refl_cache);
-        free(lc->inst_slot_proto);
-        free(lc->inst_slot_kinds);
-        free(lc->inst_field_slot);
-        free(lc->static_field_slot);
-        free(lc->dispatch);
-        free(lc->method_index);
-        free(lc);
+        lc->destroy(lc);
     }
     free(cl->classes);
     free(cl->name_hash);
@@ -1298,12 +999,7 @@ int cl_find_class_file(const char *classpath, const char *binary_name,
         LoadedClass *lc = tmp->classes[i];
         if (!lc)
             continue;
-        free(lc->name);
-        cf_free(&lc->cf);
-        free(lc->bytes);
-        free(lc->statics);
-        free(lc->call_sites);
-        free(lc);
+        lc->destroy(lc);
     }
     free(tmp->classes);
     free_roots(tmp);
@@ -1363,8 +1059,7 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
         fprintf(stderr, "loader: invalid class file: %s\n",
                 path_for_err ? path_for_err : "<unknown>");
         cl->class_count--;
-        free(data);
-        free(lc);
+        lc->destroy(lc);
         return NULL;
     }
     const char *real = cf_class_name(&lc->cf);
@@ -1372,10 +1067,8 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
     {
         fprintf(stderr, "loader: missing this_class in %s\n",
                 path_for_err ? path_for_err : "<unknown>");
-        cf_free(&lc->cf);
         cl->class_count--;
-        free(data);
-        free(lc);
+        lc->destroy(lc);
         return NULL;
     }
     /* App 不得定义引导类（即使用户 cl_load_file 指过去） */
@@ -1390,10 +1083,8 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
         {
             fprintf(stderr, "loader: bootstrap class '%s' must be defined by Bootstrap\n",
                     real);
-            cf_free(&lc->cf);
             cl->class_count--;
-            free(data);
-            free(lc);
+            lc->destroy(lc);
             return NULL;
         }
     }
@@ -1401,26 +1092,17 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
     LoadedClass *hit = cl_find(cl, real);
     if (hit)
     {
-        cf_free(&lc->cf);
         cl->class_count--;
-        free(data);
-        free(lc);
+        lc->destroy(lc);
         return hit;
     }
-    lc->name = dup_str(real);
-    if (!lc->name)
+    if (lc->init(lc, real) != 0)
     {
-        cf_free(&lc->cf);
         cl->class_count--;
-        free(data);
-        free(lc);
+        lc->destroy(lc);
         fprintf(stderr, "loader: out of memory\n");
         return NULL;
     }
-    lc->is_string_class = (strcmp(lc->name, "java/lang/String") == 0);
-    lc->is_inet_class = (strncmp(lc->name, "java/net/Inet", 13) == 0);
-    lc->is_object_class = (lc->name[0] == 'j' && strcmp(lc->name, "java/lang/Object") == 0);
-    lc->wk = csg_well_known_id(lc->name);
     if (_pt0 > 0.0)
     {
         static int s_slot = -2;
@@ -1642,177 +1324,3 @@ LoadedClass *cl_load(ClassLoader *cl, const char *binary_name)
     return res;
 }
 
-/* ---------- MANIFEST.MF 解析（可执行 jar 入口） ---------- */
-
-static int mf_char_eq_ci(char a, char b)
-{
-    if (a >= 'A' && a <= 'Z')
-        a = (char)(a - 'A' + 'a');
-    if (b >= 'A' && b <= 'Z')
-        b = (char)(b - 'A' + 'a');
-    return a == b;
-}
-
-static int mf_key_eq(const char *k, size_t n, const char *lit)
-{
-    size_t m = strlen(lit);
-    if (n != m)
-        return 0;
-    for (size_t i = 0; i < m; i++)
-    {
-        if (!mf_char_eq_ci(k[i], lit[i]))
-            return 0;
-    }
-    return 1;
-}
-
-static void mf_set(char **dst, const char *v, size_t n)
-{
-    char *p = malloc(n + 1);
-    if (!p)
-        return;
-    memcpy(p, v, n);
-    p[n] = 0;
-    free(*dst);
-    *dst = p;
-}
-
-static void mf_handle_line(const char *line, size_t n, ClManifest *out)
-{
-    if (!line || n == 0 || !out)
-        return;
-    size_t colon = (size_t)-1;
-    for (size_t i = 0; i < n; i++)
-    {
-        if (line[i] == ':')
-        {
-            colon = i;
-            break;
-        }
-    }
-    if (colon == (size_t)-1)
-        return;
-    const char *key = line;
-    size_t klen = colon;
-    while (klen > 0 && (key[klen - 1] == ' ' || key[klen - 1] == '\t'))
-        klen--;
-    size_t vs = colon + 1;
-    while (vs < n && (line[vs] == ' ' || line[vs] == '\t'))
-        vs++;
-    size_t ve = n;
-    while (ve > vs && (line[ve - 1] == ' ' || line[ve - 1] == '\t'))
-        ve--;
-    if (mf_key_eq(key, klen, "Main-Class"))
-        mf_set(&out->main_class, line + vs, ve - vs);
-    else if (mf_key_eq(key, klen, "Start-Class"))
-        mf_set(&out->start_class, line + vs, ve - vs);
-    else if (mf_key_eq(key, klen, "Spring-Boot-Classes"))
-        mf_set(&out->spring_boot_classes, line + vs, ve - vs);
-    else if (mf_key_eq(key, klen, "Spring-Boot-Lib"))
-        mf_set(&out->spring_boot_lib, line + vs, ve - vs);
-    else if (mf_key_eq(key, klen, "Spring-Boot-Version"))
-        mf_set(&out->spring_boot_version, line + vs, ve - vs);
-}
-
-void cl_manifest_free(ClManifest *m)
-{
-    if (!m)
-        return;
-    free(m->main_class);
-    free(m->start_class);
-    free(m->spring_boot_classes);
-    free(m->spring_boot_lib);
-    free(m->spring_boot_version);
-    memset(m, 0, sizeof(*m));
-}
-
-int cl_manifest_read(const char *jar_path, ClManifest *out)
-{
-    if (!jar_path || !jar_path[0] || !out)
-        return -1;
-    memset(out, 0, sizeof(*out));
-    uint8_t *data = NULL;
-    size_t len = 0;
-    if (cp_read_resource(jar_path, "META-INF/MANIFEST.MF", &data, &len) != 0 || !data)
-        return -1;
-
-    size_t i = 0;
-    if (len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
-        i = 3;
-
-    char *cur = NULL;
-    size_t cur_len = 0, cur_cap = 0;
-    while (i < len)
-    {
-        size_t start = i;
-        while (i < len && data[i] != '\n' && data[i] != '\r')
-            i++;
-        size_t end = i;
-        if (i < len)
-        {
-            if (data[i] == '\r' && i + 1 < len && data[i + 1] == '\n')
-                i += 2;
-            else
-                i++;
-        }
-        if (start == end)
-        {
-            /* 主段结束：处理完当前逻辑行后停止，忽略后续 individual sections。 */
-            if (cur)
-            {
-                mf_handle_line(cur, cur_len, out);
-                free(cur);
-                cur = NULL;
-                cur_len = cur_cap = 0;
-            }
-            break;
-        }
-        if (data[start] == ' ' && cur)
-        {
-            size_t add = end - start - 1;
-            if (cur_len + add + 1 > cur_cap)
-            {
-                size_t nc = cur_cap ? cur_cap * 2 : 64;
-                while (nc < cur_len + add + 1)
-                    nc *= 2;
-                char *tmp = realloc(cur, nc);
-                if (!tmp)
-                {
-                    free(cur);
-                    cur = NULL;
-                    break;
-                }
-                cur = tmp;
-                cur_cap = nc;
-            }
-            memcpy(cur + cur_len, data + start + 1, add);
-            cur_len += add;
-            cur[cur_len] = 0;
-        }
-        else
-        {
-            if (cur)
-            {
-                mf_handle_line(cur, cur_len, out);
-                free(cur);
-                cur = NULL;
-                cur_len = cur_cap = 0;
-            }
-            size_t n = end - start;
-            cur = malloc(n + 1);
-            if (!cur)
-                break;
-            memcpy(cur, data + start, n);
-            cur[n] = 0;
-            cur_len = n;
-            cur_cap = n + 1;
-        }
-    }
-    if (cur)
-    {
-        mf_handle_line(cur, cur_len, out);
-        free(cur);
-    }
-    free(data);
-    return 0;
-}

@@ -80,17 +80,8 @@ void start_r3_http_server_once(void) {
     HANDLE th = CreateThread(NULL, 0, r3_http_thread, NULL, 0, NULL);
     if (th) CloseHandle(th);
 }
-void csgv_wait_http_if_needed(void) {
-    if (g_r3_http_started == 0) return;
-    for (int i = 0; i < 600; i++) {
-        if (g_r3_http_served != 0) break;
-        Sleep(50);
-    }
-    Sleep(250);
-}
 #else
 void start_r3_http_server_once(void) {}
-void csgv_wait_http_if_needed(void) {}
 #endif
 
 #if defined(_WIN32) || defined(__CYGWIN__)
