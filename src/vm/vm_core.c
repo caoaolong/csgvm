@@ -598,7 +598,7 @@ Value vm_alloc_exception(Vm *vm, const char *class_name)
 {
     if (!vm || !vm->loader || !class_name)
         return v_null();
-    LoadedClass *lc = cl_load(vm->loader, class_name);
+    LoadedClass *lc = vm->loader->load(vm->loader, class_name);
     if (!lc)
         return v_null();
     int h = heap_alloc(vm, OBJ_INSTANCE);
@@ -1040,7 +1040,7 @@ LoadedClass *ensure_super(Vm *vm, LoadedClass *lc)
                                lc->cf.cp[lc->cf.super_class].u.class_ref.name_index);
     if (!name)
         return NULL;
-    lc->super = cl_load(vm->loader, name);
+    lc->super = vm->loader->load(vm->loader, name);
     return lc->super;
 }
 
@@ -1278,7 +1278,7 @@ static LoadedClass *iface_at(Vm *vm, LoadedClass *lc, int i)
         return NULL;
 
     /* 解析失败不写缓存：保持历史行为，允许后续类路径/初始化状态变化后重试。 */
-    LoadedClass *resolved = cl_load(vm->loader, name);
+    LoadedClass *resolved = vm->loader->load(vm->loader, name);
     if (resolved)
         lc->iface_cache[i] = resolved;
     return resolved;
@@ -1345,7 +1345,7 @@ LoadedClass *iface_resolve(Vm *vm, LoadedClass *iface, const char *name,
     /* JVMS 5.4.3.4 第 3 步：Object 的 public 实例方法可作为接口符号引用的解析结果。 */
     if (vm && vm->loader)
     {
-        LoadedClass *obj = cl_load(vm->loader, "java/lang/Object");
+        LoadedClass *obj = vm->loader->load(vm->loader, "java/lang/Object");
         if (obj)
         {
             const MethodInfo *om = cf_find_method(&obj->cf, name, desc);
@@ -2228,8 +2228,8 @@ static int array_binary_is_subtype(Vm *vm, const char *sub, const char *sup)
         return 1;
     /* 引导类（java/lang 下）同样走真实类层次（父类由 Bootstrap 从 build/rt/bootstrap 加载），
        不再对引导类名做特判——这正是 catch (java/lang/X) 能匹配的前提。 */
-    LoadedClass *sc = cl_load(vm->loader, sname);
-    LoadedClass *pc = cl_load(vm->loader, pname);
+    LoadedClass *sc = vm->loader->load(vm->loader, sname);
+    LoadedClass *pc = vm->loader->load(vm->loader, pname);
     if (!sc || !pc)
         return 0;
     return class_is_subtype(vm, sc, pc);
@@ -2260,7 +2260,7 @@ static int value_instanceof_cached(Vm *vm, const Value *val, const char *target,
         {
             if (lc_tried)
                 return 0;
-            lc = cl_load(vm->loader, target);
+            lc = vm->loader->load(vm->loader, target);
         }
         if (!lc)
             return 0;
@@ -2278,11 +2278,11 @@ static int value_instanceof_cached(Vm *vm, const Value *val, const char *target,
         {
             if (lc_tried)
                 return 0;
-            t = vm->loader ? cl_load(vm->loader, target) : NULL;
+            t = vm->loader ? vm->loader->load(vm->loader, target) : NULL;
         }
         if (!t)
             return 0;
-        LoadedClass *sc = vm->loader ? cl_load(vm->loader, "java/lang/String") : NULL;
+        LoadedClass *sc = vm->loader ? vm->loader->load(vm->loader, "java/lang/String") : NULL;
         return sc ? class_is_subtype(vm, sc, t) : 0;
     }
     if (o->kind == OBJ_PROXY)
@@ -2305,7 +2305,7 @@ static int value_instanceof_cached(Vm *vm, const Value *val, const char *target,
                 return 0;
             if (o->inst_class)
             {
-                LoadedClass *t = target_lc ? target_lc : cl_load(vm->loader, target);
+                LoadedClass *t = target_lc ? target_lc : vm->loader->load(vm->loader, target);
                 return t ? class_is_subtype(vm, o->inst_class, t) : 0;
             }
             return 0;
@@ -2425,14 +2425,14 @@ static int value_instanceof_cached(Vm *vm, const Value *val, const char *target,
                                                        : o->kind == OBJ_VAR_HANDLE     ? "java/lang/invoke/VarHandle"
                                                        : o->kind == OBJ_EMPTY_ITERABLE ? "java/util/ServiceLoader"
                                                                                        : "java/util/Iterator");
-            actual = cl_load(vm->loader, mine);
+            actual = vm->loader->load(vm->loader, mine);
         }
         LoadedClass *t = target_lc;
         if (!t)
         {
             if (lc_tried)
                 return 0;
-            t = cl_load(vm->loader, target);
+            t = vm->loader->load(vm->loader, target);
         }
         if (!actual || !t)
             return 0;
@@ -2564,7 +2564,7 @@ LoadedClass *obj_meta_class(Vm *vm, Obj *o)
     }
     if (!name || !vm->loader)
         return NULL;
-    LoadedClass *lc = cl_load(vm->loader, name);
+    LoadedClass *lc = vm->loader->load(vm->loader, name);
     if (!lc)
         return NULL;
     o->inst_class = lc;
@@ -2980,7 +2980,7 @@ int make_enum_constants_array(Vm *vm, const char *raw)
 {
     LoadedClass *self = NULL;
     if (raw && raw[0] && raw[0] != '[' && vm->loader)
-        self = cl_load(vm->loader, raw);
+        self = vm->loader->load(vm->loader, raw);
     int count = 0;
     if (self && (self->cf.access_flags & ACC_ENUM))
     {
@@ -3308,7 +3308,7 @@ int ensure_initialized(Vm *vm, LoadedClass *lc)
         {
             /* 引导类（java/lang 下）与普通类同一套规则：加载并初始化父类。
                java/lang/Object 由 VM 合成，同样走这里。 */
-            LoadedClass *sup = cl_load(vm->loader, sname);
+            LoadedClass *sup = vm->loader->load(vm->loader, sname);
             if (!sup)
                 return -1;
             int sr = ensure_initialized(vm, sup);
@@ -3550,7 +3550,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
     }
 
     /* 创建类加载器 */
-    ClassLoader *loader = cl_create(cp);
+    ClassLoader *loader = class_loader_create(cp);
     if (!loader)
     {
         fprintf(stderr, "csgv: cannot create class loader\n");
@@ -3569,7 +3569,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
     }
     LoadedClass *main_lc = NULL;
     if (entry_is_path)
-        main_lc = cl_load_file(loader, entry);
+        main_lc = loader->load_file(loader, entry);
     if (!main_lc && !strchr(entry, '/') && !strchr(entry, '\\'))
     {
         char binary[1024];
@@ -3580,14 +3580,14 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
             {
                 binary[i] = (entry[i] == '.') ? '/' : entry[i];
             }
-            main_lc = cl_load(loader, binary);
+            main_lc = loader->load(loader, binary);
         }
     }
     if (!main_lc && !entry_is_path)
-        main_lc = cl_load(loader, entry);
+        main_lc = loader->load(loader, entry);
     if (!main_lc)
     {
-        cl_free(loader);
+        loader->destroy(loader);
         return -1;
     }
 
@@ -3597,7 +3597,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
     {
         fprintf(stderr, "csgv: no main method in %s\n",
                 main_lc->name ? main_lc->name : entry);
-        cl_free(loader);
+        loader->destroy(loader);
         return -1;
     }
 
@@ -3613,7 +3613,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
     if (ensure_initialized(&vm, main_lc) != 0)
     {
         heap_release(&vm);
-        cl_free(loader);
+        loader->destroy(loader);
         return -1;
     }
 
@@ -3622,7 +3622,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
     if (frame_alloc_slots(root, m) != 0)
     {
         heap_release(&vm);
-        cl_free(loader);
+        loader->destroy(loader);
         return -1;
     }
     root->method = m;
@@ -3641,7 +3641,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
         frame_release(root);
         vm.frame_count = 0;
         heap_release(&vm);
-        cl_free(loader);
+        loader->destroy(loader);
         return -1;
     }
 
@@ -3718,7 +3718,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
     }
 #endif
     heap_release(&vm);
-    cl_free(loader);
+    loader->destroy(loader);
     return rc;
 }
 

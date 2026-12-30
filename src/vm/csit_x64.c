@@ -1182,7 +1182,7 @@ static CpFieldRes *csit_prepare_field(Vm *vm, LoadedClass *owner, uint16_t idx, 
     (void)ref_full(&owner->cf, idx, &desc);
     if (!name || !own) return fr;
     /* 编译期只解析已经加载的类，避免在 JIT 编译点提前 cl_load 打乱启动期类加载顺序。 */
-    LoadedClass *lc = cl_find_any(vm->loader, own);
+    LoadedClass *lc = vm->loader->find_any(vm->loader, own);
     if (!lc) return fr;
     LoadedClass *decl = NULL;
     int fi = -1;

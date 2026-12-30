@@ -1405,7 +1405,7 @@ int exec_loop(Vm *vm, int min_frames) {
                         ph = alloc_fake_instance(vm, "java/io/PrintStream");
                         if (ph < 0) return exec_fail_dbg(vm, __LINE__);
                         if (want_err) {
-                            LoadedClass *lc = cl_load(vm->loader, "java/io/PrintStream");
+                            LoadedClass *lc = vm->loader->load(vm->loader, "java/io/PrintStream");
                             LoadedClass *decl = NULL; int fi = -1;
                             if (lc && field_find_chain(vm, lc, "fd", &decl, &fi) == 0) {
                                 Obj *po = heap_get(vm, ph);
@@ -1440,7 +1440,7 @@ int exec_loop(Vm *vm, int min_frames) {
                         break;
                     }
                 }
-                LoadedClass *lc = cl_load(vm->loader, owner);
+                LoadedClass *lc = vm->loader->load(vm->loader, owner);
                 if (!lc) return exec_fail_dbg(vm, __LINE__);
                 LoadedClass *decl = NULL;
                 int fi = -1;
@@ -1516,7 +1516,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: bad putstatic constant\n");
                     return exec_fail_dbg(vm, __LINE__);
                 }
-                LoadedClass *lc = cl_load(vm->loader, owner);
+                LoadedClass *lc = vm->loader->load(vm->loader, owner);
                 if (!lc) return exec_fail_dbg(vm, __LINE__);
                 LoadedClass *decl = NULL;
                 int fi = -1;
@@ -1597,7 +1597,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 if (!inst || !inst->inst_class) return exec_fail_dbg(vm, __LINE__);
                 /* JVMS 5.4.3.2：字段解析从常量池点名的类开始，而不是接收者的
                    实际类。这样 super.x 取到的才是父类那个字段（遮蔽场景）。 */
-                LoadedClass *lc = cl_load(vm->loader, owner);
+                LoadedClass *lc = vm->loader->load(vm->loader, owner);
                 if (!lc) return exec_fail_dbg(vm, __LINE__);
                 if (!class_is_subtype(vm, inst->inst_class, lc)) {
                     fprintf(stderr, "csgv: getfield receiver is not a %s\n", owner);
@@ -1680,7 +1680,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     return exec_fail_dbg(vm, __LINE__);
                 }
                 /* 先解析字段以知道是否类别 2，再按宽度弹栈 */
-                LoadedClass *lc0 = cl_load(vm->loader, owner);
+                LoadedClass *lc0 = vm->loader->load(vm->loader, owner);
                 if (!lc0) return exec_fail_dbg(vm, __LINE__);
                 LoadedClass *decl0 = NULL;
                 int fi0 = -1;
@@ -2118,7 +2118,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     fprintf(stderr, "csgv: bad new class reference\n");
                     return exec_fail_dbg(vm, __LINE__);
                 }
-                LoadedClass *lc = cl_load(vm->loader, owner);
+                LoadedClass *lc = vm->loader->load(vm->loader, owner);
                 if (!lc) return exec_fail_dbg(vm, __LINE__);
                 ENSURE_INIT_OR_BREAK(vm, lc);
                 if (f->owner && &f->owner->cf == f->clazz) {
@@ -2551,7 +2551,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     return exec_fail_dbg(vm, __LINE__);
                 }
                 if (!_tcl && target[0] != '[' && !(_tcr && _tcr->lc_miss)) {
-                    _tcl = cl_load(vm->loader, target);
+                    _tcl = vm->loader->load(vm->loader, target);
                     if (_tcl) { if (_tcr) _tcr->lc = _tcl; }
                     else if (_tcr) _tcr->lc_miss = 1;
                 }
@@ -2583,7 +2583,7 @@ int exec_loop(Vm *vm, int min_frames) {
                     return exec_fail_dbg(vm, __LINE__);
                 }
                 if (val.kind != VAL_NULL && !_tcl && target[0] != '[' && !(_tcr && _tcr->lc_miss)) {
-                    _tcl = cl_load(vm->loader, target);
+                    _tcl = vm->loader->load(vm->loader, target);
                     if (_tcl) { if (_tcr) _tcr->lc = _tcl; }
                     else if (_tcr) _tcr->lc_miss = 1;
                 }

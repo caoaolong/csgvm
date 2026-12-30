@@ -40,7 +40,7 @@ int class_obj_classloader_handle(Vm *vm, Value recv) {
     if (recv.kind == VAL_REF) {
         Obj *co = heap_get(vm, recv.data);
         if (co && co->kind == OBJ_CLASS && co->text) {
-            LoadedClass *lc = cl_find_any(vm->loader, co->text);
+            LoadedClass *lc = vm->loader->find_any(vm->loader, co->text);
             if (lc && lc->classloader_handle >= 0) return lc->classloader_handle;
         }
     }
@@ -270,7 +270,7 @@ static int native_classloader_defineclass1(Vm *vm, Frame *f, LoadedClass *decl,
                 if (cn) snprintf(nbuf, sizeof(nbuf), "%s", cn);
             }
             if (nbuf[0]) {
-                LoadedClass *nlc = cl_define_synthetic(vm->loader, &ncf, nbuf);
+                LoadedClass *nlc = vm->loader->define_synthetic(vm->loader, &ncf, nbuf);
                 if (!nlc) return -1;
                 nlc->classloader_handle = (a[0].kind == VAL_REF) ? a[0].data : -1;
                 ch = intern_class_obj(vm, nbuf);
@@ -838,7 +838,7 @@ static int reference_builtin_invoke(Vm *vm, Frame *f, LoadedClass *decl,
     }
     if (s_referent_slot == -2) {
         s_referent_slot = -1;
-        LoadedClass *rc = cl_load(vm->loader, "java/lang/ref/Reference");
+        LoadedClass *rc = vm->loader->load(vm->loader, "java/lang/ref/Reference");
         LoadedClass *fd = NULL;
         int fi = -1;
         if (rc && field_find_chain(vm, rc, "referent", &fd, &fi) == 0 && fd) {
@@ -1078,7 +1078,7 @@ int push_typed_result(Frame *f, char t, Value v) {
 }
 
 int alloc_fake_instance(Vm *vm, const char *class_name) {
-    LoadedClass *lc = cl_load(vm->loader, class_name);
+    LoadedClass *lc = vm->loader->load(vm->loader, class_name);
     if (!lc) return -1;
     int h = heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
@@ -1688,7 +1688,7 @@ int unsafe_invoke(Vm *vm, Frame *f, const char *name,
         if (strcmp(name, "ensureClassInitialized") == 0 && n >= 1) {
             Obj *co = heap_get(vm, args[0].data);
             if (co && co->kind == OBJ_CLASS && co->text && vm->loader) {
-                LoadedClass *lc = cl_load(vm->loader, co->text);
+                LoadedClass *lc = vm->loader->load(vm->loader, co->text);
                 if (lc) ensure_initialized(vm, lc);
             }
         }

@@ -382,12 +382,12 @@ static LoadedClass *string_class(Vm *vm) {
         g_str_layout_lc->init_state == CL_INIT_DONE)
         return g_str_layout_lc;
     if (g_str_layout_lc && g_str_layout_lc->init_state == CL_INIT_DONE &&
-        cl_find_any(vm->loader, "java/lang/String") == g_str_layout_lc) {
+        vm->loader->find_any(vm->loader, "java/lang/String") == g_str_layout_lc) {
         s_checked_loader = vm->loader;
         s_checked_lc = g_str_layout_lc;
         return g_str_layout_lc;
     }
-    LoadedClass *lc = cl_load(vm->loader, "java/lang/String");
+    LoadedClass *lc = vm->loader->load(vm->loader, "java/lang/String");
     if (!lc) return NULL;
     if (ensure_initialized(vm, lc) != 0) return NULL;
     (void)string_ensure_layout(vm, lc);

@@ -3,6 +3,7 @@
 
 #include "classfile.h"
 #include "loaded_class.h"
+#include "class_loader.h"
 #include <string.h>
 
 /* VM 轻量对象/热点类型判定用的良已知类型编号：
@@ -158,14 +159,6 @@ typedef struct {
     uint8_t lc_miss;
 } CpClassRes;
 
-typedef struct ClassLoader ClassLoader;
-
-/* classpath 为 App 目录列表；Windows 用 ';'，Unix 用 ':' 或 ';'。NULL/空视为 "."。
-   内部自动创建 Bootstrap（parent）；bootstrap_path 为 NULL 时固定读取当前目录的 rt/。 */
-ClassLoader *cl_create(const char *classpath);
-ClassLoader *cl_create_with_bootstrap(const char *classpath, const char *bootstrap_path);
-void cl_free(ClassLoader *cl);
-
 /* 平台类库发现结果（只读取当前目录的 rt/；mode: jdk17 / missing / unknown）。 */
 int cl_bootstrap_ensure(void);
 const char *cl_bootstrap_path(void);
@@ -173,15 +166,6 @@ const char *cl_bootstrap_source(void);
 const char *cl_bootstrap_mode(void);
 int cl_bootstrap_is_jdk17(void);
 void cl_bootstrap_print_summary(void);
-
-/* 已加载则返回缓存；否则按双亲委派加载。失败返回 NULL（已向 stderr 报错）。
-   java/ 引导名只由 Bootstrap 定义；App 从不从 -cp 加载。 */
-LoadedClass *cl_load(ClassLoader *cl, const char *binary_name);
-/* 从给定 .class 路径加载并按 this_class 名缓存（入口类用，记入调用方 loader）。 */
-LoadedClass *cl_load_file(ClassLoader *cl, const char *path);
-LoadedClass *cl_find(ClassLoader *cl, const char *binary_name);
-/* 沿 parent 链查找已缓存类 */
-LoadedClass *cl_find_any(ClassLoader *cl, const char *binary_name);
 
 /* java/lang、java/io 等引导类名：须由 Bootstrap 定义，App 不得从磁盘加载 */
 int cl_is_bootstrap_name(const char *binary_name);
@@ -195,9 +179,6 @@ int cl_find_class_file(const char *classpath, const char *binary_name,
 /* 在 classpath 上查找包目录（binary_name 形如 java/io）；目录存在返回 0。 */
 int cl_find_package_dir(const char *classpath, const char *binary_name,
                         char *path_buf, size_t path_cap);
-
-/* 运行时合成类（lambda 代理）：ClassFile 所有权转移给 LoadedClass。 */
-LoadedClass *cl_define_synthetic(ClassLoader *cl, ClassFile *cf, const char *name);
 
 /* 释放 cp_method_res 数组及其中懒分配的多态 PIC 扩展块 */
 void cp_method_res_dispose(void *raw, int cap);

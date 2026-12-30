@@ -18,7 +18,7 @@ static inline LoadedClass *class_obj_lc(Vm *vm, Obj *co) {
     if (raw[0] == '[' || !raw[0]) return NULL;
     if (!strchr(raw, '/') && (csg_prim_class_name(raw) || !raw[1])) return NULL;
     if (!vm->loader) return NULL;
-    LoadedClass *lc = cl_load(vm->loader, raw);
+    LoadedClass *lc = vm->loader->load(vm->loader, raw);
     if (lc) co->owner_lc = lc;
     return lc;
 }
@@ -957,7 +957,7 @@ annot_getall:
                         if (_mres) _mres->slow_tag = VST_ANNOT_GETALL;
                         f->sp--;
                         LoadedClass *rlc = (rao->elem_cls && vm->loader)
-                            ? cl_load(vm->loader, rao->elem_cls) : NULL;
+                            ? vm->loader->load(vm->loader, rao->elem_cls) : NULL;
                         int ah;
                         if (rao->kind == OBJ_PARAMETER) {
                             ah = build_parameter_reflect_annotations(vm, rao);
@@ -997,7 +997,7 @@ annot_getall:
                          strcmp(name, "getGenericReturnType") == 0)) {
                         f->sp--;
                         LoadedClass *tlc = (rao->elem_cls && vm->loader)
-                            ? cl_load(vm->loader, rao->elem_cls) : NULL;
+                            ? vm->loader->load(vm->loader, rao->elem_cls) : NULL;
                         int rh = -1;
                         char cb[300]; cb[0] = 0;
                         if (strcmp(name, "getAnnotatedReturnType") == 0) {
@@ -1045,7 +1045,7 @@ annot_getall:
                         strcmp(name, "isEnumConstant") == 0) {
                         f->sp--;
                         LoadedClass *flc = (rao->elem_cls && vm->loader)
-                            ? cl_load(vm->loader, rao->elem_cls) : NULL;
+                            ? vm->loader->load(vm->loader, rao->elem_cls) : NULL;
                         int enum_constant = 0;
                         if (flc && rao->length >= 0 && rao->length < flc->cf.fields_count)
                             enum_constant = (flc->cf.fields[rao->length].access_flags & ACC_ENUM) ? 1 : 0;
@@ -1059,7 +1059,7 @@ annot_getall:
                         (rao->kind == OBJ_METHOD || rao->kind == OBJ_CONSTRUCTOR)) {
                         f->sp--;
                         LoadedClass *rlc = (rao->elem_cls && vm->loader)
-                            ? cl_load(vm->loader, rao->elem_cls) : NULL;
+                            ? vm->loader->load(vm->loader, rao->elem_cls) : NULL;
                         int ah = rlc
                             ? build_parameter_annotations_matrix(vm, rlc, 1, (int)rao->length,
                                                                 count_desc_params(rao->field_desc))
@@ -1079,7 +1079,7 @@ annot_getone:
                         Value cv = f->stack[--f->sp];
                         f->sp--; /* receiver */
                         LoadedClass *rlc = (rao->elem_cls && vm->loader)
-                            ? cl_load(vm->loader, rao->elem_cls) : NULL;
+                            ? vm->loader->load(vm->loader, rao->elem_cls) : NULL;
                         int ah;
                         if (rao->kind == OBJ_PARAMETER) {
                             ah = build_parameter_reflect_annotations(vm, rao);
@@ -2402,7 +2402,7 @@ obj_getclass:
                             char bin[512]; size_t bi = 0;
                             for (const char *q = nm; *q && bi + 1 < sizeof(bin); q++) bin[bi++] = (*q == '.') ? '/' : *q;
                             bin[bi] = 0;
-                            cl_load(vm->loader, bin);
+                            vm->loader->load(vm->loader, bin);
                             int ch = intern_class_obj(vm, bin);
                             f->sp -= 2;
                             if (ch >= 0) { if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__); f->stack[f->sp++] = v_ref(ch); }
@@ -2709,7 +2709,7 @@ reflect_member_dispatch:
                         if (pop_method_args(f, desc, oa, &on) != 0 || on < 1) return exec_fail_dbg(vm, __LINE__);
                         f->sp--; /* objenesis receiver */
                         Obj *co = (oa[0].kind == VAL_REF) ? heap_get(vm, oa[0].data) : NULL;
-                        LoadedClass *plc = (co && co->kind == OBJ_CLASS && co->text && vm->loader) ? cl_load(vm->loader, co->text) : NULL;
+                        LoadedClass *plc = (co && co->kind == OBJ_CLASS && co->text && vm->loader) ? vm->loader->load(vm->loader, co->text) : NULL;
                         if (!plc) {
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = v_null();
@@ -2781,20 +2781,20 @@ reflect_member_dispatch:
                         Obj *co = (clsv.kind == VAL_REF) ? heap_get(vm, clsv.data) : NULL;
                         LoadedClass *target_lc = (co && co->kind == OBJ_CLASS && co->text && co->text[0] &&
                                                   co->text[0] != '[' && vm->loader)
-                                                 ? cl_load(vm->loader, co->text) : NULL;
+                                                 ? vm->loader->load(vm->loader, co->text) : NULL;
                         int res_ch = -1;
                         if (target_lc && argc == 2) {
                             Obj *cto = (ctorv.kind == VAL_REF) ? heap_get(vm, ctorv.data) : NULL;
                             if (cto && cto->kind == OBJ_CONSTRUCTOR) {
                                 LoadedClass *ctor_lc = cto->owner_lc ? cto->owner_lc :
-                                    ((cto->elem_cls && vm->loader) ? cl_load(vm->loader, cto->elem_cls) : NULL);
+                                    ((cto->elem_cls && vm->loader) ? vm->loader->load(vm->loader, cto->elem_cls) : NULL);
                                 if (ctor_lc) {
                                     res_ch = make_ctor_obj(vm, ctor_lc, cto->length);
                                     if (res_ch >= 0) heap_at(vm, res_ch)->inst_class = target_lc;
                                 }
                             }
                         } else if (target_lc && argc == 1) {
-                            LoadedClass *ser_lc = vm->loader ? cl_load(vm->loader, "java/io/Serializable") : NULL;
+                            LoadedClass *ser_lc = vm->loader ? vm->loader->load(vm->loader, "java/io/Serializable") : NULL;
                             if (ser_lc && iface_implements(vm, target_lc, ser_lc, 0)) {
                                 LoadedClass *init_lc = target_lc;
                                 int guard = 0;
@@ -2884,7 +2884,7 @@ refl_hash:
                         }
                         if ((strcmp(name, "getDeclaredAnnotations") == 0 || strcmp(name, "getAnnotations") == 0) && argc == 0) {
                             f->sp--;
-                            LoadedClass *flc = (cro && cro->elem_cls && vm->loader) ? cl_load(vm->loader, cro->elem_cls) : NULL;
+                            LoadedClass *flc = (cro && cro->elem_cls && vm->loader) ? vm->loader->load(vm->loader, cro->elem_cls) : NULL;
                             int ah = flc ? build_annotation_array(vm, flc, 2, (int)cro->length) : make_empty_annotation_array(vm);
                             if (ah < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -2895,7 +2895,7 @@ refl_hash:
                              strcmp(name, "getDeclaredAnnotation") == 0) && argc == 1) {
                             Value cv = f->stack[--f->sp];
                             f->sp--; /* receiver */
-                            LoadedClass *flc = (cro && cro->elem_cls && vm->loader) ? cl_load(vm->loader, cro->elem_cls) : NULL;
+                            LoadedClass *flc = (cro && cro->elem_cls && vm->loader) ? vm->loader->load(vm->loader, cro->elem_cls) : NULL;
                             int ah = flc ? build_annotation_array(vm, flc, 2, (int)cro->length) : make_empty_annotation_array(vm);
                             if (ah < 0) return exec_fail_dbg(vm, __LINE__);
                             const char *want = "";
@@ -2958,7 +2958,7 @@ refl_hash:
                              strcmp(name, "getLong") == 0 || strcmp(name, "getBoolean") == 0) && argc == 1) {
                             Value tv = f->stack[--f->sp];
                             f->sp--; /* field receiver */
-                            LoadedClass *lcx = vm->loader ? cl_load(vm->loader, cro->elem_cls) : NULL;
+                            LoadedClass *lcx = vm->loader ? vm->loader->load(vm->loader, cro->elem_cls) : NULL;
                             int fi = cro->length;
                             const char *fd = cro->field_desc;
                             if (!lcx || !fd) return exec_fail_dbg(vm, __LINE__);
@@ -3010,7 +3010,7 @@ refl_hash:
                             Value vv = f->stack[--f->sp];
                             Value ov = f->stack[--f->sp];
                             f->sp--; /* field receiver */
-                            LoadedClass *lcx = vm->loader ? cl_load(vm->loader, cro->elem_cls) : NULL;
+                            LoadedClass *lcx = vm->loader ? vm->loader->load(vm->loader, cro->elem_cls) : NULL;
                             int fi = cro->length;
                             const char *fd = cro->field_desc;
                             if (!lcx || !fd) return exec_fail_dbg(vm, __LINE__);
@@ -3106,7 +3106,7 @@ refl_method_default:
                             const char *d = cro->field_desc;
                             const char *rp = d ? strchr(d, ')') : NULL;
                             rp = rp ? rp + 1 : "V";
-                            LoadedClass *dlc = (cro->elem_cls && vm->loader) ? cl_load(vm->loader, cro->elem_cls) : NULL;
+                            LoadedClass *dlc = (cro->elem_cls && vm->loader) ? vm->loader->load(vm->loader, cro->elem_cls) : NULL;
                             AnnVal dav; int have = 0;
                             if (dlc) { int lr = load_method_annotation_default(vm, dlc, cro->length, &dav); if (lr < 0) return exec_fail_dbg(vm, __LINE__); if (lr == 0) have = 1; }
                             if (have) {
@@ -3142,7 +3142,7 @@ refl_method_invoke:
                                 const char *d = cro->field_desc;
                                 const char *rp = d ? strchr(d, ')') : NULL;
                                 rp = rp ? rp + 1 : "V";
-                                LoadedClass *dlc = (cro->elem_cls && vm->loader) ? cl_load(vm->loader, cro->elem_cls) : NULL;
+                                LoadedClass *dlc = (cro->elem_cls && vm->loader) ? vm->loader->load(vm->loader, cro->elem_cls) : NULL;
                                 int used = cro->text ? push_annotation_result(vm, f, to, cro->text, rp, dlc, cro->length, 1) : 1;
                                 if (used == 0) {
                                     break;
@@ -3163,7 +3163,7 @@ refl_method_invoke:
                                 const char *md = cro->field_desc ? cro->field_desc : "()V";
                                 const char *mrp = strchr(md, ')');
                                 mrp = mrp ? mrp + 1 : "V";
-                                LoadedClass *mlc = (cro->elem_cls && vm->loader) ? cl_load(vm->loader, cro->elem_cls) : NULL;
+                                LoadedClass *mlc = (cro->elem_cls && vm->loader) ? vm->loader->load(vm->loader, cro->elem_cls) : NULL;
                                 if (!mlc || cro->length < 0 || cro->length >= (int)mlc->cf.methods_count) {
                                     if (push_default_for_desc(vm, f, mrp) != 0) return exec_fail_dbg(vm, __LINE__);
                                     break;
@@ -3241,7 +3241,7 @@ refl_method_invoke:
                                             if (cn) snprintf(nbuf, sizeof(nbuf), "%s", cn);
                                         }
                                         if (!nbuf[0]) { cf_free(&ncf); return exec_fail_dbg(vm, __LINE__); }
-                                        LoadedClass *nlc = cl_define_synthetic(vm->loader, &ncf, nbuf);
+                                        LoadedClass *nlc = vm->loader->define_synthetic(vm->loader, &ncf, nbuf);
                                         if (!nlc) return exec_fail_dbg(vm, __LINE__);
                                         nlc->classloader_handle = (args[0].kind == VAL_REF) ? args[0].data : -1;
                                         int nch = intern_class_obj(vm, nbuf);
@@ -3473,7 +3473,7 @@ refl_method_mods:
                             f->sp--;
                             int ah;
                             LoadedClass *mlc = cro->owner_lc ? cro->owner_lc
-                                                             : ((cro->elem_cls && vm->loader) ? cl_load(vm->loader, cro->elem_cls) : NULL);
+                                                             : ((cro->elem_cls && vm->loader) ? vm->loader->load(vm->loader, cro->elem_cls) : NULL);
                             if (strcmp(name, "getParameterAnnotations") == 0)
                                 ah = build_parameter_annotations_matrix(vm, mlc, 1, cro->length,
                                         count_desc_params(cro->field_desc));
@@ -3496,7 +3496,7 @@ refl_method_annotbytype:
                                 if (co && co->kind == OBJ_CLASS && co->text) want = co->text;
                             }
                             LoadedClass *mlc = cro->owner_lc ? cro->owner_lc
-                                                             : ((cro->elem_cls && vm->loader) ? cl_load(vm->loader, cro->elem_cls) : NULL);
+                                                             : ((cro->elem_cls && vm->loader) ? vm->loader->load(vm->loader, cro->elem_cls) : NULL);
                             int full = build_annotation_array(vm, mlc, 1, cro->length);
                             int ah = filter_annotation_array_by_type(vm, full, want);
                             if (ah < 0) return exec_fail_dbg(vm, __LINE__);
@@ -3511,7 +3511,7 @@ refl_method_annotbytype:
                             int found = -1;
                             const char *want = "";
                             if (cv.kind == VAL_REF) { Obj *co = heap_get(vm, cv.data); if (co && co->kind == OBJ_CLASS && co->text) want = co->text; }
-                            LoadedClass *mlc = (cro->elem_cls && vm->loader) ? cl_load(vm->loader, cro->elem_cls) : NULL;
+                            LoadedClass *mlc = (cro->elem_cls && vm->loader) ? vm->loader->load(vm->loader, cro->elem_cls) : NULL;
                             int arr_h = build_annotation_array(vm, mlc, 1, cro->length);
                             if (arr_h >= 0) {
                                 Obj *aaa = heap_get(vm, arr_h);
@@ -3607,7 +3607,7 @@ refl_method_annotbytype:
                         if (strcmp(name, "getParameterAnnotations") == 0 && argc == 0) {
                             f->sp--;
                             LoadedClass *clc = cro->owner_lc ? cro->owner_lc :
-                                ((cro->elem_cls && vm->loader) ? cl_load(vm->loader, cro->elem_cls) : NULL);
+                                ((cro->elem_cls && vm->loader) ? vm->loader->load(vm->loader, cro->elem_cls) : NULL);
                             int ah = build_parameter_annotations_matrix(vm, clc, 1, cro->length,
                                     count_desc_params(cro->field_desc));
                             if (ah < 0) return exec_fail_dbg(vm, __LINE__);
@@ -3673,7 +3673,7 @@ refl_ctor_newinstance:
                             }
                             f->sp--; /* constructor receiver */
                             LoadedClass *lcx = cro->owner_lc ? cro->owner_lc :
-                                (vm->loader ? cl_load(vm->loader, cro->elem_cls) : NULL);
+                                (vm->loader ? vm->loader->load(vm->loader, cro->elem_cls) : NULL);
                             LoadedClass *alloc_lc = cro->inst_class ? cro->inst_class : lcx;
                             int mi = cro->length;
                             if (!lcx || !alloc_lc || mi < 0 || mi >= (int)lcx->cf.methods_count) return exec_fail_dbg(vm, __LINE__);
@@ -3765,7 +3765,7 @@ refl_ctor_newinstance:
                                 at->native_aux = tah;
                             } else if (strcmp(name, "getParameterizedType") == 0 ||
                                        strcmp(name, "getGenericType") == 0) {
-                                LoadedClass *plc = (cro->elem_cls && vm->loader) ? cl_load(vm->loader, cro->elem_cls) : NULL;
+                                LoadedClass *plc = (cro->elem_cls && vm->loader) ? vm->loader->load(vm->loader, cro->elem_cls) : NULL;
                                 vh = make_generic_param_type(vm, plc, cro->length, cro->field_desc, cro->native_aux);
                                 if (vh < 0) vh = intern_class_obj(vm, cb);
                                 if (vh < 0) return exec_fail_dbg(vm, __LINE__);
@@ -4098,7 +4098,7 @@ cls_getclassloader:
                         if ((strcmp(name, "getDeclaredConstructors") == 0 || strcmp(name, "getConstructors") == 0) && argc == 0) {
                             f->sp--; /* receiver */
                             const char *raw = cro->text ? cro->text : "";
-                            LoadedClass *self = (raw[0] != '[' && vm->loader) ? cl_load(vm->loader, raw) : NULL;
+                            LoadedClass *self = (raw[0] != '[' && vm->loader) ? vm->loader->load(vm->loader, raw) : NULL;
                             int ah = make_ctor_array(vm, self, strcmp(name, "getConstructors") == 0);
                             if (ah < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -4108,7 +4108,7 @@ cls_getclassloader:
                         if (strcmp(name, "newInstance") == 0 && argc == 0) {
                             f->sp--; /* Class receiver */
                             const char *raw = cro->text ? cro->text : "";
-                            LoadedClass *self = (raw[0] != '[' && vm->loader) ? cl_load(vm->loader, raw) : NULL;
+                            LoadedClass *self = (raw[0] != '[' && vm->loader) ? vm->loader->load(vm->loader, raw) : NULL;
                             int ci = -1;
                             if (self) {
                                 int fallback_ci = -1;
@@ -4151,7 +4151,7 @@ cls_constructor:
                             Value pv = f->stack[--f->sp];
                             f->sp--; /* receiver */
                             const char *raw = cro->text ? cro->text : "";
-                            LoadedClass *self = (raw[0] != '[' && vm->loader) ? cl_load(vm->loader, raw) : NULL;
+                            LoadedClass *self = (raw[0] != '[' && vm->loader) ? vm->loader->load(vm->loader, raw) : NULL;
                             int want = 0;
                             Obj *pva = NULL;
                             if (pv.kind == VAL_REF) { pva = heap_get(vm, pv.data); if (pva && obj_is_ref_array(pva->kind)) want = pva->length; }
@@ -4231,7 +4231,7 @@ cls_getmethod:
                             f->sp--; /* receiver */
                             const char *raw = cro->text ? cro->text : "";
                             LoadedClass *self = NULL;
-                            if (raw[0] != '[' && vm->loader) self = cl_load(vm->loader, raw);
+                            if (raw[0] != '[' && vm->loader) self = vm->loader->load(vm->loader, raw);
                             int ah = make_field_array(vm, self, public_only, is_decl ? 0 : 1);
                             if (ah < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -4241,7 +4241,7 @@ cls_getmethod:
                         if ((strcmp(name, "getDeclaredClasses") == 0 || strcmp(name, "getClasses") == 0) && argc == 0) {
                             f->sp--;
                             const char *rawc = cro->text ? cro->text : "";
-                            LoadedClass *selfc = (rawc[0] != '[' && vm->loader) ? cl_load(vm->loader, rawc) : NULL;
+                            LoadedClass *selfc = (rawc[0] != '[' && vm->loader) ? vm->loader->load(vm->loader, rawc) : NULL;
                             int ch = make_declared_classes_array(vm, selfc);
                             if (ch < 0) return exec_fail_dbg(vm, __LINE__);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -4252,7 +4252,7 @@ cls_getmethod:
                             Value namev = f->stack[--f->sp];
                             f->sp--; /* receiver */
                             const char *raw = cro->text ? cro->text : "";
-                            LoadedClass *self = (raw[0] != '[' && vm->loader) ? cl_load(vm->loader, raw) : NULL;
+                            LoadedClass *self = (raw[0] != '[' && vm->loader) ? vm->loader->load(vm->loader, raw) : NULL;
                             const char *fname = value_as_string(vm, &namev);
                             LoadedClass *fo = NULL; int fi = -1;
                             int pub = strcmp(name, "getField") == 0;
@@ -4313,7 +4313,7 @@ cls_annot:
                             const char *raw = cro->text ? cro->text : "";
                             const char *sig = NULL;
                             if (raw[0] != '[' && vm->loader) {
-                                LoadedClass *self = cl_load(vm->loader, raw);
+                                LoadedClass *self = vm->loader->load(vm->loader, raw);
                                 if (self && self->cf.signature_index)
                                     sig = cf_utf8(&self->cf, self->cf.signature_index);
                             }
@@ -4333,7 +4333,7 @@ cls_annot:
                             f->sp--; /* receiver */
                             const char *raw = cro->text ? cro->text : "";
                             LoadedClass *self = NULL;
-                            if (raw[0] != '[' && vm->loader) self = cl_load(vm->loader, raw);
+                            if (raw[0] != '[' && vm->loader) self = vm->loader->load(vm->loader, raw);
                             int count = 0;
                             if (self && (self->cf.access_flags & ACC_ENUM)) {
                                 ENSURE_INIT_OR_BREAK(vm, self);
@@ -4488,7 +4488,7 @@ cls_component:
                             else if (raw[0] == '[')
                                 th = intern_class_obj(vm, "java/lang/Object");
                             else if (raw[0] != '[' && vm->loader) {
-                                LoadedClass *self = cl_load(vm->loader, raw);
+                                LoadedClass *self = vm->loader->load(vm->loader, raw);
                                 if (self) th = make_generic_superclass(vm, self);
                             }
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
@@ -4502,7 +4502,7 @@ cls_component:
                             if (cro->kind == OBJ_CLASS && cro->native_aux == 1 && cro->refs) {
                                 ah = gtype_make_type_array(vm, cro->refs, cro->length);
                             } else if (raw[0] != '[' && vm->loader) {
-                                LoadedClass *self = cl_load(vm->loader, raw);
+                                LoadedClass *self = vm->loader->load(vm->loader, raw);
                                 if (self) ah = make_generic_interfaces_array(vm, self);
                             }
                             if (ah < 0) ah = make_empty_ref_array(vm, "java/lang/reflect/Type");
@@ -4550,11 +4550,11 @@ cls_isinstance:
                                     if (cn && cn[0]) {
                                         char nbuf[1024];
                                         snprintf(nbuf, sizeof(nbuf), "%s", cn);
-                                        LoadedClass *nlc = cl_define_synthetic(vm->loader, &ncf, nbuf);
+                                        LoadedClass *nlc = vm->loader->define_synthetic(vm->loader, &ncf, nbuf);
                                         if (!nlc) return exec_fail_dbg(vm, __LINE__);
                                         int lh = -1;
                                         if (ro->elem_cls) {
-                                            LoadedClass *tlc = cl_find_any(vm->loader, ro->elem_cls);
+                                            LoadedClass *tlc = vm->loader->find_any(vm->loader, ro->elem_cls);
                                             if (tlc && tlc->classloader_handle >= 0)
                                                 lh = tlc->classloader_handle;
                                         }
@@ -4591,7 +4591,7 @@ cls_isinstance:
                                 if (slash[0] == '[' || primitive_class_binary_name(slash)) {
                                     ch = intern_class_obj(vm, slash);
                                 } else {
-                                    LoadedClass *lc = cl_load(vm->loader, slash);
+                                    LoadedClass *lc = vm->loader->load(vm->loader, slash);
                                     if (lc) ch = intern_class_obj(vm, slash);
                                     else missing = 1;
                                 }
@@ -4612,7 +4612,7 @@ cls_isinstance:
                             f->sp--; /* lookup receiver */
                             Obj *co = (clsv.kind == VAL_REF) ? heap_get(vm, clsv.data) : NULL;
                             const char *cls = (co && co->kind == OBJ_CLASS) ? co->text : NULL;
-                            LoadedClass *lcx = cls ? cl_load(vm->loader, cls) : NULL;
+                            LoadedClass *lcx = cls ? vm->loader->load(vm->loader, cls) : NULL;
                             char cdesc[700];
                             int mi = -1;
                             if (lcx && method_type_ctor_descriptor(vm, mtv, cdesc, sizeof(cdesc)) == 0)
@@ -4660,7 +4660,7 @@ cls_isinstance:
                             Obj *co = (clsv.kind == VAL_REF) ? heap_get(vm, clsv.data) : NULL;
                             const char *cls = (co && co->kind == OBJ_CLASS) ? co->text : NULL;
                             const char *fname = value_as_string(vm, &fldnv);
-                            LoadedClass *lcx = cls ? cl_load(vm->loader, cls) : NULL;
+                            LoadedClass *lcx = cls ? vm->loader->load(vm->loader, cls) : NULL;
                             LoadedClass *decl = NULL;
                             int fi = -1;
                             if (lcx && fname)
@@ -4707,7 +4707,7 @@ cls_isinstance:
                                 break;
                             }
                             char mdesc[700];
-                            LoadedClass *lcx = cls ? cl_load(vm->loader, cls) : NULL;
+                            LoadedClass *lcx = cls ? vm->loader->load(vm->loader, cls) : NULL;
                             LoadedClass *decl = NULL;
                             int mi = -1;
                             if (lcx && mname && method_type_full_descriptor(vm, mtv, mdesc, sizeof(mdesc)) == 0) {
@@ -4725,7 +4725,7 @@ cls_isinstance:
                                     }
                                     if (mi >= 0 || !cur->cf.super_class) break;
                                     const char *sup = cp_class_utf8(&cur->cf, cur->cf.super_class);
-                                    cur = sup ? cl_load(vm->loader, sup) : NULL;
+                                    cur = sup ? vm->loader->load(vm->loader, sup) : NULL;
                                 }
                             }
                             if (!decl || mi < 0) {
@@ -4757,7 +4757,7 @@ cls_isinstance:
                                 break;
                             }
                             LoadedClass *mlc = mo->owner_lc ? mo->owner_lc :
-                                ((mo->elem_cls && vm->loader) ? cl_load(vm->loader, mo->elem_cls) : NULL);
+                                ((mo->elem_cls && vm->loader) ? vm->loader->load(vm->loader, mo->elem_cls) : NULL);
                             int hh = heap_alloc(vm, OBJ_METHOD_HANDLE);
                             if (hh < 0 || !mlc) return exec_fail_dbg(vm, __LINE__);
                             Obj *ho = heap_at(vm, hh);
@@ -4814,7 +4814,7 @@ cls_isinstance:
                                 Obj *co = heap_get(vm, clsv.data);
                                 if (co && co->kind == OBJ_CLASS && co->text && co->text[0] &&
                                     co->text[0] != '[' && vm->loader) {
-                                    LoadedClass *lcx = cl_load(vm->loader, co->text);
+                                    LoadedClass *lcx = vm->loader->load(vm->loader, co->text);
                                     if (lcx) {
                                         int ir = ensure_initialized(vm, lcx);
                                         if (ir != 0) return exec_fail_dbg(vm, __LINE__);
@@ -4901,7 +4901,7 @@ cls_isinstance:
                         }
 
                         LoadedClass *ctor_lc = ro->owner_lc ? ro->owner_lc :
-                            ((ro->elem_cls && vm->loader) ? cl_load(vm->loader, ro->elem_cls) : NULL);
+                            ((ro->elem_cls && vm->loader) ? vm->loader->load(vm->loader, ro->elem_cls) : NULL);
                         int ctor_obj = -1;
                         int ir = create_and_invoke_ctor(vm, ctor_lc, ro->length, mh_args, mh_n, &ctor_obj);
                         if (ir == 2) break;
@@ -4934,7 +4934,7 @@ cls_isinstance:
                 if (strcmp(owner, "java/lang/StackWalker") == 0) {
                     f->sp -= argc + 1;
                     if (strcmp(name, "walk") == 0) {
-                        LoadedClass *opt_cls = cl_load(vm->loader, "java/util/Optional");
+                        LoadedClass *opt_cls = vm->loader->load(vm->loader, "java/util/Optional");
                         int opt_h = opt_cls ? heap_alloc(vm, OBJ_INSTANCE) : -1;
                         if (opt_h >= 0) {
                             Obj *opt_obj = heap_at(vm, opt_h);
@@ -4979,7 +4979,7 @@ virt_generic_resolve:
                     (_mres && _mres->state == 2 && _mres->kind == 0 &&
                      _mres->lc && _mres->decl && _mres->m);
                 LoadedClass *named = _virt_link_cached
-                    ? _mres->lc : cl_load(vm->loader, owner);
+                    ? _mres->lc : vm->loader->load(vm->loader, owner);
                 if (!named) return exec_fail_dbg(vm, __LINE__);
                 LoadedClass *link_owner = NULL;
                 const MethodInfo *declared = NULL;

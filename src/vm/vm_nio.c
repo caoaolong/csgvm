@@ -1654,7 +1654,7 @@ static void r3_scan_dir(Vm *vm, const char *dir, int depth) {
             size_t n = strlen(nm);
             if (n <= 6 || nm[n - 6] != '.' || nm[n - 5] != 'c' || nm[n - 4] != 'l' ||
                 nm[n - 3] != 'a' || nm[n - 2] != 's' || nm[n - 1] != 's') continue;
-            LoadedClass *lc = cl_load_file(vm->loader, full);
+            LoadedClass *lc = vm->loader->load_file(vm->loader, full);
             if (!lc) continue;
             if (r3_class_is_controller(vm, lc)) r3_collect_routes(vm, lc);
         }
@@ -1675,7 +1675,7 @@ static void r3_scan_dir(Vm *vm, const char *dir, int depth) {
         } else if (S_ISREG(st.st_mode)) {
             size_t n = strlen(de->d_name);
             if (n <= 6 || strcmp(de->d_name + n - 6, ".class") != 0) continue;
-            LoadedClass *lc = cl_load_file(vm->loader, full);
+            LoadedClass *lc = vm->loader->load_file(vm->loader, full);
             if (!lc) continue;
             if (r3_class_is_controller(vm, lc)) r3_collect_routes(vm, lc);
         }
@@ -1719,7 +1719,7 @@ void r3_ensure_routes(Vm *vm) {
     char **boot_classes = NULL; int boot_count = 0;
     if (cp_list_boot_app_classes(vm->classpath, &boot_classes, &boot_count) == 0) {
         for (int i = 0; i < boot_count && g_r3_route_count < 64; i++) {
-            LoadedClass *lc = cl_load(vm->loader, boot_classes[i]);
+            LoadedClass *lc = vm->loader->load(vm->loader, boot_classes[i]);
             if (lc && r3_class_is_controller(vm, lc)) r3_collect_routes(vm, lc);
             free(boot_classes[i]);
         }
@@ -1745,7 +1745,7 @@ static int r3_dispatch_http(Vm *vm, const char *method, const char *path,
     fprintf(stderr, "[r3-stage] request pipeline=transition-legacy transport=c-http-thread method=%s path=%s handler=%s#%s\n",
             method, path, hit->cls, hit->mname);
     fflush(stderr);
-    LoadedClass *lc = cl_load(vm->loader, hit->cls);
+    LoadedClass *lc = vm->loader->load(vm->loader, hit->cls);
     if (!lc || ensure_initialized(vm, lc) != 0) {
         *status = 500; snprintf(body, body_cap, "controller load failed"); return 0;
     }

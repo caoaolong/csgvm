@@ -213,7 +213,7 @@ int vm_invokespecial_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                 if (strcmp(owner, "java/lang/Object") == 0 &&
                     strcmp(name, "<init>") == 0) {
                     LoadedClass *obj = (_mres && _mres->lc)
-                        ? _mres->lc : cl_load(vm->loader, "java/lang/Object");
+                        ? _mres->lc : vm->loader->load(vm->loader, "java/lang/Object");
                     const MethodInfo *om =
                         obj ? cf_find_method(&obj->cf, "<init>", desc) : NULL;
                     if (!obj || !om || !om->code) {
@@ -226,7 +226,7 @@ int vm_invokespecial_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                     (_mres && _mres->state == 2 && _mres->kind == 1 &&
                      _mres->lc && _mres->decl && _mres->m);
                 LoadedClass *lc = _special_link_cached
-                    ? _mres->lc : cl_load(vm->loader, owner);
+                    ? _mres->lc : vm->loader->load(vm->loader, owner);
                 if (!lc) return exec_fail_dbg(vm, __LINE__);
                 ENSURE_INIT_OR_BREAK(vm, lc);
                 const MethodInfo *callee = NULL;
@@ -590,7 +590,7 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                      strcmp(owner, "java/util/concurrent/ConcurrentHashMap") == 0) &&
                     f->sp >= desc_arg_slots(desc)) {
                     LoadedClass *_slc = (_mres && _mres->lc)
-                        ? _mres->lc : cl_load(vm->loader, owner);
+                        ? _mres->lc : vm->loader->load(vm->loader, owner);
                     if (_slc) {
                         int _sir = ensure_initialized(vm, _slc);
                         if (_sir == 2) break;
@@ -666,7 +666,7 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                     strcmp(name, "checkConfigurationClassCandidate") == 0) {
                     Value ca[2]; int cn = 0;
                     if (pop_method_args(f, desc, ca, &cn) != 0 || cn < 2) return exec_fail_dbg(vm, __LINE__);
-                    LoadedClass *cul = cl_load(vm->loader, "org/springframework/context/annotation/ConfigurationClassUtils");
+                    LoadedClass *cul = vm->loader->load(vm->loader, "org/springframework/context/annotation/ConfigurationClassUtils");
                     const MethodInfo *ccm = cul ? cf_find_method(&cul->cf, "checkConfigurationClassCandidate",
                         "(Lorg/springframework/beans/factory/config/BeanDefinition;Lorg/springframework/core/type/classreading/MetadataReaderFactory;)Z") : NULL;
                     Value rr; memset(&rr, 0, sizeof(rr)); rr.kind = VAL_INT; rr.data = 0;
@@ -736,7 +736,7 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                                它们没有独立 LoadedClass，也不能抛 ClassNotFoundException。 */
                             ch = intern_class_obj(vm, slash);
                         } else {
-                            LoadedClass *lc = cl_load(vm->loader, slash);
+                            LoadedClass *lc = vm->loader->load(vm->loader, slash);
                             if (lc) {
                                 ch = intern_class_obj(vm, slash);
                                 if (want_init && ch >= 0) {
@@ -1121,7 +1121,7 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                 if (strcmp(name, "currentThread") == 0 &&
                     strcmp(desc, "()Ljava/lang/Thread;") == 0 &&
                     (strcmp(owner, "java/lang/Thread") == 0 ||
-                     (vm->loader && class_is_or_extends(vm, cl_load(vm->loader, owner), "java/lang/Thread")))) {
+                     (vm->loader && class_is_or_extends(vm, vm->loader->load(vm->loader, owner), "java/lang/Thread")))) {
 #if defined(_WIN32) || defined(__CYGWIN__)
                     int th = csgv_current_thread_obj(vm);
 #else
@@ -1427,7 +1427,7 @@ static_generic_resolve:
                     decl = _mres->decl;
                     callee = _mres->m;
                 } else {
-                    lc = cl_load(vm->loader, owner);
+                    lc = vm->loader->load(vm->loader, owner);
                     if (!lc) return exec_fail_dbg(vm, __LINE__);
                     ENSURE_INIT_OR_BREAK(vm, lc);
                     decl = method_owner_cached(vm, lc, name, desc, &callee);
@@ -2114,7 +2114,7 @@ iface_mgmt_bean_body: ;
                         {
                             const char *rp = strchr(desc, ')');
                             rp = rp ? rp + 1 : "V";
-                            LoadedClass *alc = (io->elem_cls && vm->loader) ? cl_load(vm->loader, io->elem_cls) : NULL;
+                            LoadedClass *alc = (io->elem_cls && vm->loader) ? vm->loader->load(vm->loader, io->elem_cls) : NULL;
                             int mmi = -1;
                             if (alc) {
                                 for (uint16_t mi = 0; mi < alc->cf.methods_count; mi++) {
@@ -2138,7 +2138,7 @@ iface_mgmt_bean_body: ;
                         if (pop_method_args(f, desc, args, &n) != 0) return exec_fail_dbg(vm, __LINE__);
                         f->sp--; /* class receiver */
                         const char *raw = io->text ? io->text : "";
-                        LoadedClass *self = (raw[0] != '[' && vm->loader) ? cl_load(vm->loader, raw) : NULL;
+                        LoadedClass *self = (raw[0] != '[' && vm->loader) ? vm->loader->load(vm->loader, raw) : NULL;
                         if (strcmp(name, "getDeclaredAnnotations") == 0 || strcmp(name, "getAnnotations") == 0) {
                             int ah = build_annotation_array(vm, self, 0, 0);
                             if (ah < 0) return exec_fail_dbg(vm, __LINE__);
@@ -2311,15 +2311,15 @@ iface_mgmt_bean_body: ;
                             int ah;
                             if (io->kind == OBJ_METHOD && strcmp(name, "getParameterAnnotations") == 0) {
                                 LoadedClass *mlc = io->owner_lc ? io->owner_lc :
-                                    ((io->elem_cls && vm->loader) ? cl_load(vm->loader, io->elem_cls) : NULL);
+                                    ((io->elem_cls && vm->loader) ? vm->loader->load(vm->loader, io->elem_cls) : NULL);
                                 ah = build_parameter_annotations_matrix(vm, mlc, 1, io->length,
                                         count_desc_params(io->field_desc));
                             } else if (io->kind == OBJ_METHOD) {
                                 LoadedClass *mlc = io->owner_lc ? io->owner_lc :
-                                    ((io->elem_cls && vm->loader) ? cl_load(vm->loader, io->elem_cls) : NULL);
+                                    ((io->elem_cls && vm->loader) ? vm->loader->load(vm->loader, io->elem_cls) : NULL);
                                 ah = mlc ? build_annotation_array(vm, mlc, 1, io->length) : make_empty_annotation_array(vm);
                             } else if (io->kind == OBJ_FIELD) {
-                                LoadedClass *flc = (io->elem_cls && vm->loader) ? cl_load(vm->loader, io->elem_cls) : NULL;
+                                LoadedClass *flc = (io->elem_cls && vm->loader) ? vm->loader->load(vm->loader, io->elem_cls) : NULL;
                                 ah = flc ? build_annotation_array(vm, flc, 2, io->length) : make_empty_annotation_array(vm);
                             } else ah = make_empty_annotation_array(vm);
                             if (ah < 0) return exec_fail_dbg(vm, __LINE__);
@@ -2333,7 +2333,7 @@ iface_mgmt_bean_body: ;
                             const char *want = "";
                             if (args[0].kind == VAL_REF) { Obj *co = heap_get(vm, args[0].data); if (co && co->kind == OBJ_CLASS && co->text) want = co->text; }
                             if (io->kind == OBJ_METHOD || io->kind == OBJ_FIELD) {
-                                LoadedClass *mlc = (io->elem_cls && vm->loader) ? cl_load(vm->loader, io->elem_cls) : NULL;
+                                LoadedClass *mlc = (io->elem_cls && vm->loader) ? vm->loader->load(vm->loader, io->elem_cls) : NULL;
                                 int arr_h = mlc ? build_annotation_array(vm, mlc, io->kind == OBJ_FIELD ? 2 : 1, io->length) : -1;
                                 Obj *aaa = arr_h >= 0 ? heap_get(vm, arr_h) : NULL;
                                 for (int ii = 0; aaa && ii < aaa->length; ii++) {
@@ -2415,7 +2415,7 @@ iface_mgmt_bean_body: ;
                                 at->native_aux = tah;
                             } else if (strcmp(name, "getParameterizedType") == 0 ||
                                        strcmp(name, "getGenericType") == 0) {
-                                LoadedClass *plc = (io->elem_cls && vm->loader) ? cl_load(vm->loader, io->elem_cls) : NULL;
+                                LoadedClass *plc = (io->elem_cls && vm->loader) ? vm->loader->load(vm->loader, io->elem_cls) : NULL;
                                 vh = make_generic_param_type(vm, plc, io->length, io->field_desc, io->native_aux);
                                 if (vh < 0) vh = intern_class_obj(vm, cb);
                                 if (vh < 0) return exec_fail_dbg(vm, __LINE__);
@@ -2795,7 +2795,7 @@ iface_mgmt_bean_body: ;
                                     cf_free(&ncf);
                                     return exec_fail_dbg(vm, __LINE__);
                                 }
-                                LoadedClass *nlc = cl_define_synthetic(vm->loader, &ncf, nbuf);
+                                LoadedClass *nlc = vm->loader->define_synthetic(vm->loader, &ncf, nbuf);
                                 if (!nlc) return exec_fail_dbg(vm, __LINE__);
                                 nlc->classloader_handle = (args[0].kind == VAL_REF) ? args[0].data : -1;
                                 if (n == 8 && args[5].data != 0 && nlc->init_state == 0) {
@@ -2839,7 +2839,7 @@ iface_mgmt_bean_body: ;
                             int map_h = -1;
                             int field_si = -1;
                             Obj *clo = (args[0].kind == VAL_REF) ? heap_get(vm, args[0].data) : NULL;
-                            LoadedClass *clc = vm->loader ? cl_load(vm->loader, "java/lang/ClassLoader") : NULL;
+                            LoadedClass *clc = vm->loader ? vm->loader->load(vm->loader, "java/lang/ClassLoader") : NULL;
                             if (clo && clo->kind == OBJ_INSTANCE && clo->inst_class && clc) {
                                 int fi = find_field_index(&clc->cf, "classLoaderValueMap");
                                 if (fi >= 0) {
@@ -2854,7 +2854,7 @@ iface_mgmt_bean_body: ;
                                 }
                             }
                             if (map_h < 0) {
-                                LoadedClass *mcl = vm->loader ? cl_load(vm->loader, "java/util/concurrent/ConcurrentHashMap") : NULL;
+                                LoadedClass *mcl = vm->loader ? vm->loader->load(vm->loader, "java/util/concurrent/ConcurrentHashMap") : NULL;
                                 int mi = mcl ? find_ctor_method_index(mcl, "()V") : -1;
                                 int ir = create_and_invoke_ctor(vm, mcl, mi, NULL, 0, &map_h);
                                 if (ir == 2) break;
@@ -3023,7 +3023,7 @@ iface_generic_resolve:
                     (_mres && _mres->state == 2 && _mres->kind == 3 &&
                      _mres->lc && _mres->decl && _mres->m);
                 LoadedClass *iface = _iface_link_cached
-                    ? _mres->lc : cl_load(vm->loader, owner);
+                    ? _mres->lc : vm->loader->load(vm->loader, owner);
                 if (!iface) return exec_fail_dbg(vm, __LINE__);
                 LoadedClass *link_owner = NULL;
                 const MethodInfo *resolved = NULL;
@@ -3033,7 +3033,7 @@ iface_generic_resolve:
                 } else {
                     link_owner = iface_resolve(vm, iface, name, desc, &resolved);
                     if (!link_owner) {
-                        LoadedClass *objlc = cl_load(vm->loader, "java/lang/Object");
+                        LoadedClass *objlc = vm->loader->load(vm->loader, "java/lang/Object");
                         const MethodInfo *om = objlc ? cf_find_method(&objlc->cf, name, desc) : NULL;
                         if (om) {
                             link_owner = objlc;
@@ -3092,7 +3092,7 @@ iface_generic_resolve:
                          strcmp(inst->inst_class->name, "java/nio/channels/ServerSocketChannel") == 0) &&
                         strcmp(owner, "java/nio/channels/NetworkChannel") == 0) {
                         if (strcmp(name, "supportedOptions") == 0 && argc == 0) {
-                            LoadedClass *hs_lc = cl_load(vm->loader, "java/util/HashSet");
+                            LoadedClass *hs_lc = vm->loader->load(vm->loader, "java/util/HashSet");
                             const MethodInfo *hs_ctor = NULL;
                             if (hs_lc) {
                                 for (uint16_t hi = 0; hi < hs_lc->cf.methods_count; hi++) {

@@ -354,7 +354,7 @@ static int type_hierarchy_get(const IrProgram *p, ClassLoader *loader,
         }
         return -1;
     }
-    LoadedClass *lc = cl_load(loader, name);
+    LoadedClass *lc = loader->load(loader, name);
     if (!lc) {
         if (p && p->classpath && p->classpath[0]) {
             uint8_t *bytes = NULL;
@@ -1765,7 +1765,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
 
     /* 字节码生成完毕后计算 StackMapTable（可能向常量池追加 Class） */
     ClassLoader *type_loader = p->classpath && p->classpath[0]
-        ? cl_create(p->classpath) : cl_create(NULL);
+        ? class_loader_create(p->classpath) : class_loader_create(NULL);
     SmtCpUser smt_user;
     smt_user.cp = cp;
     smt_user.n = &n;
@@ -1809,7 +1809,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
                 for (int j = 1; j < n; j++) free(cp[j].text);
                 free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
                 free(smts); free(smt_lens);
-                cl_free(type_loader);
+                type_loader->destroy(type_loader);
                 return -1;
             }
             int at = 0;
@@ -1865,7 +1865,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             for (int j = 1; j < n; j++) free(cp[j].text);
             free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
             free(smts); free(smt_lens);
-            cl_free(type_loader);
+            type_loader->destroy(type_loader);
             return -1;
         }
         free(entry);
@@ -1886,7 +1886,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
             for (int i = 1; i < n; i++) free(cp[i].text);
             free(mname); free(mdesc); free(mstack); free(mlocals); free(codes);
             free(smts); free(smt_lens);
-            cl_free(type_loader);
+            type_loader->destroy(type_loader);
             return -1;
         }
         for (int i = 0; i < p->field_count; i++) {
@@ -2284,7 +2284,7 @@ int cf_write_program(const IrProgram *p, Buffer *out) {
     free(smts); free(smt_lens); free(method_exc); free(method_exc_n);
     free(mthrows_cp); free(mthrows_n);
     for (int i = 1; i < n; i++) free(cp[i].text);
-    cl_free(type_loader);
+    type_loader->destroy(type_loader);
     (void)code_attr;
     return 0;
 }

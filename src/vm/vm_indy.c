@@ -562,7 +562,7 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
     char cname[64];
     for (int attempt = 0; attempt < 100000; attempt++) {
         snprintf(cname, sizeof(cname), "$$Lambda$%d", lambda_seq++);
-        if (!cl_find_any(vm->loader, cname)) break;
+        if (!vm->loader->find_any(vm->loader, cname)) break;
     }
 
     ClassFile cf;
@@ -845,7 +845,7 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
     code.data = NULL;
     buf_free(&code);
 
-    LoadedClass *lc = cl_define_synthetic(vm->loader, &cf, cname);
+    LoadedClass *lc = vm->loader->define_synthetic(vm->loader, &cf, cname);
     if (!lc) {
         fprintf(stderr, "csgv: failed to define lambda class %s\n", cname);
         return NULL;

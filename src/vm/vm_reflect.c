@@ -523,7 +523,7 @@ int make_generic_return_type(Vm *vm, LoadedClass *owner_lc, int mi, const char *
 
 int make_generic_field_type(Vm *vm, const char *cls_name, int fi, const char *desc) {
     if (cls_name && fi >= 0 && vm && vm->loader) {
-        LoadedClass *lc = cl_load(vm->loader, cls_name);
+        LoadedClass *lc = vm->loader->load(vm->loader, cls_name);
         if (lc && fi < (int)lc->cf.fields_count) {
             uint16_t si = lc->cf.fields[fi].signature_index;
             const char *sig = si ? cf_utf8(&lc->cf, si) : NULL;
@@ -1293,7 +1293,7 @@ int load_method_annotation_default(Vm *vm, LoadedClass *lc, int mi, AnnVal *out)
 int box_primitive_value(Vm *vm, char t, int64_t iv, double dv) {
     const char *wn = primitive_wrapper_internal(t);
     if (!wn || !vm->loader) return -1;
-    LoadedClass *wl = cl_load(vm->loader, wn);
+    LoadedClass *wl = vm->loader->load(vm->loader, wn);
     if (!wl) return -1;
     int h = heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
@@ -1647,7 +1647,7 @@ int make_declared_classes_array(Vm *vm, LoadedClass *lc) {
 }
 int static_ref_field_value(Vm *vm, const char *cls, const char *fld) {
     if (!vm->loader || !cls || !fld) return -1;
-    LoadedClass *lc = cl_load(vm->loader, cls);
+    LoadedClass *lc = vm->loader->load(vm->loader, cls);
     if (!lc) return -1;
     if (ensure_initialized(vm, lc) != 0) return -1;
     for (uint16_t i = 0; i < lc->cf.fields_count; i++) {
@@ -1811,7 +1811,7 @@ static int collect_all_ifaces_bfs(Vm *vm, LoadedClass *root, LoadedClass **out, 
     for (LoadedClass *c = root; c && guard++ < 64; c = ensure_super(vm, c)) {
         for (uint16_t k = 0; k < c->cf.interfaces_count; k++) {
             const char *inm = cp_class_utf8(&c->cf, c->cf.interfaces[k]);
-            LoadedClass *ifc = inm ? cl_load(vm->loader, inm) : NULL;
+            LoadedClass *ifc = inm ? vm->loader->load(vm->loader, inm) : NULL;
             if (!ifc) continue;
             int dup = 0;
             for (int j = 0; j < n; j++) if (out[j] == ifc) { dup = 1; break; }
@@ -1822,7 +1822,7 @@ static int collect_all_ifaces_bfs(Vm *vm, LoadedClass *root, LoadedClass **out, 
         LoadedClass *ic = out[qi];
         for (uint16_t k = 0; k < ic->cf.interfaces_count; k++) {
             const char *inm = cp_class_utf8(&ic->cf, ic->cf.interfaces[k]);
-            LoadedClass *sub = inm ? cl_load(vm->loader, inm) : NULL;
+            LoadedClass *sub = inm ? vm->loader->load(vm->loader, inm) : NULL;
             if (!sub) continue;
             int dup = 0;
             for (int j = 0; j < n; j++) if (out[j] == sub) { dup = 1; break; }
@@ -2695,7 +2695,7 @@ int invoke_method_sync(Vm *vm, LoadedClass *lc, const MethodInfo *m, int obj_h,
 }
 
 int make_string_arraylist(Vm *vm, const char **items, int n, int *out_h) {
-    LoadedClass *alc = cl_load(vm->loader, "java/util/ArrayList");
+    LoadedClass *alc = vm->loader->load(vm->loader, "java/util/ArrayList");
     if (!alc) return -1;
     if (ensure_initialized(vm, alc) != 0) return -1;
     int h = heap_alloc(vm, OBJ_INSTANCE);
@@ -2720,7 +2720,7 @@ int make_string_arraylist(Vm *vm, const char **items, int n, int *out_h) {
 }
 const char *obj_string_field(Vm *vm, Obj *o, const char *clsname, const char *fld) {
     if (!o || o->kind != OBJ_INSTANCE || !o->inst_class || !o->slots || !vm->loader) return NULL;
-    LoadedClass *lc = cl_load(vm->loader, clsname);
+    LoadedClass *lc = vm->loader->load(vm->loader, clsname);
     if (!lc) return NULL;
     LoadedClass *decl = NULL; int fi = -1;
     if (field_find_chain(vm, lc, fld, &decl, &fi) != 0) {
@@ -2762,7 +2762,7 @@ Value obj_field_value_any(Vm *vm, Obj *o, const char *fld) {
     return inst_slot_load(o, si);
 }
 static int make_boxed_instance(Vm *vm, const char *wrapper_cls, Value v, int *out_h) {
-    LoadedClass *wc = cl_load(vm->loader, wrapper_cls);
+    LoadedClass *wc = vm->loader->load(vm->loader, wrapper_cls);
     if (!wc) return -1;
     int h = heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
@@ -2778,7 +2778,7 @@ static int make_boxed_instance(Vm *vm, const char *wrapper_cls, Value v, int *ou
     return 0;
 }
 int get_static_ref_field(Vm *vm, const char *cls, const char *fld, Value *out) {
-    LoadedClass *lc = cl_load(vm->loader, cls);
+    LoadedClass *lc = vm->loader->load(vm->loader, cls);
     if (!lc) return -1;
     LoadedClass *decl = NULL; int fi = -1;
     if (field_find_chain(vm, lc, fld, &decl, &fi) != 0 || !field_is_static(&decl->cf, fi)) return -1;
@@ -2835,7 +2835,7 @@ const char *value_path_text(Vm *vm, const Value *v) {
 }
 
 int make_file_instance(Vm *vm, const char *path, int *out_h) {
-    LoadedClass *lc = cl_load(vm->loader, "java/io/File");
+    LoadedClass *lc = vm->loader->load(vm->loader, "java/io/File");
     if (!lc) return -1;
     if (ensure_initialized(vm, lc) != 0) return -1;
     const MethodInfo *ctor = cf_find_method(&lc->cf, "<init>", "(Ljava/lang/String;)V");
@@ -2878,14 +2878,14 @@ LoadedClass *find_concrete_method(Vm *vm, LoadedClass *lc, const char *name, con
         if (!c->cf.super_class) break;
         const char *sup = cp_class_utf8(&c->cf, c->cf.super_class);
         if (!sup || !vm->loader) break;
-        LoadedClass *pc = cl_load(vm->loader, sup);
+        LoadedClass *pc = vm->loader->load(vm->loader, sup);
         if (!pc || pc == c) break;
         c = pc;
     }
     return NULL;
 }
 int make_instance_noarg(Vm *vm, const char *cls, int *out_h) {
-    LoadedClass *lc = cl_load(vm->loader, cls);
+    LoadedClass *lc = vm->loader->load(vm->loader, cls);
     if (!lc) return -1;
     if (ensure_initialized(vm, lc) != 0) return -1;
     const MethodInfo *ctor = NULL;
@@ -3047,7 +3047,7 @@ int try_bind_string_convert(Vm *vm, Value val, Value rt, Value *out_val) {
         return 1;
     }
     /* enum */
-    LoadedClass *ec = cl_load(vm->loader, tn);
+    LoadedClass *ec = vm->loader->load(vm->loader, tn);
     if (ec && (ec->cf.access_flags & ACC_ENUM)) {
         int ah = make_enum_constants_array(vm, tn);
         if (ah < 0) return 0;
@@ -3107,7 +3107,7 @@ int make_synthesized_annotation(Vm *vm, Value handler_v, int *out_h) {
     for (size_t i = 0; tvo->text[i] && k + 1 < sizeof(ancls); i++)
         ancls[k++] = tvo->text[i] == '.' ? '/' : tvo->text[i];
     ancls[k] = 0;
-    LoadedClass *alc = cl_load(vm->loader, ancls);
+    LoadedClass *alc = vm->loader->load(vm->loader, ancls);
     if (!alc) return -1;
     const MethodInfo *am = NULL;
     LoadedClass *decl = find_concrete_method(vm, ano->inst_class, "getAttributeValue",
@@ -3170,7 +3170,7 @@ int make_synthesized_annotation(Vm *vm, Value handler_v, int *out_h) {
     return 0;
 }
 static void map_put_java(Vm *vm, int map_h, int key_h, int val_h) {
-    LoadedClass *hm = cl_load(vm->loader, "java/util/HashMap");
+    LoadedClass *hm = vm->loader->load(vm->loader, "java/util/HashMap");
     if (!hm) return;
     if (ensure_initialized(vm, hm) != 0) return;
     const MethodInfo *pm = cf_find_method(&hm->cf, "put",
@@ -3180,7 +3180,7 @@ static void map_put_java(Vm *vm, int map_h, int key_h, int val_h) {
     invoke_method_sync(vm, hm, pm, map_h, a, 2, &rv);
 }
 static int map_get_java(Vm *vm, int map_h, int key_h) {
-    LoadedClass *hm = cl_load(vm->loader, "java/util/HashMap");
+    LoadedClass *hm = vm->loader->load(vm->loader, "java/util/HashMap");
     if (!hm) return -1;
     if (ensure_initialized(vm, hm) != 0) return -1;
     const MethodInfo *gm = cf_find_method(&hm->cf, "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
@@ -3190,7 +3190,7 @@ static int map_get_java(Vm *vm, int map_h, int key_h) {
     return (rv.kind == VAL_REF && rv.data >= 0) ? rv.data : -1;
 }
 static void list_addall_java(Vm *vm, int list_h, int add_h) {
-    LoadedClass *al = cl_load(vm->loader, "java/util/ArrayList");
+    LoadedClass *al = vm->loader->load(vm->loader, "java/util/ArrayList");
     if (!al) return;
     if (ensure_initialized(vm, al) != 0) return;
     const MethodInfo *am = cf_find_method(&al->cf, "addAll", "(Ljava/util/Collection;)Z");
@@ -3199,7 +3199,7 @@ static void list_addall_java(Vm *vm, int list_h, int add_h) {
     invoke_method_sync(vm, al, am, list_h, a, 1, &rv);
 }
 static int make_simple_hashmap(Vm *vm, int *out_h) {
-    LoadedClass *hm = cl_load(vm->loader, "java/util/HashMap");
+    LoadedClass *hm = vm->loader->load(vm->loader, "java/util/HashMap");
     if (!hm) return -1;
     if (ensure_initialized(vm, hm) != 0) return -1;
     const MethodInfo *ci = cf_find_method(&hm->cf, "<init>", "()V");
@@ -3439,7 +3439,7 @@ int make_classpath_resources(Vm *vm, const char *pattern, int *out_h) {
             if (found > 1) found = 1;
             if (found == 0) found = 1; /* 惰性不存在资源 */
         }
-        LoadedClass *cplc = cl_load(vm->loader, "org/springframework/core/io/ClassPathResource");
+        LoadedClass *cplc = vm->loader->load(vm->loader, "org/springframework/core/io/ClassPathResource");
         const MethodInfo *ctor = cplc ? cf_find_method(&cplc->cf, "<init>",
                                                        "(Ljava/lang/String;)V") : NULL;
         int ah = ctor ? heap_alloc(vm, OBJ_REF_ARRAY) : -1;
@@ -3512,7 +3512,7 @@ int make_classpath_resources(Vm *vm, const char *pattern, int *out_h) {
             free(jfiles);
         }
     }
-    LoadedClass *cplc = cl_load(vm->loader, "org/springframework/core/io/ClassPathResource");
+    LoadedClass *cplc = vm->loader->load(vm->loader, "org/springframework/core/io/ClassPathResource");
     if (!cplc) return -1;
     const MethodInfo *ctor = cf_find_method(&cplc->cf, "<init>", "(Ljava/lang/String;)V");
     if (!ctor) { fprintf(stderr, "[scan-res] no ClassPathResource(String) ctor\n"); return -1; }
@@ -3547,7 +3547,7 @@ int make_byte_array_input_stream(Vm *vm, const uint8_t *data, size_t len) {
     ao->ints = malloc((size_t)(len > 0 ? len : 1) * sizeof(int32_t));
     if (!ao->ints) return -1;
     for (size_t i = 0; i < len; i++) ao->ints[i] = data[i];
-    LoadedClass *blc = cl_load(vm->loader, "java/io/ByteArrayInputStream");
+    LoadedClass *blc = vm->loader->load(vm->loader, "java/io/ByteArrayInputStream");
     if (!blc) return -1;
     if (ensure_initialized(vm, blc) != 0) return -1;
     int h = heap_alloc(vm, OBJ_INSTANCE);
@@ -3792,7 +3792,7 @@ static int proxy_find_iface_method(Vm *vm, LoadedClass *ifc, const char *name,
     for (uint16_t i = 0; i < ifc->cf.interfaces_count; i++) {
         const char *in = cp_class_utf8(&ifc->cf, ifc->cf.interfaces[i]);
         if (!in) continue;
-        LoadedClass *sub = cl_load(vm->loader, in);
+        LoadedClass *sub = vm->loader->load(vm->loader, in);
         if (sub && proxy_find_iface_method(vm, sub, name, desc, out_lc, out_mi, depth + 1))
             return 1;
     }
@@ -3806,8 +3806,8 @@ int proxy_implements(Vm *vm, Obj *po, const char *target, LoadedClass *target_lc
         Obj *ico = ih >= 0 ? heap_get(vm, ih) : NULL;
         if (!ico || ico->kind != OBJ_CLASS || !ico->text) continue;
         if (strcmp(ico->text, target) == 0) return 1;
-        LoadedClass *ilc = cl_load(vm->loader, ico->text);
-        LoadedClass *tlc = target_lc ? target_lc : cl_load(vm->loader, target);
+        LoadedClass *ilc = vm->loader->load(vm->loader, ico->text);
+        LoadedClass *tlc = target_lc ? target_lc : vm->loader->load(vm->loader, target);
         if (ilc && tlc && class_is_subtype(vm, ilc, tlc)) return 1;
     }
     return 0;
@@ -3861,7 +3861,7 @@ int proxy_invoke_reflect(Vm *vm, int proxy_h, const char *owner,
     /* 反射 Method 对象：优先在接口层次中找，Object 方法落到 java/lang/Object。 */
     LoadedClass *mlc = NULL; int mi = -1;
     if (owner && strcmp(owner, "java/lang/Object") == 0) {
-        LoadedClass *olc = cl_load(vm->loader, "java/lang/Object");
+        LoadedClass *olc = vm->loader->load(vm->loader, "java/lang/Object");
         if (olc) {
             for (uint16_t i = 0; i < olc->cf.methods_count; i++) {
                 const MethodInfo *m = &olc->cf.methods[i];
@@ -3877,11 +3877,11 @@ int proxy_invoke_reflect(Vm *vm, int proxy_h, const char *owner,
             int ih = po->refs[i - 1];
             Obj *ico = ih >= 0 ? heap_get(vm, ih) : NULL;
             if (!ico || ico->kind != OBJ_CLASS || !ico->text) continue;
-            LoadedClass *ilc = cl_load(vm->loader, ico->text);
+            LoadedClass *ilc = vm->loader->load(vm->loader, ico->text);
             if (ilc) proxy_find_iface_method(vm, ilc, name, desc, &mlc, &mi, 0);
         }
         if (!mlc) {
-            LoadedClass *olc = cl_load(vm->loader, "java/lang/Object");
+            LoadedClass *olc = vm->loader->load(vm->loader, "java/lang/Object");
             if (olc) {
                 for (uint16_t i = 0; i < olc->cf.methods_count; i++) {
                     const MethodInfo *m = &olc->cf.methods[i];

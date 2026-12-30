@@ -1107,7 +1107,7 @@ int CSIT_MS_ABI csit_rt_checkcast(Vm *vm, Frame *f, CpClassRes *cr, uint64_t at_
         return CSIT_RET_DEOPT;
     }
     if (!tcl && target[0] != '[' && !(cr && cr->lc_miss)) {
-        tcl = cl_load(vm->loader, target);
+        tcl = vm->loader->load(vm->loader, target);
         if (tcl) { if (cr) cr->lc = tcl; }
         else if (cr) cr->lc_miss = 1;
     }
@@ -1138,7 +1138,7 @@ int CSIT_MS_ABI csit_rt_instanceof(Vm *vm, Frame *f, CpClassRes *cr, uint64_t at
     }
     Value val = f->stack[--f->sp];
     if (val.kind != VAL_NULL && !tcl && target[0] != '[' && !(cr && cr->lc_miss)) {
-        tcl = cl_load(vm->loader, target);
+        tcl = vm->loader->load(vm->loader, target);
         if (tcl) { if (cr) cr->lc = tcl; }
         else if (cr) cr->lc_miss = 1;
     }
