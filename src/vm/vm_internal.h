@@ -1024,6 +1024,7 @@ int make_synthesized_annotation(Vm *vm, Value handler_v, int *out_h);
 int make_url_connection(Vm *vm, const char *url_text);
 int make_url_enum(Vm *vm, const char *name, int single_root, int *out_h);
 int make_url_obj(Vm *vm, int root_idx, const char *name);
+int make_url_hit_obj(Vm *vm, int root_idx, int occurrence, const char *name);
 int make_url_stream(Vm *vm, const char *url_text);
 LoadedClass *method_owner_cached(Vm *vm, LoadedClass *lc, const char *name, const char *desc, const MethodInfo **out);
 LoadedClass *method_owner_uncached(Vm *vm, LoadedClass *lc, const char *name, const char *desc, const MethodInfo **out);
@@ -1057,6 +1058,8 @@ int parameter_reflect_equal(Vm *vm, Obj *a, Obj *b);
 int parameter_reflect_hash(Obj *p);
 const char *parameter_reflect_name(Vm *vm, Obj *po, int *present);
 int parse_csgv_url(const char *t, int *root_idx, char *name_out, size_t name_cap);
+int parse_csgv_url_hit(const char *t, int *root_idx, int *occurrence,
+                       char *name_out, size_t name_cap);
 int pop_method_args(Frame *f, const char *desc, Value *args, int *out_n);
 int primitive_class_binary_name(const char *name);
 const char *primitive_wrapper_internal(char desc);

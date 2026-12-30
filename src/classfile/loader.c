@@ -655,7 +655,9 @@ static ClassLoader *cl_alloc_empty(void)
 /* ===== J3: JDK17 平台类库自动发现 =====
    发现顺序：显式参数 > CSG_BOOTSTRAP > CSG_RUNTIME(rt/jdk17) > JAVA_HOME
              > 项目默认 build/deps/jdk17-full > 教学 rt。
-   JDK17 模式可来自已展开模块目录、jmods 目录，或从 JDK 的 lib/modules 用 jimage 自动解包。 */
+   JDK17 模式可来自已展开模块目录、jmods 目录，或从 JDK 的 lib/modules 用 jimage 自动解包。
+   项目 rt/ 现存放 pig 运行所需的 JDK17 类与资源；存在 java/lang/Object.class 时优先作为引导根。
+   JAVA_HOME 不再参与引导发现。 */
 static char *g_boot_path = NULL;
 static char *g_boot_source = NULL;
 static char *g_boot_mode = NULL;
@@ -698,14 +700,6 @@ static int boot_is_expanded_jdk(const char *root)
     if (!boot_join(q, sizeof(q), p, "Object.class"))
         return 0;
     return boot_path_is_file(q);
-}
-
-static int boot_is_jmods_dir(const char *dir)
-{
-    char p[2048];
-    if (!dir || !dir[0])
-        return 0;
-    return boot_join(p, sizeof(p), dir, "java.base.jmod") && boot_path_is_file(p);
 }
 
 static char *boot_list_expanded_dirs(const char *root)
@@ -862,115 +856,41 @@ static void boot_default_rt_dir(char *out, size_t cap)
     snprintf(out, cap, "build/rt/bootstrap");
 }
 
-static void boot_mkdir_one(const char *p)
+/* 项目 rt/ 若已放入 JDK 类文件，则作为产品引导根。 */
+static int boot_project_rt_ready(char *out, size_t cap)
 {
-#if defined(_WIN32) && !defined(__CYGWIN__)
-    _mkdir(p);
-#else
-    mkdir(p, 0777);
-#endif
-}
-
-static void boot_mkdir_p(const char *path)
-{
-    char tmp[2048];
-    snprintf(tmp, sizeof(tmp), "%s", path);
-    for (char *p = tmp + 1; *p; p++)
+    const char *cands[2] = {"rt", NULL};
+    char exedir[1536];
+    char beside[1600];
+    beside[0] = 0;
+    boot_get_exe_dir(exedir, sizeof(exedir));
+    if (exedir[0])
     {
-        if (*p == '/' || *p == '\\')
+        snprintf(beside, sizeof(beside), "%s%crt", exedir, PATH_SEP);
+        cands[1] = beside;
+    }
+    for (int i = 0; i < 2; i++)
+    {
+        if (!cands[i] || !cands[i][0])
+            continue;
+        char obj[1700];
+        if (!boot_path_is_dir(cands[i]))
+            continue;
+        if (!boot_join(obj, sizeof(obj), cands[i], "java"))
+            continue;
+        char lang[1800];
+        if (!boot_join(lang, sizeof(lang), obj, "lang"))
+            continue;
+        char file[1900];
+        if (!boot_join(file, sizeof(file), lang, "Object.class"))
+            continue;
+        if (boot_path_is_file(file))
         {
-            char c = *p;
-            *p = 0;
-            boot_mkdir_one(tmp);
-            *p = c;
+            snprintf(out, cap, "%s", cands[i]);
+            return 1;
         }
     }
-    boot_mkdir_one(tmp);
-}
-
-static int boot_extract_jimage(const char *jdk_home, const char *cache)
-{
-    const char *no = getenv("CSG_JDK17_EXTRACT");
-    if (no && strcmp(no, "0") == 0)
-        return 0;
-    char jimage[2048], modules[2048];
-    if (!boot_join(jimage, sizeof(jimage), jdk_home, "bin"))
-        return 0;
-    char tmp[2048];
-    snprintf(tmp, sizeof(tmp), "%s%cjimage.exe", jimage, PATH_SEP);
-    if (!boot_path_is_file(tmp))
-    {
-        snprintf(tmp, sizeof(tmp), "%s%cjimage", jimage, PATH_SEP);
-        if (!boot_path_is_file(tmp))
-            return 0;
-    }
-    if (!boot_join(modules, sizeof(modules), jdk_home, "lib"))
-        return 0;
-    char modfile[2048];
-    if (!boot_join(modfile, sizeof(modfile), modules, "modules"))
-        return 0;
-    if (!boot_path_is_file(modfile))
-        return 0;
-    boot_mkdir_p(cache);
-    char cmd[6144];
-    snprintf(cmd, sizeof(cmd), "\"%s\" extract --dir \"%s\" \"%s\"", tmp, cache, modfile);
-    int rc = system(cmd);
-    return rc == 0 && boot_is_expanded_jdk(cache);
-}
-
-/* 解析一个候选值：已展开模块根目录、jmods 目录、JDK home，或直接 classpath 列表。 */
-static char *boot_resolve_jdk_value(const char *value, const char *cache, int allow_extract)
-{
-    if (!value || !value[0])
-        return NULL;
-    char jmods[2048];
-    if (boot_path_is_dir(value) && boot_is_jmods_dir(value))
-    {
-        return dup_str(value);
-    }
-    if (boot_is_expanded_jdk(value))
-    {
-        return boot_list_expanded_dirs(value);
-    }
-    if (boot_path_is_dir(value))
-    {
-        const char *custom_cache = getenv("CSG_JDK17_CACHE");
-        int force_cache = (custom_cache && custom_cache[0]);
-        /* 未显式要求解包到指定缓存目录时，优先直接 mmap 读取 JDK 自带的 jmods，
-           避免在 Windows/Cygwin 上扫描展开目录中的数万个独立 .class 小文件。 */
-        if (!force_cache && boot_join(jmods, sizeof(jmods), value, "jmods") && boot_is_jmods_dir(jmods))
-        {
-            return dup_str(jmods);
-        }
-        if (allow_extract && boot_is_expanded_jdk(cache))
-        {
-            char *list = boot_list_expanded_dirs(cache);
-            if (list)
-                return list;
-        }
-        if (allow_extract && boot_extract_jimage(value, cache))
-        {
-            char *list = boot_list_expanded_dirs(cache);
-            if (list)
-                return list;
-        }
-        if (boot_join(jmods, sizeof(jmods), value, "jmods") && boot_is_jmods_dir(jmods))
-        {
-            return dup_str(jmods);
-        }
-    }
-    /* 显式分号/冒号路径列表（非盘符冒号）。 */
-    int has_sep = strchr(value, ';') != NULL;
-    if (!has_sep)
-    {
-        const char *c = strchr(value, ':');
-        if (c && !(c == value + 1 && ((value[0] >= 'A' && value[0] <= 'Z') ||
-                                      (value[0] >= 'a' && value[0] <= 'z'))))
-            has_sep = 1;
-    }
-    if (has_sep)
-        return dup_str(value);
-    return NULL;
+    return 0;
 }
 
 static void boot_set_info(const char *path, const char *source, const char *mode)
@@ -1012,17 +932,14 @@ static char *boot_discover(const char *explicit_path, const char **out_source, c
     }
     int force_jdk = runtime && strcmp(runtime, "jdk17") == 0;
 
-    const char *java_home = getenv("JAVA_HOME");
-    if (java_home && java_home[0])
+    char project_rt[2048];
+    if (boot_project_rt_ready(project_rt, sizeof(project_rt)))
     {
-        char *resolved = boot_resolve_jdk_value(java_home, cache, 1);
-        if (resolved)
-        {
-            *out_source = "JAVA_HOME";
-            *out_mode = "jdk17";
-            return resolved;
-        }
+        *out_source = "project rt";
+        *out_mode = "jdk17";
+        return dup_str(project_rt);
     }
+
     if (boot_is_expanded_jdk(cache))
     {
         char *list = boot_list_expanded_dirs(cache);
@@ -1036,7 +953,7 @@ static char *boot_discover(const char *explicit_path, const char **out_source, c
     if (force_jdk)
     {
         fprintf(stderr, "csgv: CSG_RUNTIME=jdk17 but no JDK17 platform libraries found "
-                        "(checked JAVA_HOME, build\\deps\\jdk17-full)\\n");
+                        "(checked rt, build\\deps\\jdk17-full)\\n");
         *out_source = "CSG_RUNTIME=jdk17";
         *out_mode = "jdk17-missing";
         return NULL;

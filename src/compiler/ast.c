@@ -38,6 +38,7 @@ static void free_expr(AstExpr *e) {
             free(e->u.call.decl_owner);
             free(e->u.call.name);
             free(e->u.call.desc);
+            free(e->u.call.type_args);
             free(e->u.call.args);
             break;
         case AST_EX_FIELD:

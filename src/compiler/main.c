@@ -13,7 +13,7 @@ static void usage(const char *prog) {
             "  --module      模块批编译：递归收集 <srcroot> 下全部 .java，共享模块符号表\n"
             "  --parse-only  只做词法+语法检查，不跑 sema/codegen（可配合 --module 做全量扫描）\n"
             "  --parameters  为方法和构造器写出 MethodParameters（参数名）属性\n"
-            "  --platform    平台类库：jdk17（JAVA_HOME 的 jmods）、目录路径，或 rt（默认教学 rt）\n"
+            "  --platform    平台类库：jdk17（项目 rt）、目录路径，或 rt（默认教学 rt）\n"
             "  --ir          同时导出 IR 树的 JSON（与 .class 同名，后缀改为 .ir.json）\n"
             "  --ast         同时导出 AST 树的 JSON（与 .class 同名，后缀改为 .ast.json）\n"
             "  --class       同时导出 ClassFile 的 JSON（与 .class 同名，后缀改为 .class.json）\n",

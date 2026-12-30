@@ -115,19 +115,22 @@ Remove-Item -LiteralPath "$pcProfOut.tmp" -Force -ErrorAction SilentlyContinue
 $logFile = Join-Path $root 'logs\pig-boot\debug.log'
 $startLogLen = if (Test-Path $logFile) { (Get-Item $logFile).Length } else { 0 }
 
-$jdk17 = if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
-    $env:JAVA_HOME
-} elseif (Test-Path 'C:\Program Files\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
-    'C:\Program Files\Amazon Corretto\jdk17.0.20_10'
-} elseif (Test-Path 'D:\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
-    'D:\Amazon Corretto\jdk17.0.20_10'
-} else { throw 'JDK17 not found: set JAVA_HOME' }
-$env:JAVA_HOME = $jdk17
 if ($CsitOff) { $env:CSG_CSIT = '0' } else { $env:CSG_CSIT = $null }
 
 if ($Kind -eq 'java') {
+    $jdk17 = if (Test-Path 'C:\Program Files\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
+        'C:\Program Files\Amazon Corretto\jdk17.0.20_10'
+    } elseif (Test-Path 'D:\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
+        'D:\Amazon Corretto\jdk17.0.20_10'
+    } else {
+        $javaCmd = Get-Command java -ErrorAction SilentlyContinue
+        if ($javaCmd) { Split-Path -Parent (Split-Path -Parent $javaCmd.Source) } else { $null }
+    }
+    if (-not $jdk17 -or -not (Test-Path (Join-Path $jdk17 'bin\java.exe'))) {
+        throw 'JDK17 not found: host java is required only for the java comparison track'
+    }
     $file = Join-Path $jdk17 'bin\java.exe'
-    $resDirFs = (Join-Path $root 'build\pig-csgc\runtime-resources') -replace '\\', '/'
+    $resDirFs = (Join-Path $root 'build\pig-resources') -replace '\\', '/'
     $argList = @(
         '-jar', (Join-Path $root 'java\pig\pig-boot\target\pig-boot.jar'),
         "--spring.config.additional-location=file:$resDirFs/"
@@ -149,29 +152,17 @@ if ($Kind -eq 'java') {
     if ($Prof) {
         $env:CSG_PROF = '1'
     }
-    $W = Join-Path $root 'build\pig-csgc'
     $J = Join-Path $root 'java\pig'
-    $cp = @("$W\patch-classes\jcl", "$W\runtime-resources")
+    $cp = @((Join-Path $root 'build\pig-patch'), (Join-Path $root 'build\pig-resources'))
     $modules = @(
-        'pig-common-core','pig-common-sentinel','pig-common-feign','pig-common-excel',
-        'pig-upms-api','pig-common-log','pig-common-security','pig-common-data','pig-auth',
-        'pig-common-swagger','pig-common-oss','pig-common-xss','pig-upms-biz',
-        'pig-common-datasource','pig-codegen','pig-quartz','pig-boot'
-    )
-    foreach ($m in $modules) { $cp += "$W\mods\$m" }
-    $resources = @(
-        'pig-common\pig-common-core','pig-common\pig-common-sentinel',
-        'pig-common\pig-common-feign','pig-common\pig-common-excel',
-        'pig-upms\pig-upms-api','pig-common\pig-common-log',
-        'pig-common\pig-common-security','pig-common\pig-common-data',
+        'pig-common\pig-common-core','pig-common\pig-common-sentinel','pig-common\pig-common-feign','pig-common\pig-common-excel',
+        'pig-upms\pig-upms-api','pig-common\pig-common-log','pig-common\pig-common-security','pig-common\pig-common-data',
         'pig-auth',
-        'pig-common\pig-common-swagger','pig-common\pig-common-oss',
-        'pig-common\pig-common-xss','pig-upms\pig-upms-biz',
-        'pig-common\pig-common-datasource','pig-visual\pig-codegen',
-        'pig-visual\pig-quartz'
+        'pig-common\pig-common-swagger','pig-common\pig-common-oss','pig-common\pig-common-xss','pig-upms\pig-upms-biz',
+        'pig-common\pig-common-datasource','pig-visual\pig-codegen','pig-visual\pig-quartz','pig-boot'
     )
-    foreach ($r in $resources) { $cp += "$J\$r\src\main\resources" }
-    $cp += "$W\thirdparty\*"
+    foreach ($m in $modules) { $cp += "$J\$m\build" }
+    $cp += (Join-Path $root 'build\pig-lib\*')
     $cpText = $cp -join ';'
     $file = Join-Path $root 'build\csgv.exe'
     $argList = "-cp `"$cpText`" com.pig4cloud.pig.PigBootApplication"

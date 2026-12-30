@@ -2066,6 +2066,23 @@ static void vm_dynsysprop_set(const char *key, const char *val) {
     g_dynsp_vals[g_dynsp_n] = val ? dup_cstr_plain(val) : NULL;
     g_dynsp_n++;
 }
+/* java.home 指向当前引导根：产品运行使用项目 rt，其中含 JDK 的 conf/ 与 lib/ 运行期文件。 */
+static const char *vm_java_home(void) {
+    static char home_buf[2048];
+    if (home_buf[0]) return home_buf;
+    cl_bootstrap_ensure();
+    const char *boot = cl_bootstrap_path();
+    if (boot && boot[0] && !strchr(boot, ';')) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+        DWORD n = GetFullPathNameA(boot, (DWORD)sizeof(home_buf), home_buf, NULL);
+        if (n > 0 && n < sizeof(home_buf)) return home_buf;
+#endif
+        snprintf(home_buf, sizeof(home_buf), "%s", boot);
+        if (home_buf[0]) return home_buf;
+    }
+    snprintf(home_buf, sizeof(home_buf), "%s", "rt");
+    return home_buf;
+}
 const char *vm_sysprop(const char *key) {
     if (!key) return NULL;
     const char *dyn = vm_dynsysprop_get(key);
@@ -2106,11 +2123,7 @@ const char *vm_sysprop(const char *key) {
     if (strcmp(key, "java.specification.vendor") == 0) return "Oracle Corporation";
     if (strcmp(key, "java.class.version") == 0) return "61.0";
     if (strcmp(key, "jdk.debug") == 0) return "release";
-    if (strcmp(key, "java.home") == 0) {
-        const char *h = getenv("JAVA_HOME");
-        if (h && h[0]) return h;
-        return "C:\\Program Files\\Amazon Corretto\\jdk17.0.20_10";
-    }
+    if (strcmp(key, "java.home") == 0) return vm_java_home();
     if (strcmp(key, "user.language") == 0 || strcmp(key, "user.language.format") == 0 || strcmp(key, "user.language.display") == 0) return "en";
     if (strcmp(key, "user.country") == 0 || strcmp(key, "user.country.format") == 0 || strcmp(key, "user.country.display") == 0) return "US";
     if (strcmp(key, "user.script") == 0 || strcmp(key, "user.variant") == 0 || strcmp(key, "user.extensions") == 0) return "";

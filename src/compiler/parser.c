@@ -175,6 +175,19 @@ static int skip_annotations(Parser *ps) {
     return 1;
 }
 
+/* 局部变量注解已被语法层丢弃；只保留 Lombok @Cleanup 的标记，供 AST
+   阶段的 Lombok 变换把它改写成 try-with-resources。 */
+static int tokens_have_cleanup(Parser *ps, int from, int to) {
+    if (from < 0) from = 0;
+    if (to > ps->n) to = ps->n;
+    for (int i = from; i < to; i++) {
+        if (ps->t[i].kind == TK_IDENT && ps->t[i].text &&
+            strcmp(ps->t[i].text, "Cleanup") == 0)
+            return 1;
+    }
+    return 0;
+}
+
 static AstAnnoValue *parse_anno_value(Parser *ps);
 static AstAnno *parse_one_anno(Parser *ps);
 static AstAnno **parse_annos_both(Parser *ps, char **out_text, int *out_count) {
@@ -1838,25 +1851,27 @@ static AstExpr *parse_postfix_from(Parser *ps, AstExpr *e) {
         } else if (cur_is(ps, ".") && tok_is(ps, ps->pos + 1, "<")) {
             /* 显式类型实参调用：obj.<T>m(...) / Type.<T>m(...) */
             int save = ps->pos;
-            ps->pos += 2; /* '.' '<' */
-            ps->pos--;    /* 让 skip_angle_tokens 从 '<' 开始 */
-            if (skip_angle_tokens(ps) && ps->pos < ps->n &&
+            ps->pos += 1; /* '.'，随后从 '<' 解析类型实参文本 */
+            char *targs = parse_type_args_text(ps);
+            if (targs && ps->pos < ps->n &&
                 ps->t[ps->pos].kind == TK_IDENT &&
                 tok_is(ps, ps->pos + 1, "(")) {
                 const char *mname = ps->t[ps->pos].text;
                 const Token *id = &ps->t[ps->pos];
                 ps->pos++;
                 AstExpr *n = new_node(AST_EX_CALL);
-                if (!n) { fail(ps, "out of memory"); return NULL; }
+                if (!n) { free(targs); fail(ps, "out of memory"); return NULL; }
                 mark_pos(n, id);
                 n->u.call.receiver = e;
                 n->u.call.owner = NULL;
                 n->u.call.name = dup_text(mname);
+                n->u.call.type_args = targs;
                 if (!n->u.call.name) { fail(ps, "out of memory"); return NULL; }
                 if (parse_arg_list(ps, &n->u.call.args, &n->u.call.arg_count) != 0)
                     return NULL;
                 e = n;
             } else {
+                free(targs);
                 ps->pos = save;
                 fail(ps, "expected method call after explicit type arguments");
                 return NULL;
@@ -2556,6 +2571,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
     /* 带注解的局部变量/局部类型声明 */
     if (cur_is(ps, "@") || cur_is(ps, "final")) {
         int save = ps->pos;
+        int ann_start = ps->pos;
         if (cur_is(ps, "@") && !(tok_is(ps, ps->pos + 1, "interface"))) {
             skip_annotations_text(ps);
         }
@@ -2565,6 +2581,8 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
             if (cur_is(ps, "final")) ann_final = 1;
             ps->pos++;
         }
+        int ann_end = ps->pos;
+        int had_cleanup = tokens_have_cleanup(ps, ann_start, ann_end);
         if (cur_is(ps, "@") && tok_is(ps, ps->pos + 1, "interface")) {
             parse_local_type_decl(ps, out, DECL_ANNOTATION);
             return;
@@ -2577,6 +2595,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
         { parse_local_type_decl(ps, out, DECL_RECORD); return; }
         if (local_type_ahead(ps, ps->pos)) {
             parse_local_decl_stmt(ps, out, ann_final);
+            if (had_cleanup) out->is_cleanup = 1;
             return;
         }
         if (ps->pos != save) {
@@ -3005,6 +3024,7 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
     /* 局部声明：可选注解/final，基本类型 / var / 泛型 / 数组 / 引用类型 */
     {
         int local_is_final = 0;
+        int ann_start = ps->pos;
         if (cur_is(ps, "@") && !tok_is(ps, ps->pos + 1, "interface")) {
             skip_annotations(ps);
         }
@@ -3014,8 +3034,10 @@ static void parse_stmt(Parser *ps, AstStmt *out) {
             if (cur_is(ps, "@") && !tok_is(ps, ps->pos + 1, "interface"))
                 skip_annotations(ps);
         }
+        int had_cleanup = tokens_have_cleanup(ps, ann_start, ps->pos);
         if (local_type_ahead(ps, ps->pos)) {
             parse_local_decl_stmt(ps, out, local_is_final);
+            if (had_cleanup) out->is_cleanup = 1;
             return;
         }
     }

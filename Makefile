@@ -16,26 +16,29 @@ CSGC_SRC := $(wildcard src/lexer/*.c) \
             $(CJSON_DIR)/cJSON.c
 CSGV_SRC := $(wildcard src/vm/*.c)
 CSGP_SRC := $(wildcard src/csgp/*.c)
+CSGZ_SRC := $(wildcard src/csgz/*.c)
 
 COMMON_OBJ := $(COMMON_SRC:%.c=$(OBJ_DIR)/%.o)
 CSGC_OBJ := $(CSGC_SRC:%.c=$(OBJ_DIR)/%.o)
 CSGV_OBJ := $(CSGV_SRC:%.c=$(OBJ_DIR)/%.o)
 CSGP_OBJ := $(CSGP_SRC:%.c=$(OBJ_DIR)/%.o)
+CSGZ_OBJ := $(CSGZ_SRC:%.c=$(OBJ_DIR)/%.o)
 
-.PHONY: all csgc csgv csgp test smoke clean
+.PHONY: all csgc csgv csgp csgz test smoke clean
 
-all: $(BUILD_DIR)/csgc $(BUILD_DIR)/csgv $(BUILD_DIR)/csgp
+all: $(BUILD_DIR)/csgc $(BUILD_DIR)/csgv $(BUILD_DIR)/csgp $(BUILD_DIR)/csgz
 
 csgc: $(BUILD_DIR)/csgc
 csgv: $(BUILD_DIR)/csgv
 csgp: $(BUILD_DIR)/csgp
+csgz: $(BUILD_DIR)/csgz
 
 $(OBJ_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 # 头文件依赖：改 include/*.h 时自动重编受影响的 .o
-DEPS := $(COMMON_OBJ:.o=.d) $(CSGC_OBJ:.o=.d) $(CSGV_OBJ:.o=.d) $(CSGP_OBJ:.o=.d)
+DEPS := $(COMMON_OBJ:.o=.d) $(CSGC_OBJ:.o=.d) $(CSGV_OBJ:.o=.d) $(CSGP_OBJ:.o=.d) $(CSGZ_OBJ:.o=.d)
 -include $(DEPS)
 
 $(BUILD_DIR)/csgc: $(COMMON_OBJ) $(CSGC_OBJ)
@@ -47,6 +50,10 @@ $(BUILD_DIR)/csgv: $(COMMON_OBJ) $(CSGV_OBJ)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -lm -lws2_32 -lwinmm
 
 $(BUILD_DIR)/csgp: $(COMMON_OBJ) $(CSGP_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/csgz: $(CSGZ_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 

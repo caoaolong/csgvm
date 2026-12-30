@@ -618,7 +618,10 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
                 else {
                     LoadedClass *self = class_obj_lc(vm, ro);
                     LoadedClass *sup = self ? ensure_super(vm, self) : NULL;
-                    if (sup && sup->name) sh = intern_class_obj(vm, sup->name);
+                    if (sup && sup->name) {
+                        sh = intern_class_obj(vm, sup->name);
+                        if (sh >= 0) sup->class_obj_h1 = sh + 1; /* 供 CSIT getSuperclass 快路径复用 */
+                    }
                 }
                 f->sp -= 1;
                 return vfb_push(f, sh < 0 ? v_null() : v_ref(sh));
@@ -2005,30 +2008,6 @@ obj_getclass:
                     f->stack[f->sp++] = v_ref(elh);
                     break;
                 }
-                if (strcmp(owner, "org/springframework/boot/autoconfigure/AutoConfigurationImportSelector") == 0 &&
-                    strcmp(name, "getCandidateConfigurations") == 0 &&
-                    !(vm->classpath && strstr(vm->classpath, "pig-csgc"))) {
-                    int slots = desc_arg_slots(desc);
-                    if (f->sp < slots + 1) return exec_fail_dbg(vm, __LINE__);
-                    f->sp -= slots + 1;
-                    int lh = -1;
-                    if (vm_sysprop("server.port") != NULL) {
-                        const char *web_items[] = {
-                            "org.springframework.boot.autoconfigure.web.servlet.ServletWebServerFactoryAutoConfiguration",
-                            "org.springframework.boot.autoconfigure.web.servlet.DispatcherServletAutoConfiguration",
-                            /* J4-C：成员配置类扫描尚未完整适配，显式导入注册配置（其自身 @Import DispatcherServletConfiguration）。 */
-                            "org.springframework.boot.autoconfigure.web.servlet.DispatcherServletAutoConfiguration$DispatcherServletRegistrationConfiguration",
-                            "org.springframework.boot.autoconfigure.web.servlet.WebMvcAutoConfiguration"
-                        };
-                        if (make_string_arraylist(vm, web_items, (int)(sizeof(web_items)/sizeof(web_items[0])), &lh) != 0) return exec_fail_dbg(vm, __LINE__);
-                    } else {
-                        const char *dummy[1] = { "org.springframework.boot.autoconfigure.groovy.template.GroovyTemplateAutoConfiguration" };
-                        if (make_string_arraylist(vm, dummy, 1, &lh) != 0) return exec_fail_dbg(vm, __LINE__);
-                    }
-                    if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
-                    f->stack[f->sp++] = v_ref(lh);
-                    break;
-                }
                 if (strcmp(name, "isCompatible") == 0 && argc == 2 &&
                     strstr(owner, "ClassPathBeanDefinitionScanner") != NULL && f->sp >= 3) {
                     Obj *bd1 = (f->stack[f->sp - 2].kind == VAL_REF)
@@ -2229,10 +2208,10 @@ obj_getclass:
                         if ((strcmp(name, "getContentLengthLong") == 0 ||
                              strcmp(name, "getContentLength") == 0) && argc == 0) {
                             f->sp--;
-                            int ridx = -1; char rname[1024]; long sz = -1;
-                            if (parse_csgv_url(co->text, &ridx, rname, sizeof(rname)) == 0) {
+                            int ridx = -1, occ = 0; char rname[1024]; long sz = -1;
+                            if (parse_csgv_url_hit(co->text, &ridx, &occ, rname, sizeof(rname)) == 0) {
                                 uint8_t *d = NULL; size_t dl = 0;
-                                if (cp_read_resource_by_root(vm->classpath, ridx, rname, &d, &dl) == 0) {
+                                if (cp_read_resource_by_hit(vm->classpath, ridx, occ, rname, &d, &dl) == 0) {
                                     sz = (long)dl; free(d);
                                 }
                             }
@@ -2251,9 +2230,9 @@ obj_getclass:
                         }
                         if (strcmp(name, "getURL") == 0 && argc == 0) {
                             f->sp--;
-                            int ridx = -1; char rname[1024]; int uh = -1;
-                            if (parse_csgv_url(co->text, &ridx, rname, sizeof(rname)) == 0)
-                                uh = make_url_obj(vm, ridx, rname);
+                            int ridx = -1, occ = 0; char rname[1024]; int uh = -1;
+                            if (parse_csgv_url_hit(co->text, &ridx, &occ, rname, sizeof(rname)) == 0)
+                                uh = make_url_hit_obj(vm, ridx, occ, rname);
                             if (f->sp >= f->stack_cap) return exec_fail_dbg(vm, __LINE__);
                             f->stack[f->sp++] = uh >= 0 ? v_ref(uh) : v_null();
                             break;

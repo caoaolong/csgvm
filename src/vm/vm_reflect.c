@@ -3667,12 +3667,22 @@ static int url_set_text(Obj *o, const char *s) {
 }
 
 int make_url_obj(Vm *vm, int root_idx, const char *name) {
+    return make_url_hit_obj(vm, root_idx, 0, name);
+}
+
+/* 内部 URL 文本：csgvcp://<root>/<name>，同一 root 内的第 occurrence 个
+   同名资源（如 Boot fat jar 不同嵌套 jar 中的 spring.factories）编码在
+   authority 中：csgvcp://<root>.<occ>/<name>，getPath() 仍只返回 /name。 */
+int make_url_hit_obj(Vm *vm, int root_idx, int occurrence, const char *name) {
     int h = alloc_fake_instance(vm, "java/net/URL");
     if (h < 0) return -1;
     Obj *o = heap_get(vm, h);
     if (!o) return -1;
     char buf[1280];
-    snprintf(buf, sizeof(buf), CSGV_URL_PREFIX "%d/%s", root_idx, name);
+    if (occurrence > 0)
+        snprintf(buf, sizeof(buf), CSGV_URL_PREFIX "%d.%d/%s", root_idx, occurrence, name);
+    else
+        snprintf(buf, sizeof(buf), CSGV_URL_PREFIX "%d/%s", root_idx, name);
     if (url_set_text(o, buf) != 0) return -1;
     return h;
 }
@@ -3687,6 +3697,12 @@ int make_url_connection(Vm *vm, const char *url_text) {
 }
 
 int parse_csgv_url(const char *t, int *root_idx, char *name_out, size_t name_cap) {
+    int occ = 0;
+    return parse_csgv_url_hit(t, root_idx, &occ, name_out, name_cap);
+}
+
+int parse_csgv_url_hit(const char *t, int *root_idx, int *occurrence,
+                       char *name_out, size_t name_cap) {
     if (!t) return -1;
     size_t pl = strlen(CSGV_URL_PREFIX);
     if (strncmp(t, CSGV_URL_PREFIX, pl) != 0) return -1;
@@ -3694,50 +3710,64 @@ int parse_csgv_url(const char *t, int *root_idx, char *name_out, size_t name_cap
     if (*p < '0' || *p > '9') return -1;
     int idx = 0;
     while (*p >= '0' && *p <= '9') { idx = idx * 10 + (*p - '0'); p++; }
+    int occ = 0;
+    if (*p == '.') {
+        p++;
+        if (*p < '0' || *p > '9') return -1;
+        while (*p >= '0' && *p <= '9') { occ = occ * 10 + (*p - '0'); p++; }
+    }
     if (*p != '/' || p[1] == 0) return -1;
     p++;
     size_t nl = strlen(p);
     if (nl >= name_cap) return -1;
     memcpy(name_out, p, nl + 1);
     *root_idx = idx;
+    if (occurrence) *occurrence = occ;
     return 0;
 }
 
 int make_url_enum(Vm *vm, const char *name, int single_root, int *out_h) {
-    int *roots = NULL, n = 0;
+    int *roots = NULL, *occs = NULL, n = 0;
+    int stack_root = -1, stack_occ = 0;
     if (single_root >= 0) {
-        roots = &single_root;
+        stack_root = single_root;
+        roots = &stack_root;
+        occs = &stack_occ;
         n = 1;
-    } else if (cp_find_resource_roots(vm->classpath, name, &roots, &n) != 0 || n <= 0) {
-        int eh = heap_alloc(vm, OBJ_EMPTY_ENUMERATION);
-        if (eh < 0) return -1;
-        *out_h = eh;
-        return 0;
+    } else {
+        cp_find_resource_hits(vm->classpath, name, &roots, &occs, &n);
+        if (n <= 0) {
+            free(roots); free(occs);
+            int eh = heap_alloc(vm, OBJ_EMPTY_ENUMERATION);
+            if (eh < 0) return -1;
+            *out_h = eh;
+            return 0;
+        }
     }
     int eh = heap_alloc(vm, OBJ_URL_ENUM);
-    if (eh < 0) { if (roots != &single_root) free(roots); return -1; }
+    if (eh < 0) { if (roots != &stack_root) { free(roots); free(occs); } return -1; }
     Obj *eo = heap_get(vm, eh);
-    if (!eo) { if (roots != &single_root) free(roots); return -1; }
+    if (!eo) { if (roots != &stack_root) { free(roots); free(occs); } return -1; }
     eo->refs = (int32_t *)malloc((size_t)n * sizeof(int32_t));
-    if (!eo->refs) { if (roots != &single_root) free(roots); return -1; }
+    if (!eo->refs) { if (roots != &stack_root) { free(roots); free(occs); } return -1; }
     int got = 0;
     for (int i = 0; i < n; i++) {
-        int uh = make_url_obj(vm, roots[i], name);
+        int uh = make_url_hit_obj(vm, roots[i], occs[i], name);
         if (uh < 0) break;
         eo->refs[got++] = uh;
     }
     eo->length = got;
     eo->native_aux = 0;
-    if (roots != &single_root) free(roots);
+    if (roots != &stack_root) { free(roots); free(occs); }
     *out_h = eh;
     return 0;
 }
 
 int make_url_stream(Vm *vm, const char *url_text) {
-    int ridx = -1; char rname[1024];
-    if (parse_csgv_url(url_text, &ridx, rname, sizeof(rname)) != 0) return -1;
+    int ridx = -1, occ = 0; char rname[1024];
+    if (parse_csgv_url_hit(url_text, &ridx, &occ, rname, sizeof(rname)) != 0) return -1;
     uint8_t *data = NULL; size_t dlen = 0;
-    if (cp_read_resource_by_root(vm->classpath, ridx, rname, &data, &dlen) != 0 || !data) return -1;
+    if (cp_read_resource_by_hit(vm->classpath, ridx, occ, rname, &data, &dlen) != 0 || !data) return -1;
     int sh = make_byte_array_input_stream(vm, data, dlen);
     free(data);
     return sh;

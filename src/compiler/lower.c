@@ -1603,11 +1603,15 @@ static IrExpr *lower_expr(Lower *L, const AstExpr *e) {
             return n;
         }
         case AST_EX_FIELD: {
-            /* Type.NAME：静态字段读取，不需要接收者 */
+            /* Type.NAME：静态字段读取。实例限定时保留接收者，供 codegen 先求值再 getstatic。 */
             if (e->u.field.is_static) {
                 IrExpr *n = new_ir(EX_STATIC);
                 if (!n) { fail_at(L, e->line, e->col, "out of memory"); return NULL; }
                 n->u.field.object = NULL;
+                if (e->u.field.via_instance && e->u.field.object) {
+                    n->u.field.object = lower_expr(L, e->u.field.object);
+                    if (!n->u.field.object) return NULL;
+                }
                 n->u.field.owner = e->u.field.decl_owner
                                        ? dup_text(e->u.field.decl_owner) : NULL;
                 n->u.field.name = dup_text(e->u.field.name);
@@ -3181,6 +3185,13 @@ static int lower_type_anno_list(AstAnno **list, int count, int target_type,
 /* 求值 String 编译期常量（当前模块内）：字符串字面量及 '+' 拼接，
    以及同模块内 static final String 常量引用。跨模块常量由对方
    class 的 ConstantValue 属性提供。 */
+/* String 与 java.lang.String 都是字符串类型；后者解析为 OBJECT。 */
+static int ast_field_is_string(AstTypeRef t) {
+    if (t.kind == AST_TY_STRING) return 1;
+    return t.kind == AST_TY_OBJECT && t.cls &&
+           (strcmp(t.cls, "java/lang/String") == 0 || strcmp(t.cls, "String") == 0);
+}
+
 static char *lower_const_string_expr(const AstProgram *prog,
                                      const AstClass *cls,
                                      const AstExpr *e, int depth) {
@@ -3197,7 +3208,7 @@ static char *lower_const_string_expr(const AstProgram *prog,
                 const AstField *f = &oc->fields[i];
                 if (f->name && strcmp(f->name, e->u.name.name) == 0 &&
                     f->is_static && f->is_final &&
-                    f->type.kind == AST_TY_STRING && f->init)
+                    ast_field_is_string(f->type) && f->init)
                     return lower_const_string_expr(prog, oc, f->init, depth + 1);
             }
         }
@@ -3215,7 +3226,7 @@ static char *lower_const_string_expr(const AstProgram *prog,
                 const AstField *f = &oc->fields[i];
                 if (f->name && strcmp(f->name, e->u.field.name) == 0 &&
                     f->is_static && f->is_final &&
-                    f->type.kind == AST_TY_STRING && f->init)
+                    ast_field_is_string(f->type) && f->init)
                     return lower_const_string_expr(prog, oc, f->init, depth + 1);
             }
         }
@@ -3337,7 +3348,7 @@ int lower_program(const AstProgram *prog, const AstClass *ast, IrProgram *out) {
             out->fields[i].is_enum_constant = ast->fields[i].is_enum_constant;
             out->fields[i].access = ast->fields[i].access;
             if (ast->fields[i].is_static && ast->fields[i].is_final &&
-                ast->fields[i].type.kind == AST_TY_STRING &&
+                ast_field_is_string(ast->fields[i].type) &&
                 ast->fields[i].init)
                 out->fields[i].const_str =
                     lower_const_string_expr(prog, ast, ast->fields[i].init, 0);

@@ -7,6 +7,7 @@
 #include "ir.h"
 #include "ir_json.h"
 #include "lexer.h"
+#include "lombok.h"
 #include "lower.h"
 #include "parser.h"
 #include "sema.h"
@@ -32,19 +33,13 @@ int compiler_set_platform(const char *spec) {
         return 0;
     char buf[1024];
     if (strcmp(spec, "jdk17") == 0) {
-        const char *home = getenv("JAVA_HOME");
-        if (!home || !home[0]) {
-            fprintf(stderr, "csgc: --platform jdk17 requires JAVA_HOME\n");
+        struct stat st;
+        /* 也允许 JAVA_HOME 直接指向 jmods 目录 */
+        if (stat("rt/java/lang/Object.class", &st) != 0 || !S_ISREG(st.st_mode)) {
+            fprintf(stderr, "csgc: --platform jdk17 requires project rt\n");
             return -1;
         }
-        snprintf(buf, sizeof(buf), "%s%c", home, '/');
-        size_t b = strlen(buf);
-        snprintf(buf + b, sizeof(buf) - b, "%s", "jmods");
-        struct stat st;
-        if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode)) {
-            /* 也允许 JAVA_HOME 直接指向 jmods 目录 */
-            snprintf(buf, sizeof(buf), "%s", home);
-        }
+        snprintf(buf, sizeof(buf), "%s", "rt");
     } else {
         snprintf(buf, sizeof(buf), "%s", spec);
     }
@@ -363,6 +358,12 @@ int compile_module(const char *src_root, const char *out_dir,
             parse_failed++;
             continue;
         }
+        if (lombok_transform_program(pr) != 0) {
+            ast_free(pr);
+            free(pr);
+            parse_failed++;
+            continue;
+        }
         units[parsed++] = pr;
         total_classes += pr->class_count;
     }
@@ -612,6 +613,10 @@ int compile_source_to_class(const char *src_path, const char *out_path,
     rc = parse_program(tokens.items, tokens.count, src_path, &ast);
     lex_free(&tokens);
     if (rc != 0) {
+        ast_free(&ast);
+        return -1;
+    }
+    if (lombok_transform_program(&ast) != 0) {
         ast_free(&ast);
         return -1;
     }

@@ -33,7 +33,21 @@ typedef struct {
     int ondemand_count;
     int failed;
     const AstClass *cur_cls; /* 当前正在遍历的类，用于继承嵌套成员类型解析 */
+    const char *locals[512]; /* 当前词法作用域内可见的局部变量/形参名 */
+    int local_count;
 } Names;
+
+static int name_is_local(const Names *n, const char *name) {
+    if (!n || !name) return 0;
+    for (int i = n->local_count - 1; i >= 0; i--)
+        if (n->locals[i] && strcmp(n->locals[i], name) == 0) return 1;
+    return 0;
+}
+
+static void push_local(Names *n, const char *name) {
+    if (n && name && n->local_count < (int)(sizeof(n->locals) / sizeof(n->locals[0])))
+        n->locals[n->local_count++] = name;
+}
 
 static char *dup_text(const char *s) {
     if (!s) return NULL;
@@ -886,7 +900,8 @@ static void walk_expr(Names *n, AstExpr *e) {
                 e->u.call.receiver->kind == AST_EX_NAME &&
                 e->u.call.receiver->u.name.name) {
                 const char *rn = e->u.call.receiver->u.name.name;
-                if ((unsigned char)rn[0] >= 'A' && (unsigned char)rn[0] <= 'Z') {
+                if ((unsigned char)rn[0] >= 'A' && (unsigned char)rn[0] <= 'Z' &&
+                    !name_is_local(n, rn)) {
                     char *bin = resolve_any(n, rn);
                     if (bin) replace_name(n, &e->u.call.receiver->u.name.name, bin);
                 }
@@ -894,6 +909,8 @@ static void walk_expr(Names *n, AstExpr *e) {
             walk_expr(n, e->u.call.receiver);
             walk_args(n, e->u.call.args, e->u.call.arg_count);
             walk_type(n, &e->u.call.varargs_elem);
+            if (e->u.call.type_args)
+                walk_type_args_text(n, (const char **)&e->u.call.type_args);
             break;
         case AST_EX_FIELD:
             /* 点分限定类型名（java.util.Locale / java.lang.System / Outer.Inner）：
@@ -916,7 +933,8 @@ static void walk_expr(Names *n, AstExpr *e) {
             }
             /* Type.FIELD：静态字段访问时 object 其实是个类型名 */
             if (e->u.field.object && e->u.field.object->kind == AST_EX_NAME &&
-                e->u.field.object->u.name.name) {
+                e->u.field.object->u.name.name &&
+                !name_is_local(n, e->u.field.object->u.name.name)) {
                 char *bin = resolve_any(n, e->u.field.object->u.name.name);
                 if (bin) replace_name(n, &e->u.field.object->u.name.name, bin);
             } else {
@@ -1000,8 +1018,15 @@ static void walk_expr(Names *n, AstExpr *e) {
             for (int i = 0; i < e->u.lambda.cap_count; i++) {
                 walk_type(n, &e->u.lambda.cap_types[i]);
             }
-            for (int i = 0; i < e->u.lambda.body_count; i++) {
-                walk_stmt(n, &e->u.lambda.body_items[i]);
+            {
+                int mark = n->local_count;
+                for (int i = 0; i < e->u.lambda.param_count; i++)
+                    if (e->u.lambda.param_names)
+                        push_local(n, e->u.lambda.param_names[i]);
+                for (int i = 0; i < e->u.lambda.body_count; i++) {
+                    walk_stmt(n, &e->u.lambda.body_items[i]);
+                }
+                n->local_count = mark;
             }
             break;
         case AST_EX_METHOD_REF:
@@ -1111,7 +1136,13 @@ static void walk_stmt(Names *n, AstStmt *s) {
 
 static void walk_block(Names *n, AstBlock *b) {
     if (!b) return;
-    for (int i = 0; i < b->count; i++) walk_stmt(n, &b->items[i]);
+    int mark = n->local_count;
+    for (int i = 0; i < b->count; i++) {
+        AstStmt *st = &b->items[i];
+        walk_stmt(n, st);
+        if (st->kind == AST_ST_DECL && st->name) push_local(n, st->name);
+    }
+    n->local_count = mark;
 }
 
 static void walk_anno_list(Names *n, AstAnno **list, int count);
@@ -1359,7 +1390,13 @@ static void walk_class(Names *n, AstClass *cl) {
             walk_type(n, &m->params[k].type);
             walk_anno_list(n, m->params[k].anno_list, m->params[k].anno_count);
         }
-        walk_block(n, &m->body);
+        {
+            int mark = n->local_count;
+            for (int k = 0; k < m->param_count; k++)
+                push_local(n, m->params[k].name);
+            walk_block(n, &m->body);
+            n->local_count = mark;
+        }
     }
     n->cur_cls = prev_cls;
 }

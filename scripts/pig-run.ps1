@@ -33,14 +33,6 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'CSG_*' } | ForEach-Object {
     Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue
 }
 
-$jdk17 = if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
-    $env:JAVA_HOME
-} elseif (Test-Path 'C:\Program Files\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
-    'C:\Program Files\Amazon Corretto\jdk17.0.20_10'
-} elseif (Test-Path 'D:\Amazon Corretto\jdk17.0.20_10\bin\java.exe') {
-    'D:\Amazon Corretto\jdk17.0.20_10'
-} else { throw 'JDK17 not found: set JAVA_HOME' }
-$env:JAVA_HOME = $jdk17
 if ($Prof) {
     $env:CSG_PROF = '1'
 }
@@ -55,34 +47,21 @@ if ($CsitStats) {
     $env:CSG_CSIT_STATS_MS = "$CsitStatsMs"
     $env:CSG_CSIT_STATS_OUT = "build\tmp\csit-run$RunId.log"
 }
-$W = Join-Path $root 'build\pig-csgc'
 $J = Join-Path $root 'java\pig'
 $cp = @(
-    "$W\patch-classes\jcl",
-    "$W\runtime-resources"
+    (Join-Path $root 'build\pig-patch'),
+    (Join-Path $root 'build\pig-resources')
 )
 
 $modules = @(
-    'pig-common-core','pig-common-sentinel','pig-common-feign','pig-common-excel',
-    'pig-upms-api','pig-common-log','pig-common-security','pig-common-data','pig-auth',
-    'pig-common-swagger','pig-common-oss','pig-common-xss','pig-upms-biz',
-    'pig-common-datasource','pig-codegen','pig-quartz','pig-boot'
-)
-foreach ($m in $modules) { $cp += "$W\mods\$m" }
-
-$resources = @(
-    'pig-common\pig-common-core','pig-common\pig-common-sentinel',
-    'pig-common\pig-common-feign','pig-common\pig-common-excel',
-    'pig-upms\pig-upms-api','pig-common\pig-common-log',
-    'pig-common\pig-common-security','pig-common\pig-common-data',
+    'pig-common\pig-common-core','pig-common\pig-common-sentinel','pig-common\pig-common-feign','pig-common\pig-common-excel',
+    'pig-upms\pig-upms-api','pig-common\pig-common-log','pig-common\pig-common-security','pig-common\pig-common-data',
     'pig-auth',
-    'pig-common\pig-common-swagger','pig-common\pig-common-oss',
-    'pig-common\pig-common-xss','pig-upms\pig-upms-biz',
-    'pig-common\pig-common-datasource','pig-visual\pig-codegen',
-    'pig-visual\pig-quartz'
+    'pig-common\pig-common-swagger','pig-common\pig-common-oss','pig-common\pig-common-xss','pig-upms\pig-upms-biz',
+    'pig-common\pig-common-datasource','pig-visual\pig-codegen','pig-visual\pig-quartz','pig-boot'
 )
-foreach ($r in $resources) { $cp += "$J\$r\src\main\resources" }
-$cp += "$W\thirdparty\*"
+foreach ($m in $modules) { $cp += "$J\$m\build" }
+$cp += (Join-Path $root 'build\pig-lib\*')
 $cpText = $cp -join ';'
 
 $tmpDir = Join-Path $root 'build\tmp'

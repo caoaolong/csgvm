@@ -618,6 +618,11 @@ int cg_expr_stack(const IrExpr *e) {
             return max > 0 ? max : 1;
         }
         case EX_STATIC:
+            if (e->u.field.object) {
+                int od = cg_expr_stack(e->u.field.object);
+                int rs = ir_type_slots(e->u.field.type);
+                return od > rs ? od : rs;
+            }
             return ir_type_slots(e->u.field.type);
         case EX_NEW: {
             /* new + dup 之后逐个压入实参；varargs 打包时还要临时放数组、下标和值。 */
@@ -2189,6 +2194,10 @@ static void emit_expr_impl(const IrExpr *e, Buffer *code, const CgEnv *env, cons
             break;
         }
         case EX_STATIC:
+            if (e->u.field.object) {
+                emit_expr(e->u.field.object, code, env, method);
+                buf_u1(code, 0x57); /* pop：静态字段的实例限定接收者只求值副作用 */
+            }
             if (env->getstatic_field && e->u.field.name) {
                 env->getstatic_field(env->opaque, code,
                                      e->u.field.owner ? e->u.field.owner

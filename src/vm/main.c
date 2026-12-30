@@ -112,7 +112,7 @@ int main(int argc, char **argv) {
          (mf.main_class && strstr(mf.main_class, "org.springframework.boot.loader") != NULL));
     if (is_boot_jar && strcmp(cl_bootstrap_mode(), "jdk17") != 0) {
         fprintf(stderr, "csgv: warning: Spring Boot jar requires JDK17 platform classes, but bootstrap mode is '%s' (%s). "
-                        "Set JAVA_HOME to JDK17, or ensure build\\deps\\jdk17-full exists.\n",
+                        "Put JDK17 classes in rt, or ensure build\\deps\\jdk17-full exists.\n",
                 cl_bootstrap_mode(), cl_bootstrap_source());
     }
 

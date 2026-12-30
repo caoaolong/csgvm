@@ -610,6 +610,27 @@ Value vm_alloc_exception(Vm *vm, const char *class_name)
     return v_ref(h);
 }
 
+static void print_uncaught_exception_detail(Vm *vm, Value exc, int depth)
+{
+    if (!vm || depth > 8 || exc.kind != VAL_REF)
+        return;
+    Obj *o = heap_get(vm, exc.data);
+    if (!o || o->kind != OBJ_INSTANCE || !o->inst_class)
+        return;
+    const char *ename = o->inst_class->name ? o->inst_class->name : "java/lang/Throwable";
+    Value mv = obj_field_value_any(vm, o, "detailMessage");
+    const char *msg = (mv.kind == VAL_REF) ? value_as_string(vm, &mv) : NULL;
+    if (depth > 0)
+        fprintf(stderr, "Caused by: ");
+    fprintf(stderr, "%s", ename);
+    if (msg && msg[0])
+        fprintf(stderr, ": %s", msg);
+    fprintf(stderr, "\n");
+    Value cv = obj_field_value_any(vm, o, "cause");
+    if (cv.kind == VAL_REF && cv.data != exc.data)
+        print_uncaught_exception_detail(vm, cv, depth + 1);
+}
+
 int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc)
 {
     uint32_t pc = throw_pc;
@@ -699,6 +720,8 @@ int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc)
         }
     }
     fprintf(stderr, "%s\n", ename);
+    if (exc.kind == VAL_REF && vm)
+        print_uncaught_exception_detail(vm, exc, 0);
     return -1;
 }
 

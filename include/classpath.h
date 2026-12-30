@@ -38,6 +38,16 @@ int cp_find_resource_roots(const char *classpath, const char *name,
 int cp_read_resource_by_root(const char *classpath, int root_index, const char *name,
                              uint8_t **out, size_t *out_len);
 
+/* 返回指定资源的全部命中（同一 classpath 根内，例如 Boot fat jar 的多个嵌套 jar，
+   会有多个同名资源）。每个命中由 root 下标 + root 内同名序号 occurrence 组成，
+   顺序与 classpath / Boot 资源索引顺序一致。调用方 free(*out_roots)/free(*out_occurrences)。 */
+int cp_find_resource_hits(const char *classpath, const char *name,
+                          int **out_roots, int **out_occurrences, int *out_count);
+
+/* 按 root 下标和 root 内 occurrence 读取资源；调用方 free(*out)。 */
+int cp_read_resource_by_hit(const char *classpath, int root_index, int occurrence,
+                            const char *name, uint8_t **out, size_t *out_len);
+
 /* 枚举 Spring Boot fat jar 中 BOOT-INF/classes 下的应用类（返回无 .class 的二进制类名），
    用于 csgv 的控制器扫描；普通 jar/目录不返回。调用方逐项与数组释放。 */
 int cp_list_boot_app_classes(const char *classpath, char ***out, int *out_count);

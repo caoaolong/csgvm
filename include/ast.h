@@ -315,6 +315,7 @@ struct AstExpr {
             int owner_iface;  /* 1=owner 是接口：静态方法要用 InterfaceMethodref */
             int varargs_pack_from; /* >=0：从该下标起的实参打包为末参数组；-1=否 */
             AstTypeRef varargs_elem; /* pack 时的元素类型 */
+            char *type_args; /* 显式方法类型实参，如 obj.<HK, HV>opsForHash() */
         } call;
         struct {
             AstTypeRef elem_type;
@@ -354,6 +355,7 @@ struct AstExpr {
             char *decl_owner; /* sema 解析出的字段声明类 */
             char *desc;       /* 外部字段擦除描述符；本地字段为 NULL */
             int is_static;    /* 1=Type.NAME 形式的静态字段访问 */
+            int via_instance; /* 1=实例限定的静态字段访问，需先求值接收者 */
         } field;              /* AST_EX_FIELD */
         struct {
             char **param_names;   /* lambda 形参名 */
@@ -484,6 +486,7 @@ struct AstStmt {
     int print_err;        /* AST_ST_PRINT：0=System.out，1=System.err */
     int print_no_newline; /* AST_ST_PRINT：1=print（不换行），0=println */
     int is_final;         /* AST_ST_DECL：final 局部变量 */
+    int is_cleanup;       /* AST_ST_DECL：Lombok @Cleanup 局部变量 */
     AstTypeRef type;      /* DECL / ASSIGN / ARRAY_STORE 的声明或目标元素类型 */
     char *name;           /* DECL / ASSIGN / ARRAY_STORE 的目标名字 */
     char *field_owner;    /* 字段写入的目标类（sema 解析出的声明类） */
@@ -599,6 +602,7 @@ typedef struct {
     AstAnnoValue *default_value; /* @interface 元素默认值（可空） */
     int is_compact_ctor;  /* record 紧凑构造器 */
     int is_bridge;        /* P2.4：编译器合成的桥方法 */
+    int suppress_checked_throws; /* Lombok @SneakyThrows：跳过本方法的受检异常检查 */
     /* 外部泛型方法的擦除描述符（sema 驻留字符串）；代码生成必须用它实现接口。 */
     const char *erased_desc;
     AstBlock body;
