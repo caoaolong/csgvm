@@ -1,6 +1,82 @@
 #include "vm_internal.h"
 #include "csit.h"
 
+#define Q_NEXT()                             \
+    do                                       \
+    {                                        \
+        if (__builtin_expect(pc >= qlen, 0)) \
+            goto q_out;                      \
+        qop = qc[pc];                        \
+        goto *qtab[qop];                     \
+    } while (0)
+/* 条件跳转：目标越界时不改任何状态退回 switch 报错；向后跳转回循环头 */
+#define Q_BRANCH(cond, npop)                      \
+    do                                            \
+    {                                             \
+        if (pc + 3 > qlen)                        \
+            goto q_out;                           \
+        qoff = (int16_t)vm_u2(qc + pc + 1);       \
+        if (cond)                                 \
+        {                                         \
+            int32_t _qt = (int32_t)pc + qoff;     \
+            if (_qt < 0 || (uint32_t)_qt >= qlen) \
+                goto q_out;                       \
+            sp -= (npop);                         \
+            pc = (uint32_t)_qt;                   \
+            if (qoff <= 0)                        \
+                goto q_flush;                     \
+        }                                         \
+        else                                      \
+        {                                         \
+            sp -= (npop);                         \
+            pc += 3;                              \
+        }                                         \
+        Q_NEXT();                                 \
+    } while (0)
+#define Q_IBIN(expr)                                                            \
+    do                                                                          \
+    {                                                                           \
+        if (sp < 2 || qs[sp - 1].kind != VAL_INT || qs[sp - 2].kind != VAL_INT) \
+            goto q_out;                                                         \
+        int32_t a = qs[sp - 2].data, b = qs[sp - 1].data;                       \
+        (void)a;                                                                \
+        (void)b;                                                                \
+        qs[sp - 2] = v_int((int32_t)(expr));                                    \
+        sp--;                                                                   \
+        pc++;                                                                   \
+        Q_NEXT();                                                               \
+    } while (0)
+/* ===== StackMapTable 类型检查通过后的免检查快路径 ===== */
+#define Q_BRANCH_FAST(cond, npop)                \
+    do                                           \
+    {                                            \
+        qoff = (int16_t)vm_u2(qc + pc + 1);      \
+        if (cond)                                \
+        {                                        \
+            sp -= (npop);                        \
+            pc = (uint32_t)((int32_t)pc + qoff); \
+            if (qoff <= 0)                       \
+                goto q_flush;                    \
+        }                                        \
+        else                                     \
+        {                                        \
+            sp -= (npop);                        \
+            pc += 3;                             \
+        }                                        \
+        Q_NEXT();                                \
+    } while (0)
+#define QT_IBIN(expr)                                     \
+    do                                                    \
+    {                                                     \
+        int32_t a = qs[sp - 2].data, b = qs[sp - 1].data; \
+        (void)a;                                          \
+        (void)b;                                          \
+        qs[sp - 2] = v_int((int32_t)(expr));              \
+        sp--;                                             \
+        pc++;                                             \
+        Q_NEXT();                                         \
+    } while (0)
+
 int exec_loop(Vm *vm, int min_frames)
 {
     static int s_hooks_ready = -1;
@@ -14,14 +90,11 @@ int exec_loop(Vm *vm, int min_frames)
     }
     const int any_slow_hook = g_sample | vm->trace;
 #if CSIT_ARCH_X64
-    /* CSIT 只在无逐条字节码钩子的普通执行下启用（--trace/逐指令采样需解释器可见） */
     const int csit_on = !any_slow_hook && csit_enabled();
 #else
     const int csit_on = 0;
 #endif
 #if defined(_WIN32) || defined(__CYGWIN__)
-    /* 线程身份在本次 exec_loop 激活期间不变：主线程不自我抢占，
-       无需每条字节码都做一次 TlsGetValue。 */
     CsgvThreadState *_self_ts = csgv_tls_get();
     const int preempt_on = (_self_ts && _self_ts->vm == vm && !_self_ts->is_main);
 #else
@@ -89,10 +162,9 @@ int exec_loop(Vm *vm, int min_frames)
                 if (cr_ == CSIT_RET_CONT)
                     continue;
                 if (cr_ == CSIT_RET_RET)
-                    continue; /* 机器码内联退帧：栈顶已回到调用者 */
+                    continue;
                 if (cr_ == CSIT_RET_DEOPT)
                     csit_stat_deopt();
-                /* DEOPT：f->pc/f->sp 已精确写回，落到下方解释器执行当前指令 */
             }
             else if (cm_ && cm_->csit_state == 0)
             {
@@ -203,51 +275,7 @@ int exec_loop(Vm *vm, int min_frames)
             uint32_t pc = f->pc;
             uint8_t qop;
             int16_t qoff;
-#define Q_NEXT()                             \
-    do                                       \
-    {                                        \
-        if (__builtin_expect(pc >= qlen, 0)) \
-            goto q_out;                      \
-        qop = qc[pc];                        \
-        goto *qtab[qop];                     \
-    } while (0)
-            /* 条件跳转：目标越界时不改任何状态退回 switch 报错；向后跳转回循环头 */
-#define Q_BRANCH(cond, npop)                      \
-    do                                            \
-    {                                             \
-        if (pc + 3 > qlen)                        \
-            goto q_out;                           \
-        qoff = (int16_t)vm_u2(qc + pc + 1);       \
-        if (cond)                                 \
-        {                                         \
-            int32_t _qt = (int32_t)pc + qoff;     \
-            if (_qt < 0 || (uint32_t)_qt >= qlen) \
-                goto q_out;                       \
-            sp -= (npop);                         \
-            pc = (uint32_t)_qt;                   \
-            if (qoff <= 0)                        \
-                goto q_flush;                     \
-        }                                         \
-        else                                      \
-        {                                         \
-            sp -= (npop);                         \
-            pc += 3;                              \
-        }                                         \
-        Q_NEXT();                                 \
-    } while (0)
-#define Q_IBIN(expr)                                                            \
-    do                                                                          \
-    {                                                                           \
-        if (sp < 2 || qs[sp - 1].kind != VAL_INT || qs[sp - 2].kind != VAL_INT) \
-            goto q_out;                                                         \
-        int32_t a = qs[sp - 2].data, b = qs[sp - 1].data;                       \
-        (void)a;                                                                \
-        (void)b;                                                                \
-        qs[sp - 2] = v_int((int32_t)(expr));                                    \
-        sp--;                                                                   \
-        pc++;                                                                   \
-        Q_NEXT();                                                               \
-    } while (0)
+
             Q_NEXT();
         q_aconst_null:
             if (sp >= qcap)
@@ -594,36 +622,7 @@ int exec_loop(Vm *vm, int min_frames)
                 pc++;
                 Q_NEXT();
             }
-            /* ===== StackMapTable 类型检查通过后的免检查快路径 ===== */
-#define Q_BRANCH_FAST(cond, npop)                \
-    do                                           \
-    {                                            \
-        qoff = (int16_t)vm_u2(qc + pc + 1);      \
-        if (cond)                                \
-        {                                        \
-            sp -= (npop);                        \
-            pc = (uint32_t)((int32_t)pc + qoff); \
-            if (qoff <= 0)                       \
-                goto q_flush;                    \
-        }                                        \
-        else                                     \
-        {                                        \
-            sp -= (npop);                        \
-            pc += 3;                             \
-        }                                        \
-        Q_NEXT();                                \
-    } while (0)
-#define QT_IBIN(expr)                                     \
-    do                                                    \
-    {                                                     \
-        int32_t a = qs[sp - 2].data, b = qs[sp - 1].data; \
-        (void)a;                                          \
-        (void)b;                                          \
-        qs[sp - 2] = v_int((int32_t)(expr));              \
-        sp--;                                             \
-        pc++;                                             \
-        Q_NEXT();                                         \
-    } while (0)
+
         qt_pop:
             sp--;
             pc++;
