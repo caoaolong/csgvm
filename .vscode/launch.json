@@ -42,7 +42,7 @@
       "program": "${workspaceFolder}/build/csgv.exe",
       "args": [
         "-jar",
-        "java\\pig\\pig-boot\\target\\pig-boot.jar"
+        "build\\pig-boot-csgc.jar"
       ],
       "stopAtEntry": false,
       "cwd": "${workspaceFolder}",
@@ -58,7 +58,7 @@
       "program": "${workspaceFolder}/build/csgz.exe",
       "args": [
         "-o",
-        "build\\pig-csgc-fat.jar",
+        "build\\pig-boot-csgc.jar",
         "--classes",
         "build\\pig-resources",
         "--classes",

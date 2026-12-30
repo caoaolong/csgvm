@@ -6,9 +6,6 @@ param(
     [switch]$CsitStats,
     [switch]$CallStats,
     [int]$CsitStatsMs = 5000,
-    [switch]$ProfPc,
-    [int]$PcSnapMs = 10000,
-    [switch]$Prof,
     [switch]$NoKillAfter,
     [switch]$SkipDbCheck,
     [string]$ResultFile
@@ -109,9 +106,7 @@ New-Item -ItemType Directory -Force $tmpDir | Out-Null
 $outFile = Join-Path $tmpDir "bench-$Kind-$RunId.out"
 $errFile = Join-Path $tmpDir "bench-$Kind-$RunId.err"
 $csitFile = Join-Path $tmpDir "csit-$Kind-$RunId.log"
-$pcProfOut = Join-Path $tmpDir "pcprof-$Kind-$RunId.txt"
-Remove-Item -LiteralPath $outFile, $errFile, $csitFile, $pcProfOut -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath "$pcProfOut.tmp" -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $outFile, $errFile, $csitFile -Force -ErrorAction SilentlyContinue
 $logFile = Join-Path $root 'logs\pig-boot\debug.log'
 $startLogLen = if (Test-Path $logFile) { (Get-Item $logFile).Length } else { 0 }
 
@@ -144,14 +139,7 @@ if ($Kind -eq 'java') {
     if ($CallStats) {
         $env:CSG_CSIT_CALLSTATS = '1'
     }
-    if ($ProfPc) {
-        $env:CSG_PROF_PC = '1'
-        $env:CSG_PROF_PC_OUT = $pcProfOut
-        $env:CSG_PROF_PC_SNAP_MS = "$PcSnapMs"
-    }
-    if ($Prof) {
-        $env:CSG_PROF = '1'
-    }
+
     $J = Join-Path $root 'java\pig'
     $cp = @((Join-Path $root 'build\pig-patch'), (Join-Path $root 'build\pig-resources'))
     $modules = @(
@@ -183,8 +171,6 @@ $springIn = $null
 $springProcess = $null
 $failure = $null
 $milestones = [ordered]@{}
-$profMarks = New-Object System.Collections.ArrayList
-$seenProfMarks = @{}
 $offLog = $startLogLen
 $offOut = 0
 $offErr = 0
@@ -214,13 +200,6 @@ while ($total.Elapsed.TotalSeconds -lt $TimeoutSec) {
     }
     if (-not $milestones.Contains('tomcatStartedMs') -and $probe -match 'Tomcat started on port') {
         $milestones['tomcatStartedMs'] = [math]::Round($elapsedMs, 0)
-    }
-    foreach ($pm in [regex]::Matches($probe, '\[prof\] mark t=([0-9.]+)s\s+(\S+)')) {
-        $key = "$($pm.Groups[1].Value)s:$($pm.Groups[2].Value)"
-        if (-not $seenProfMarks.ContainsKey($key)) {
-            $seenProfMarks[$key] = $true
-            [void]$profMarks.Add([ordered]@{ tSec = [double]$pm.Groups[1].Value; label = $pm.Groups[2].Value })
-        }
     }
 
     $m = [regex]::Match($probe, 'Started (PigBootApplication|Application) in ([0-9.]+) seconds(?: \(process running for ([0-9.]+)\))?')
@@ -255,13 +234,6 @@ $csitLine = if ($Kind -eq 'csgv' -and $CsitStats) {
     if ($after) { $after } else { $csitLineBeforeKill }
 } else { $null }
 
-$pcProfHeader = $null
-if ($Kind -eq 'csgv' -and $ProfPc -and (Test-Path -LiteralPath $pcProfOut)) {
-    try {
-        $first = Get-Content -LiteralPath $pcProfOut -TotalCount 1 -ErrorAction SilentlyContinue
-        if ($first) { $pcProfHeader = $first }
-    } catch {}
-}
 
 $errTail = $null
 if ($failure -and (Test-Path -LiteralPath $errFile)) {
@@ -279,8 +251,6 @@ $result = [ordered]@{
     switches = [ordered]@{
         csitOff = [bool]$CsitOff
         csitStats = [bool]$CsitStats
-        profPc = [bool]$ProfPc
-        prof = [bool]$Prof
     }
     started = $started
     startedName = $startedName
@@ -292,9 +262,7 @@ $result = [ordered]@{
     milestones = $milestones
     portListeningWhenStarted = $portListening
     leftRunning = [bool]$NoKillAfter
-    profMarks = if ($profMarks.Count -gt 0) { $profMarks } else { $null }
     csitStatsLast = $csitLine
-    pcProfHeader = $pcProfHeader
     pid = $p.Id
     failure = $failure
     errTail = $errTail
@@ -302,7 +270,6 @@ $result = [ordered]@{
         out = $outFile
         err = $errFile
         csitStats = if ($Kind -eq 'csgv' -and $CsitStats) { $csitFile } else { $null }
-        pcProf = if ($Kind -eq 'csgv' -and $ProfPc) { $pcProfOut } else { $null }
     }
 }
 

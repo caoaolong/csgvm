@@ -703,7 +703,6 @@ int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
 int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uint32_t at) {
     do {
                 f->pc += 2;
-                PROF_COUNT("invokevirtual(slow path)");
                 const char *desc = NULL;
                 const char *name = NULL;
                 const char *owner = NULL;

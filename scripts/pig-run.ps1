@@ -1,10 +1,7 @@
-﻿param(
+param(
     [int]$RunId = 123,
-    [switch]$Prof,
-    [switch]$ProfPc,
     [switch]$CsitStats,
     [int]$CsitStatsMs = 5000,
-    [int]$PcSnapMs = 10000,
     [switch]$StopExisting = $true
 )
 
@@ -33,15 +30,7 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'CSG_*' } | ForEach-Object {
     Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue
 }
 
-if ($Prof) {
-    $env:CSG_PROF = '1'
-}
-if ($ProfPc) {
-    # PC-only 采样：新 profiler 不要求 CSG_PROF=1；设置后也会自动关闭计数钩子。
-    $env:CSG_PROF_PC = '1'
-    $env:CSG_PROF_PC_OUT = "build\tmp\pcprof_pig_$RunId.txt"
-    $env:CSG_PROF_PC_SNAP_MS = "$PcSnapMs"
-}
+
 if ($CsitStats) {
     $env:CSG_CSIT_STATS = '1'
     $env:CSG_CSIT_STATS_MS = "$CsitStatsMs"

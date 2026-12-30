@@ -1,5 +1,4 @@
 #include "classfile.h"
-#include "prof.h"
 #include "classpath.h"
 #include "codegen.h"
 #include "codegen.h"

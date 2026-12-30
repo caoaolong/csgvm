@@ -1,7 +1,6 @@
 #include "vm.h"
 #include "loader.h"
 #include "cl_manifest.h"
-#include "prof.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -139,8 +138,7 @@ int main(int argc, char **argv)
             mf->destroy(mf);
         return 1;
     }
-    if (prof_enabled())
-        prof_mark("vm created (loader+bootstrap ready)");
+
     /* 发现并缓存 Bootstrap 类库路径 */
     cl_bootstrap_ensure();
     int is_boot_jar = jar_path && mf &&
@@ -153,11 +151,7 @@ int main(int argc, char **argv)
                 cl_bootstrap_mode(), cl_bootstrap_source());
     }
 
-    if (prof_enabled())
-        prof_mark("main entry start");
     int rc = vm->run(vm, run_entry);
-    if (prof_enabled())
-        prof_mark("main entry returned");
     vm->destroy(vm);
     if (mf)
         mf->destroy(mf);

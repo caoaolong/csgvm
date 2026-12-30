@@ -1493,7 +1493,6 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
     do {
                 uint8_t count = f->code[f->pc + 2];
                 f->pc += 4;
-                PROF_COUNT("invokeinterface(slow path)");
                 const char *desc = NULL;
                 const char *name = NULL;
                 const char *owner = NULL;

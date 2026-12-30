@@ -7255,24 +7255,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
     cm->native_len = native_len;
     m->csit_meta = cm;
     m->csit_state = 1;
-    if (getenv("CSG_PROF_PC") && getenv("CSG_PROF_PC_OUT")) {
-        static FILE *jit_fp = NULL;
-        static int jit_map_n = 0;
-        if (!jit_fp) {
-            char jmpath[640];
-            snprintf(jmpath, sizeof(jmpath), "%s.jit", getenv("CSG_PROF_PC_OUT"));
-            jit_fp = fopen(jmpath, "w");
-            if (jit_fp) setvbuf(jit_fp, NULL, _IOFBF, 1u << 20);
-        }
-        if (jit_fp) {
-            const char *mn = cf_utf8(&owner->cf, m->name_index);
-            const char *md = cf_utf8(&owner->cf, m->desc_index);
-            fprintf(jit_fp, "0x%llx 0x%llx %s.%s%s\n",
-                    (unsigned long long)(uintptr_t)exec, (unsigned long long)native_len,
-                    owner->name ? owner->name : "?", mn ? mn : "?", md ? md : "");
-            if ((++jit_map_n & 255) == 0) fflush(jit_fp);
-        }
-    }
+
     csit_stat_compiled(bc_len, native_len);
     return 0;
 }

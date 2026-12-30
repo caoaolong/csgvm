@@ -350,7 +350,7 @@ int csit_pc_in_cache(unsigned long long rip) {
     return 0;
 }
 
-void csit_reset_run(void) {
+void csit_reset_run() {
     for (int i = 0; i < g_chunk_count; i++) {
         g_chunks[i].used = 0;
     }

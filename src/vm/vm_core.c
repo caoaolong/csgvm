@@ -4,9 +4,7 @@
 #include <timeapi.h>
 #endif
 
-/* 启动剖析开关（CSG_PROF=1）：解释循环里做热点方法采样与周期快照 */
-int g_prof_on = -1;
-double g_prof_last_mark_ms = 0.0;
+
 /* Windows CRT 的 getenv 每次都加锁并线性扫描整个环境块，而解释器热路径（invoke 慢路径、
  * 异常分派等）上有大量调试开关检查。VM 运行期间从不修改环境变量，因此按键内容缓存首次
  * 查询结果；键按内容比较，System.getenv(动态键) 也能正确命中。 */
@@ -941,16 +939,7 @@ int find_field_index(const ClassFile *cf, const char *name)
 {
     if (!cf || !name)
         return -1;
-    double _pt0 = PROF_T0();
-    int _fi = cf->find_field_index(cf, name);
-    if (_pt0 > 0.0)
-    {
-        static int s_slot = -2;
-        if (s_slot == -2)
-            s_slot = prof_slot("find_field_index(indexed)");
-        prof_add(s_slot, prof_now_ms() - _pt0, 1);
-    }
-    return _fi;
+    return cf->find_field_index(cf, name);
 }
 
 int field_is_static(const ClassFile *cf, int field_index)
@@ -1444,15 +1433,7 @@ LoadedClass *method_owner_cached(Vm *vm, LoadedClass *lc,
         return e->decl;
     }
 
-    double _pt0 = PROF_T0();
     LoadedClass *decl = method_owner_uncached(vm, lc, name, desc, out);
-    if (_pt0 > 0.0)
-    {
-        static int s_slot = -2;
-        if (s_slot == -2)
-            s_slot = prof_slot("method_owner(resolve)");
-        prof_add(s_slot, prof_now_ms() - _pt0, 1);
-    }
 
     if (decl && out && *out)
     {
@@ -2009,15 +1990,7 @@ int select_impl_cached(Vm *vm, LoadedClass *cls, const char *name,
         return 1;
     }
 
-    double _pt0 = PROF_T0();
     int rc = select_impl(vm, cls, name, desc, owner_out, out);
-    if (_pt0 > 0.0)
-    {
-        static int s_slot = -2;
-        if (s_slot == -2)
-            s_slot = prof_slot("select_impl(resolve)");
-        prof_add(s_slot, prof_now_ms() - _pt0, 1);
-    }
 
     if (rc == 1 && out && *out && owner_out && *owner_out)
     {
@@ -3637,8 +3610,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
 #endif
     int rc = vm.execute(&vm);
     csit_dump_stats_if_enabled();
-    if (prof_enabled())
-        prof_dump();
+
     for (int i = 0; i < vm.frame_count; i++)
         frame_release(&vm.frames[i]);
     vm.frame_count = 0;

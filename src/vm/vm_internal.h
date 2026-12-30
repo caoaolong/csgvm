@@ -6,7 +6,6 @@
 #include "csg.h"
 #include "loader.h"
 #include "classpath.h"
-#include "prof.h"
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
@@ -419,8 +418,7 @@ typedef struct NioByteView {
 typedef struct { uint8_t tag; int ref; int64_t iv; double dv; } AnnVal;
 
 /* ---- 跨子模块共享状态 ---- */
-extern int g_prof_on;
-extern double g_prof_last_mark_ms;
+
 extern CsgvThreadState *g_threads;
 extern volatile int g_r3_stopping;
 extern int g_fake_main_thread;
@@ -755,17 +753,6 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
     int _eir = ensure_initialized((vm_), (lc_)); \
     if (_eir != 0) {  if (_eir == 2) break; return -1; } \
 }
-
-/* 剖析模式下的低开销计数：每 4096 次才加锁提交一次（计数会有至多 4095 的尾差）。 */
-#define PROF_COUNT(label) do {                                              \
-        if (g_prof_on > 0) {                                                \
-            static int _pc_slot = -2; static long _pc_n = 0;                \
-            if (++_pc_n >= 4096) {                                          \
-                if (_pc_slot == -2) _pc_slot = prof_slot(label);            \
-                prof_add(_pc_slot, 0.0, _pc_n); _pc_n = 0;                  \
-            }                                                               \
-        }                                                                   \
-    } while (0)
 
 
 static inline uint16_t vm_u2(const uint8_t *p) {

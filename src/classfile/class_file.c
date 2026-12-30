@@ -1,6 +1,5 @@
 #include "class_file.h"
 #include "loader.h"
-#include "prof.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -491,7 +490,6 @@ static void cf_indexes_build(ClassFile *cf) {
 
 static const MethodInfo *cf_find_method(const ClassFile *cf, const char *name, const char *desc) {
     if (!cf || !name || !desc) return NULL;
-    double _pt0 = PROF_T0();
     const MethodInfo *hit = NULL;
     const CfIdx *t = (const CfIdx *)cf->meth_idx;
     if (t) {
@@ -518,11 +516,6 @@ static const MethodInfo *cf_find_method(const ClassFile *cf, const char *name, c
             const char *md = cf_utf8(cf, m->desc_index);
             if (mn && md && strcmp(mn, name) == 0 && strcmp(md, desc) == 0) { hit = m; break; }
         }
-    }
-    if (_pt0 > 0.0) {
-        static int s_slot = -2;
-        if (s_slot == -2) s_slot = prof_slot("cf_find_method(indexed)");
-        prof_add(s_slot, prof_now_ms() - _pt0, 1);
     }
     return hit;
 }
@@ -553,16 +546,10 @@ static int cf_find_field_index(const ClassFile *cf, const char *name) {
 
 static const MethodInfo *cf_find_method_named(const ClassFile *cf, const char *name) {
     if (!cf) return NULL;
-    double _pt0 = PROF_T0();
     const MethodInfo *hit = NULL;
     for (uint16_t i = 0; i < cf->methods_count; i++) {
         const char *mn = cf_utf8(cf, cf->methods[i].name_index);
         if (mn && strcmp(mn, name) == 0) { hit = &cf->methods[i]; break; }
-    }
-    if (_pt0 > 0.0) {
-        static int s_slot = -2;
-        if (s_slot == -2) s_slot = prof_slot("cf_find_method_named(linear)");
-        prof_add(s_slot, prof_now_ms() - _pt0, 1);
     }
     return hit;
 }

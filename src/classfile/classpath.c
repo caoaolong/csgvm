@@ -1,5 +1,4 @@
 #include "classpath.h"
-#include "prof.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -387,17 +386,10 @@ void cp_cache_clear(void) {
    单槽缓存会每次失效并反复重读全部归档。按 classpath 字符串保留最近使用项。 */
 static void cp_prepare(const char *classpath) {
     const char *cp = (classpath && classpath[0]) ? classpath : ".";
-    int _pprof = prof_enabled();
-    double _pt0 = _pprof ? prof_now_ms() : 0.0;
     if (g_cp_active >= 0 && g_cp_slots[g_cp_active].classpath &&
         strcmp(g_cp_slots[g_cp_active].classpath, cp) == 0) {
         g_cp_stamp[g_cp_active] = ++g_cp_tick;
         g_cp = &g_cp_slots[g_cp_active];
-        if (_pprof) {
-            static int s_fast = -2;
-            if (s_fast == -2) s_fast = prof_slot("cp_prepare[fast-hit]");
-            prof_add(s_fast, prof_now_ms() - _pt0, 1);
-        }
         return;
     }
     for (int i = 0; i < CP_CACHE_SLOTS; i++) {
@@ -406,11 +398,6 @@ static void cp_prepare(const char *classpath) {
             g_cp_active = i;
             g_cp_stamp[i] = ++g_cp_tick;
             g_cp = &g_cp_slots[i];
-            if (_pprof) {
-                static int s_slot = -2;
-                if (s_slot == -2) s_slot = prof_slot("cp_prepare[slot-hit]");
-                prof_add(s_slot, prof_now_ms() - _pt0, 1);
-            }
             return;
         }
     }
@@ -446,15 +433,6 @@ static void cp_prepare(const char *classpath) {
         memcpy(buf, start, n);
         buf[n] = 0;
         cp_root_add_path(g_cp, buf);
-    }
-    if (_pprof) {
-        static int s_rebuild = -2;
-        static long s_rebuilds = 0;
-        if (s_rebuild == -2) s_rebuild = prof_slot("cp_prepare[REBUILD-roots]");
-        s_rebuilds++;
-        prof_add(s_rebuild, prof_now_ms() - _pt0, 1);
-        fprintf(stderr, "[prof] cp_prepare rebuild #%ld cp=%.180s\n",
-                s_rebuilds, cp);
     }
 }
 
@@ -586,7 +564,6 @@ static int cp_load_archive(CpRoot *r) {
     if (r->loaded == 2) return -1;
     r->loaded = 2;
     if (r->is_boot < 0) r->is_boot = 0;
-    double _pt0 = PROF_T0();
     size_t len = 0;
     uint8_t *owned_data = NULL;
     const uint8_t *data = cp_root_map(r, &len);
@@ -684,13 +661,6 @@ static int cp_load_archive(CpRoot *r) {
     }
     /* mmap 数据随 CpRoot 保留给后续 entry 提取；普通读入缓冲在这里释放。 */
     free(owned_data);
-    if (_pt0 > 0.0) {
-        static int s_slot = -2;
-        if (s_slot == -2) s_slot = prof_slot("cp_load_archive(index whole jar)");
-        prof_add(s_slot, prof_now_ms() - _pt0, 1);
-        fprintf(stderr, "[prof] cp_load_archive %.1f ms entries=%d resources=%d %s\n",
-                prof_now_ms() - _pt0, r->entry_count, r->resource_count, r->path);
-    }
     return 0;
 }
 
@@ -1160,14 +1130,7 @@ static int cp_extract_from_memory(const uint8_t *file, size_t file_size,
 
 static int cp_extract_with_base(const char *archive_path, const CpZipEntry *e,
                                 uint8_t **out, size_t *out_len, long known_base) {
-    double _pt0 = PROF_T0();
-    int _rc = cp_extract_entry_impl(archive_path, e, out, out_len, known_base);
-    if (_pt0 > 0.0) {
-        static int s_slot = -2;
-        if (s_slot == -2) s_slot = prof_slot("cp_extract_entry(open+seek+inflate)");
-        prof_add(s_slot, prof_now_ms() - _pt0, 1);
-    }
-    return _rc;
+    return cp_extract_entry_impl(archive_path, e, out, out_len, known_base);
 }
 
 static int cp_extract_entry(const char *archive_path, const CpZipEntry *e,
@@ -1177,7 +1140,6 @@ static int cp_extract_entry(const char *archive_path, const CpZipEntry *e,
 
 static int cp_extract_root(CpRoot *r, const CpZipEntry *e,
                            uint8_t **out, size_t *out_len) {
-    double _pt0 = PROF_T0();
     int rc = -1;
 
     size_t map_size = 0;
@@ -1190,11 +1152,6 @@ static int cp_extract_root(CpRoot *r, const CpZipEntry *e,
         rc = cp_extract_entry_impl(r->path, e, out, out_len, r->zip_base);
     }
 
-    if (_pt0 > 0.0) {
-        static int s_slot = -2;
-        if (s_slot == -2) s_slot = prof_slot("cp_extract_entry(open+seek+inflate)");
-        prof_add(s_slot, prof_now_ms() - _pt0, 1);
-    }
     return rc;
 }
 
@@ -1365,25 +1322,11 @@ static int cp_dir_walk(CpRoot *r, const char *abs_dir, size_t prefix_len) {
 static void cp_dir_ensure_index(CpRoot *r) {
     if (!r || r->is_archive || r->dir_listed) return;
     r->dir_listed = 1; /* 目录不可读也不反复扫描；成员判定回退到文件 IO */
-    double _t0 = 0.0;
-    static int s_init = 0, s_on = 0;
-    if (!s_init) {
-        s_init = 1;
-        const char *e = getenv("CSG_CP_SLOW");
-        s_on = (e && e[0] && strcmp(e, "0") != 0);
-    }
-    if (s_on) _t0 = prof_now_ms();
     if (cp_dir_walk(r, r->path, strlen(r->path)) == 0) r->dir_ok = 1;
     if (r->entry_count > 1)
         qsort(r->entries, (size_t)r->entry_count, sizeof(CpZipEntry), cmp_zip_entry);
     if (r->resource_count > 1)
         qsort(r->resources, (size_t)r->resource_count, sizeof(CpZipEntry), cmp_resource_entry);
-    if (s_on) {
-        double _dt = prof_now_ms() - _t0;
-        if (_dt > 50.0)
-            fprintf(stderr, "[cpslow] dir-index %.1fms files=%d classes=%d %s\n",
-                    _dt, r->resource_count, r->entry_count, r->path);
-    }
 }
 
 /* 1=索引确认存在；0=索引确认不存在；-1=无法判定（未建索引/空目录），调用方回退文件 IO */
@@ -1844,12 +1787,7 @@ static void cp_ensure_class_index(CpCache *c) {
     if (!c || c->class_hash_built) return;
     c->class_hash_built = 1;
     c->has_unindexed_root = 0;
-    const char *slow_env = getenv("CSG_CP_SLOW");
-    int slow = (slow_env && slow_env[0] && strcmp(slow_env, "0") != 0);
-    double _t_start = slow ? prof_now_ms() : 0.0;
-    double _t_cache0 = slow ? prof_now_ms() : 0.0;
     int cache_loaded = cp_cache_load(c, c->classpath);
-    double _t_cache1 = slow ? prof_now_ms() : 0.0;
     int all_archives_loaded = 1;
     size_t total = 0;
     for (int i = 0; i < c->root_count; i++) {
@@ -1867,10 +1805,8 @@ static void cp_ensure_class_index(CpCache *c) {
         }
         total += (size_t)r->entry_count;
     }
-    double _t_roots = slow ? prof_now_ms() : 0.0;
     if (!cache_loaded && all_archives_loaded && c->root_count > 0)
         cp_cache_write(c, c->classpath);
-    double _t_write = slow ? prof_now_ms() : 0.0;
     int cap = 256;
     while ((size_t)cap < total * 2u + 64u) cap *= 2;
     CpClassIdxSlot *tab = calloc((size_t)cap, sizeof(CpClassIdxSlot));
@@ -1899,14 +1835,6 @@ static void cp_ensure_class_index(CpCache *c) {
     }
     c->class_hash = tab;
     c->class_hash_cap = cap;
-    if (slow) {
-        double _t_end = prof_now_ms();
-        fprintf(stderr,
-                "[cpslow] class-index total=%.1fms cache_%s=%.1fms roots=%.1fms write=%.1fms hash=%.1fms roots=%d entries=%zu cap=%d\n",
-                _t_end - _t_start, cache_loaded ? "hit" : "miss",
-                _t_cache1 - _t_cache0, _t_roots - _t_cache1,
-                _t_write - _t_roots, _t_end - _t_write, c->root_count, total, cap);
-    }
 }
 
 static const CpClassIdxSlot *cp_global_find_class(const CpCache *c, const char *binary) {
@@ -1924,14 +1852,7 @@ static const CpClassIdxSlot *cp_global_find_class(const CpCache *c, const char *
 
 int cp_has_class(const char *classpath, const char *binary_name) {
     if (!binary_name || !binary_name[0]) return 0;
-    double _pt0 = PROF_T0();
-    int _rc = cp_has_class_impl(classpath, binary_name);
-    if (_pt0 > 0.0) {
-        static int s_slot = -2;
-        if (s_slot == -2) s_slot = prof_slot("cp_has_class");
-        prof_add(s_slot, prof_now_ms() - _pt0, 1);
-    }
-    return _rc;
+    return cp_has_class_impl(classpath, binary_name);
 }
 
 static int cp_has_class_impl(const char *classpath, const char *binary_name) {
@@ -1974,14 +1895,7 @@ static uint8_t *cp_read_file_region(FILE *f, long off, size_t len) {
 static int cp_archive_lookup_impl(const char *path, const char *want, CpZipEntry *e);
 
 static int cp_archive_lookup(const char *path, const char *want, CpZipEntry *e) {
-    double _pt0 = PROF_T0();
-    int _rc = cp_archive_lookup_impl(path, want, e);
-    if (_pt0 > 0.0) {
-        static int s_slot = -2;
-        if (s_slot == -2) s_slot = prof_slot("cp_archive_lookup(scan central dir)");
-        prof_add(s_slot, prof_now_ms() - _pt0, 1);
-    }
-    return _rc;
+    return cp_archive_lookup_impl(path, want, e);
 }
 
 /* 在单个归档的中央目录中查找精确条目名；成功返回 0 并填充 e。 */
@@ -2056,14 +1970,7 @@ static int cp_read_resource_impl(const char *classpath, const char *name,
 
 int cp_read_resource(const char *classpath, const char *name,
                      uint8_t **out, size_t *out_len) {
-    double _pt0 = PROF_T0();
-    int _rc = cp_read_resource_impl(classpath, name, out, out_len);
-    if (_pt0 > 0.0) {
-        static int s_slot = -2;
-        if (s_slot == -2) s_slot = prof_slot("cp_read_resource");
-        prof_add(s_slot, prof_now_ms() - _pt0, 1);
-    }
-    return _rc;
+    return cp_read_resource_impl(classpath, name, out, out_len);
 }
 
 static int cp_read_resource_impl(const char *classpath, const char *name,
@@ -2131,14 +2038,7 @@ static int cp_read_resources_impl(const char *classpath, const char *name,
 
 int cp_read_resources(const char *classpath, const char *name,
                       uint8_t ***outs, size_t **lens, int *out_count) {
-    double _pt0 = PROF_T0();
-    int _rc = cp_read_resources_impl(classpath, name, outs, lens, out_count);
-    if (_pt0 > 0.0) {
-        static int s_slot = -2;
-        if (s_slot == -2) s_slot = prof_slot("cp_read_resources");
-        prof_add(s_slot, prof_now_ms() - _pt0, 1);
-    }
-    return _rc;
+    return cp_read_resources_impl(classpath, name, outs, lens, out_count);
 }
 
 static int cp_read_resources_impl(const char *classpath, const char *name,
@@ -2432,14 +2332,7 @@ static int cp_list_archive_resources_impl(const char *classpath, const char *pre
 
 int cp_list_archive_resources(const char *classpath, const char *prefix,
                               const char *suffix, char ***out, int *out_count) {
-    double _pt0 = PROF_T0();
-    int _rc = cp_list_archive_resources_impl(classpath, prefix, suffix, out, out_count);
-    if (_pt0 > 0.0) {
-        static int s_slot = -2;
-        if (s_slot == -2) s_slot = prof_slot("cp_list_archive_resources");
-        prof_add(s_slot, prof_now_ms() - _pt0, 1);
-    }
-    return _rc;
+    return cp_list_archive_resources_impl(classpath, prefix, suffix, out, out_count);
 }
 
 static int cp_list_archive_resources_impl(const char *classpath, const char *prefix,
@@ -2510,14 +2403,6 @@ int cp_list_boot_app_classes(const char *classpath, char ***out, int *out_count)
 int cp_read_class(const char *classpath, const char *binary_name,
                   uint8_t **out, size_t *out_len) {
     if (!binary_name || !binary_name[0] || !out) return -1;
-    double _pt0 = PROF_T0();
-    static int s_slow_init = 0;
-    static int s_slow_on = 0;
-    if (!s_slow_init) {
-        s_slow_init = 1;
-        const char *e = getenv("CSG_CP_SLOW");
-        s_slow_on = (e && e[0] && strcmp(e, "0") != 0);
-    }
     cp_prepare(classpath);
     cp_ensure_class_index(g_cp);
     const CpClassIdxSlot *ghit = cp_global_find_class(g_cp, binary_name);
@@ -2533,47 +2418,22 @@ int cp_read_class(const char *classpath, const char *binary_name,
                 if (data) {
                     *out = data;
                     if (out_len) *out_len = len;
-                    if (_pt0 > 0.0) {
-                        static int s_hit = -2;
-                        if (s_hit == -2) s_hit = prof_slot("cp_read_class[hit]");
-                        prof_add(s_hit, prof_now_ms() - _pt0, 1);
-                    }
                     return 0;
                 }
             }
         } else {
             const CpZipEntry *e = &r->entries[ghit->entry_idx];
             if (cp_extract_root(r, e, out, out_len) == 0) {
-                if (_pt0 > 0.0) {
-                    static int s_hit = -2;
-                    if (s_hit == -2) s_hit = prof_slot("cp_read_class[hit]");
-                    prof_add(s_hit, prof_now_ms() - _pt0, 1);
-                }
                 return 0;
             }
         }
     } else if (!g_cp->has_unindexed_root) {
-        if (_pt0 > 0.0) {
-            double _el = prof_now_ms() - _pt0;
-            static int s_miss = -2;
-            if (s_miss == -2) s_miss = prof_slot("cp_read_class[miss]");
-            prof_add(s_miss, _el, 1);
-        }
         return -1;
     }
     for (int i = 0; i < g_cp->root_count; i++) {
         CpRoot *r = &g_cp->roots[i];
-        double _r0 = s_slow_on ? prof_now_ms() : 0.0;
         if (!r->is_archive) {
-            if (cp_dir_class_known(r, binary_name) == 0) {
-                if (s_slow_on) {
-                    double _dt = prof_now_ms() - _r0;
-                    if (_dt > 50.0)
-                        fprintf(stderr, "[cpslow] dir-known %.1fms root=%d %s class=%s\n",
-                                _dt, i, r->path, binary_name);
-                }
-                continue;
-            }
+            if (cp_dir_class_known(r, binary_name) == 0) continue;
             char path[1024];
             int n = snprintf(path, sizeof(path), "%s%c%s.class", r->path,
                              CP_PATH_SEP, binary_name);
@@ -2585,39 +2445,14 @@ int cp_read_class(const char *classpath, const char *binary_name,
                 if (out_len) *out_len = len;
                 return 0;
             }
-            if (s_slow_on) {
-                double _dt = prof_now_ms() - _r0;
-                if (_dt > 50.0)
-                    fprintf(stderr, "[cpslow] dir-io %.1fms root=%d %s class=%s\n",
-                            _dt, i, r->path, binary_name);
-            }
+
         } else {
             if (cp_load_archive(r) != 0) continue;
             const CpZipEntry *e = cp_find_entry(r, binary_name);
             if (e && cp_extract_root(r, e, out, out_len) == 0) {
-                if (_pt0 > 0.0) {
-                    static int s_hit = -2;
-                    if (s_hit == -2) s_hit = prof_slot("cp_read_class[hit]");
-                    prof_add(s_hit, prof_now_ms() - _pt0, 1);
-                }
                 return 0;
             }
-            if (s_slow_on) {
-                double _dt = prof_now_ms() - _r0;
-                if (_dt > 50.0)
-                    fprintf(stderr, "[cpslow] jar-scan %.1fms root=%d %s class=%s\n",
-                            _dt, i, r->path, binary_name);
-            }
         }
-    }
-    if (_pt0 > 0.0) {
-        double _el = prof_now_ms() - _pt0;
-        static int s_miss = -2;
-        if (s_miss == -2) s_miss = prof_slot("cp_read_class[miss]");
-        prof_add(s_miss, _el, 1);
-        if (s_slow_on && _el > 200.0)
-            fprintf(stderr, "[cpslow] MISS total %.1fms roots=%d class=%s\n",
-                    _el, g_cp->root_count, binary_name);
     }
     return -1;
 }

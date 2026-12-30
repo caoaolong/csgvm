@@ -879,16 +879,7 @@ int native_invoke(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m,
     const char *name = cf_utf8(&decl->cf, m->name_index);
     const char *desc = cf_utf8(&decl->cf, m->desc_index);
     if (!name || !desc) return -1;
-    double _pt0 = PROF_T0();
-    int _rc = native_invoke_impl(vm, f, decl, m, argc, has_receiver, call_pc, name, desc);
-    if (_pt0 > 0.0) {
-        static int s_slot = -2;
-        if (s_slot == -2) s_slot = prof_slot("native_invoke");
-        double _dt = prof_now_ms() - _pt0;
-        prof_add(s_slot, _dt, 1);
-        prof_sample_native(decl->name, name, _dt);
-    }
-    return _rc;
+    return native_invoke_impl(vm, f, decl, m, argc, has_receiver, call_pc, name, desc);
 }
 
 static int native_invoke_impl(Vm *vm, Frame *f, LoadedClass *decl, const MethodInfo *m,
@@ -1966,6 +1957,7 @@ void load_app_properties(const char *classpath) {
         (void)fname;
         break;
     }
+    /* 获取所有classpath目录下的properties文件 */
     char cpbuf[4096]; snprintf(cpbuf, sizeof(cpbuf), "%s", classpath);
     char *cur = cpbuf;
     while (cur && *cur) {
@@ -1994,8 +1986,7 @@ void load_app_properties(const char *classpath) {
         }
         fclose(f);
     }
-    /* 目录未找到（例如 csgv -jar 的 Boot fat jar）：从 classpath 资源中读取
-       BOOT-INF/classes/application.properties 或嵌套 jar 内资源。 */
+    /* 从 classpath 资源中读取 application.properties */
     if (g_appp_n == 0) {
         uint8_t *pbuf = NULL; size_t plen = 0;
         if (cp_read_resource(classpath, "application.properties", &pbuf, &plen) == 0 && pbuf) {
