@@ -167,7 +167,10 @@ static char *dotted_to_binary(const char *s) {
     size_t len = strlen(s);
     char *out = malloc(len + 1);
     if (!out) return NULL;
-    for (size_t i = 0; i <= len; i++) out[i] = (s[i] == '.') ? '/' : s[i];
+    if (csg_dotted_to_binary(s, out, len + 1) != 0) {
+        free(out);
+        return NULL;
+    }
     return out;
 }
 
@@ -438,7 +441,8 @@ static int names_external_supers(Names *n, const char *owner,
     }
     ClassFile cf;
     memset(&cf, 0, sizeof(cf));
-    if (cf_read(bytes, len, &cf) != 0) {
+    class_file_init(&cf);
+    if (cf.read(&cf, bytes, len) != 0) {
         free(bytes);
         return 0;
     }
@@ -462,7 +466,7 @@ static int names_external_supers(Names *n, const char *owner,
             strcpy(ifaces[(*icount)++], in);
         }
     }
-    cf_free(&cf);
+    cf.free(&cf);
     return 1;
 }
 
@@ -1171,7 +1175,7 @@ static void walk_anno_list(Names *n, AstAnno **list, int count) {
 
 /* throws 子句里引用方法类型变量（如 <X extends Throwable> ... throws X）时，
    Exceptions 属性必须写擦除后的上界，而不是字面类型变量名 X。 */
-static void rewrite_throws_type_vars(AstMethod *m) {
+static __attribute__((unused)) void rewrite_throws_type_vars(AstMethod *m) {
     if (!m || !m->type_params || !m->type_params[0] || m->throws_count <= 0) return;
     char vars[32][64];
     char bounds[32][256];

@@ -738,7 +738,7 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                 }
                 desc = NULL;
                 name = ref_full(f->clazz, idx, &desc);
-                owner = cf_ref_class_name(f->clazz, idx);
+                owner = f->clazz->ref_class_name(f->clazz, idx);
                 if (!name) {
                     fprintf(stderr, "csgv: bad invokevirtual constant\n");
                     return exec_fail_dbg(vm, __LINE__);
@@ -3223,7 +3223,8 @@ refl_method_invoke:
                                         for (int bi = 0; bi < blen; bi++)
                                             bydata[bi] = (uint8_t)(barr->ints[boff + bi] & 0xff);
                                         ClassFile ncf; memset(&ncf, 0, sizeof(ncf));
-                                        int crr = cf_read(bydata, (size_t)blen, &ncf);
+                                        class_file_init(&ncf);
+                                        int crr = ncf.read(&ncf, bydata, (size_t)blen);
                                         free(bydata);
                                         if (crr != 0) {
                                             if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ClassFormatError"), at) != 0) return exec_fail_dbg(vm, __LINE__);
@@ -3237,10 +3238,10 @@ refl_method_invoke:
                                             nbuf[ni] = 0;
                                         }
                                         if (!nbuf[0]) {
-                                            const char *cn = cf_class_name(&ncf);
+                                            const char *cn = ncf.class_name(&ncf);
                                             if (cn) snprintf(nbuf, sizeof(nbuf), "%s", cn);
                                         }
-                                        if (!nbuf[0]) { cf_free(&ncf); return exec_fail_dbg(vm, __LINE__); }
+                                        if (!nbuf[0]) { ncf.free(&ncf); return exec_fail_dbg(vm, __LINE__); }
                                         LoadedClass *nlc = vm->loader->define_synthetic(vm->loader, &ncf, nbuf);
                                         if (!nlc) return exec_fail_dbg(vm, __LINE__);
                                         nlc->classloader_handle = (args[0].kind == VAL_REF) ? args[0].data : -1;
@@ -4543,10 +4544,11 @@ cls_isinstance:
                                 for (int bi = 0; bi < barr->length; bi++)
                                     bydata[bi] = (uint8_t)(barr->ints[bi] & 0xff);
                                 ClassFile ncf; memset(&ncf, 0, sizeof(ncf));
-                                int crr = cf_read(bydata, (size_t)barr->length, &ncf);
+                                class_file_init(&ncf);
+                                    int crr = ncf.read(&ncf, bydata, (size_t)barr->length);
                                 free(bydata);
                                 if (crr == 0) {
-                                    const char *cn = cf_class_name(&ncf);
+                                    const char *cn = ncf.class_name(&ncf);
                                     if (cn && cn[0]) {
                                         char nbuf[1024];
                                         snprintf(nbuf, sizeof(nbuf), "%s", cn);
@@ -4562,7 +4564,7 @@ cls_isinstance:
                                         nlc->classloader_handle = lh;
                                         ch = intern_class_obj(vm, nbuf);
                                     } else {
-                                        cf_free(&ncf);
+                                        ncf.free(&ncf);
                                     }
                                 }
                             }

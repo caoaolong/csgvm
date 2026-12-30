@@ -151,7 +151,8 @@ static int dump_sidecars(const char *class_path, const AstProgram *ast,
         }
         ClassFile cf;
         memset(&cf, 0, sizeof(cf));
-        if (cf_read(bytes, len, &cf) != 0) {
+        class_file_init(&cf);
+        if (cf.read(&cf, bytes, len) != 0) {
             fprintf(stderr, "csgc: cannot parse class for JSON: %s\n", class_path);
             free(bytes);
             return -1;
@@ -165,7 +166,7 @@ static int dump_sidecars(const char *class_path, const AstProgram *ast,
             printf("csgc: wrote %s (%zu bytes)\n", json_path, strlen(json));
         }
         class_json_free(json);
-        cf_free(&cf);
+        cf.free(&cf);
         free(bytes);
         if (rc != 0) return -1;
     }
@@ -672,7 +673,7 @@ int compile_source_to_class(const char *src_path, const char *out_path,
             }
             program.classpath = combined_cp;
 
-            char path_buf[512];
+            char path_buf[2048];
             const char *path = path_buf;
             if (out_root) {
                 snprintf(path_buf, sizeof(path_buf), "%s/%s.class", out_root, cl->name);

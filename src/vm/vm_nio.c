@@ -1446,7 +1446,7 @@ int csgv_current_thread_obj(Vm *vm) {
         return ts->thread_obj;
     return fake_main_thread_handle(vm);
 }
-static unsigned long __stdcall csgv_java_thread_entry(void *arg) {
+static DWORD WINAPI csgv_java_thread_entry(LPVOID arg) {
     CsgvThreadState *ts = (CsgvThreadState *)arg;
     if (!ts || !ts->vm) return 0;
     Vm *vm = ts->vm;
@@ -1506,7 +1506,7 @@ int csgv_spawn_java_thread(Vm *vm, int thread_obj) {
     ts->frame_count = 0;
     ts->next = g_threads;
     g_threads = ts;
-    ts->os_thread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)csgv_java_thread_entry, ts, 0, NULL);
+    ts->os_thread = CreateThread(NULL, 0, csgv_java_thread_entry, ts, 0, NULL);
     if (!ts->os_thread) { ts->alive = 0; return -1; }
     /* 新线程在全局 VM 锁上等待；主线程进入阻塞点或 HTTP 等待时自然获得调度 */
     return 0;
@@ -1749,7 +1749,7 @@ static int r3_dispatch_http(Vm *vm, const char *method, const char *path,
     if (!lc || ensure_initialized(vm, lc) != 0) {
         *status = 500; snprintf(body, body_cap, "controller load failed"); return 0;
     }
-    const MethodInfo *m = cf_find_method(&lc->cf, hit->mname, hit->mdesc);
+    const MethodInfo *m = lc->cf.find_method(&lc->cf, hit->mname, hit->mdesc);
     if (!m || !m->code) {
         *status = 500; snprintf(body, body_cap, "handler not found"); return 0;
     }

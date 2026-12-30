@@ -293,7 +293,7 @@ const char *string_text_slow(Vm *vm, Obj *o) {
             }
         }
         char *txt = NULL;
-        int32_t s_units[256];
+        int32_t s_units[256] = {0};
         if (coder == 0) {
             int32_t *units = (arr->length <= 256) ? s_units
                 : malloc((size_t)(arr->length > 0 ? arr->length : 1) * sizeof(int32_t));
@@ -2645,7 +2645,7 @@ static void csg_log_abbreviate_logger(const char *logger, char *out, size_t n) {
     const char *shown = full;
     size_t flen = strlen(full);
     if (flen > 40) shown = full + flen - 40;
-    snprintf(out, n, "%-40s", shown);
+    snprintf(out, n, "%-40.40s", shown);
 }
 
 void csg_log_emit(Vm *vm, Frame *f, const char *logger_hint,

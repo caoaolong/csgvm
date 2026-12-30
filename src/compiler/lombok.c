@@ -15,7 +15,7 @@ static char *lstrdup(const char *s) {
     return p;
 }
 
-static int lends_with(const char *s, const char *suf) {
+static __attribute__((unused)) int lends_with(const char *s, const char *suf) {
     if (!s || !suf) return 0;
     size_t a = strlen(s), b = strlen(suf);
     return a >= b && strcmp(s + a - b, suf) == 0;
@@ -716,7 +716,7 @@ static AstExpr *hash_field_expr(AstField *f, int line, int col) {
     return lcond_expr(isn, lint_expr(0, line, col), hc, line, col);
 }
 
-static AstExpr *tostring_field_expr(AstField *f, int line, int col) {
+static __attribute__((unused)) AstExpr *tostring_field_expr(AstField *f, int line, int col) {
     AstExpr *v = lthis_field(f->name, f->type, line, col);
     int is_string_ty = f->type.kind == AST_TY_STRING ||
         (f->type.kind == AST_TY_OBJECT && f->type.cls &&

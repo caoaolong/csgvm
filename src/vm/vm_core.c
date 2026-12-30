@@ -1,5 +1,8 @@
 #include "vm_internal.h"
 #include "csit.h"
+#if defined(_WIN32) || defined(__CYGWIN__)
+#include <timeapi.h>
+#endif
 
 /* 启动剖析开关（CSG_PROF=1）：解释循环里做热点方法采样与周期快照 */
 int g_prof_on = -1;
@@ -940,7 +943,7 @@ int find_field_index(const ClassFile *cf, const char *name)
     if (!cf || !name)
         return -1;
     double _pt0 = PROF_T0();
-    int _fi = cf_find_field_index(cf, name);
+    int _fi = cf->find_field_index(cf, name);
     if (_pt0 > 0.0)
     {
         static int s_slot = -2;
@@ -1298,7 +1301,7 @@ static LoadedClass *iface_find(Vm *vm, LoadedClass *lc, const char *name,
         LoadedClass *iface = iface_at(vm, lc, i);
         if (!iface)
             continue;
-        const MethodInfo *m = cf_find_method(&iface->cf, name, desc);
+        const MethodInfo *m = iface->cf.find_method(&iface->cf, name, desc);
         if (m && (!prefer_concrete || !(m->access_flags & ACC_ABSTRACT)))
         {
             if (out)
@@ -1332,7 +1335,7 @@ static LoadedClass *iface_find_all(Vm *vm, LoadedClass *lc, const char *name,
 LoadedClass *iface_resolve(Vm *vm, LoadedClass *iface, const char *name,
                            const char *desc, const MethodInfo **out)
 {
-    const MethodInfo *m = cf_find_method(&iface->cf, name, desc);
+    const MethodInfo *m = iface->cf.find_method(&iface->cf, name, desc);
     if (m)
     {
         if (out)
@@ -1348,7 +1351,7 @@ LoadedClass *iface_resolve(Vm *vm, LoadedClass *iface, const char *name,
         LoadedClass *obj = vm->loader->load(vm->loader, "java/lang/Object");
         if (obj)
         {
-            const MethodInfo *om = cf_find_method(&obj->cf, name, desc);
+            const MethodInfo *om = obj->cf.find_method(&obj->cf, name, desc);
             if (om && (om->access_flags & ACC_PUBLIC) &&
                 !(om->access_flags & ACC_STATIC))
             {
@@ -1370,7 +1373,7 @@ LoadedClass *method_owner_uncached(Vm *vm, LoadedClass *lc,
     int guard = 0;
     for (LoadedClass *c = lc; c && guard++ < 64; c = ensure_super(vm, c))
     {
-        const MethodInfo *m = cf_find_method(&c->cf, name, desc);
+        const MethodInfo *m = c->cf.find_method(&c->cf, name, desc);
         if (m)
         {
             if (out)
@@ -1497,7 +1500,7 @@ static void collect_defaults(Vm *vm, LoadedClass *lc, const char *name,
         }
         if (!dup && *count < cap)
         {
-            const MethodInfo *m = cf_find_method(&iface->cf, name, desc);
+            const MethodInfo *m = iface->cf.find_method(&iface->cf, name, desc);
             if (m && !(m->access_flags & ACC_ABSTRACT) &&
                 !(m->access_flags & ACC_STATIC))
             {
@@ -1930,7 +1933,7 @@ int select_impl(Vm *vm, LoadedClass *cls, const char *name,
     int guard = 0;
     for (LoadedClass *c = cls; c && guard++ < 64; c = ensure_super(vm, c))
     {
-        const MethodInfo *m = cf_find_method(&c->cf, name, desc);
+        const MethodInfo *m = c->cf.find_method(&c->cf, name, desc);
         if (m)
         {
             if (owner_out)
@@ -2672,7 +2675,7 @@ static int make_method_handle(Vm *vm, ClassFile *cf, uint16_t idx)
 {
     uint8_t kind = 0;
     uint16_t ref = 0;
-    if (cf_method_handle(cf, idx, &kind, &ref) != 0)
+    if (cf->method_handle(cf, idx, &kind, &ref) != 0)
     {
         fprintf(stderr, "csgv: bad MethodHandle constant\n");
         return -1;
@@ -2685,7 +2688,7 @@ static int make_method_handle(Vm *vm, ClassFile *cf, uint16_t idx)
     const char *desc = NULL;
     if (re->tag == 9 || re->tag == 10 || re->tag == 11)
     {
-        owner = cf_ref_class_name(cf, ref);
+        owner = cf->ref_class_name(cf, ref);
         uint16_t nat = re->u.ref.name_and_type_index;
         if (nat == 0 || nat >= cf->cp_count || cf->cp[nat].tag != 12)
             return -1;
@@ -3322,7 +3325,7 @@ int ensure_initialized(Vm *vm, LoadedClass *lc)
     lc->init_owner = me;
     lc->init_state = CL_INIT_BUSY;
 
-    const MethodInfo *clinit = cf_find_method_named(&lc->cf, "<clinit>");
+    const MethodInfo *clinit = lc->cf.find_method_named(&lc->cf, "<clinit>");
     if (clinit && clinit->code)
     {
         if (vm->frame_count >= FRAME_CAP)
@@ -3558,30 +3561,16 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
     }
 
     /* 加载类 */
-    int entry_is_path = 0;
-    {
-        size_t n = strlen(entry);
-        if ((n > 6 && strcmp(entry + n - 6, ".class") == 0) ||
-            strchr(entry, '/') || strchr(entry, '\\'))
-        {
-            entry_is_path = 1;
-        }
-    }
+    int entry_is_path = csg_entry_try_as_path(entry);
     LoadedClass *main_lc = NULL;
     if (entry_is_path)
         main_lc = loader->load_file(loader, entry);
-    if (!main_lc && !strchr(entry, '/') && !strchr(entry, '\\'))
+    if (!main_lc && csg_entry_is_plain_name(entry))
     {
         char binary[1024];
-        size_t n = strlen(entry);
-        if (n > 0 && n < sizeof(binary))
-        {
-            for (size_t i = 0; i <= n; i++)
-            {
-                binary[i] = (entry[i] == '.') ? '/' : entry[i];
-            }
+        /* 包名转路径 */
+        if (csg_dotted_to_binary(entry, binary, sizeof(binary)) == 0)
             main_lc = loader->load(loader, binary);
-        }
     }
     if (!main_lc && !entry_is_path)
         main_lc = loader->load(loader, entry);
@@ -3592,7 +3581,7 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
     }
 
     /* 查找 main 方法 */
-    const MethodInfo *m = cf_find_method_named(&main_lc->cf, "main");
+    const MethodInfo *m = main_lc->cf.find_method_named(&main_lc->cf, "main");
     if (!m || !m->code)
     {
         fprintf(stderr, "csgv: no main method in %s\n",
@@ -3761,7 +3750,6 @@ csg_vm_t *csg_vm_create(const char *classpath, int trace)
 {
 #if defined(_WIN32) || defined(__CYGWIN__)
     {
-        extern unsigned int __stdcall timeBeginPeriod(unsigned int);
         timeBeginPeriod(1);
     }
 #endif

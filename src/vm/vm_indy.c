@@ -566,12 +566,12 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
     }
 
     ClassFile cf;
-    memset(&cf, 0, sizeof(cf));
+    class_file_init(&cf);
     uint16_t this_cls = syn_cp_class(&cf, cname);
     uint16_t super_cls = syn_cp_class(&cf, "java/lang/Object");
     uint16_t iface_cls = syn_cp_class(&cf, iface);
     if (!this_cls || !super_cls || !iface_cls) {
-        cf_free(&cf);
+        cf.free(&cf);
         return NULL;
     }
     cf.access_flags = 0x0021; /* public super */
@@ -579,11 +579,11 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
     cf.super_class = super_cls;
     cf.interfaces_count = (uint16_t)(1 + (marker_n > 0 ? marker_n : 0));
     cf.interfaces = calloc(cf.interfaces_count, sizeof(uint16_t));
-    if (!cf.interfaces) { cf_free(&cf); return NULL; }
+    if (!cf.interfaces) { cf.free(&cf); return NULL; }
     cf.interfaces[0] = iface_cls;
     for (int xi = 0; xi < marker_n; xi++) {
         uint16_t mc = syn_cp_class(&cf, markers[xi]);
-        if (!mc) { cf_free(&cf); return NULL; }
+        if (!mc) { cf.free(&cf); return NULL; }
         cf.interfaces[1 + xi] = mc;
     }
 
@@ -595,7 +595,7 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
     while (*p && *p != ')') {
         if (cap_n >= 64) {
             fprintf(stderr, "csgv: too many lambda captures\n");
-            cf_free(&cf);
+            cf.free(&cf);
             return NULL;
         }
         caps[cap_n] = p;
@@ -606,7 +606,7 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
     cf.fields_count = (uint16_t)cap_n;
     if (cap_n > 0) {
         cf.fields = calloc((size_t)cap_n, sizeof(FieldInfo));
-        if (!cf.fields) { cf_free(&cf); return NULL; }
+        if (!cf.fields) { cf.free(&cf); return NULL; }
     }
     for (int i = 0; i < cap_n; i++) {
         char fname[32];
@@ -615,7 +615,7 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
         char dbuf[256];
         if (dlen >= sizeof(dbuf)) {
             fprintf(stderr, "csgv: lambda capture descriptor too long\n");
-            cf_free(&cf);
+            cf.free(&cf);
             return NULL;
         }
         memcpy(dbuf, caps[i], dlen);
@@ -624,7 +624,7 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
         cf.fields[i].name_index = syn_cp_utf8(&cf, fname);
         cf.fields[i].desc_index = syn_cp_utf8(&cf, dbuf);
         if (!cf.fields[i].name_index || !cf.fields[i].desc_index) {
-            cf_free(&cf);
+            cf.free(&cf);
             return NULL;
         }
     }
@@ -731,7 +731,7 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
     } else {
         fprintf(stderr, "csgv: unsupported lambda impl handle kind %u\n", ref_kind);
         buf_free(&code);
-        cf_free(&cf);
+        cf.free(&cf);
         return NULL;
     }
 
@@ -819,7 +819,7 @@ static LoadedClass *build_lambda_class(Vm *vm, const char *iface,
     if (!cf.methods) {
         buf_free(&code);
         buf_free(&wr);
-        cf_free(&cf);
+        cf.free(&cf);
         return NULL;
     }
     if (wr.len > 0) {
@@ -872,13 +872,13 @@ static int link_lambda(Vm *vm, ClassFile *cf, struct CsgCallSite *cs,
     uint8_t impl_kind = 0;
     uint16_t impl_ref_index = 0;
     if (!sam_desc || !inst_desc ||
-        cf_method_handle(cf, bsm->args[1], &impl_kind, &impl_ref_index) != 0) {
+        cf->method_handle(cf, bsm->args[1], &impl_kind, &impl_ref_index) != 0) {
         fprintf(stderr, "csgv: LambdaMetafactory bootstrap arguments are malformed\n");
         return -1;
     }
     const char *impl_desc = NULL;
     const char *impl_name = ref_full(cf, impl_ref_index, &impl_desc);
-    const char *impl_owner = cf_ref_class_name(cf, impl_ref_index);
+    const char *impl_owner = cf->ref_class_name(cf, impl_ref_index);
     if (!impl_name || !impl_desc || !impl_owner) {
         fprintf(stderr, "csgv: LambdaMetafactory impl handle is malformed\n");
         return -1;
@@ -1044,7 +1044,7 @@ int indy_link(Vm *vm, LoadedClass *lc, uint16_t cp_index,
         return -1;
     }
 
-    const BootstrapMethod *bsm = cf_bootstrap(cf, e->u.ref.class_index);
+    const BootstrapMethod *bsm = cf->bootstrap(cf, e->u.ref.class_index);
     if (!bsm) {
         fprintf(stderr, "csgv: invokedynamic: missing BootstrapMethods entry %u\n",
                 e->u.ref.class_index);
@@ -1052,7 +1052,7 @@ int indy_link(Vm *vm, LoadedClass *lc, uint16_t cp_index,
     }
     uint8_t handle_kind = 0;
     uint16_t handle_ref = 0;
-    if (cf_method_handle(cf, bsm->method_ref, &handle_kind, &handle_ref) != 0) {
+    if (cf->method_handle(cf, bsm->method_ref, &handle_kind, &handle_ref) != 0) {
         fprintf(stderr, "csgv: invokedynamic: bad bootstrap method handle\n");
         return -1;
     }
@@ -1063,7 +1063,7 @@ int indy_link(Vm *vm, LoadedClass *lc, uint16_t cp_index,
     }
     const char *bdesc = NULL;
     const char *bname = ref_full(cf, handle_ref, &bdesc);
-    const char *bowner = cf_ref_class_name(cf, handle_ref);
+    const char *bowner = cf->ref_class_name(cf, handle_ref);
     (void)bdesc;
     if (!bname || !bowner) {
         fprintf(stderr, "csgv: invokedynamic: bad bootstrap method reference\n");

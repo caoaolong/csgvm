@@ -133,7 +133,7 @@ static ClassSlot *cls_slot(const char *name, int create) {
     if (!create) return NULL;
     /* 先按需扩容再定位空槽：扩容会整体搬移桶数组，晚于此取得的
        槽地址才是稳定可返回的。 */
-    if ((g_cls_count + 1) * 4 >= (size_t)(1 << g_cls_bits) * 3) {
+    if ((size_t)(g_cls_count + 1) * 4 >= ((size_t)1 << g_cls_bits) * 3) {
         int nbits = g_cls_bits + 1;
         ClassSlot *tab = calloc((size_t)1 << nbits, sizeof(*tab));
         if (tab) {
@@ -221,8 +221,9 @@ static void external_load(SymClass *sc, const char *classpath) {
         free(data);
         return;
     }
-    if (cf_read(data, len, cf) != 0) {
-        cf_free(cf);
+    class_file_init(cf);
+    if (cf->read(cf, data, len) != 0) {
+        cf->free(cf);
         free(cf);
         free(data);
         return;
@@ -287,7 +288,7 @@ void symtab_reset(void) {
             SymClass *sc = g_cls_tab[i].cls;
             if (sc) {
                 if (sc->cf) {
-                    cf_free(sc->cf);
+                    sc->cf->free(sc->cf);
                     free(sc->cf);
                 }
                 free(sc);
@@ -328,7 +329,7 @@ static IdxEnt *idx_probe(SymIdx *idx, const char *name, int create) {
     }
     if (!create) return NULL;
     /* 先按需扩容再定位空槽，保证返回的槽地址稳定 */
-    if ((idx->count + 1) * 4 >= (size_t)(1 << idx->bits) * 3) {
+    if ((size_t)(idx->count + 1) * 4 >= ((size_t)1 << idx->bits) * 3) {
         int nbits = idx->bits + 1;
         IdxEnt *ents = calloc((size_t)1 << nbits, sizeof(*ents));
         if (ents) {

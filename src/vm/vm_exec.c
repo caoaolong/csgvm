@@ -1390,7 +1390,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 }
                 f->pc += 2;
                 const char *name = ref_name(f->clazz, idx);
-                const char *owner = cf_ref_class_name(f->clazz, idx);
+                const char *owner = f->clazz->ref_class_name(f->clazz, idx);
                 if (!name || !owner) {
                     fprintf(stderr, "csgv: bad getstatic constant\n");
                     return exec_fail_dbg(vm, __LINE__);
@@ -1509,7 +1509,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 }
                 f->pc += 2;
                 const char *name = ref_name(f->clazz, idx);
-                const char *owner = cf_ref_class_name(f->clazz, idx);
+                const char *owner = f->clazz->ref_class_name(f->clazz, idx);
                 const char *fdesc = NULL;
                 (void)ref_full(f->clazz, idx, &fdesc);
                 if (!name || !owner) {
@@ -1583,7 +1583,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 }
                 f->pc += 2;
                 const char *name = ref_name(f->clazz, idx);
-                const char *owner = cf_ref_class_name(f->clazz, idx);
+                const char *owner = f->clazz->ref_class_name(f->clazz, idx);
                 if (!name || !owner) {
                     fprintf(stderr, "csgv: bad getfield constant\n");
                     return exec_fail_dbg(vm, __LINE__);
@@ -1672,7 +1672,7 @@ int exec_loop(Vm *vm, int min_frames) {
                 }
                 f->pc += 2;
                 const char *name = ref_name(f->clazz, idx);
-                const char *owner = cf_ref_class_name(f->clazz, idx);
+                const char *owner = f->clazz->ref_class_name(f->clazz, idx);
                 const char *fdesc = NULL;
                 (void)ref_full(f->clazz, idx, &fdesc);
                 if (!name || !owner) {

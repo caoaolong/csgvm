@@ -55,6 +55,7 @@ int reflect_new_array(Vm *vm, const char *cls_name, int32_t len) {
 }
 
 static char *array_component_descriptor(Vm *vm, const char *cls_name) {
+    (void)vm;
     if (!cls_name) return NULL;
     const char *prim = NULL;
     if (strcmp(cls_name, "boolean") == 0) prim = "Z";
@@ -971,7 +972,7 @@ static void ard_skip_attrs(AnnRd *r) {
         ard_u2(r); uint32_t len = ard_u4(r); ard_skip(r, len);
     }
 }
-static void ard_skip_elem(AnnRd *r) {
+static __attribute__((unused)) void ard_skip_elem(AnnRd *r) {
     uint8_t tag = ard_u1(r);
     switch (tag) {
         case 'B': case 'C': case 'D': case 'F': case 'I': case 'J': case 'S': case 'Z': case 's': case 'c':
@@ -1044,7 +1045,7 @@ static int ard_find_attrs(LoadedClass *lc, int is_method, int mi, size_t *attr_s
 
 int static_ref_field_value(Vm *vm, const char *cls, const char *fld);
 static int parse_ann_elem(Vm *vm, LoadedClass *lc, AnnRd *r, AnnVal *out);
-static int cp_utf8_safe(LoadedClass *lc, uint16_t i) { (void)lc; (void)i; return 0; }
+static __attribute__((unused)) int cp_utf8_safe(LoadedClass *lc, uint16_t i) { (void)lc; (void)i; return 0; }
 static int ard_cp_int(LoadedClass *lc, uint16_t i, int32_t *out) {
     if (!lc || !lc->cf.cp || i == 0 || i >= lc->cf.cp_count) return -1;
     CpEntry *e = &lc->cf.cp[i];
@@ -1170,10 +1171,9 @@ static int parse_ann_elem(Vm *vm, LoadedClass *lc, AnnRd *r, AnnVal *out) {
         int *refs = n ? malloc((size_t)n * sizeof(int)) : NULL;
         int64_t *ints = n ? malloc((size_t)n * sizeof(int64_t)) : NULL;
         double *dbls = n ? malloc((size_t)n * sizeof(double)) : NULL;
-        uint8_t et = 0; int all_int = 1, all_str = 1, all_cls = 1, all_ann = 1;
+        int all_int = 1, all_str = 1, all_cls = 1, all_ann = 1;
         for (int i = 0; i < n && !r->err; i++) {
             AnnVal av; if (parse_ann_elem(vm, lc, r, &av) != 0) return -1;
-            if (i == 0) et = av.tag;
             if (refs) refs[i] = av.ref;
             if (ints) ints[i] = av.iv;
             if (dbls) dbls[i] = av.dv;
@@ -1238,7 +1238,9 @@ int push_ann_val(Vm *vm, Frame *f, AnnVal *av, const char *rp) {
     if (!rp || !rp[0]) rp = "V";
     switch (*rp) {
     case 'Z': case 'B': case 'C': case 'S': case 'I':
-        if (f->sp >= f->stack_cap) return -1; f->stack[f->sp++] = v_int((int32_t)av->iv); return 0;
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_int((int32_t)av->iv);
+        return 0;
     case 'J': return push_long(f, av->iv);
     case 'D': return push_double(f, av->dv);
     case 'F': { float fv = (float)av->dv; if (f->sp >= f->stack_cap) return -1; f->stack[f->sp++] = v_float(fv); return 0; }
@@ -1247,10 +1249,12 @@ int push_ann_val(Vm *vm, Frame *f, AnnVal *av, const char *rp) {
         f->stack[f->sp++] = av->ref >= 0 ? v_ref(av->ref) : v_null();
         return 0;
     default:
-        if (f->sp >= f->stack_cap) return -1; f->stack[f->sp++] = v_null(); return 0;
+        if (f->sp >= f->stack_cap) return -1;
+        f->stack[f->sp++] = v_null();
+        return 0;
     }
 }
-static int push_annotation_attr_value(Vm *vm, Frame *f, Obj *ao, const char *mname, const char *rp) {
+static __attribute__((unused)) int push_annotation_attr_value(Vm *vm, Frame *f, Obj *ao, const char *mname, const char *rp) {
     int ai = ann_attr_find(ao, mname);
     if (ai < 0) return 1;
     AnnVal av; memset(&av, 0, sizeof(av)); av.tag = ao->anno->tags[ai];
@@ -1339,7 +1343,7 @@ int push_annotation_result(Vm *vm, Frame *f, Obj *ao, const char *mname,
     if (!have) return 1;
     return push_ann_val_ctx(vm, f, &av, rp, boxed) == 0 ? 0 : -1;
 }
-static int push_method_annotation_default(Vm *vm, Frame *f, LoadedClass *lc, int mi, const char *rp) {
+static __attribute__((unused)) int push_method_annotation_default(Vm *vm, Frame *f, LoadedClass *lc, int mi, const char *rp) {
     AnnVal av;
     int lr = load_method_annotation_default(vm, lc, mi, &av);
     if (lr != 0) return lr;
@@ -2703,11 +2707,11 @@ int make_string_arraylist(Vm *vm, const char **items, int n, int *out_h) {
     Obj *o = heap_at(vm, h);
     o->inst_class = alc;
     if (init_instance_slots(vm, o, alc) != 0) return -1;
-    const MethodInfo *ctor = cf_find_method(&alc->cf, "<init>", "()V");
+    const MethodInfo *ctor = alc->cf.find_method(&alc->cf, "<init>", "()V");
     if (!ctor) return -1;
     Value rv;
     if (invoke_method_sync(vm, alc, ctor, h, NULL, 0, &rv) != 0) return -1;
-    const MethodInfo *add = cf_find_method(&alc->cf, "add", "(Ljava/lang/Object;)Z");
+    const MethodInfo *add = alc->cf.find_method(&alc->cf, "add", "(Ljava/lang/Object;)Z");
     if (!add) return -1;
     for (int i = 0; i < n; i++) {
         int sh = string_alloc(vm, items[i], strlen(items[i]));
@@ -2838,7 +2842,7 @@ int make_file_instance(Vm *vm, const char *path, int *out_h) {
     LoadedClass *lc = vm->loader->load(vm->loader, "java/io/File");
     if (!lc) return -1;
     if (ensure_initialized(vm, lc) != 0) return -1;
-    const MethodInfo *ctor = cf_find_method(&lc->cf, "<init>", "(Ljava/lang/String;)V");
+    const MethodInfo *ctor = lc->cf.find_method(&lc->cf, "<init>", "(Ljava/lang/String;)V");
     if (!ctor) return -1;
     int h = heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
@@ -3173,7 +3177,7 @@ static void map_put_java(Vm *vm, int map_h, int key_h, int val_h) {
     LoadedClass *hm = vm->loader->load(vm->loader, "java/util/HashMap");
     if (!hm) return;
     if (ensure_initialized(vm, hm) != 0) return;
-    const MethodInfo *pm = cf_find_method(&hm->cf, "put",
+    const MethodInfo *pm = hm->cf.find_method(&hm->cf, "put",
         "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
     if (!pm) return;
     Value a[2]; a[0] = v_ref(key_h); a[1] = v_ref(val_h); Value rv;
@@ -3183,7 +3187,7 @@ static int map_get_java(Vm *vm, int map_h, int key_h) {
     LoadedClass *hm = vm->loader->load(vm->loader, "java/util/HashMap");
     if (!hm) return -1;
     if (ensure_initialized(vm, hm) != 0) return -1;
-    const MethodInfo *gm = cf_find_method(&hm->cf, "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
+    const MethodInfo *gm = hm->cf.find_method(&hm->cf, "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
     if (!gm) return -1;
     Value a[1]; a[0] = v_ref(key_h); Value rv; memset(&rv, 0, sizeof(rv));
     if (invoke_method_sync(vm, hm, gm, map_h, a, 1, &rv) != 0) return -1;
@@ -3193,7 +3197,7 @@ static void list_addall_java(Vm *vm, int list_h, int add_h) {
     LoadedClass *al = vm->loader->load(vm->loader, "java/util/ArrayList");
     if (!al) return;
     if (ensure_initialized(vm, al) != 0) return;
-    const MethodInfo *am = cf_find_method(&al->cf, "addAll", "(Ljava/util/Collection;)Z");
+    const MethodInfo *am = al->cf.find_method(&al->cf, "addAll", "(Ljava/util/Collection;)Z");
     if (!am) return;
     Value a[1]; a[0] = v_ref(add_h); Value rv;
     invoke_method_sync(vm, al, am, list_h, a, 1, &rv);
@@ -3202,7 +3206,7 @@ static int make_simple_hashmap(Vm *vm, int *out_h) {
     LoadedClass *hm = vm->loader->load(vm->loader, "java/util/HashMap");
     if (!hm) return -1;
     if (ensure_initialized(vm, hm) != 0) return -1;
-    const MethodInfo *ci = cf_find_method(&hm->cf, "<init>", "()V");
+    const MethodInfo *ci = hm->cf.find_method(&hm->cf, "<init>", "()V");
     if (!ci) return -1;
     int h = heap_alloc(vm, OBJ_INSTANCE);
     if (h < 0) return -1;
@@ -3325,7 +3329,7 @@ int read_classpath_file(Vm *vm, const char *path, uint8_t **out, size_t *out_len
         char *sep = strchr(cur, ';'); if (sep) *sep = 0;
         char *ent = cur; cur = sep ? sep + 1 : NULL;
         if (!ent[0] || strstr(ent, ".jar")) continue;
-        char fp[1536]; snprintf(fp, sizeof(fp), "%s/%s", ent, rel);
+        char fp[6144]; snprintf(fp, sizeof(fp), "%s/%s", ent, rel);
         FILE *fpfile = fopen(fp, "rb");
         if (!fpfile) continue;
         fseek(fpfile, 0, SEEK_END); long sz = ftell(fpfile); fseek(fpfile, 0, SEEK_SET);
@@ -3440,7 +3444,7 @@ int make_classpath_resources(Vm *vm, const char *pattern, int *out_h) {
             if (found == 0) found = 1; /* 惰性不存在资源 */
         }
         LoadedClass *cplc = vm->loader->load(vm->loader, "org/springframework/core/io/ClassPathResource");
-        const MethodInfo *ctor = cplc ? cf_find_method(&cplc->cf, "<init>",
+        const MethodInfo *ctor = cplc ? cplc->cf.find_method(&cplc->cf, "<init>",
                                                        "(Ljava/lang/String;)V") : NULL;
         int ah = ctor ? heap_alloc(vm, OBJ_REF_ARRAY) : -1;
         if (ah >= 0) {
@@ -3514,7 +3518,7 @@ int make_classpath_resources(Vm *vm, const char *pattern, int *out_h) {
     }
     LoadedClass *cplc = vm->loader->load(vm->loader, "org/springframework/core/io/ClassPathResource");
     if (!cplc) return -1;
-    const MethodInfo *ctor = cf_find_method(&cplc->cf, "<init>", "(Ljava/lang/String;)V");
+    const MethodInfo *ctor = cplc->cf.find_method(&cplc->cf, "<init>", "(Ljava/lang/String;)V");
     if (!ctor) { fprintf(stderr, "[scan-res] no ClassPathResource(String) ctor\n"); return -1; }
     int ah = heap_alloc(vm, OBJ_REF_ARRAY);
     if (ah < 0) return -1;
@@ -3555,7 +3559,7 @@ int make_byte_array_input_stream(Vm *vm, const uint8_t *data, size_t len) {
     Obj *o = heap_at(vm, h);
     o->inst_class = blc;
     if (init_instance_slots(vm, o, blc) != 0) return -1;
-    const MethodInfo *ctor = cf_find_method(&blc->cf, "<init>", "([B)V");
+    const MethodInfo *ctor = blc->cf.find_method(&blc->cf, "<init>", "([B)V");
     if (!ctor) return -1;
     Value arg = v_ref(ah), rv;
     if (invoke_method_sync(vm, blc, ctor, h, &arg, 1, &rv) != 0) return -1;

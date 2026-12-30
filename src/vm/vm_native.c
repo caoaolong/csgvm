@@ -254,7 +254,8 @@ static int native_classloader_defineclass1(Vm *vm, Frame *f, LoadedClass *decl,
             bydata[i] = (uint8_t)(barr->ints[boff + i] & 0xff);
         ClassFile ncf;
         memset(&ncf, 0, sizeof(ncf));
-        int crr = cf_read(bydata, (size_t)blen, &ncf);
+        class_file_init(&ncf);
+        int crr = ncf.read(&ncf, bydata, (size_t)blen);
         free(bydata);
         if (crr == 0) {
             char nbuf[1024];
@@ -266,7 +267,7 @@ static int native_classloader_defineclass1(Vm *vm, Frame *f, LoadedClass *decl,
                 nbuf[ni] = 0;
             }
             if (!nbuf[0]) {
-                const char *cn = cf_class_name(&ncf);
+                const char *cn = ncf.class_name(&ncf);
                 if (cn) snprintf(nbuf, sizeof(nbuf), "%s", cn);
             }
             if (nbuf[0]) {
@@ -275,7 +276,7 @@ static int native_classloader_defineclass1(Vm *vm, Frame *f, LoadedClass *decl,
                 nlc->classloader_handle = (a[0].kind == VAL_REF) ? a[0].data : -1;
                 ch = intern_class_obj(vm, nbuf);
             } else {
-                cf_free(&ncf);
+                ncf.free(&ncf);
             }
         }
     }
@@ -746,67 +747,68 @@ static const NativeEntry NATIVES[] = {
     {"java/net/PlainSocketImpl", "getIntOption", "(II)I", native_plain_socket, 1},
     {"java/net/PlainSocketImpl", "sendOOB", "(II)V", native_plain_socket, 1},
     {"java/net/PlainSocketImpl", "configureBlocking", "(IZ)V", native_plain_socket, 1},
-    {"java/net/SocketInputStream", "socketRead0", "(Ljava/io/FileDescriptor;[BIII)I", native_plain_socket},
-    {"java/net/SocketOutputStream", "socketWrite0", "(Ljava/io/FileDescriptor;[BII)V", native_plain_socket},
+    {"java/net/SocketInputStream", "socketRead0", "(Ljava/io/FileDescriptor;[BIII)I", native_plain_socket, 0},
+    {"java/net/SocketOutputStream", "socketWrite0", "(Ljava/io/FileDescriptor;[BII)V", native_plain_socket, 0},
     {"sun/nio/ch/Net", "isIPv6Available0", "()Z", native_plain_socket, 1},
     {"sun/nio/ch/Net", "isReusePortAvailable0", "()Z", native_plain_socket, 1},
     {"sun/nio/ch/Net", "isExclusiveBindAvailable", "()I", native_plain_socket, 1},
     {"sun/nio/ch/Net", "shouldShutdownWriteBeforeClose0", "()Z", native_plain_socket, 1},
     {"sun/nio/ch/Net", "shouldSetBothIPv4AndIPv6Options0", "()Z", native_plain_socket, 1},
     {"sun/nio/ch/Net", "socket0", "(ZZZZ)I", native_plain_socket, 1},
-    {"sun/nio/ch/Net", "connect0", "(ZLjava/io/FileDescriptor;Ljava/net/InetAddress;I)I", native_plain_socket, 1},    {"java/lang/Object", "getClass", "()Ljava/lang/Class;", native_object_getclass},
-    {"java/lang/Object", "hashCode", "()I", native_object_hashcode},
-    {"java/lang/Object", "clone", "()Ljava/lang/Object;", native_object_clone},
-    {"java/lang/String", "length", "()I", native_string_length},
-    {"java/lang/String", "getBytes", "()[B", native_string_get_bytes},
-    {"java/lang/String", "getBytes", "(Ljava/lang/String;)[B", native_string_get_bytes},
-    {"java/lang/String", "getBytes", "(Ljava/nio/charset/Charset;)[B", native_string_get_bytes},
-    {"java/lang/String", "intern", "()Ljava/lang/String;", native_string_intern},
-    {"java/lang/String", "equals", "(Ljava/lang/Object;)Z", native_string_equals},
-    {"java/lang/String", "hashCode", "()I", native_string_hash_code},
-    {"java/lang/String", "charAt", "(I)C", native_string_char_at},
+    {"sun/nio/ch/Net", "connect0", "(ZLjava/io/FileDescriptor;Ljava/net/InetAddress;I)I", native_plain_socket, 1},
+    {"java/lang/Object", "getClass", "()Ljava/lang/Class;", native_object_getclass, 0},
+    {"java/lang/Object", "hashCode", "()I", native_object_hashcode, 0},
+    {"java/lang/Object", "clone", "()Ljava/lang/Object;", native_object_clone, 0},
+    {"java/lang/String", "length", "()I", native_string_length, 0},
+    {"java/lang/String", "getBytes", "()[B", native_string_get_bytes, 0},
+    {"java/lang/String", "getBytes", "(Ljava/lang/String;)[B", native_string_get_bytes, 0},
+    {"java/lang/String", "getBytes", "(Ljava/nio/charset/Charset;)[B", native_string_get_bytes, 0},
+    {"java/lang/String", "intern", "()Ljava/lang/String;", native_string_intern, 0},
+    {"java/lang/String", "equals", "(Ljava/lang/Object;)Z", native_string_equals, 0},
+    {"java/lang/String", "hashCode", "()I", native_string_hash_code, 0},
+    {"java/lang/String", "charAt", "(I)C", native_string_char_at, 0},
     {"java/lang/String", "substring", "(I)Ljava/lang/String;",
-     native_string_substring},
+     native_string_substring, 0},
     {"java/lang/String", "substring", "(II)Ljava/lang/String;",
-     native_string_substring_range},
-    {"java/lang/String", "indexOf", "(I)I", native_string_index_of},
-    {"java/lang/String", "indexOf", "(II)I", native_string_index_of_from},
+     native_string_substring_range, 0},
+    {"java/lang/String", "indexOf", "(I)I", native_string_index_of, 0},
+    {"java/lang/String", "indexOf", "(II)I", native_string_index_of_from, 0},
     {"java/lang/String", "concat",
-     "(Ljava/lang/String;)Ljava/lang/String;", native_string_concat},
+     "(Ljava/lang/String;)Ljava/lang/String;", native_string_concat, 0},
     {"java/lang/Class", "getClassLoader0", "()Ljava/lang/ClassLoader;",
-     native_class_get_classloader0},
+     native_class_get_classloader0, 0},
     {"java/lang/ClassLoader", "defineClass1",
      "(Ljava/lang/ClassLoader;Ljava/lang/String;[BIILjava/security/ProtectionDomain;Ljava/lang/String;)Ljava/lang/Class;",
      native_classloader_defineclass1, 1},
     {"java/lang/Class", "desiredAssertionStatus0", "(Ljava/lang/Class;)Z",
      native_class_desired_assertion_status0, 1},
-    {"java/io/PrintStream", "write", "([BII)V", native_printstream},
-    {"java/io/PrintStream", "write", "(I)V", native_printstream},
-    {"java/io/PrintStream", "flush", "()V", native_printstream},
-    {"java/io/PrintStream", "print", "()V", native_printstream},
-    {"java/io/PrintStream", "print", "(Ljava/lang/String;)V", native_printstream},
-    {"java/io/PrintStream", "print", "(I)V", native_printstream},
-    {"java/io/PrintStream", "print", "(J)V", native_printstream},
-    {"java/io/PrintStream", "print", "(F)V", native_printstream},
-    {"java/io/PrintStream", "print", "(D)V", native_printstream},
-    {"java/io/PrintStream", "print", "(Z)V", native_printstream},
-    {"java/io/PrintStream", "print", "(C)V", native_printstream},
-    {"java/io/PrintStream", "print", "(Ljava/lang/Object;)V", native_printstream},
-    {"java/io/PrintStream", "println", "()V", native_printstream},
-    {"java/io/PrintStream", "println", "(Ljava/lang/String;)V", native_printstream},
-    {"java/io/PrintStream", "println", "(I)V", native_printstream},
-    {"java/io/PrintStream", "println", "(J)V", native_printstream},
-    {"java/io/PrintStream", "println", "(F)V", native_printstream},
-    {"java/io/PrintStream", "println", "(D)V", native_printstream},
-    {"java/io/PrintStream", "println", "(Z)V", native_printstream},
-    {"java/io/PrintStream", "println", "(C)V", native_printstream},
-    {"java/io/PrintStream", "println", "(Ljava/lang/Object;)V", native_printstream},
+    {"java/io/PrintStream", "write", "([BII)V", native_printstream, 0},
+    {"java/io/PrintStream", "write", "(I)V", native_printstream, 0},
+    {"java/io/PrintStream", "flush", "()V", native_printstream, 0},
+    {"java/io/PrintStream", "print", "()V", native_printstream, 0},
+    {"java/io/PrintStream", "print", "(Ljava/lang/String;)V", native_printstream, 0},
+    {"java/io/PrintStream", "print", "(I)V", native_printstream, 0},
+    {"java/io/PrintStream", "print", "(J)V", native_printstream, 0},
+    {"java/io/PrintStream", "print", "(F)V", native_printstream, 0},
+    {"java/io/PrintStream", "print", "(D)V", native_printstream, 0},
+    {"java/io/PrintStream", "print", "(Z)V", native_printstream, 0},
+    {"java/io/PrintStream", "print", "(C)V", native_printstream, 0},
+    {"java/io/PrintStream", "print", "(Ljava/lang/Object;)V", native_printstream, 0},
+    {"java/io/PrintStream", "println", "()V", native_printstream, 0},
+    {"java/io/PrintStream", "println", "(Ljava/lang/String;)V", native_printstream, 0},
+    {"java/io/PrintStream", "println", "(I)V", native_printstream, 0},
+    {"java/io/PrintStream", "println", "(J)V", native_printstream, 0},
+    {"java/io/PrintStream", "println", "(F)V", native_printstream, 0},
+    {"java/io/PrintStream", "println", "(D)V", native_printstream, 0},
+    {"java/io/PrintStream", "println", "(Z)V", native_printstream, 0},
+    {"java/io/PrintStream", "println", "(C)V", native_printstream, 0},
+    {"java/io/PrintStream", "println", "(Ljava/lang/Object;)V", native_printstream, 0},
     {"sun/management/VMManagementImpl", "getVersion0", "()Ljava/lang/String;", native_vmm_get_version0, 1},
-    {"java/io/FileInputStream", "open0", "(Ljava/lang/String;)V", native_fis_open0},
-    {"java/io/FileInputStream", "read0", "()I", native_fis_read0},
-    {"java/io/FileInputStream", "readBytes", "([BII)I", native_fis_readBytes},
-    {"java/io/FileInputStream", "close", "()V", native_fis_close},
-    {"java/io/FileInputStream", "available0", "()I", native_fis_available0},
+    {"java/io/FileInputStream", "open0", "(Ljava/lang/String;)V", native_fis_open0, 0},
+    {"java/io/FileInputStream", "read0", "()I", native_fis_read0, 0},
+    {"java/io/FileInputStream", "readBytes", "([BII)I", native_fis_readBytes, 0},
+    {"java/io/FileInputStream", "close", "()V", native_fis_close, 0},
+    {"java/io/FileInputStream", "available0", "()I", native_fis_available0, 0},
 };
 
 /* java/lang/ref/Reference 的高频私有 native。
@@ -1133,24 +1135,6 @@ static int value_equals_for_value(const Value *cv, const char *fdesc,
         return cv->kind == VAL_FLOAT && cv->fdata == expected->fdata;
     return cv->kind == VAL_INT && cv->data == expected->data;
 }
-static int value_equals_for_field(const ClValue *cv, const char *fdesc,
-                                  const Value *expected) {
-    if (fdesc && (fdesc[0] == 'L' || fdesc[0] == '[')) {
-        if (expected->kind == VAL_NULL || expected->kind == VAL_REF) {
-            int eh = expected->kind == VAL_REF ? (int)expected->data : -1;
-            int cur = cv->kind == VAL_REF ? (int)cv->data : -1;
-            return eh == cur;
-        }
-        return 0;
-    }
-    if (fdesc && fdesc[0] == 'J')
-        return cv->kind == VAL_LONG && cv->ldata == expected->ldata;
-    if (fdesc && fdesc[0] == 'D')
-        return cv->kind == VAL_DOUBLE && cv->ddata == expected->ddata;
-    if (fdesc && fdesc[0] == 'F')
-        return cv->kind == VAL_FLOAT && cv->fdata == expected->fdata;
-    return cv->kind == VAL_INT && cv->data == expected->data;
-}
 
 int obj_field_access(Vm *vm, const Value *objv, const char *field_name,
                             Obj **out_obj, int *out_si, const char **out_desc) {
@@ -1192,6 +1176,7 @@ int field_updater_invoke(Vm *vm, Frame *f, const char *name, const char *desc, i
     Obj *vh = (f->sp >= argc + 1 && f->stack[f->sp - 1 - argc].kind == VAL_REF)
                   ? heap_get(vm, f->stack[f->sp - 1 - argc].data) : NULL;
     if (!vh || !vh->text) return -1;
+    (void)argc;
     Value args[8];
     int n = 0;
     if (pop_method_args(f, desc, args, &n) != 0) return -1;
@@ -1631,6 +1616,7 @@ int base64_encode_block_fast(Vm *vm, Frame *f) {
 
 int unsafe_invoke(Vm *vm, Frame *f, const char *name,
                          const char *desc, int argc) {
+    (void)argc;
     Value args[8];
     int n = 0;
     if (pop_method_args(f, desc, args, &n) != 0) return -1;
@@ -1986,7 +1972,7 @@ void load_app_properties(const char *classpath) {
         char *sep = strchr(cur, ';'); if (sep) *sep = 0;
         char *ent = cur; cur = sep ? sep + 1 : NULL;
         if (!ent[0] || strstr(ent, ".jar")) continue;
-        char fp[1536]; snprintf(fp, sizeof(fp), "%s/application.properties", ent);
+        char fp[6144]; snprintf(fp, sizeof(fp), "%s/application.properties", ent);
         FILE *f = fopen(fp, "rb"); if (!f) continue;
         char line[2048];
         while (fgets(line, sizeof(line), f)) {
@@ -2218,6 +2204,7 @@ static uint8_t system_op_classify(const char *name) {
 
 int system_static_invoke(Vm *vm, Frame *f, const char *name,
                                 const char *desc, int argc, uint32_t at, uint8_t *tagp) {
+    (void)argc;
     (void)at;
     uint8_t tag = tagp ? *tagp : 0;
     if (tag == 0) {

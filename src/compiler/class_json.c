@@ -270,7 +270,7 @@ char *class_to_json(const ClassFile *cf) {
     cJSON_AddNumberToObject(root, "minor_version", cf->minor);
     cJSON_AddNumberToObject(root, "major_version", cf->major);
     cJSON_AddNumberToObject(root, "access_flags", cf->access_flags);
-    cJSON_AddStringToObject(root, "this_class", safe(cf_class_name(cf)));
+    cJSON_AddStringToObject(root, "this_class", safe(cf->class_name(cf)));
     {
         const char *super_name = NULL;
         if (cf->super_class > 0 && cf->super_class < cf->cp_count &&

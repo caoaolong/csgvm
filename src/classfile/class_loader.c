@@ -434,27 +434,27 @@ static LoadedClass *cl_define_synthetic(ClassLoader *cl, ClassFile *cf, const ch
     if (!cl || !cf || !name)
     {
         if (cf)
-            cf_free(cf);
+            cf->free(cf);
         return NULL;
     }
     LoadedClass *hit = cl_find(cl, name);
     if (hit)
     {
-        cf_free(cf);
+        cf->free(cf);
         return hit;
     }
     LoadedClass *lc = loader_new_class(cl);
     if (!lc)
     {
         fprintf(stderr, "loader: out of memory\n");
-        cf_free(cf);
+        cf->free(cf);
         return NULL;
     }
     if (lc->init(lc, name) != 0)
     {
         cl->class_count--;
         lc->destroy(lc);
-        cf_free(cf);
+        cf->free(cf);
         fprintf(stderr, "loader: out of memory\n");
         return NULL;
     }
@@ -931,7 +931,8 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
     }
     lc->bytes = data;
     lc->bytes_len = len;
-    if (cf_read(data, len, &lc->cf) != 0)
+    class_file_init(&lc->cf);
+    if (lc->cf.read(&lc->cf, data, len) != 0)
     {
         fprintf(stderr, "loader: invalid class file: %s\n",
                 path_for_err ? path_for_err : "<unknown>");
@@ -939,7 +940,7 @@ static LoadedClass *define_class(ClassLoader *cl, uint8_t *data, size_t len,
         lc->destroy(lc);
         return NULL;
     }
-    const char *real = cf_class_name(&lc->cf);
+    const char *real = lc->cf.class_name(&lc->cf);
     if (!real || !real[0])
     {
         fprintf(stderr, "loader: missing this_class in %s\n",

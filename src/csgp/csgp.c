@@ -441,14 +441,14 @@ static void print_bootstraps(const ClassFile *cf) {
         const char *owner = NULL;
         const char *name = NULL;
         const char *desc = NULL;
-        if (cf_method_handle(cf, b->method_ref, &kind, &ref) == 0) {
+        if (cf->method_handle(cf, b->method_ref, &kind, &ref) == 0) {
             if (ref > 0 && ref < cf->cp_count && cf->cp[ref].tag == 10) {
                 uint16_t ni = cf->cp[ref].u.ref.name_and_type_index;
                 if (ni > 0 && ni < cf->cp_count && cf->cp[ni].tag == 12) {
                     name = cf_utf8(cf, cf->cp[ni].u.nat.name_index);
                     desc = cf_utf8(cf, cf->cp[ni].u.nat.desc_index);
                 }
-                owner = cf_ref_class_name(cf, ref);
+                owner = cf->ref_class_name(cf, ref);
             }
         }
         printf("    %u: kind=%u %s.%s:%s\n", i, kind, owner ? owner : "?",
@@ -468,7 +468,7 @@ static void print_bootstraps(const ClassFile *cf) {
             } else if (idx > 0 && idx < cf->cp_count && cf->cp[idx].tag == 15) {
                 uint8_t k = 0;
                 uint16_t r = 0;
-                if (cf_method_handle(cf, idx, &k, &r) == 0) {
+                if (cf->method_handle(cf, idx, &k, &r) == 0) {
                     printf("      arg %u: MethodHandle kind=%u ref=#%u\n", a, k, r);
                 } else {
                     printf("      arg %u: #%u\n", a, idx);
@@ -486,7 +486,8 @@ int csgp_dump(const char *class_path, int show_code, int show_verbose) {
     if (!data) return -1;
 
     ClassFile cf;
-    if (cf_read(data, len, &cf) != 0) {
+    class_file_init(&cf);
+    if (cf.read(&cf, data, len) != 0) {
         fprintf(stderr, "csgp: invalid class file: %s\n", class_path);
         free(data);
         return -1;
@@ -523,7 +524,7 @@ int csgp_dump(const char *class_path, int show_code, int show_verbose) {
     }
     printf("}\n");
 
-    cf_free(&cf);
+    cf.free(&cf);
     free(data);
     return 0;
 }

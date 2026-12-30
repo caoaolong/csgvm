@@ -128,7 +128,7 @@ int vm_invokespecial_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                 f->pc += 2;
                 const char *desc = NULL;
                 const char *name = ref_full(f->clazz, idx, &desc);
-                const char *owner = cf_ref_class_name(f->clazz, idx);
+                const char *owner = f->clazz->ref_class_name(f->clazz, idx);
                 if (!name || !desc || !owner) {
                     fprintf(stderr, "csgv: bad invokespecial constant\n");
                     return exec_fail_dbg(vm, __LINE__);
@@ -215,7 +215,7 @@ int vm_invokespecial_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                     LoadedClass *obj = (_mres && _mres->lc)
                         ? _mres->lc : vm->loader->load(vm->loader, "java/lang/Object");
                     const MethodInfo *om =
-                        obj ? cf_find_method(&obj->cf, "<init>", desc) : NULL;
+                        obj ? obj->cf.find_method(&obj->cf, "<init>", desc) : NULL;
                     if (!obj || !om || !om->code) {
                         if (f->sp < 1) return exec_fail_dbg(vm, __LINE__);
                         f->sp--;
@@ -237,7 +237,7 @@ int vm_invokespecial_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                 } else if (strcmp(name, "<init>") == 0) {
                     /* 构造器不继承（JLS 8.8）：只在点名的类里找，绝不沿父链上溯，
                        否则 B 的 super() 可能错误地命中 A 的父类构造器 */
-                    const MethodInfo *m = cf_find_method(&lc->cf, name, desc);
+                    const MethodInfo *m = lc->cf.find_method(&lc->cf, name, desc);
                     if (m && m->code) {
                         decl = lc;
                         callee = m;
@@ -341,7 +341,7 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                 f->pc += 2;
                 const char *desc = NULL;
                 const char *name = ref_full(f->clazz, idx, &desc);
-                const char *owner = cf_ref_class_name(f->clazz, idx);
+                const char *owner = f->clazz->ref_class_name(f->clazz, idx);
                 if (!name || !desc || !owner) {
                     fprintf(stderr, "csgv: bad invokestatic constant\n");
                     return exec_fail_dbg(vm, __LINE__);
@@ -667,7 +667,7 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                     Value ca[2]; int cn = 0;
                     if (pop_method_args(f, desc, ca, &cn) != 0 || cn < 2) return exec_fail_dbg(vm, __LINE__);
                     LoadedClass *cul = vm->loader->load(vm->loader, "org/springframework/context/annotation/ConfigurationClassUtils");
-                    const MethodInfo *ccm = cul ? cf_find_method(&cul->cf, "checkConfigurationClassCandidate",
+                    const MethodInfo *ccm = cul ? cul->cf.find_method(&cul->cf, "checkConfigurationClassCandidate",
                         "(Lorg/springframework/beans/factory/config/BeanDefinition;Lorg/springframework/core/type/classreading/MetadataReaderFactory;)Z") : NULL;
                     Value rr; memset(&rr, 0, sizeof(rr)); rr.kind = VAL_INT; rr.data = 0;
                     if (cul && ccm && invoke_method_sync(vm, cul, ccm, 0, ca, cn, &rr) != 0) {
@@ -1523,7 +1523,7 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                 }
                 desc = NULL;
                 name = ref_full(f->clazz, idx, &desc);
-                owner = cf_ref_class_name(f->clazz, idx);
+                owner = f->clazz->ref_class_name(f->clazz, idx);
                 if (!name || !desc || !owner) {
                     fprintf(stderr, "csgv: bad invokeinterface constant\n");
                     return exec_fail_dbg(vm, __LINE__);
@@ -2772,7 +2772,8 @@ iface_mgmt_bean_body: ;
                                     bydata[bi] = (uint8_t)(barr->ints[bi] & 0xff);
                                 ClassFile ncf;
                                 memset(&ncf, 0, sizeof(ncf));
-                                int crr = cf_read(bydata, (size_t)blen, &ncf);
+                                class_file_init(&ncf);
+                                int crr = ncf.read(&ncf, bydata, (size_t)blen);
                                 free(bydata);
                                 if (crr != 0) {
                                     if (throw_exception_at(vm, vm_alloc_exception(vm, "java/lang/ClassFormatError"), at) != 0)
@@ -2788,11 +2789,11 @@ iface_mgmt_bean_body: ;
                                     nbuf[ni] = 0;
                                 }
                                 if (!nbuf[0]) {
-                                    const char *cn = cf_class_name(&ncf);
+                                    const char *cn = ncf.class_name(&ncf);
                                     if (cn) snprintf(nbuf, sizeof(nbuf), "%s", cn);
                                 }
                                 if (!nbuf[0]) {
-                                    cf_free(&ncf);
+                                    ncf.free(&ncf);
                                     return exec_fail_dbg(vm, __LINE__);
                                 }
                                 LoadedClass *nlc = vm->loader->define_synthetic(vm->loader, &ncf, nbuf);
@@ -3034,7 +3035,7 @@ iface_generic_resolve:
                     link_owner = iface_resolve(vm, iface, name, desc, &resolved);
                     if (!link_owner) {
                         LoadedClass *objlc = vm->loader->load(vm->loader, "java/lang/Object");
-                        const MethodInfo *om = objlc ? cf_find_method(&objlc->cf, name, desc) : NULL;
+                        const MethodInfo *om = objlc ? objlc->cf.find_method(&objlc->cf, name, desc) : NULL;
                         if (om) {
                             link_owner = objlc;
                             resolved = om;

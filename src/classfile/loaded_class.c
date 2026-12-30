@@ -35,7 +35,7 @@ static void lc_release_fields(LoadedClass *self)
     if (!self)
         return;
     free(self->name);
-    cf_free(&self->cf);
+    self->cf.free(&self->cf);
     free(self->bytes);
     free(self->statics);
     free(self->call_sites);

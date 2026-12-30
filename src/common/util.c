@@ -131,3 +131,36 @@ uint32_t rd_u4(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
+
+int csg_dotted_to_binary(const char *dotted, char *out, size_t out_cap) {
+    if (!dotted || !out || out_cap == 0) return -1;
+    size_t w = 0;
+    for (const char *p = dotted; *p; p++) {
+        if (w + 1 >= out_cap) return -1;
+        out[w++] = (*p == '.') ? '/' : *p;
+    }
+    out[w] = 0;
+    return 0;
+}
+
+int csg_binary_to_dotted(const char *binary, char *out, size_t out_cap) {
+    if (!binary || !out || out_cap == 0) return -1;
+    size_t w = 0;
+    for (const char *p = binary; *p; p++) {
+        if (w + 1 >= out_cap) return -1;
+        out[w++] = (*p == '/') ? '.' : *p;
+    }
+    out[w] = 0;
+    return 0;
+}
+
+int csg_entry_try_as_path(const char *entry) {
+    if (!entry || !entry[0]) return 0;
+    size_t n = strlen(entry);
+    if (n > 6 && strcmp(entry + n - 6, ".class") == 0) return 1;
+    return strchr(entry, '/') != NULL || strchr(entry, '\\') != NULL;
+}
+
+int csg_entry_is_plain_name(const char *entry) {
+    return entry && entry[0] && !strchr(entry, '/') && !strchr(entry, '\\');
+}

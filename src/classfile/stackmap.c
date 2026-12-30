@@ -789,6 +789,7 @@ static int apply_insn(SmtCp *cp, const uint8_t *code, uint32_t code_len, uint32_
             VType n;
             n.tag = VT_NULL;
             n.cp_index = 0;
+            n.new_pc = 0;
             return push(fr, n);
         }
         case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:

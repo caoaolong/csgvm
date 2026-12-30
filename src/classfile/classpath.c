@@ -532,7 +532,7 @@ static int cp_ends_with(const char *s, size_t n, const char *suf) {
     return n >= m && memcmp(s + n - m, suf, m) == 0;
 }
 
-/* 解析 BOOT-INF/lib/*.jar 的内嵌 jar 中央目录（要求外层条目为 STORED）。 */
+/* 解析 BOOT-INF/lib 下 jar 的内嵌 jar 中央目录（要求外层条目为 STORED）。 */
 static void cp_index_nested_jar(CpRoot *r, const uint8_t *buf, size_t len,
                                 uint32_t outer_off) {
     if (len < 22) return;
@@ -580,7 +580,7 @@ static void cp_index_nested_jar(CpRoot *r, const uint8_t *buf, size_t len,
 static const uint8_t *cp_root_map(CpRoot *r, size_t *out_size);
 
 /* 读取归档中央目录并建立类索引。普通 jar/jmod 只索引 top-level class；
-   Spring Boot fat jar 额外索引 BOOT-INF/classes 与 BOOT-INF/lib/*.jar 嵌套条目。 */
+   Spring Boot fat jar 额外索引 BOOT-INF/classes 与 BOOT-INF/lib 下的嵌套 jar 条目。 */
 static int cp_load_archive(CpRoot *r) {
     if (r->loaded == 1) return 0;
     if (r->loaded == 2) return -1;
@@ -2004,11 +2004,9 @@ static int cp_archive_lookup_impl(const char *path, const char *want, CpZipEntry
     }
     if (eocd == (size_t)-1) { free(tail); fclose(f); return -1; }
     uint32_t cd_size = le32(tail + eocd + 12);
-    uint32_t cd_off = le32(tail + eocd + 16);
     size_t eocd_abs = (size_t)(fsz - (long)tailn) + eocd;
     if ((size_t)cd_size > eocd_abs) { free(tail); fclose(f); return -1; }
     size_t cd_actual = eocd_abs - (size_t)cd_size;
-    size_t base = cd_actual >= (size_t)cd_off ? cd_actual - (size_t)cd_off : 0;
     free(tail);
     uint8_t *cd = cp_read_file_region(f, (long)cd_actual, cd_size);
     if (!cd) { fclose(f); return -1; }

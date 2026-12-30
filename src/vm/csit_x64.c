@@ -1177,7 +1177,7 @@ static CpFieldRes *csit_prepare_field(Vm *vm, LoadedClass *owner, uint16_t idx, 
     if (fr->state == 1) return fr;
     if (!vm || !vm->loader || !owner) return fr;
     const char *name = ref_name(&owner->cf, idx);
-    const char *own = cf_ref_class_name(&owner->cf, idx);
+    const char *own = owner->cf.ref_class_name(&owner->cf, idx);
     const char *desc = NULL;
     (void)ref_full(&owner->cf, idx, &desc);
     if (!name || !own) return fr;
@@ -3284,7 +3284,6 @@ static uint32_t emit_vfb_fast_site(X64Buf *b, int vff, int argc) {
             emit_mov_ri32(b, R_RCX, 1);
             aj[aj_n++] = emit_jmp_placeholder(b);
             /* false */
-            uint32_t a_false_off = b->len;
             bind_here(b, j_a_false0);
             emit_mov_ri32(b, R_RCX, 0);
             uint32_t a_write = b->len;
@@ -3428,7 +3427,6 @@ static uint32_t emit_vfb_fast_site(X64Buf *b, int vff, int argc) {
             emit_load32(b, R_RAX, R_R11, OFF_LC_HASH_IMPL);
             emit_cmp_r_imm(b, 0, R_RAX, 1);
             uint32_t j_h_not1 = emit_jcc_placeholder(b, CC_NE);
-            uint32_t h_inst_id_off = b->len;
             bind_here(b, j_h_oid);
             emit_mov_rr32(b, R_RDX, R_R8);
             emit_add_imm(b, 0, R_RDX, 1);
@@ -6393,7 +6391,7 @@ static int csit_compile_method_impl(Vm *vm, LoadedClass *owner, MethodInfo *m) {
                 {
                     const char *fn = ref_name(cf, idx);
                     if (fn && strcmp(fn, "TYPE") == 0) {
-                        const char *on = cf_ref_class_name(cf, idx);
+                        const char *on = cf->ref_class_name(cf, idx);
                         const char *bin = NULL;
                         if (on && on[0] == 'j' && on[1] == 'a') {
                             if (strcmp(on, "java/lang/Integer") == 0) bin = "int";

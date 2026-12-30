@@ -84,28 +84,6 @@ typedef struct {
     uint16_t *args;       /* 每个元素是常量池下标 */
 } BootstrapMethod;
 
-typedef struct {
-    uint16_t minor;
-    uint16_t major;
-    uint16_t cp_count;
-    CpEntry *cp;
-    uint16_t access_flags;
-    uint16_t this_class;
-    uint16_t super_class;
-    uint16_t interfaces_count;   /* 直接父接口个数 */
-    uint16_t *interfaces;        /* 每项是 CONSTANT_Class 下标 */
-    uint16_t fields_count;
-    FieldInfo *fields;
-    uint16_t methods_count;
-    MethodInfo *methods;
-    uint16_t signature_index; /* 类级 Signature 属性（泛型类声明）；0=无 */
-    uint16_t bootstrap_count;
-    BootstrapMethod *bootstraps;
-    /* 运行时惰性/预建的名字哈希索引（CfIdx*），cf_free 释放；编译器侧可为 NULL。 */
-    void *meth_idx;
-    void *field_idx;
-} ClassFile;
-
 int cf_write_program(const IrProgram *program, Buffer *out);
 /* 全局开关：写 class 时为方法附加 MethodParameters 属性（-parameters）。 */
 void cf_set_emit_parameters(int on);
@@ -115,31 +93,7 @@ typedef struct {
     char repeatable[256];   /* @Repeatable 容器类名（点分二进制名）；空=无 */
 } CfAnnoMeta;
 
-int cf_read(const uint8_t *data, size_t len, ClassFile *out);
-/* 从 class 字节解析类级注解元数据；失败返回 -1 */
-int cf_read_annotation_meta(const uint8_t *data, size_t len, CfAnnoMeta *out);
-void cf_free(ClassFile *cf);
-/* 常量池 UTF8 快路径：解释器/类加载高频调用，放头文件内联避免跨编译单元调用开销。 */
-static inline const char *cf_utf8(const ClassFile *cf, uint16_t index) {
-    if (!cf || !cf->cp || index == 0 || index >= cf->cp_count) return NULL;
-    const CpEntry *e = &cf->cp[index];
-    if (e->tag != 1) return NULL;
-    return (const char *)e->u.utf8.bytes;
-}
-/* this_class 的二进制名；失败返回 NULL */
-const char *cf_class_name(const ClassFile *cf);
-/* Methodref/Fieldref 的拥有者类二进制名 */
-const char *cf_ref_class_name(const ClassFile *cf, uint16_t index);
-const MethodInfo *cf_find_method(const ClassFile *cf, const char *name, const char *desc);
-const MethodInfo *cf_find_method_named(const ClassFile *cf, const char *name);
-/* 按字段名返回下标（哈希索引，未建索引时回退线性扫描）；找不到返回 -1。 */
-int cf_find_field_index(const ClassFile *cf, const char *name);
-/* cf_read 成功后预建方法/字段哈希索引（也可惰性调用）。 */
-void cf_indexes_build(ClassFile *cf);
-/* BootstrapMethods 属性项；越界或类未带该属性返回 NULL */
-const BootstrapMethod *cf_bootstrap(const ClassFile *cf, uint16_t index);
-/* CONSTANT_MethodHandle 的 reference_kind 与 reference_index */
-int cf_method_handle(const ClassFile *cf, uint16_t index, uint8_t *ref_kind,
-                     uint16_t *ref_index);
+/* ClassFile 对象定义及方法（class_file.h），放在支持类型之后避免循环依赖。 */
+#include "class_file.h"
 
 #endif

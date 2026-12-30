@@ -2979,7 +2979,7 @@ static int poly_lookup_compatible(const Sema *S, AstTypeRef dst,
         return 0;
     if (arg->kind == AST_EX_METHOD_REF && arg->u.method_ref.is_type &&
         arg->u.method_ref.type_name && class_index((Sema *)S, dst.cls) < 0 &&
-        !poly_mref_unbound_ok(S, dst, arg))
+        !poly_mref_unbound_ok((Sema *)(uintptr_t)S, dst, arg))
         return 0;
     if (arity == -2) return 1;
     if (arity < 0) return 0;
@@ -5610,7 +5610,7 @@ static void ext_map_put(Sema *S, ExtTypeMap *map, const char *name,
     if (!map || !name || map->count >= 32) return;
     ExtTypeVar *var = &map->items[map->count++];
     memset(var, 0, sizeof(*var));
-    snprintf(var->name, sizeof(var->name), "%s", name);
+    snprintf(var->name, sizeof(var->name), "%.63s", name);
     var->type = type;
     var->resolved = resolved;
     if (var->type.cls) var->type.cls = sema_intern(S, var->type.cls);
@@ -7713,7 +7713,7 @@ static int ext_generic_expected_map(Sema *S, const ExternalMethodHit *hit,
                 if (!generic_sig_last_type_var(ps[ai], pv, sizeof(pv), &adepth) ||
                     adepth != 0 || strcmp(pv, ret_var) != 0)
                     continue;
-                ExtTypeVar *mv = ext_map_find(method_map, ret_var);
+                ExtTypeVar *mv = (ExtTypeVar *)ext_map_find(method_map, ret_var);
                 if (mv) { mv->resolved = 0; mv->wildcard = 0; }
                 break;
             }
@@ -8158,7 +8158,7 @@ static int call_return_target_poly(Sema *S, const AstExpr *e) {
     } else {
         cf = symtab_external_cf(owner, S->classpath);
         if (cf) {
-            const MethodInfo *mi = cf_find_method(cf, name, desc);
+            const MethodInfo *mi = cf->find_method(cf, name, desc);
             if (mi && mi->signature_index)
                 msig = cf_utf8(cf, mi->signature_index);
         }
@@ -8442,7 +8442,7 @@ static AstTypeRef infer_var_ref(Sema *S, const char *name,
     AstTypeRef t = ast_ty_object(
         sema_intern(S, erasure && erasure[0] ? erasure : "java/lang/Object"));
     char sbuf[96];
-    snprintf(sbuf, sizeof(sbuf), "T%s;", name);
+    snprintf(sbuf, sizeof(sbuf), "T%.80s;", name);
     t.sig = sema_intern(S, sbuf);
     return t;
 }
@@ -10891,7 +10891,7 @@ static AstExpr *synthetic_this_expr(Sema *S, int line, int col) {
 
 /* ---------- Resolve ---------- */
 
-static int ci_name_eq(const char *a, const char *b) {
+static __attribute__((unused)) int ci_name_eq(const char *a, const char *b) {
     if (!a || !b) return 0;
     while (*a && *b) {
         char ca = *a, cb = *b;
@@ -15157,7 +15157,7 @@ static AstTypeRef type_external_method_ref(Sema *S, AstExpr *e,
                     generic_sig_class_parts(sam_ret_sig, sraw, sizeof(sraw),
                                             &sab, &sae, &snext) &&
                     strcmp(praw, sraw) != 0) {
-                    char pfull[1024], view[2048];
+                    char pfull[1024];
                     size_t plen = (size_t)(pnext - rs);
                     if (plen > 0 && plen < sizeof(pfull)) {
                         memcpy(pfull, rs, plen);
@@ -16026,7 +16026,7 @@ static int patch_anon_ctor(Sema *S, AstExpr *e, const char *anon_cls) {
     if (class_index(S, base) >= 0) {
         MethodRef mr;
         int bci = class_index(S, base);
-        AstClass *bc = S->classes[bci].decl;
+        const AstClass *bc = S->classes[bci].decl;
         int base_has_outer = bc && bc->outer_name && !bc->is_static_nested;
         int ok = 0;
         if (base_has_outer && prep >= 1) {
@@ -16056,7 +16056,7 @@ static int patch_anon_ctor(Sema *S, AstExpr *e, const char *anon_cls) {
         char *desc = NULL;
         int pf = -1;
         AstTypeRef pe;
-        AstClass *saved_cls = S->cls;
+        const AstClass *saved_cls = S->cls;
         S->cls = ac;
         int cr = check_external_ctor_call(S, base, uargs, user_argc,
                                           e->line, e->col, 0, &desc, &pf, &pe,
@@ -16689,7 +16689,7 @@ static int class_or_ext_has_method(Sema *S, const char *cls, const char *name,
     if (!cls || !name) return 0;
     int ci = class_index(S, cls);
     if (ci >= 0) {
-        AstClass *cl = S->classes[ci].decl;
+        const AstClass *cl = S->classes[ci].decl;
         if (!cl) return 0;
         for (int i = 0; i < cl->method_count; i++) {
             if (cl->methods[i].name && strcmp(cl->methods[i].name, name) == 0 &&
@@ -21071,9 +21071,10 @@ static int sema_anno_meta_external(Sema *S, const char *type_name,
         S->anno_meta_cache[slot].name[sizeof(S->anno_meta_cache[slot].name) - 1] = 0;
         S->anno_meta_cache[slot].found = ok ? 1 : 0;
         S->anno_meta_cache[slot].retention = ok ? meta.retention : -2;
-        strncpy(S->anno_meta_cache[slot].repeatable, ok ? meta.repeatable : "",
-                sizeof(S->anno_meta_cache[slot].repeatable) - 1);
-        S->anno_meta_cache[slot].repeatable[sizeof(S->anno_meta_cache[slot].repeatable) - 1] = 0;
+        snprintf(S->anno_meta_cache[slot].repeatable,
+                 sizeof(S->anno_meta_cache[slot].repeatable), "%.*s",
+                 (int)sizeof(S->anno_meta_cache[slot].repeatable) - 1,
+                 ok ? meta.repeatable : "");
     }
     if (!ok) return 0;
     if (retention) *retention = meta.retention;
@@ -22363,7 +22364,7 @@ static int sema_parse_src_arg_types(Sema *S, const char *text,
     /* 保留当前类/方法类型变量的 TT; 签名，不能擦成 Object。 */
     return sema_parse_src_args_ctx(S, text, vars, vn, NULL, out, max);
 }
-static int sema_parse_src_arg_types_unused(Sema *S, const char *text,
+static __attribute__((unused)) int sema_parse_src_arg_types_unused(Sema *S, const char *text,
                                     const SemTypeVar *vars, int vn,
                                     AstTypeRef *out, int max) {
     if (!text || !out || max <= 0) return 0;
