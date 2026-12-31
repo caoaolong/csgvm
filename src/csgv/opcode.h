@@ -217,10 +217,14 @@ typedef struct csgv_instruction_t
     uint32_t length;
     int32_t operand;
     int32_t operand2;
+    /* 将字节码解析为指令结构体 */
+    int (*decode)(struct csgv_instruction_t *self,
+                  const unsigned char *code, size_t code_length, uint32_t pc);
+    /* 将操作码翻译为汇编指令 */
+    const char *(*opcode_name)(struct csgv_instruction_t *self,
+                               csgv_opcode_t opcode);
 } csgv_instruction_t;
 
-const char *csgv_opcode_name(csgv_opcode_t opcode);
-int csgv_instruction_decode(const unsigned char *code, size_t code_length,
-                            uint32_t pc, csgv_instruction_t *instruction);
+void csgv_instruction_init(csgv_instruction_t *self);
 
 #endif

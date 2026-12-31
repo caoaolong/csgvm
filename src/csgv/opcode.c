@@ -209,8 +209,10 @@ _Static_assert(sizeof(csgv_opcode_names) / sizeof(csgv_opcode_names[0]) ==
                    CSGV_OP_JSR_W + 1,
                "opcode name table size mismatch");
 
-const char *csgv_opcode_name(csgv_opcode_t opcode)
+static const char *csgv_opcode_name(csgv_instruction_t *self,
+                                    csgv_opcode_t opcode)
 {
+    (void)self;
     if ((unsigned int)opcode >=
         sizeof(csgv_opcode_names) / sizeof(csgv_opcode_names[0]))
     {
@@ -235,15 +237,16 @@ static int32_t csgv_read_s4(const unsigned char *p)
                      ((uint32_t)p[2] << 8) | p[3]);
 }
 
-int csgv_instruction_decode(const unsigned char *code, size_t code_length,
-                            uint32_t pc, csgv_instruction_t *instruction)
+static int csgv_instruction_decode(csgv_instruction_t *self,
+                                   const unsigned char *code,
+                                   size_t code_length, uint32_t pc)
 {
     uint8_t opcode;
     uint32_t length = 1;
     int32_t operand = 0;
     int32_t operand2 = 0;
 
-    if (!code || !instruction || pc >= code_length)
+    if (!code || !self || pc >= code_length)
     {
         return -1;
     }
@@ -408,10 +411,25 @@ int csgv_instruction_decode(const unsigned char *code, size_t code_length,
         break;
     }
 
-    instruction->pc = pc;
-    instruction->opcode = (csgv_opcode_t)opcode;
-    instruction->length = length;
-    instruction->operand = operand;
-    instruction->operand2 = operand2;
+    self->pc = pc;
+    self->opcode = (csgv_opcode_t)opcode;
+    self->length = length;
+    self->operand = operand;
+    self->operand2 = operand2;
     return 0;
+}
+
+void csgv_instruction_init(csgv_instruction_t *self)
+{
+    if (!self)
+    {
+        return;
+    }
+    self->pc = 0;
+    self->opcode = (csgv_opcode_t)0;
+    self->length = 0;
+    self->operand = 0;
+    self->operand2 = 0;
+    self->decode = csgv_instruction_decode;
+    self->opcode_name = csgv_opcode_name;
 }

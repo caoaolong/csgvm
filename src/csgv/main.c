@@ -3,7 +3,7 @@
 
 #include "argparse.h"
 #include "jar_file.h"
-#include "opcode.h"
+#include "vm.h"
 
 struct csgv_cli
 {
@@ -24,6 +24,8 @@ struct csgv_cli
     csgv_classfile_binary_t *entry_binary;
     /* 入口类 main 方法 */
     csgv_method_info_t *main_method;
+    /* 虚拟机 */
+    csgv_vm_t *vm;
 
     /* 命令行参数解析 */
     int (*parse)(struct csgv_cli *self, int argc, char **argv);
@@ -141,7 +143,8 @@ static int prepare_for_jar(struct csgv_cli *self)
         return 1;
     }
 
-    self->main_method = csgv_classfile_binary_find_main(self->entry_binary);
+    /* 解析主函数 */
+    self->main_method = self->entry_classfile->main(self->entry_binary);
     if (!self->main_method)
     {
         fprintf(stderr, "csgv: main method not found in entry class %s\n",
@@ -156,87 +159,24 @@ static int prepare_for_jar(struct csgv_cli *self)
         return 1;
     }
 
-    if (self->main_method->code)
+    /* 创建并运行虚拟机 */
+    self->vm = csgv_vm_create(self->main_method);
+    if (!self->vm)
     {
-        csgv_code_info_t *code = self->main_method->code;
-        uint32_t pc = 0;
-        csgv_instruction_t instruction;
-
-        fprintf(stdout, "csgv: main method found, code %u bytes\n",
-                code->code_length);
-        while (pc < code->code_length)
-        {
-            if (csgv_instruction_decode(code->code, code->code_length, pc,
-                                        &instruction) != 0)
-            {
-                fprintf(stderr, "csgv: cannot decode instruction at pc %u\n",
-                        pc);
-                break;
-            }
-
-            fprintf(stdout, "  %4u: %s", instruction.pc,
-                    csgv_opcode_name(instruction.opcode));
-            if (instruction.length > 1)
-            {
-                switch (instruction.opcode)
-                {
-                case CSGV_OP_IFEQ:
-                case CSGV_OP_IFNE:
-                case CSGV_OP_IFLT:
-                case CSGV_OP_IFGE:
-                case CSGV_OP_IFGT:
-                case CSGV_OP_IFLE:
-                case CSGV_OP_IF_ICMPEQ:
-                case CSGV_OP_IF_ICMPNE:
-                case CSGV_OP_IF_ICMPLT:
-                case CSGV_OP_IF_ICMPGE:
-                case CSGV_OP_IF_ICMPGT:
-                case CSGV_OP_IF_ICMPLE:
-                case CSGV_OP_IF_ACMPEQ:
-                case CSGV_OP_IF_ACMPNE:
-                case CSGV_OP_GOTO:
-                case CSGV_OP_JSR:
-                case CSGV_OP_IFNULL:
-                case CSGV_OP_IFNONNULL:
-                    fprintf(stdout, " -> %u",
-                            (uint32_t)((int32_t)instruction.pc +
-                                       instruction.operand));
-                    break;
-                case CSGV_OP_IINC:
-                    fprintf(stdout, " %d, %d", instruction.operand,
-                            instruction.operand2);
-                    break;
-                case CSGV_OP_INVOKEINTERFACE:
-                case CSGV_OP_MULTIANEWARRAY:
-                    fprintf(stdout, " #%d, %d", instruction.operand,
-                            instruction.operand2);
-                    break;
-                case CSGV_OP_LDC:
-                case CSGV_OP_LDC_W:
-                case CSGV_OP_LDC2_W:
-                case CSGV_OP_GETSTATIC:
-                case CSGV_OP_PUTSTATIC:
-                case CSGV_OP_GETFIELD:
-                case CSGV_OP_PUTFIELD:
-                case CSGV_OP_INVOKEVIRTUAL:
-                case CSGV_OP_INVOKESPECIAL:
-                case CSGV_OP_INVOKESTATIC:
-                case CSGV_OP_INVOKEDYNAMIC:
-                case CSGV_OP_NEW:
-                case CSGV_OP_ANEWARRAY:
-                case CSGV_OP_CHECKCAST:
-                case CSGV_OP_INSTANCEOF:
-                    fprintf(stdout, " #%d", instruction.operand);
-                    break;
-                default:
-                    fprintf(stdout, " %d", instruction.operand);
-                    break;
-                }
-            }
-            fputc('\n', stdout);
-            pc += instruction.length;
-        }
+        fprintf(stderr, "csgv: cannot create vm for entry class %s\n",
+                env->main_class);
+        csgv_classfile_binary_destroy(self->entry_binary);
+        self->entry_binary = NULL;
+        free(self->entry_classfile->full_name);
+        mz_free(self->entry_classfile->bytecode);
+        free(self->entry_classfile);
+        self->entry_classfile = NULL;
+        csgv_jar_env_destroy(env);
+        return 1;
     }
+
+    /* 运行虚拟机 */
+    self->vm->run(self->vm);
 
     self->jar_env = env;
     self->entry = env->main_class;
@@ -258,6 +198,7 @@ static int prepare_for_cp(struct csgv_cli *self)
 int main(int argc, char **argv)
 {
     struct csgv_cli cli = {
+        NULL,
         NULL,
         NULL,
         NULL,
@@ -293,6 +234,7 @@ int main(int argc, char **argv)
 
     fprintf(stderr, "csgv: VM runtime is not implemented\n");
     rc = 1;
+    csgv_vm_destroy(cli.vm);
     csgv_classfile_binary_destroy(cli.entry_binary);
     if (cli.entry_classfile)
     {

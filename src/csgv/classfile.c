@@ -563,9 +563,11 @@ const char *csgv_classfile_binary_class_name(
     return csgv_classfile_binary_utf8(binary, cp->data.class_name_index);
 }
 
-csgv_method_info_t *csgv_classfile_binary_find_main(
-    const csgv_classfile_binary_t *binary)
+static csgv_method_info_t *csgv_classfile_find_main(
+    csgv_classfile_binary_t *entry_binary)
 {
+    csgv_classfile_binary_t *binary = entry_binary;
+
     if (!binary || !binary->methods)
     {
         return NULL;
@@ -621,5 +623,6 @@ csgv_classfile_t *csgv_classfile_create(const char *full_name,
     classfile->bytecode = bytecode;
     classfile->bytecode_size = bytecode_size;
     classfile->parse = csgv_classfile_parse;
+    classfile->main = csgv_classfile_find_main;
     return classfile;
 }
