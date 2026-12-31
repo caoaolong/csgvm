@@ -19,6 +19,8 @@ struct csgv_cli
 
     /* 入口类字节码 */
     csgv_classfile_t *entry_classfile;
+    /* 入口类解析结果 */
+    csgv_classfile_binary_t *entry_binary;
 
     /* 命令行参数解析 */
     int (*parse)(struct csgv_cli *self, int argc, char **argv);
@@ -118,6 +120,19 @@ static int prepare_for_jar(struct csgv_cli *self)
     }
     fprintf(stdout, ".class (%zu bytes)\n", self->entry_classfile->bytecode_size);
 
+    self->entry_binary = self->entry_classfile->parse(self->entry_classfile);
+    if (!self->entry_binary)
+    {
+        fprintf(stderr, "csgv: cannot parse entry class %s from jar: %s\n",
+                env->main_class, self->jar_path);
+        free(self->entry_classfile->full_name);
+        mz_free(self->entry_classfile->bytecode);
+        free(self->entry_classfile);
+        self->entry_classfile = NULL;
+        csgv_jar_env_destroy(env);
+        return 1;
+    }
+
     self->jar_env = env;
     self->entry = env->main_class;
     return 0;
@@ -138,6 +153,7 @@ static int prepare_for_cp(struct csgv_cli *self)
 int main(int argc, char **argv)
 {
     struct csgv_cli cli = {
+        NULL,
         NULL,
         NULL,
         NULL,
@@ -171,6 +187,7 @@ int main(int argc, char **argv)
 
     fprintf(stderr, "csgv: VM runtime is not implemented\n");
     rc = 1;
+    csgv_classfile_binary_destroy(cli.entry_binary);
     if (cli.entry_classfile)
     {
         free(cli.entry_classfile->full_name);

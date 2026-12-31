@@ -94,7 +94,7 @@ static void csgv_cp_cleanup(csgv_cp_info_t *constant_pool,
     free(constant_pool);
 }
 
-static void csgv_binary_destroy(csgv_classfile_binary_t *binary)
+void csgv_classfile_binary_destroy(csgv_classfile_binary_t *binary)
 {
     if (!binary)
     {
@@ -219,13 +219,13 @@ static csgv_classfile_binary_t *csgv_classfile_parse(csgv_classfile_t *self)
         csgv_reader_u2(&reader, &binary->major_version) != 0 ||
         csgv_reader_u2(&reader, &binary->constant_pool_count) != 0)
     {
-        csgv_binary_destroy(binary);
+        csgv_classfile_binary_destroy(binary);
         return NULL;
     }
 
     if (binary->magic != 0xCAFEBABE || binary->constant_pool_count == 0)
     {
-        csgv_binary_destroy(binary);
+        csgv_classfile_binary_destroy(binary);
         return NULL;
     }
 
@@ -233,7 +233,7 @@ static csgv_classfile_binary_t *csgv_classfile_parse(csgv_classfile_t *self)
         binary->constant_pool_count, sizeof(*binary->constant_pool));
     if (!binary->constant_pool)
     {
-        csgv_binary_destroy(binary);
+        csgv_classfile_binary_destroy(binary);
         return NULL;
     }
 
@@ -243,14 +243,14 @@ static csgv_classfile_binary_t *csgv_classfile_parse(csgv_classfile_t *self)
 
         if (csgv_cp_parse(&reader, cp) != 0)
         {
-            csgv_binary_destroy(binary);
+            csgv_classfile_binary_destroy(binary);
             return NULL;
         }
         if (cp->tag == CSGV_CP_LONG || cp->tag == CSGV_CP_DOUBLE)
         {
             if (i + 1 >= binary->constant_pool_count)
             {
-                csgv_binary_destroy(binary);
+                csgv_classfile_binary_destroy(binary);
                 return NULL;
             }
             i++;
@@ -262,7 +262,7 @@ static csgv_classfile_binary_t *csgv_classfile_parse(csgv_classfile_t *self)
         csgv_reader_u2(&reader, &binary->super_class) != 0 ||
         csgv_reader_u2(&reader, &binary->interfaces_count) != 0)
     {
-        csgv_binary_destroy(binary);
+        csgv_classfile_binary_destroy(binary);
         return NULL;
     }
 
@@ -272,14 +272,14 @@ static csgv_classfile_binary_t *csgv_classfile_parse(csgv_classfile_t *self)
             binary->interfaces_count, sizeof(*binary->interfaces));
         if (!binary->interfaces)
         {
-            csgv_binary_destroy(binary);
+            csgv_classfile_binary_destroy(binary);
             return NULL;
         }
         for (uint16_t i = 0; i < binary->interfaces_count; i++)
         {
             if (csgv_reader_u2(&reader, &binary->interfaces[i]) != 0)
             {
-                csgv_binary_destroy(binary);
+                csgv_classfile_binary_destroy(binary);
                 return NULL;
             }
         }

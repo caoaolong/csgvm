@@ -96,5 +96,6 @@ const char *csgv_classfile_binary_utf8(const csgv_classfile_binary_t *binary,
                                       uint16_t index);
 const char *csgv_classfile_binary_class_name(
     const csgv_classfile_binary_t *binary, uint16_t class_index);
+void csgv_classfile_binary_destroy(csgv_classfile_binary_t *binary);
 
 #endif
