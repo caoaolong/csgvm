@@ -1,7 +1,7 @@
 #include <stdio.h>
 
 #include "argparse.h"
-#include "jar_env.h"
+#include "jar_file.h"
 
 struct csgv_cli
 {
@@ -14,7 +14,7 @@ struct csgv_cli
     const char *entry;
 
     /* jar 启动环境 */
-    csgv_jar_env_t *jar_env;
+    csgv_jar_file_t *jar_env;
 
     /* 命令行参数解析 */
     int (*parse)(struct csgv_cli *self, int argc, char **argv);
@@ -82,7 +82,7 @@ static int csgv_cli_parse(struct csgv_cli *self, int argc, char **argv)
 /* 准备 -jar 启动模式 */
 static int prepare_for_jar(struct csgv_cli *self)
 {
-    csgv_jar_env_t *env = csgv_jar_env_create(self->jar_path);
+    csgv_jar_file_t *env = csgv_jar_env_create(self->jar_path);
 
     if (!env)
     {

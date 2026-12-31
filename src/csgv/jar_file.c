@@ -1,12 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "jar_env.h"
+#include "jar_file.h"
 
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "miniz.h"
 
@@ -91,7 +89,7 @@ static void csgv_jar_env_parse_manifest(const char *manifest, size_t manifest_si
 }
 
 /* 打开 jar 文件为 zip */
-static int csgv_jar_env_set_main_class(csgv_jar_env_t *self,
+static int csgv_jar_env_set_main_class(csgv_jar_file_t *self,
                                        const char *main_class,
                                        const char *start_class)
 {
@@ -124,69 +122,83 @@ static int csgv_jar_env_set_main_class(csgv_jar_env_t *self,
     return 0;
 }
 
-static int csgv_jar_env_open_zip(csgv_jar_env_t *self,
-                                 mz_zip_archive *zip,
-                                 FILE **file_out)
+static csgv_classfile_t *csgv_jar_file_create_classfile(csgv_jar_file_t *self,
+                                                       const char *fullname)
 {
-    off_t archive_size;
-    int dup_fd;
-    FILE *file;
+    csgv_classfile_t *classfile;
+    const char *prefix = "BOOT-INF/classes/";
+    const char *suffix = ".class";
+    size_t fullname_len;
+    size_t prefix_len = strlen(prefix);
+    size_t suffix_len = strlen(suffix);
+    size_t path_len;
+    char *path;
+    void *bytecode;
+    size_t bytecode_size = 0;
 
-    *file_out = NULL;
-    if (!self || self->fd < 0)
+    if (!self || !self->zip || !fullname || !fullname[0])
     {
-        return -1;
+        return NULL;
     }
 
-    archive_size = lseek(self->fd, 0, SEEK_END);
-    if (archive_size < 0 || lseek(self->fd, 0, SEEK_SET) < 0)
+    fullname_len = strlen(fullname);
+    path_len = prefix_len + fullname_len + suffix_len + 1;
+    path = (char *)malloc(path_len);
+    if (!path)
     {
-        return -1;
+        return NULL;
     }
 
-    dup_fd = dup(self->fd);
-    if (dup_fd < 0)
+    memcpy(path, prefix, prefix_len);
+    for (size_t i = 0; i < fullname_len; i++)
     {
-        return -1;
+        path[prefix_len + i] = fullname[i] == '.' ? '/' : fullname[i];
     }
-    file = fdopen(dup_fd, "rb");
-    if (!file)
+    memcpy(path + prefix_len + fullname_len, suffix, suffix_len + 1);
+
+    bytecode = mz_zip_reader_extract_file_to_heap(
+        self->zip, path, &bytecode_size, 0);
+    free(path);
+    if (!bytecode)
     {
-        close(dup_fd);
-        return -1;
+        return NULL;
     }
 
-    memset(zip, 0, sizeof(*zip));
-    if (!mz_zip_reader_init_cfile(zip, file, (mz_uint64)archive_size, 0))
+    classfile = (csgv_classfile_t *)calloc(1, sizeof(*classfile));
+    if (!classfile)
     {
-        fclose(file);
-        return -1;
+        mz_free(bytecode);
+        return NULL;
     }
 
-    *file_out = file;
-    return 0;
+    classfile->full_name = strdup(fullname);
+    if (!classfile->full_name)
+    {
+        mz_free(bytecode);
+        free(classfile);
+        return NULL;
+    }
+
+    classfile->bytecode = (unsigned char *)bytecode;
+    classfile->bytecode_size = bytecode_size;
+    return classfile;
 }
 
-static int csgv_jar_env_prepare(csgv_jar_env_t *self)
+static int csgv_jar_env_prepare(csgv_jar_file_t *self)
 {
-    mz_zip_archive zip;
-    FILE *file = NULL;
     void *manifest;
     size_t manifest_size = 0;
     char main_class[512];
     char start_class[512];
 
-    /* 以 zip 方式打开 jar 文件 */
-    if (csgv_jar_env_open_zip(self, &zip, &file) != 0)
+    if (!self || !self->zip)
     {
         return -1;
     }
 
     /* 读取 manifest */
     manifest = mz_zip_reader_extract_file_to_heap(
-        &zip, "META-INF/MANIFEST.MF", &manifest_size, 0);
-    mz_zip_reader_end(&zip);
-    fclose(file);
+        self->zip, "META-INF/MANIFEST.MF", &manifest_size, 0);
 
     if (!manifest)
     {
@@ -210,49 +222,52 @@ static int csgv_jar_env_prepare(csgv_jar_env_t *self)
     return 0;
 }
 
-csgv_jar_env_t *csgv_jar_env_create(const char *jar_path)
+csgv_jar_file_t *csgv_jar_env_create(const char *jar_path)
 {
-    csgv_jar_env_t *self;
-    int flags = O_RDONLY;
-
-#ifdef O_BINARY
-    flags |= O_BINARY;
-#endif
+    csgv_jar_file_t *self;
 
     if (!jar_path)
     {
         return NULL;
     }
 
-    self = (csgv_jar_env_t *)calloc(1, sizeof(*self));
+    self = (csgv_jar_file_t *)calloc(1, sizeof(*self));
     if (!self)
     {
         return NULL;
     }
 
-    self->fd = -1;
-    self->main_class = NULL;
-    self->prepare = csgv_jar_env_prepare;
-
-    self->fd = open(jar_path, flags);
-    if (self->fd < 0)
+    self->zip = (mz_zip_archive *)calloc(1, sizeof(*self->zip));
+    if (!self->zip)
     {
         free(self);
         return NULL;
     }
 
+    if (!mz_zip_reader_init_file(self->zip, jar_path, 0))
+    {
+        free(self->zip);
+        free(self);
+        return NULL;
+    }
+
+    self->main_class = NULL;
+    self->prepare = csgv_jar_env_prepare;
+    self->create_classfile = csgv_jar_file_create_classfile;
+
     return self;
 }
 
-void csgv_jar_env_destroy(csgv_jar_env_t *self)
+void csgv_jar_env_destroy(csgv_jar_file_t *self)
 {
     if (!self)
     {
         return;
     }
-    if (self->fd >= 0)
+    if (self->zip)
     {
-        close(self->fd);
+        mz_zip_reader_end(self->zip);
+        free(self->zip);
     }
     free(self->main_class);
     free(self);

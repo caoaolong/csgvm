@@ -5,7 +5,8 @@ build/
 .workbuddy/
 compile_commands.json
 
-tests/
+tests/*
+!tests/init.ps1
 logs/
 rt/
 
