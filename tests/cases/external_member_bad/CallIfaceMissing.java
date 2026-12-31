@@ -1,2 +1,0 @@
-class CallIfaceMissing implements AIBadApi {
-}

@@ -1,2 +1,0 @@
-class CallIfaceDefaultAbstractOverride implements AIDefaultOverrideChild {
-}

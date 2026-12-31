@@ -1,3 +1,0 @@
-interface ArgPolyValue {
-    int value();
-}
