@@ -635,31 +635,6 @@ static void print_uncaught_exception_detail(Vm *vm, Value exc, int depth)
 int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc)
 {
     uint32_t pc = throw_pc;
-    if (vm->trace && vm->frame_count > 0)
-    {
-        Frame *tf = &vm->frames[vm->frame_count - 1];
-        const char *cn = (tf->owner && tf->owner->name) ? tf->owner->name : "?";
-        const char *mn = (tf->method && tf->clazz)
-                             ? cf_utf8(tf->clazz, tf->method->name_index)
-                             : "?";
-        const char *en = "?";
-        if (exc.kind == VAL_REF)
-        {
-            Obj *eo = heap_get(vm, exc.data);
-            if (eo && eo->inst_class && eo->inst_class->name)
-                en = eo->inst_class->name;
-        }
-        fprintf(stderr, "  throw %s at %s.%s pc=%u\n", en, cn, mn ? mn : "?", throw_pc);
-        for (int di = vm->frame_count - 1; di >= 0 && di >= vm->frame_count - 8; di--)
-        {
-            Frame *df = &vm->frames[di];
-            const char *dcn = (df->owner && df->owner->name) ? df->owner->name : "?";
-            const char *dmn = (df->method && df->clazz)
-                                  ? cf_utf8(df->clazz, df->method->name_index)
-                                  : "?";
-            fprintf(stderr, "    #%s.%s pc=%u\n", dcn, dmn ? dmn : "?", df->pc);
-        }
-    }
     while (vm->frame_count > 0)
     {
         Frame *f = &vm->frames[vm->frame_count - 1];
@@ -707,18 +682,6 @@ int throw_exception_at(Vm *vm, Value exc, uint32_t throw_pc)
         Obj *o = heap_get(vm, exc.data);
         if (o && o->inst_class && o->inst_class->name)
             ename = o->inst_class->name;
-    }
-    if (vm->trace)
-    {
-        for (int i = vm->frame_count - 1; i >= 0 && i >= vm->frame_count - 16; i--)
-        {
-            Frame *ff = &vm->frames[i];
-            const char *cn = (ff->owner && ff->owner->name) ? ff->owner->name : "?";
-            const char *mn = (ff->method && ff->clazz)
-                                 ? cf_utf8(ff->clazz, ff->method->name_index)
-                                 : "?";
-            fprintf(stderr, "  at %s.%s pc=%u\n", cn, mn ? mn : "?", ff->pc);
-        }
     }
     fprintf(stderr, "%s\n", ename);
     if (exc.kind == VAL_REF && vm)
@@ -780,7 +743,7 @@ int monitor_exit_ref(Vm *vm, Value v, uint32_t at)
     return 0;
 }
 
-int frame_enter_sync(Vm *vm, Frame *nf)
+int frame_enter_sync_slow(Vm *vm, Frame *nf)
 {
     nf->sync_handle = -1;
     nf->sync_class = NULL;
@@ -1690,6 +1653,22 @@ static int link_build_method_index(LoadedClass *lc, int count)
     return 0;
 }
 
+/* 父类链在链接完成时固化：[0]=本类，之后按 sup->super_chain 追加（父类已先于本类链接）。 */
+static int link_build_super_chain(Vm *vm, LoadedClass *lc, LoadedClass *sup)
+{
+    (void)vm;
+    int32_t depth = sup ? sup->super_depth + 1 : 0;
+    LoadedClass **chain = (LoadedClass **)malloc((size_t)(depth + 1) * sizeof(*chain));
+    if (!chain)
+        return -1;
+    chain[0] = lc;
+    for (int32_t d = 1; d <= depth; d++)
+        chain[d] = sup->super_chain[d - 1];
+    lc->super_chain = chain;
+    lc->super_depth = depth;
+    return 0;
+}
+
 static int class_link_slow(Vm *vm, LoadedClass *lc)
 {
     LoadedClass *sup = ensure_super(vm, lc);
@@ -1850,7 +1829,7 @@ static int class_link_slow(Vm *vm, LoadedClass *lc)
     lc->dispatch_count = total;
     if (total > 0 && link_build_method_index(lc, total) != 0)
         return -1;
-    return 0;
+    return link_build_super_chain(vm, lc, sup);
 }
 
 /* 类链接入口：只在首次需要方法选择/字段槽位时执行一次；失败则回退旧解析路径。 */
@@ -1872,6 +1851,9 @@ int class_link(Vm *vm, LoadedClass *lc)
         return 0;
     }
     lc->link_state = 3;
+    free(lc->super_chain);
+    lc->super_chain = NULL;
+    lc->super_depth = 0;
     free(lc->inst_field_slot);
     lc->inst_field_slot = NULL;
     free(lc->static_field_slot);
@@ -2047,6 +2029,14 @@ static inline uint32_t subtype_cache_slot(const LoadedClass *sub, const LoadedCl
     return (uint32_t)(h & (SUBTYPE_CACHE_SIZE - 1u));
 }
 
+static inline void subtype_cache_put(LoadedClass *sub, LoadedClass *sup, int res)
+{
+    SubtypeCacheEnt *ce = &g_subtype_cache[subtype_cache_slot(sub, sup)];
+    ce->sub = sub;
+    ce->sup = sup;
+    ce->res = (uint8_t)(res ? 1 : 0);
+}
+
 /* sub 是否是 sup 的同类、子类，或实现了 sup 这个接口。
    cl_load 按类名缓存，所以指针比较是可靠的。 */
 int class_is_subtype(Vm *vm, LoadedClass *sub, LoadedClass *sup)
@@ -2057,6 +2047,26 @@ int class_is_subtype(Vm *vm, LoadedClass *sub, LoadedClass *sup)
         return 0;
     if (sub == sup)
         return 1;
+    /* 双方均已链接：父类链深度固定，一次下标比较即可判定类层次上的子类型关系。
+       目标类通常被大量调用点复用，首次遇到时顺手完成链接（幂等，失败则回退旧路径）。 */
+    if (__builtin_expect(sup->link_state == 0, 0))
+        vm->class_link(vm, sup);
+    if (__builtin_expect(sub->link_state == 0, 0))
+        vm->class_link(vm, sub);
+    if (__builtin_expect(sub->link_state == 2 && sup->link_state == 2, 1))
+    {
+        /* 同一根（Object）下的祖先距离之差即 sup 在 sub 父类链中的下标 */
+        if (sup->super_depth <= sub->super_depth &&
+            sub->super_chain[sub->super_depth - sup->super_depth] == sup)
+            return 1;
+        if (!iface_implements(vm, sub, sup, 0))
+        {
+            subtype_cache_put(sub, sup, 0);
+            return 0;
+        }
+        subtype_cache_put(sub, sup, 1);
+        return 1;
+    }
     uint32_t slot = subtype_cache_slot(sub, sup);
     SubtypeCacheEnt *ce = &g_subtype_cache[slot];
     if (ce->sub == sub && ce->sup == sup)
@@ -2073,9 +2083,7 @@ int class_is_subtype(Vm *vm, LoadedClass *sub, LoadedClass *sup)
     }
     if (!res)
         res = iface_implements(vm, sub, sup, 0);
-    ce->sub = sub;
-    ce->sup = sup;
-    ce->res = (uint8_t)(res ? 1 : 0);
+    subtype_cache_put(sub, sup, res);
     return res;
 }
 
@@ -3508,7 +3516,7 @@ static void default_cp_from_entry(const char *entry, char *buf, size_t cap)
     buf[n] = 0;
 }
 
-static int vm_run_once(const char *classpath, const char *entry, int trace)
+static int vm_run_once(const char *classpath, const char *entry)
 {
     if (!entry)
         return -1;
@@ -3567,7 +3575,6 @@ static int vm_run_once(const char *classpath, const char *entry, int trace)
     vm.loader = loader;
     vm.classpath = cp;
     load_app_properties(cp);
-    vm.trace = trace;
     csit_reset_run();
 
     if (vm.ensure_initialized(&vm, main_lc) != 0)
@@ -3686,7 +3693,7 @@ static int csg_vm_run_class(csg_vm_t *self, const char *classpath,
 {
     if (!self)
         return -1;
-    self->last_status = vm_run_once(classpath, entry, self->trace);
+    self->last_status = vm_run_once(classpath, entry);
     return self->last_status;
 }
 
@@ -3710,13 +3717,7 @@ static int csg_vm_set_classpath(csg_vm_t *self, const char *classpath)
     return 0;
 }
 
-static void csg_vm_set_trace(csg_vm_t *self, int trace)
-{
-    if (self)
-        self->trace = trace ? 1 : 0;
-}
-
-csg_vm_t *csg_vm_create(const char *classpath, int trace)
+csg_vm_t *csg_vm_create(const char *classpath)
 {
 #if defined(_WIN32) || defined(__CYGWIN__)
     {
@@ -3727,12 +3728,10 @@ csg_vm_t *csg_vm_create(const char *classpath, int trace)
     if (!vm)
         return NULL;
 
-    vm->trace = trace ? 1 : 0;
     vm->last_status = 0;
     vm->run_class = csg_vm_run_class;
     vm->run = csg_vm_run;
     vm->set_classpath = csg_vm_set_classpath;
-    vm->set_trace = csg_vm_set_trace;
     vm->destroy = csg_vm_destroy;
 
     if (csg_vm_set_classpath(vm, classpath) != 0)
@@ -3752,12 +3751,12 @@ void csg_vm_destroy(csg_vm_t *vm)
     free(vm);
 }
 
-int vm_run_class(const char *classpath, const char *entry, int trace)
+int vm_run_class(const char *classpath, const char *entry)
 {
-    csg_vm_t *vm = csg_vm_create(classpath, trace);
+    csg_vm_t *vm = csg_vm_create(classpath);
     int rc;
     if (!vm)
-        return vm_run_once(classpath, entry, trace);
+        return vm_run_once(classpath, entry);
     rc = vm->run_class(vm, classpath, entry);
     vm->destroy(vm);
     return rc;

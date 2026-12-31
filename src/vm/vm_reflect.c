@@ -2905,8 +2905,67 @@ int make_instance_noarg(Vm *vm, const char *cls, int *out_h) {
     return 0;
 }
 
+/* 解析一份 META-INF/services 文件内容，把提供者类名追加到 (*out_prov) / (*out_n)。
+   返回 -1 表示内存不足（已追加的条目保留在数组中）。 */
+static int service_loader_parse_buf(const char *iface_name, const char *s, size_t len,
+                                    Vm *vm, int32_t **out_prov, int *out_n, int *out_cap) {
+    size_t pos = 0;
+    while (pos < len) {
+        size_t e = pos;
+        while (e < len && s[e] != '\n' && s[e] != '\r') e++;
+        size_t a = pos, b = e;
+        while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+        size_t cut = len;
+        for (size_t k = a; k < b; k++) if (s[k] == '#') { cut = k; break; }
+        b = cut < b ? cut : b;
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
+        if (b > a) {
+            char cls[512]; size_t cn = 0;
+            for (size_t k = a; k < b && cn + 1 < sizeof(cls); k++)
+                cls[cn++] = (s[k] == '.') ? '/' : s[k];
+            cls[cn] = 0;
+            /* DriverManager 会通过 ServiceLoader 预加载全部 JDBC 驱动；CSG VM 目前无法承受 Oracle 等驱动的
+               JMX/安全静态初始化，按当前默认数据源启动路径只保留 MySQL 与 CSDB 驱动。 */
+            if (strcmp(iface_name, "java/sql/Driver") == 0 &&
+                strcmp(cls, "com/mysql/cj/jdbc/Driver") != 0 &&
+                strcmp(cls, "edu/csdb/jdbc/CsdbDriver") != 0) {
+                pos = e + 1;
+                continue;
+            }
+            if (cls[0]) {
+                int sh = string_alloc(vm, cls, cn);
+                if (sh < 0) return -1;
+                if (*out_n >= *out_cap) {
+                    int ncap = *out_cap ? *out_cap * 2 : 4;
+                    int32_t *np = (int32_t *)realloc(*out_prov, (size_t)ncap * sizeof(int32_t));
+                    if (!np) return -1;
+                    *out_prov = np; *out_cap = ncap;
+                }
+                (*out_prov)[(*out_n)++] = sh;
+            }
+        }
+        pos = e + 1;
+    }
+    return 0;
+}
+
+/* 在单个 classpath 下读取 META-INF/services/<接口名> 并追加解析；失败不影响已有条目。 */
+static void service_loader_read_cp(const char *classpath, const char *res, const char *iface_name,
+                                   Vm *vm, int32_t **prov, int *n, int *cap) {
+    uint8_t **outs = NULL; size_t *lens = NULL; int rcount = 0;
+    if (!classpath || !classpath[0]) return;
+    if (cp_read_resources(classpath, res, &outs, &lens, &rcount) != 0) return;
+    for (int i = 0; i < rcount; i++) {
+        service_loader_parse_buf(iface_name, (const char *)outs[i], lens[i], vm, prov, n, cap);
+        free(outs[i]);
+    }
+    free(outs); free(lens);
+}
+
 /* 轻量 ServiceLoader：按 META-INF/services/<接口全限定名> 读取 classpath 中的提供者。
-   refs 保存提供者类名字符串句柄，native_aux 作为迭代游标；iterator() 返回共享 refs 的新游标对象。 */
+   应用 classpath 与引导类库 rt/ 都参与查找（JDK 自带的 java.security.Provider 等
+   服务登记在 rt/META-INF/services 下）。refs 保存提供者类名字符串句柄，
+   native_aux 作为迭代游标；iterator() 返回共享 refs 的新游标对象。 */
 int make_service_loader(Vm *vm, const char *iface_name, int *out_h) {
     if (!vm || !vm->classpath || !iface_name) return -1;
     char res[512];
@@ -2914,53 +2973,12 @@ int make_service_loader(Vm *vm, const char *iface_name, int *out_h) {
     for (const char *p = iface_name; *p && rn + 1 < sizeof(res); p++)
         res[rn++] = (*p == '/') ? '.' : *p;
     res[rn] = 0;
-    uint8_t **outs = NULL; size_t *lens = NULL; int rcount = 0;
-    int cap = 0, n = 0; int32_t *prov = NULL;
-    if (cp_read_resources(vm->classpath, res, &outs, &lens, &rcount) == 0) {
-        for (int i = 0; i < rcount; i++) {
-            const char *s = (const char *)outs[i];
-            size_t len = lens[i];
-            size_t pos = 0;
-            while (pos < len) {
-                size_t e = pos;
-                while (e < len && s[e] != '\n' && s[e] != '\r') e++;
-                size_t a = pos, b = e;
-                while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
-                size_t cut = len;
-                for (size_t k = a; k < b; k++) if (s[k] == '#') { cut = k; break; }
-                b = cut < b ? cut : b;
-                while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
-                if (b > a) {
-                    char cls[512]; size_t cn = 0;
-                    for (size_t k = a; k < b && cn + 1 < sizeof(cls); k++)
-                        cls[cn++] = (s[k] == '.') ? '/' : s[k];
-                    cls[cn] = 0;
-                    /* DriverManager 会通过 ServiceLoader 预加载全部 JDBC 驱动；CSG VM 目前无法承受 Oracle 等驱动的
-                       JMX/安全静态初始化，按当前默认数据源启动路径只保留 MySQL 与 CSDB 驱动。 */
-                    if (strcmp(iface_name, "java/sql/Driver") == 0 &&
-                        strcmp(cls, "com/mysql/cj/jdbc/Driver") != 0 &&
-                        strcmp(cls, "edu/csdb/jdbc/CsdbDriver") != 0) {
-                        pos = e + 1;
-                        continue;
-                    }
-                    if (cls[0]) {
-                        int sh = string_alloc(vm, cls, cn);
-                        if (sh < 0) return -1;
-                        if (n >= cap) {
-                            int ncap = cap ? cap * 2 : 4;
-                            int32_t *np = (int32_t *)realloc(prov, (size_t)ncap * sizeof(int32_t));
-                            if (!np) return -1;
-                            prov = np; cap = ncap;
-                        }
-                        prov[n++] = sh;
-                    }
-                }
-                pos = e + 1;
-            }
-            free(outs[i]);
-        }
-        free(outs); free(lens);
-    }
+    int32_t *prov = NULL;
+    int cap = 0, n = 0;
+    service_loader_read_cp(vm->classpath, res, iface_name, vm, &prov, &n, &cap);
+    const char *boot = cl_bootstrap_path();
+    if (boot && boot[0] && (!vm->classpath || strcmp(boot, vm->classpath) != 0))
+        service_loader_read_cp(boot, res, iface_name, vm, &prov, &n, &cap);
     int h = vm->heap_alloc(vm, OBJ_SERVICE_LOADER);
     if (h < 0) return -1;
     Obj *o = heap_at(vm, h);

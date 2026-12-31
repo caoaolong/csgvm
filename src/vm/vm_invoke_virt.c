@@ -401,7 +401,6 @@ static int vfb_push(Frame *f, Value v) {
 
 /* 返回 1=已处理（结果已入栈） 0=条件不满足（栈未改动，调用方走原路径） -1=失败 */
 int virt_fast_builtin(Vm *vm, Frame *f, CpMethodRes *mr) {
-    if (vm->trace) return 0;
     uint8_t op = mr->pad0;
     int argc = mr->argc;
     if (f->sp < argc + 1) return 0;
@@ -710,7 +709,7 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                 Value recv0 = v_null();
                 /* 预计算 tag 直跳：state=2 的通用站点/已记录接收者类在读取常量池与
                    desc_arg_slots 之前直接命中，避免每次重复 ref_full/owner/argc 与 strcmp 链。 */
-                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 0 &&
+                if (_mres && _mres->state == 2 && _mres->kind == 0 &&
                     _mres->name && _mres->desc && _mres->owner && _mres->argc >= 0) {
                     int _cargc = _mres->argc;
                     if (f->sp >= _cargc + 1) {
@@ -743,16 +742,14 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                     return exec_fail_dbg(vm, __LINE__);
                 }
                 if (!desc || !owner || !vm->loader) return exec_fail_dbg(vm, __LINE__);
-                if (vm->trace)
-                    fprintf(stderr, "  invokevirtual %s.%s%s\n", owner, name, desc);
                 argc = desc_arg_slots(desc);
                 if (f->sp < argc + 1) return exec_fail_dbg(vm, __LINE__);
                 recv0 = f->stack[f->sp - 1 - argc];
-                if (!vm->trace && _mres && _mres->slow_tag == VST_GENERIC_SAFE)
+                if (_mres && _mres->slow_tag == VST_GENERIC_SAFE)
                     goto virt_generic_resolve;
                 /* 已确认由通用链接解析处理的 state=2 站点：同一（非 fake）接收者类下，
                    直接跳到链接解析，不再受 fast_tag/pad1 早分派类别限制。 */
-                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 0 &&
+                if (_mres && _mres->state == 2 && _mres->kind == 0 &&
                     _mres->ic_generic_ready && recv0.kind == VAL_REF) {
                     Obj *_grecv = heap_get(vm, recv0.data);
                     if (_grecv && _grecv->kind == OBJ_INSTANCE && !_grecv->is_fake &&
@@ -762,7 +759,7 @@ int vm_invokevirtual_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, ui
                 /* 高频 VM 轻量对象调用的早分派。下列 (owner, name, 接收者) 组合在本函数中
                    从这里到各自目标标签之间没有任何会命中的特判分支，直接跳过去与顺序执行等价，
                    省掉每次上千次 strcmp。新增前段特判时需同步核对这里的排除名单。 */
-                if (!vm->trace && owner[0] == 'j') {
+                if (owner[0] == 'j') {
                     uint8_t _ct = (_mres && (_mres->fast_tag == 0 || _mres->fast_tag == 1 ||
                                              _mres->fast_tag == 7)) ? _mres->pad1 : 0;
                     if (_ct == 5 && recv0.kind == VAL_REF) {
@@ -4957,7 +4954,7 @@ virt_generic_resolve:
                 /* 走到这里说明上面的整条 owner/name/argc/接收者种类特判链对该调用点
                    未命中任何特例。为 state=2 的普通实例调用点记住接收者实际类，
                    下次直接跳回这里，避免重复上千次 strcmp；不同接收者类仍走完整链。 */
-                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 0 &&
+                if (_mres && _mres->state == 2 && _mres->kind == 0 &&
                     recv0.kind == VAL_REF) {
                     Obj *_srecv = heap_get(vm, recv0.data);
                     int _gen_ok = (_mres->fast_tag != 0) ||

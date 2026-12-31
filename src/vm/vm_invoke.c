@@ -348,7 +348,7 @@ int vm_invokestatic_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, uin
                 }
                 /* 已确认走通用静态链接的 state=2 站点：跳过整条 owner/name 特判链
                    （sv_tag=0xFFFE 为记忆哨兵，lc/decl/m 存缓存结果）。 */
-                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 2 &&
+                if (_mres && _mres->state == 2 && _mres->kind == 2 &&
                     _mres->fast_tag == 0 && _mres->lc && _mres->decl && _mres->m &&
                     _mres->sv_tag == 0xFFFE)
                     goto static_generic_resolve;
@@ -1500,7 +1500,7 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                 Value irecv = v_null();
                 /* 预计算 tag 直跳：state=2 通用接口站点已记录接收者类时，在读取常量池
                    与 desc_arg_slots 之前直接进入链接解析。 */
-                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 3 &&
+                if (_mres && _mres->state == 2 && _mres->kind == 3 &&
                     _mres->name && _mres->desc && _mres->owner && _mres->argc >= 0 &&
                     _mres->ic_generic_ready && _mres->ic_generic_recv) {
                     int _icargc = _mres->argc;
@@ -1537,7 +1537,7 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                 if (f->sp < argc + 1) return exec_fail_dbg(vm, __LINE__);
                 /* 已确认走通用链接解析的 state=2 接口调用点：同一非 fake 接收者类下
                    跳过整条 owner/name 特判链（独立守卫字段，不受 fast_tag/pad1 限制）。 */
-                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 3 &&
+                if (_mres && _mres->state == 2 && _mres->kind == 3 &&
                     _mres->ic_generic_ready && f->sp > argc) {
                     Value _irecv0 = f->stack[f->sp - 1 - argc];
                     if (_irecv0.kind == VAL_REF) {
@@ -1547,11 +1547,11 @@ int vm_invokeinterface_slow(Vm *vm, Frame *f, uint16_t idx, CpMethodRes *_mres, 
                             goto iface_generic_resolve;
                     }
                 }
-                if (!vm->trace && _mres &&
+                if (_mres &&
                     (_mres->slow_tag & IFST_BRANCH_MASK) == IFST_SYS_LOGGER)
                     goto iface_sys_logger_body;
                 int _ifst_sys_logger = 0;
-                if (!vm->trace && _mres && (_mres->slow_tag & IFST_NEG_LOGGER)) {
+                if (_mres && (_mres->slow_tag & IFST_NEG_LOGGER)) {
                     _ifst_sys_logger = 0;
                 } else if (strcmp(owner, "java/lang/System$Logger") == 0) {
                     _ifst_sys_logger = 1;
@@ -1890,12 +1890,12 @@ iface_sys_logger_body: ;
                     f->stack[f->sp++] = v_ref(uh);
                     break;
                 }
-                if (!vm->trace && _mres &&
+                if (_mres &&
                     (_mres->slow_tag & IFST_BRANCH_MASK) == IFST_MGMT_BEAN &&
                     irecv.kind == VAL_REF)
                     goto iface_mgmt_bean_body;
                 int _ifst_mgmt_owner = 0;
-                if (!vm->trace && _mres && (_mres->slow_tag & IFST_NEG_MGMT)) {
+                if (_mres && (_mres->slow_tag & IFST_NEG_MGMT)) {
                     _ifst_mgmt_owner = 0;
                 } else if (strncmp(owner, "java/lang/management/", 21) == 0) {
                     _ifst_mgmt_owner = 1;
@@ -3000,7 +3000,7 @@ iface_mgmt_bean_body: ;
 iface_generic_resolve:
                 /* 同 invokevirtual：完整特判链未命中后，记住该 state=2 接口调用点
                    的接收者实际类，后续直接进入通用链接解析。 */
-                if (!vm->trace && _mres && _mres->state == 2 && _mres->kind == 3 &&
+                if (_mres && _mres->state == 2 && _mres->kind == 3 &&
                     irecv.kind == VAL_REF) {
                     Obj *_isrecv = heap_get(vm, irecv.data);
                     int _igen_ok = (_mres->fast_tag != 0) ||

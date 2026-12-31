@@ -50,7 +50,15 @@ char *csg_getenv_cached(const char *name);
 int frame_alloc_slots(Frame *f, const MethodInfo *m);
 void frame_release(Frame *f);
 void frame_leave_sync(Vm *vm, Frame *f);
-int frame_enter_sync(Vm *vm, Frame *nf);
+int frame_enter_sync_slow(Vm *vm, Frame *nf);
+
+/* 非 synchronized 方法占绝大多数：同步字段已在 frame_begin_call 里清零，这里直接返回，
+   避免每次调用都跨编译单元进入 vm_core.c 的慢函数。 */
+static CSG_FORCE_INLINE int frame_enter_sync(Vm *vm, Frame *nf) {
+    if (__builtin_expect(nf->method && (nf->method->access_flags & ACC_SYNCHRONIZED), 0))
+        return frame_enter_sync_slow(vm, nf);
+    return 0;
+}
 
 static CSG_FORCE_INLINE int frame_slot_need_round(int n) {
     if (n <= 8) return 8;
@@ -515,7 +523,7 @@ int find_reflect_method(Vm *vm, LoadedClass *self, const char *mname, int want_n
 void format_finite_float(char *buf, size_t n, double x);
 int frame_alloc_slots(Frame *f, const MethodInfo *m);
 int frame_begin_call(Vm *vm, Frame *nf, const MethodInfo *callee, LoadedClass *decl, Frame *caller, int argc, int has_this, uint32_t caller_at);
-int frame_enter_sync(Vm *vm, Frame *nf);
+int frame_enter_sync_slow(Vm *vm, Frame *nf);
 void frame_leave_sync(Vm *vm, Frame *f);
 void frame_pop(Vm *vm, Frame *f);
 void frame_release(Frame *f);

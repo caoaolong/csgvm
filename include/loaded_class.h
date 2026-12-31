@@ -119,6 +119,11 @@ typedef struct LoadedClass {
     int32_t itable_count;
     int32_t dispatch_count;
     int32_t method_index_cap;
+    /* 类链接期一次性算好的父类链：super_chain[d] 是距本类 d 代的祖先（[0] 为本类），
+       super_depth 为父类链长度（java/lang/Object 为 0）。class_is_subtype 对已链接的
+       类目标用一次下标比较代替沿 super 指针逐级遍历。 */
+    int32_t super_depth;
+    struct LoadedClass **super_chain;
 
     /* OOP 方法 */
     int (*init)(struct LoadedClass *self, const char *name);

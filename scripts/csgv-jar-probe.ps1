@@ -1,7 +1,6 @@
 param(
     [ValidateSet('Plain', 'R1', 'R2', 'R3', 'all')]
-    [string]$Level = 'all',
-    [switch]$Trace
+    [string]$Level = 'all'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,9 +62,7 @@ foreach ($lvl in $levels) {
     $errFile = Join-Path $root ("build\tmp\csgv-jar-$($lvl.ToLower()).err")
     Remove-Item -LiteralPath $outFile, $errFile -ErrorAction SilentlyContinue
 
-    $argsList = @()
-    if ($Trace) { $argsList += '--trace' }
-    $argsList += @('-jar', $jarPath)
+    $argsList = @('-jar', $jarPath)
 
     $ErrorActionPreference = 'Continue'
     if ($lvl -eq 'R3') {

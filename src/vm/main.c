@@ -7,9 +7,10 @@
 static void usage(const char *prog)
 {
     fprintf(stderr,
-            "usage: %s [-cp classpath] [--trace] (-jar <app.jar> | <Main.class|Main>)\n"
-            "  -cp   类路径（目录列表；Windows 用 ';'，Unix 用 ':'）\n"
-            "  -jar  可执行 jar（读取 META-INF/MANIFEST.MF 的 Main-Class/Start-Class）\n",
+            "usage: %s [-cp classpath] (-jar <app.jar> | <Main.class|Main>)\n"
+            "  -cp    类路径（目录列表；Windows 用 ';'，Unix 用 ':'）\n"
+            "  -jar   可执行 jar（读取 META-INF/MANIFEST.MF 的 Main-Class/Start-Class）\n"
+            "  --help 显示本帮助\n",
             prog);
 }
 
@@ -18,18 +19,13 @@ int main(int argc, char **argv)
     const char *path = NULL;
     const char *jar_path = NULL;
     const char *classpath = NULL;
-    int trace = 0;
 
     for (int i = 1; i < argc; i++)
     {
-        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0)
+        if (strcmp(argv[i], "--help") == 0)
         {
             usage(argv[0]);
             return 0;
-        }
-        else if (strcmp(argv[i], "--trace") == 0 || strcmp(argv[i], "-t") == 0)
-        {
-            trace = 1;
         }
         else if (strcmp(argv[i], "-cp") == 0 || strcmp(argv[i], "-classpath") == 0)
         {
@@ -129,7 +125,7 @@ int main(int argc, char **argv)
         run_entry = main_class;
     }
 
-    csg_vm_t *vm = csg_vm_create(run_cp, trace);
+    csg_vm_t *vm = csg_vm_create(run_cp);
     if (!vm)
     {
         fprintf(stderr, "csgv: cannot create VM / class loader\n");

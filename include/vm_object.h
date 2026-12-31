@@ -427,7 +427,6 @@ typedef struct Vm {
     const char *classpath;     /* 运行期应用 classpath（仅生命周期内借用） */
     Frame frames[FRAME_CAP];   /* 调用栈 */
     int frame_count;           /* 当前有效帧数 */
-    int trace;                 /* 非 0 时打印字节码执行踪迹 */
     volatile int stopping;     /* VM 退出清理阶段：通知后台 Java 线程停止 */
     int system_classloader_h;  /* 稳定的默认应用 ClassLoader Java 句柄，-1 表示尚未分配 */
     int heap_count;            /* 已分配堆对象数量（调试/统计用） */

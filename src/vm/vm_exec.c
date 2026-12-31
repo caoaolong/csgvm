@@ -88,7 +88,7 @@ int exec_loop(Vm *vm, int min_frames)
         g_sample = getenv("CSG_SAMPLE") ? 1 : 0;
         s_hooks_ready = 1;
     }
-    const int any_slow_hook = g_sample | vm->trace;
+    const int any_slow_hook = g_sample;
 #if CSIT_ARCH_X64
     const int csit_on = !any_slow_hook && csit_enabled();
 #else
@@ -745,17 +745,6 @@ int exec_loop(Vm *vm, int min_frames)
                     fprintf(stderr, "[sample %llu t=%.2f] %s.%s pc=%u op=0x%02x f=%d\n",
                             g_ops, (double)clock() / CLOCKS_PER_SEC, f->owner->name, sm ? sm : "?", at, op, vm->frame_count - 1);
                 }
-            }
-            if (vm->trace)
-            {
-                const char *kind = "empty";
-                if (f->sp > 0)
-                {
-                    uint8_t k = f->stack[f->sp - 1].kind;
-                    kind = k == VAL_INT ? "int" : (k == VAL_REF ? "ref" : "null");
-                }
-                fprintf(stderr, "[%04u] op=0x%02x sp=%d top=%s frame=%d\n",
-                        at, op, f->sp, kind, vm->frame_count - 1);
             }
         }
 

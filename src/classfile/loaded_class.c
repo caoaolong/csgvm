@@ -50,6 +50,9 @@ static void lc_release_fields(LoadedClass *self)
     free(self->static_field_slot);
     free(self->dispatch);
     free(self->method_index);
+    free(self->super_chain);
+    self->super_chain = NULL;
+    self->super_depth = 0;
 
     self->name = NULL;
     self->bytes = NULL;
