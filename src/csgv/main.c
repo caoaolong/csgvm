@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "argparse.h"
 #include "jar_file.h"
@@ -15,6 +16,9 @@ struct csgv_cli
 
     /* jar 启动环境 */
     csgv_jar_file_t *jar_env;
+
+    /* 入口类字节码 */
+    csgv_classfile_t *entry_classfile;
 
     /* 命令行参数解析 */
     int (*parse)(struct csgv_cli *self, int argc, char **argv);
@@ -97,6 +101,23 @@ static int prepare_for_jar(struct csgv_cli *self)
         return 1;
     }
 
+    self->entry_classfile = env->create_classfile(env, env->main_class);
+    if (!self->entry_classfile)
+    {
+        fprintf(stderr, "csgv: cannot read entry class %s from jar: %s\n",
+                env->main_class, self->jar_path);
+        csgv_jar_env_destroy(env);
+        return 1;
+    }
+
+    /* log: 入口类文件的路径 */
+    fprintf(stdout, "csgv: entry class BOOT-INF/classes/");
+    for (const char *p = env->main_class; *p; p++)
+    {
+        fputc(*p == '.' ? '/' : *p, stdout);
+    }
+    fprintf(stdout, ".class (%zu bytes)\n", self->entry_classfile->bytecode_size);
+
     self->jar_env = env;
     self->entry = env->main_class;
     return 0;
@@ -117,6 +138,7 @@ static int prepare_for_cp(struct csgv_cli *self)
 int main(int argc, char **argv)
 {
     struct csgv_cli cli = {
+        NULL,
         NULL,
         NULL,
         NULL,
@@ -149,6 +171,12 @@ int main(int argc, char **argv)
 
     fprintf(stderr, "csgv: VM runtime is not implemented\n");
     rc = 1;
+    if (cli.entry_classfile)
+    {
+        free(cli.entry_classfile->full_name);
+        mz_free(cli.entry_classfile->bytecode);
+        free(cli.entry_classfile);
+    }
     csgv_jar_env_destroy(cli.jar_env);
     return rc;
 }

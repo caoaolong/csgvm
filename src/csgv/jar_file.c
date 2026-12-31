@@ -164,23 +164,13 @@ static csgv_classfile_t *csgv_jar_file_create_classfile(csgv_jar_file_t *self,
         return NULL;
     }
 
-    classfile = (csgv_classfile_t *)calloc(1, sizeof(*classfile));
+    classfile = csgv_classfile_create(fullname, (unsigned char *)bytecode,
+                                      bytecode_size);
     if (!classfile)
     {
         mz_free(bytecode);
         return NULL;
     }
-
-    classfile->full_name = strdup(fullname);
-    if (!classfile->full_name)
-    {
-        mz_free(bytecode);
-        free(classfile);
-        return NULL;
-    }
-
-    classfile->bytecode = (unsigned char *)bytecode;
-    classfile->bytecode_size = bytecode_size;
     return classfile;
 }
 
