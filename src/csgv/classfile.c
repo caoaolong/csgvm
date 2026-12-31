@@ -102,6 +102,31 @@ void csgv_classfile_binary_destroy(csgv_classfile_binary_t *binary)
     }
     csgv_cp_cleanup(binary->constant_pool, binary->constant_pool_count);
     free(binary->interfaces);
+    if (binary->fields)
+    {
+        for (uint16_t i = 0; i < binary->fields_count; i++)
+        {
+            free(binary->fields[i].attributes);
+        }
+        free(binary->fields);
+    }
+    if (binary->methods)
+    {
+        for (uint16_t i = 0; i < binary->methods_count; i++)
+        {
+            csgv_code_info_t *code = binary->methods[i].code;
+
+            if (code)
+            {
+                free(code->exception_table);
+                free(code->attributes);
+                free(code);
+            }
+            free(binary->methods[i].attributes);
+        }
+        free(binary->methods);
+    }
+    free(binary->attributes);
     free(binary);
 }
 
@@ -192,6 +217,131 @@ static int csgv_cp_parse(csgv_reader_t *reader, csgv_cp_info_t *cp)
     default:
         return -1;
     }
+}
+
+static int csgv_attributes_parse(csgv_reader_t *reader, uint16_t *count,
+                                 csgv_attribute_info_t **attributes)
+{
+    uint16_t n;
+    csgv_attribute_info_t *list;
+
+    *count = 0;
+    *attributes = NULL;
+
+    if (csgv_reader_u2(reader, &n) != 0)
+    {
+        return -1;
+    }
+    if (n == 0)
+    {
+        return 0;
+    }
+
+    list = (csgv_attribute_info_t *)calloc(n, sizeof(*list));
+    if (!list)
+    {
+        return -1;
+    }
+
+    for (uint16_t i = 0; i < n; i++)
+    {
+        const unsigned char *info;
+
+        if (csgv_reader_u2(reader, &list[i].name_index) != 0 ||
+            csgv_reader_u4(reader, &list[i].length) != 0 ||
+            csgv_reader_bytes(reader, list[i].length, &info) != 0)
+        {
+            free(list);
+            return -1;
+        }
+        list[i].info = info;
+    }
+
+    *count = n;
+    *attributes = list;
+    return 0;
+}
+
+static int csgv_member_parse(csgv_reader_t *reader,
+                             uint16_t *access_flags,
+                             uint16_t *name_index,
+                             uint16_t *descriptor_index,
+                             uint16_t *attributes_count,
+                             csgv_attribute_info_t **attributes)
+{
+    if (csgv_reader_u2(reader, access_flags) != 0 ||
+        csgv_reader_u2(reader, name_index) != 0 ||
+        csgv_reader_u2(reader, descriptor_index) != 0)
+    {
+        return -1;
+    }
+    return csgv_attributes_parse(reader, attributes_count, attributes);
+}
+
+static csgv_code_info_t *csgv_code_parse(const csgv_attribute_info_t *attribute)
+{
+    csgv_code_info_t *code;
+    csgv_reader_t reader;
+
+    if (!attribute)
+    {
+        return NULL;
+    }
+
+    reader.data = attribute->info;
+    reader.size = attribute->length;
+    reader.pos = 0;
+
+    code = (csgv_code_info_t *)calloc(1, sizeof(*code));
+    if (!code)
+    {
+        return NULL;
+    }
+
+    if (csgv_reader_u2(&reader, &code->max_stack) != 0 ||
+        csgv_reader_u2(&reader, &code->max_locals) != 0 ||
+        csgv_reader_u4(&reader, &code->code_length) != 0 ||
+        csgv_reader_bytes(&reader, code->code_length, &code->code) != 0 ||
+        csgv_reader_u2(&reader, &code->exception_table_length) != 0)
+    {
+        goto fail;
+    }
+
+    if (code->exception_table_length > 0)
+    {
+        code->exception_table = (csgv_exception_handler_t *)calloc(
+            code->exception_table_length, sizeof(*code->exception_table));
+        if (!code->exception_table)
+        {
+            goto fail;
+        }
+        for (uint16_t i = 0; i < code->exception_table_length; i++)
+        {
+            csgv_exception_handler_t *handler = &code->exception_table[i];
+
+            if (csgv_reader_u2(&reader, &handler->start_pc) != 0 ||
+                csgv_reader_u2(&reader, &handler->end_pc) != 0 ||
+                csgv_reader_u2(&reader, &handler->handler_pc) != 0 ||
+                csgv_reader_u2(&reader, &handler->catch_type) != 0)
+            {
+                goto fail;
+            }
+        }
+    }
+
+    if (csgv_attributes_parse(&reader, &code->attributes_count,
+                              &code->attributes) != 0)
+    {
+        goto fail;
+    }
+
+    return code;
+
+fail:
+    free(code->exception_table);
+    free(code->attributes);
+    free(code);
+    return NULL;
 }
 
 static csgv_classfile_binary_t *csgv_classfile_parse(csgv_classfile_t *self)
@@ -285,6 +435,95 @@ static csgv_classfile_binary_t *csgv_classfile_parse(csgv_classfile_t *self)
         }
     }
 
+    if (csgv_reader_u2(&reader, &binary->fields_count) != 0)
+    {
+        csgv_classfile_binary_destroy(binary);
+        return NULL;
+    }
+    if (binary->fields_count > 0)
+    {
+        binary->fields = (csgv_field_info_t *)calloc(
+            binary->fields_count, sizeof(*binary->fields));
+        if (!binary->fields)
+        {
+            csgv_classfile_binary_destroy(binary);
+            return NULL;
+        }
+        for (uint16_t i = 0; i < binary->fields_count; i++)
+        {
+            csgv_field_info_t *field = &binary->fields[i];
+
+            if (csgv_member_parse(&reader, &field->access_flags,
+                                  &field->name_index,
+                                  &field->descriptor_index,
+                                  &field->attributes_count,
+                                  &field->attributes) != 0)
+            {
+                csgv_classfile_binary_destroy(binary);
+                return NULL;
+            }
+        }
+    }
+
+    if (csgv_reader_u2(&reader, &binary->methods_count) != 0)
+    {
+        csgv_classfile_binary_destroy(binary);
+        return NULL;
+    }
+    if (binary->methods_count > 0)
+    {
+        binary->methods = (csgv_method_info_t *)calloc(
+            binary->methods_count, sizeof(*binary->methods));
+        if (!binary->methods)
+        {
+            csgv_classfile_binary_destroy(binary);
+            return NULL;
+        }
+        for (uint16_t i = 0; i < binary->methods_count; i++)
+        {
+            csgv_method_info_t *method = &binary->methods[i];
+
+            if (csgv_member_parse(&reader, &method->access_flags,
+                                  &method->name_index,
+                                  &method->descriptor_index,
+                                  &method->attributes_count,
+                                  &method->attributes) != 0)
+            {
+                csgv_classfile_binary_destroy(binary);
+                return NULL;
+            }
+        }
+
+        for (uint16_t i = 0; i < binary->methods_count; i++)
+        {
+            csgv_method_info_t *method = &binary->methods[i];
+
+            for (uint16_t j = 0; j < method->attributes_count; j++)
+            {
+                const char *name = csgv_classfile_binary_utf8(
+                    binary, method->attributes[j].name_index);
+
+                if (name && strcmp(name, "Code") == 0)
+                {
+                    method->code = csgv_code_parse(&method->attributes[j]);
+                    if (!method->code)
+                    {
+                        csgv_classfile_binary_destroy(binary);
+                        return NULL;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if (csgv_attributes_parse(&reader, &binary->attributes_count,
+                              &binary->attributes) != 0)
+    {
+        csgv_classfile_binary_destroy(binary);
+        return NULL;
+    }
+
     return binary;
 }
 
@@ -322,6 +561,37 @@ const char *csgv_classfile_binary_class_name(
         return NULL;
     }
     return csgv_classfile_binary_utf8(binary, cp->data.class_name_index);
+}
+
+csgv_method_info_t *csgv_classfile_binary_find_main(
+    const csgv_classfile_binary_t *binary)
+{
+    if (!binary || !binary->methods)
+    {
+        return NULL;
+    }
+
+    for (uint16_t i = 0; i < binary->methods_count; i++)
+    {
+        csgv_method_info_t *method = &binary->methods[i];
+        const char *name;
+        const char *descriptor;
+
+        if ((method->access_flags & CSGV_ACC_STATIC) == 0)
+        {
+            continue;
+        }
+        name = csgv_classfile_binary_utf8(binary, method->name_index);
+        descriptor = csgv_classfile_binary_utf8(binary,
+                                                method->descriptor_index);
+        if (name && descriptor &&
+            strcmp(name, "main") == 0 &&
+            strcmp(descriptor, "([Ljava/lang/String;)V") == 0)
+        {
+            return method;
+        }
+    }
+    return NULL;
 }
 
 csgv_classfile_t *csgv_classfile_create(const char *full_name,

@@ -67,6 +67,58 @@ typedef struct csgv_cp_info_t
     } data;
 } csgv_cp_info_t;
 
+enum
+{
+    CSGV_ACC_PUBLIC = 0x0001,
+    CSGV_ACC_STATIC = 0x0008,
+};
+
+typedef struct csgv_attribute_info_t
+{
+    uint16_t name_index;
+    uint32_t length;
+    const unsigned char *info;
+} csgv_attribute_info_t;
+
+typedef struct csgv_exception_handler_t
+{
+    uint16_t start_pc;
+    uint16_t end_pc;
+    uint16_t handler_pc;
+    uint16_t catch_type;
+} csgv_exception_handler_t;
+
+typedef struct csgv_code_info_t
+{
+    uint16_t max_stack;
+    uint16_t max_locals;
+    uint32_t code_length;
+    const unsigned char *code;
+    uint16_t exception_table_length;
+    csgv_exception_handler_t *exception_table;
+    uint16_t attributes_count;
+    csgv_attribute_info_t *attributes;
+} csgv_code_info_t;
+
+typedef struct csgv_field_info_t
+{
+    uint16_t access_flags;
+    uint16_t name_index;
+    uint16_t descriptor_index;
+    uint16_t attributes_count;
+    csgv_attribute_info_t *attributes;
+} csgv_field_info_t;
+
+typedef struct csgv_method_info_t
+{
+    uint16_t access_flags;
+    uint16_t name_index;
+    uint16_t descriptor_index;
+    uint16_t attributes_count;
+    csgv_attribute_info_t *attributes;
+    csgv_code_info_t *code;
+} csgv_method_info_t;
+
 typedef struct csgv_classfile_binary_t
 {
     uint32_t magic;
@@ -79,6 +131,12 @@ typedef struct csgv_classfile_binary_t
     uint16_t super_class;
     uint16_t interfaces_count;
     uint16_t *interfaces;
+    uint16_t fields_count;
+    csgv_field_info_t *fields;
+    uint16_t methods_count;
+    csgv_method_info_t *methods;
+    uint16_t attributes_count;
+    csgv_attribute_info_t *attributes;
 } csgv_classfile_binary_t;
 
 typedef struct csgv_classfile_t
@@ -96,6 +154,8 @@ const char *csgv_classfile_binary_utf8(const csgv_classfile_binary_t *binary,
                                       uint16_t index);
 const char *csgv_classfile_binary_class_name(
     const csgv_classfile_binary_t *binary, uint16_t class_index);
+csgv_method_info_t *csgv_classfile_binary_find_main(
+    const csgv_classfile_binary_t *binary);
 void csgv_classfile_binary_destroy(csgv_classfile_binary_t *binary);
 
 #endif
