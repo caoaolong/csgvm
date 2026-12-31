@@ -1,65 +1,154 @@
 #include <stdio.h>
-#include <string.h>
 
-static void usage(const char *prog)
+#include "argparse.h"
+#include "jar_env.h"
+
+struct csgv_cli
 {
-    fprintf(stderr,
-            "usage: %s [-cp classpath] (-jar <app.jar> | <Main.class|Main>)\n"
-            "  -cp     类路径\n"
-            "  -jar    可执行 jar\n"
-            "  --help  显示本帮助\n",
-            prog);
+    /* classpath for java */
+    const char *classpath;
+
+    /* jar file */
+    const char *jar_path;
+    /* main class */
+    const char *entry;
+
+    /* jar 启动环境 */
+    csgv_jar_env_t *jar_env;
+
+    /* 命令行参数解析 */
+    int (*parse)(struct csgv_cli *self, int argc, char **argv);
+
+    /* 准备 -jar 启动模式 */
+    int (*prepare_for_jar)(struct csgv_cli *self);
+
+    /* 准备 -cp 启动模式 */
+    int (*prepare_for_cp)(struct csgv_cli *self);
+};
+
+static const char *const csgv_usages[] = {
+    "csgv [options] (-jar <app.jar> | <Main.class>)",
+    "csgv [options] -cp <classpath> (-jar <app.jar> | <Main.class>)",
+    NULL,
+};
+
+/* 解析命令行 */
+static int csgv_cli_parse(struct csgv_cli *self, int argc, char **argv)
+{
+    struct argparse_option options[] = {
+        OPT_STRING('\0', "jar", &self->jar_path,
+                   "可执行 jar 文件", NULL, 0, OPT_SINGLE_DASH),
+        OPT_STRING('\0', "cp", &self->classpath,
+                   "类路径", NULL, 0, OPT_SINGLE_DASH),
+        OPT_HELP(),
+        OPT_END(),
+    };
+    struct argparse argparse;
+    int remaining;
+
+    argparse_init(&argparse, options, csgv_usages, 0);
+    argparse_describe(&argparse, "\nJava 17 运行时命令行参数：", NULL);
+    remaining = argparse_parse(&argparse, argc, (const char **)argv);
+
+    if (self->jar_path)
+    {
+        if (remaining != 0)
+        {
+            fprintf(stderr, "csgv: 使用 -jar 时不能再指定主类\n");
+            argparse_usage(&argparse);
+            return 1;
+        }
+    }
+    else if (remaining == 1)
+    {
+        self->entry = argv[0];
+    }
+    else if (remaining == 0)
+    {
+        fprintf(stderr, "csgv: 需要指定 -jar <app.jar> 或主类\n");
+        argparse_usage(&argparse);
+        return 1;
+    }
+    else
+    {
+        fprintf(stderr, "csgv: 只能指定一个主类\n");
+        argparse_usage(&argparse);
+        return 1;
+    }
+
+    return 0;
+}
+
+/* 准备 -jar 启动模式 */
+static int prepare_for_jar(struct csgv_cli *self)
+{
+    csgv_jar_env_t *env = csgv_jar_env_create(self->jar_path);
+
+    if (!env)
+    {
+        fprintf(stderr, "csgv: jar not found: %s\n", self->jar_path);
+        return 1;
+    }
+    if (env->prepare(env) != 0)
+    {
+        fprintf(stderr, "csgv: cannot read META-INF/MANIFEST.MF from jar: %s\n",
+                self->jar_path);
+        csgv_jar_env_destroy(env);
+        return 1;
+    }
+
+    self->jar_env = env;
+    self->entry = env->main_class;
+    return 0;
+}
+
+/* 准备 -cp 启动模式 */
+static int prepare_for_cp(struct csgv_cli *self)
+{
+    if (!self->classpath || self->classpath[0] == '\0')
+    {
+        self->classpath = ".";
+    }
+
+    /* TODO: 根据 classpath 和 entry 初始化类加载器。 */
+    return 0;
 }
 
 int main(int argc, char **argv)
 {
-    const char *classpath = NULL;
-    const char *jar_path = NULL;
-    const char *entry = NULL;
+    struct csgv_cli cli = {
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        csgv_cli_parse,
+        prepare_for_jar,
+        prepare_for_cp,
+    };
+    int rc;
 
-    for (int i = 1; i < argc; i++)
+    if (cli.parse(&cli, argc, argv) != 0)
     {
-        if (strcmp(argv[i], "--help") == 0)
+        return 1;
+    }
+
+    if (cli.jar_path)
+    {
+        if (cli.prepare_for_jar(&cli) != 0)
         {
-            usage(argv[0]);
-            return 0;
+            return 1;
         }
-        else if (strcmp(argv[i], "-cp") == 0 || strcmp(argv[i], "-classpath") == 0)
+    }
+    else
+    {
+        if (cli.prepare_for_cp(&cli) != 0)
         {
-            if (i + 1 >= argc)
-            {
-                usage(argv[0]);
-                return 1;
-            }
-            classpath = argv[++i];
-        }
-        else if (strcmp(argv[i], "-jar") == 0)
-        {
-            if (i + 1 >= argc || jar_path)
-            {
-                usage(argv[0]);
-                return 1;
-            }
-            jar_path = argv[++i];
-        }
-        else if (!entry)
-        {
-            entry = argv[i];
-        }
-        else
-        {
-            usage(argv[0]);
             return 1;
         }
     }
 
-    if ((jar_path && entry) || (!jar_path && !entry))
-    {
-        usage(argv[0]);
-        return 1;
-    }
-
-    (void)classpath;
     fprintf(stderr, "csgv: VM runtime is not implemented\n");
-    return 1;
+    rc = 1;
+    csgv_jar_env_destroy(cli.jar_env);
+    return rc;
 }

@@ -5,6 +5,8 @@ build/
 .workbuddy/
 compile_commands.json
 
-java/
+tests/
 logs/
 rt/
+
+sdk/src/
