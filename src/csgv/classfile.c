@@ -12,6 +12,11 @@ typedef struct csgv_reader_t
     size_t pos;
 } csgv_reader_t;
 
+static const char *csgv_binary_utf8(const csgv_classfile_binary_t *binary,
+                                    uint16_t index);
+static const char *csgv_binary_class_name(
+    const csgv_classfile_binary_t *binary, uint16_t class_index);
+
 static int csgv_reader_u1(csgv_reader_t *reader, uint8_t *out)
 {
     if (reader->pos >= reader->size)
@@ -500,7 +505,7 @@ static csgv_classfile_binary_t *csgv_classfile_parse(csgv_classfile_t *self)
 
             for (uint16_t j = 0; j < method->attributes_count; j++)
             {
-                const char *name = csgv_classfile_binary_utf8(
+                const char *name = csgv_binary_utf8(
                     binary, method->attributes[j].name_index);
 
                 if (name && strcmp(name, "Code") == 0)
@@ -524,11 +529,14 @@ static csgv_classfile_binary_t *csgv_classfile_parse(csgv_classfile_t *self)
         return NULL;
     }
 
+    /* 解析结果挂到 classfile 对象上，后续通过方法访问 */
+    csgv_classfile_binary_destroy(self->binary);
+    self->binary = binary;
     return binary;
 }
 
-const char *csgv_classfile_binary_utf8(const csgv_classfile_binary_t *binary,
-                                       uint16_t index)
+static const char *csgv_binary_utf8(const csgv_classfile_binary_t *binary,
+                                    uint16_t index)
 {
     const csgv_cp_info_t *cp;
 
@@ -545,7 +553,7 @@ const char *csgv_classfile_binary_utf8(const csgv_classfile_binary_t *binary,
     return cp->data.utf8.bytes;
 }
 
-const char *csgv_classfile_binary_class_name(
+static const char *csgv_binary_class_name(
     const csgv_classfile_binary_t *binary, uint16_t class_index)
 {
     const csgv_cp_info_t *cp;
@@ -560,7 +568,26 @@ const char *csgv_classfile_binary_class_name(
     {
         return NULL;
     }
-    return csgv_classfile_binary_utf8(binary, cp->data.class_name_index);
+    return csgv_binary_utf8(binary, cp->data.class_name_index);
+}
+
+static const char *csgv_classfile_utf8(csgv_classfile_t *self, uint16_t index)
+{
+    if (!self)
+    {
+        return NULL;
+    }
+    return csgv_binary_utf8(self->binary, index);
+}
+
+static const char *csgv_classfile_class_name(csgv_classfile_t *self,
+                                             uint16_t class_index)
+{
+    if (!self)
+    {
+        return NULL;
+    }
+    return csgv_binary_class_name(self->binary, class_index);
 }
 
 static csgv_method_info_t *csgv_classfile_find_main(
@@ -583,9 +610,8 @@ static csgv_method_info_t *csgv_classfile_find_main(
         {
             continue;
         }
-        name = csgv_classfile_binary_utf8(binary, method->name_index);
-        descriptor = csgv_classfile_binary_utf8(binary,
-                                                method->descriptor_index);
+        name = csgv_binary_utf8(binary, method->name_index);
+        descriptor = csgv_binary_utf8(binary, method->descriptor_index);
         if (name && descriptor &&
             strcmp(name, "main") == 0 &&
             strcmp(descriptor, "([Ljava/lang/String;)V") == 0)
@@ -624,5 +650,7 @@ csgv_classfile_t *csgv_classfile_create(const char *full_name,
     classfile->bytecode_size = bytecode_size;
     classfile->parse = csgv_classfile_parse;
     classfile->main = csgv_classfile_find_main;
+    classfile->utf8 = csgv_classfile_utf8;
+    classfile->class_name = csgv_classfile_class_name;
     return classfile;
 }

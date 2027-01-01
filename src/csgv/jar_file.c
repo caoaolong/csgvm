@@ -122,6 +122,66 @@ static int csgv_jar_env_set_main_class(csgv_jar_file_t *self,
     return 0;
 }
 
+/* 在 BOOT-INF/lib 下的嵌套 jar 中查找类字节码 */
+static void *csgv_jar_file_extract_from_libs(csgv_jar_file_t *self,
+                                             const char *path, size_t *size)
+{
+    mz_uint count;
+
+    if (!self || !self->zip || !path)
+    {
+        return NULL;
+    }
+
+    count = mz_zip_reader_get_num_files(self->zip);
+    for (mz_uint i = 0; i < count; i++)
+    {
+        mz_zip_archive_file_stat stat;
+        mz_zip_archive inner;
+        void *lib;
+        size_t lib_size = 0;
+        size_t name_len;
+        void *bytecode;
+
+        if (!mz_zip_reader_file_stat(self->zip, i, &stat) ||
+            stat.m_is_directory)
+        {
+            continue;
+        }
+        if (strncmp(stat.m_filename, "BOOT-INF/lib/", 13) != 0)
+        {
+            continue;
+        }
+        name_len = strlen(stat.m_filename);
+        if (name_len <= 4 ||
+            strcmp(stat.m_filename + name_len - 4, ".jar") != 0)
+        {
+            continue;
+        }
+
+        lib = mz_zip_reader_extract_to_heap(self->zip, i, &lib_size, 0);
+        if (!lib)
+        {
+            continue;
+        }
+        memset(&inner, 0, sizeof(inner));
+        if (mz_zip_reader_init_mem(&inner, lib, lib_size, 0))
+        {
+            bytecode = mz_zip_reader_extract_file_to_heap(&inner, path, size,
+                                                          0);
+            mz_zip_reader_end(&inner);
+            mz_free(lib);
+            if (bytecode)
+            {
+                return bytecode;
+            }
+            continue;
+        }
+        mz_free(lib);
+    }
+    return NULL;
+}
+
 static csgv_classfile_t *csgv_jar_file_create_classfile(csgv_jar_file_t *self,
                                                        const char *fullname)
 {
@@ -158,6 +218,12 @@ static csgv_classfile_t *csgv_jar_file_create_classfile(csgv_jar_file_t *self,
 
     bytecode = mz_zip_reader_extract_file_to_heap(
         self->zip, path, &bytecode_size, 0);
+    if (!bytecode)
+    {
+        /* 类不在 BOOT-INF/classes 里时，再到 BOOT-INF/lib 的 jar 里找 */
+        bytecode = csgv_jar_file_extract_from_libs(
+            self, path + prefix_len, &bytecode_size);
+    }
     free(path);
     if (!bytecode)
     {

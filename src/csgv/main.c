@@ -160,7 +160,7 @@ static int prepare_for_jar(struct csgv_cli *self)
     }
 
     /* 创建并运行虚拟机 */
-    self->vm = csgv_vm_create(self->entry_binary, self->main_method);
+    self->vm = csgv_vm_create(self->entry_classfile, self->main_method, env);
     if (!self->vm)
     {
         fprintf(stderr, "csgv: cannot create vm for entry class %s\n",

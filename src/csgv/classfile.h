@@ -144,17 +144,17 @@ typedef struct csgv_classfile_t
     char *full_name;
     unsigned char *bytecode;
     size_t bytecode_size;
+    csgv_classfile_binary_t *binary;
     csgv_classfile_binary_t *(*parse)(struct csgv_classfile_t *self);
     csgv_method_info_t *(*main)(csgv_classfile_binary_t *entry_binary);
+    const char *(*utf8)(struct csgv_classfile_t *self, uint16_t index);
+    const char *(*class_name)(struct csgv_classfile_t *self,
+                              uint16_t class_index);
 } csgv_classfile_t;
 
 csgv_classfile_t *csgv_classfile_create(const char *full_name,
                                         unsigned char *bytecode,
                                         size_t bytecode_size);
-const char *csgv_classfile_binary_utf8(const csgv_classfile_binary_t *binary,
-                                      uint16_t index);
-const char *csgv_classfile_binary_class_name(
-    const csgv_classfile_binary_t *binary, uint16_t class_index);
 void csgv_classfile_binary_destroy(csgv_classfile_binary_t *binary);
 
 #endif
