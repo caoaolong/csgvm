@@ -1,5 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "opcode.h"
 #include "vm.h"
@@ -13,6 +16,51 @@ static const char *csgv_vm_resolve_class(csgv_vm_t *self, uint16_t index)
         return NULL;
     }
     return csgv_classfile_binary_class_name(self->binary, index);
+}
+
+/* 按类名查找或创建类对象，返回引用句柄（失败返回 0） */
+static uint32_t csgv_vm_resolve_class_object(csgv_vm_t *self,
+                                             const char *name)
+{
+    csgv_class_object_t *resized;
+    char *copy;
+
+    if (!self || !name || name[0] == '\0')
+    {
+        return 0;
+    }
+
+    /* 同名类复用同一类对象 */
+    for (uint32_t i = 0; i < self->class_count; i++)
+    {
+        if (strcmp(self->classes[i].name, name) == 0)
+        {
+            return i + 1;
+        }
+    }
+
+    if (self->class_count == self->class_capacity)
+    {
+        uint32_t capacity = self->class_capacity ? self->class_capacity * 2 : 8;
+
+        resized = (csgv_class_object_t *)realloc(
+            self->classes, capacity * sizeof(*self->classes));
+        if (!resized)
+        {
+            return 0;
+        }
+        self->classes = resized;
+        self->class_capacity = capacity;
+    }
+
+    copy = strdup(name);
+    if (!copy)
+    {
+        return 0;
+    }
+    self->classes[self->class_count].name = copy;
+    self->class_count++;
+    return self->class_count;
 }
 
 /* 执行 ldc：从常量池取常量并压栈 */
@@ -180,6 +228,7 @@ csgv_vm_t *csgv_vm_create(const csgv_classfile_binary_t *entry_binary,
     vm->sp = 0;
 
     vm->resolve_class = csgv_vm_resolve_class;
+    vm->resolve_class_object = csgv_vm_resolve_class_object;
     vm->run = csgv_vm_run;
     return vm;
 }
@@ -190,6 +239,11 @@ void csgv_vm_destroy(csgv_vm_t *self)
     {
         return;
     }
+    for (uint32_t i = 0; i < self->class_count; i++)
+    {
+        free((char *)self->classes[i].name);
+    }
+    free(self->classes);
     free(self->locals);
     free(self->stack);
     free(self);
