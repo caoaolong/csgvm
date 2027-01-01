@@ -8,6 +8,7 @@
 static int csgv_vm_run(csgv_vm_t *self)
 {
     csgv_code_info_t *code;
+    csgv_instruction_t instruction;
 
     if (!self || !self->main_method || !self->main_method->code)
     {
@@ -15,95 +16,91 @@ static int csgv_vm_run(csgv_vm_t *self)
     }
 
     code = self->main_method->code;
-    fprintf(stdout, "csgv: main method found, code %u bytes\n",
-            code->code_length);
-
-    uint32_t pc = 0;
-    csgv_instruction_t instruction;
-
     csgv_instruction_init(&instruction);
-    while (pc < code->code_length)
+
+    while (self->pc < code->code_length)
     {
         /* 将字节码转换为指令结构体 */
         if (instruction.decode(&instruction, code->code, code->code_length,
-                               pc) != 0)
+                               self->pc) != 0)
         {
-            fprintf(stderr, "csgv: cannot decode instruction at pc %u\n", pc);
+            fprintf(stderr, "csgv: cannot decode instruction at pc %u\n",
+                    self->pc);
             return 1;
         }
 
-        fprintf(stdout, "  %4u: %s", instruction.pc,
-                instruction.opcode_name(&instruction, instruction.opcode));
-        if (instruction.length > 1)
+        switch (instruction.opcode)
         {
-            switch (instruction.opcode)
+        case CSGV_OP_LDC: /* ldc */
+        {
+            const csgv_cp_info_t *cp;
+
+            if (!self->binary || instruction.operand <= 0 ||
+                instruction.operand >= self->binary->constant_pool_count)
             {
-            case CSGV_OP_IFEQ:
-            case CSGV_OP_IFNE:
-            case CSGV_OP_IFLT:
-            case CSGV_OP_IFGE:
-            case CSGV_OP_IFGT:
-            case CSGV_OP_IFLE:
-            case CSGV_OP_IF_ICMPEQ:
-            case CSGV_OP_IF_ICMPNE:
-            case CSGV_OP_IF_ICMPLT:
-            case CSGV_OP_IF_ICMPGE:
-            case CSGV_OP_IF_ICMPGT:
-            case CSGV_OP_IF_ICMPLE:
-            case CSGV_OP_IF_ACMPEQ:
-            case CSGV_OP_IF_ACMPNE:
-            case CSGV_OP_GOTO:
-            case CSGV_OP_JSR:
-            case CSGV_OP_IFNULL:
-            case CSGV_OP_IFNONNULL:
-                fprintf(stdout, " -> %u",
-                        (uint32_t)((int32_t)instruction.pc +
-                                   instruction.operand));
-                break;
-            case CSGV_OP_IINC:
-                fprintf(stdout, " %d, %d", instruction.operand,
-                        instruction.operand2);
-                break;
-            case CSGV_OP_INVOKEINTERFACE:
-            case CSGV_OP_MULTIANEWARRAY:
-                fprintf(stdout, " #%d, %d", instruction.operand,
-                        instruction.operand2);
-                break;
-            case CSGV_OP_LDC:
-            case CSGV_OP_LDC_W:
-            case CSGV_OP_LDC2_W:
-            case CSGV_OP_GETSTATIC:
-            case CSGV_OP_PUTSTATIC:
-            case CSGV_OP_GETFIELD:
-            case CSGV_OP_PUTFIELD:
-            case CSGV_OP_INVOKEVIRTUAL:
-            case CSGV_OP_INVOKESPECIAL:
-            case CSGV_OP_INVOKESTATIC:
-            case CSGV_OP_INVOKEDYNAMIC:
-            case CSGV_OP_NEW:
-            case CSGV_OP_ANEWARRAY:
-            case CSGV_OP_CHECKCAST:
-            case CSGV_OP_INSTANCEOF:
-                fprintf(stdout, " #%d", instruction.operand);
-                break;
-            default:
-                fprintf(stdout, " %d", instruction.operand);
-                break;
+                fprintf(stderr,
+                        "csgv: invalid constant pool index %d at pc %u\n",
+                        instruction.operand, instruction.pc);
+                return 1;
             }
+            cp = &self->binary->constant_pool[instruction.operand];
+            if (cp->tag == CSGV_CP_INTEGER)
+            {
+                if (self->sp >= self->stack_size)
+                {
+                    fprintf(stderr, "csgv: operand stack overflow at pc %u\n",
+                            instruction.pc);
+                    return 1;
+                }
+                self->stack[self->sp++] = (int32_t)cp->data.integer;
+            }
+            else
+            {
+                fprintf(stderr,
+                        "csgv: ldc constant tag %u not supported at pc %u\n",
+                        cp->tag, instruction.pc);
+                return 1;
+            }
+            break;
         }
-        fputc('\n', stdout);
-        pc += instruction.length;
+        case CSGV_OP_ALOAD_0:
+        {
+            if (self->locals_count <= 0)
+            {
+                fprintf(stderr,
+                        "csgv: invalid local variable index 0 at pc %u\n",
+                        instruction.pc);
+                return 1;
+            }
+            if (self->sp >= self->stack_size)
+            {
+                fprintf(stderr, "csgv: operand stack overflow at pc %u\n",
+                        instruction.pc);
+                return 1;
+            }
+            self->stack[self->sp++] = self->locals[0];
+            break;
+        }
+        default:
+            fprintf(stderr, "csgv: unsupported opcode %s at pc %u\n",
+                    instruction.opcode_name(&instruction, instruction.opcode),
+                    instruction.pc);
+            return 1;
+        }
+
+        self->pc += instruction.length;
     }
 
     return 0;
 }
 
-csgv_vm_t *csgv_vm_create(csgv_method_info_t *main_method)
+csgv_vm_t *csgv_vm_create(const csgv_classfile_binary_t *entry_binary,
+                          csgv_method_info_t *main_method)
 {
     csgv_vm_t *vm;
     csgv_code_info_t *code;
 
-    if (!main_method)
+    if (!entry_binary || !main_method)
     {
         return NULL;
     }
@@ -113,6 +110,7 @@ csgv_vm_t *csgv_vm_create(csgv_method_info_t *main_method)
     {
         return NULL;
     }
+    vm->binary = entry_binary;
     vm->main_method = main_method;
 
     /* 按 Code 属性分配局部变量表与操作数栈 */

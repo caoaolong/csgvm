@@ -5,6 +5,7 @@
 
 typedef struct csgv_vm_t
 {
+    const csgv_classfile_binary_t *binary;
     csgv_method_info_t *main_method;
 
     /* 执行状态 */
@@ -18,7 +19,8 @@ typedef struct csgv_vm_t
     int (*run)(struct csgv_vm_t *self);
 } csgv_vm_t;
 
-csgv_vm_t *csgv_vm_create(csgv_method_info_t *main_method);
+csgv_vm_t *csgv_vm_create(const csgv_classfile_binary_t *entry_binary,
+                          csgv_method_info_t *main_method);
 void csgv_vm_destroy(csgv_vm_t *self);
 
 #endif
