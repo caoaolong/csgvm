@@ -95,6 +95,8 @@ static int vm_opcode_ldc(csgv_vm_t *self,
     {
         const char *class_name = self->resolve_class(
             self, (uint16_t)instruction->operand);
+        csgv_slot_t value = {0};
+        uint32_t ref;
 
         if (!class_name)
         {
@@ -102,9 +104,23 @@ static int vm_opcode_ldc(csgv_vm_t *self,
                     instruction->operand, instruction->pc);
             return 1;
         }
-        fprintf(stderr, "csgv: ldc class %s not supported yet at pc %u\n",
-                class_name, instruction->pc);
-        return 1;
+        ref = self->resolve_class_object(self, class_name);
+        if (ref == 0)
+        {
+            fprintf(stderr,
+                    "csgv: cannot resolve class object %s at pc %u\n",
+                    class_name, instruction->pc);
+            return 1;
+        }
+        if (self->sp >= self->stack_size)
+        {
+            fprintf(stderr, "csgv: operand stack overflow at pc %u\n",
+                    instruction->pc);
+            return 1;
+        }
+        value.kind = CSGV_SLOT_REF;
+        value.data.ref = ref;
+        self->stack[self->sp++] = value;
     }
     else
     {
